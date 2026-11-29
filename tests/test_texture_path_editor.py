@@ -894,6 +894,39 @@ class TestRepoint(MayaTkTestCase):
         self.assertEqual(cmds.getAttr(f"{keep}.fileTextureName"), other.replace("\\", "/"))
         self.assertEqual(self.editor.repoint(os.path.join(self.si_dir, "none.png"), result), 0)
 
+    def _readers(self, names):
+        source = os.path.join(self.si_dir, "tools_BaseColor.png")
+        result = os.path.join(self.si_dir, "tools_BaseColor_swapped.png")
+        for path in (source, result):
+            with open(path, "wb") as handle:
+                handle.write(b"PNG")
+        return source, result, [self._file(name, source.replace("\\", "/")) for name in names]
+
+    def _reads(self, node, path):
+        stored = cmds.getAttr(f"{node}.fileTextureName")
+        return os.path.normcase(self.editor.resolve_path(stored)[1]) == os.path.normcase(path)
+
+    def test_one_undo_puts_every_reader_back(self):
+        was = cmds.undoInfo(query=True, state=True)
+        cmds.undoInfo(state=True)
+        self.addCleanup(cmds.undoInfo, state=was)
+        source, result, nodes = self._readers(("tex_rp_u1", "tex_rp_u2"))
+        self.assertEqual(self.editor.repoint(source, result), 2)
+        cmds.undo()
+        for node in nodes:
+            self.assertTrue(self._reads(node, source), node)
+
+    def test_a_node_that_refuses_leaves_every_reader_on_the_source(self):
+        """All or none: a refusal part-way left the nodes before it on the result
+        while the caller said the scene kept the source (found in review)."""
+        source, result, (free, locked) = self._readers(("tex_rp_a", "tex_rp_z"))
+        cmds.setAttr(f"{locked}.fileTextureName", lock=True)
+        self.addCleanup(cmds.setAttr, f"{locked}.fileTextureName", lock=False)
+        with self.assertRaises(Exception):
+            self.editor.repoint(source, result)
+        for node in (free, locked):
+            self.assertTrue(self._reads(node, source), node)
+
 
 class TestMakePathsAbsolute(MayaTkTestCase):
     """Behavioral tests for make_paths_absolute (inverse of Normalize Paths)."""

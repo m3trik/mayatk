@@ -9372,7 +9372,10 @@ class TestPresetDirectoryScan(QuickTestCase):
     def test_a_presets_summary_reads_its_file_in_the_dialogs_words(self):
         """The panel's FBX Preset tooltip lists what the chosen preset decides
         (2026-11-27, the maintainer's call). Its Units are left out: the plug-in
-        writes the working unit whatever they say (measured, FBX 2020.3.6)."""
+        writes the working unit whatever they say (measured, FBX 2020.3.6). So
+        is Embed Media, which every export sets itself, and a bake range while
+        Bake Animation is off (found in review: the tooltip said "decides"
+        of values the run overrides)."""
         path = os.path.join(self.preset_dir, "summary.fbxexportpreset")
         with open(path, "w", encoding="utf-8") as f:
             f.write(
@@ -9380,14 +9383,25 @@ class TestPresetDirectoryScan(QuickTestCase):
                 '  <Animation dt="Bool" v="1"/>\n'
                 '  <Audio dt="Bool" v="0"/>\n'
                 '  <EmbedTextureGrp><EmbedTexture dt="Bool" v="1"/></EmbedTextureGrp>\n'
+                '  <BakeComplexAnimation dt="Bool" v="{bake}"/>\n'
                 '  <BakeFrameStart dt="Integer" v="12"/>\n'
                 '  <UnitsGrp><UnitsSelector dt="Enum" enumSelected="Meters" v="3"/></UnitsGrp>\n'
                 '  <AxisConvGrp><UpAxis dt="Enum" enumSelected="Y" v="0"/></AxisConvGrp>\n'
                 "</Export>\n"
             )
+        template = open(path, encoding="utf-8").read()
+
+        def summary(bake):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(template.replace("{bake}", bake))
+            return self.exporter.fbx_preset_summary(path)
+
         self.assertEqual(
-            self.exporter.fbx_preset_summary(path),
-            ["Animation: on", "Bake Start: 12", "Audio: off", "Embed Media: on", "Up Axis: Y"],
+            summary("1"),
+            ["Animation: on", "Bake Animation: on", "Bake Start: 12", "Audio: off", "Up Axis: Y"],
+        )
+        self.assertEqual(
+            summary("0"), ["Animation: on", "Bake Animation: off", "Audio: off", "Up Axis: Y"]
         )
         self.assertEqual(self.exporter.fbx_preset_summary(None), [])
         self.assertEqual(self.exporter.fbx_preset_summary(self._write_preset("not_xml")), [])

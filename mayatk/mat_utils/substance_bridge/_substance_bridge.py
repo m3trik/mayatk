@@ -173,6 +173,7 @@ class SubstanceBridge(SubstanceEngine):
         params: Optional[Dict[str, Any]] = None,
         background: Optional[Callable[..., None]] = None,
         on_queued: Optional[Callable[[Dict[str, Any]], None]] = None,
+        adopt_recorded_mesh: bool = False,
         **legacy_kwargs: Any,
     ) -> Optional[Dict[str, Any]]:
         """Export *objects*, render *template* in *mode*, hand off to Painter.
@@ -200,6 +201,10 @@ class SubstanceBridge(SubstanceEngine):
                 the result says ``pending``; *on_queued* then gets the result.
             on_queued: Called with the result once the script is queued (or the
                 run stopped) after a wait in *background*.
+            adopt_recorded_mesh: The answer to :meth:`recorded_mesh_conflict`: a
+                script that overwrites the recorded mesh (Update Mesh) does so
+                although another scene sent it, and this scene becomes its
+                sender. Without it that send exports nothing.
             **legacy_kwargs: Swallowed (``headless``, ``enable_remote``) for
                 backward compatibility with the pre-restructure API.
 
@@ -225,6 +230,7 @@ class SubstanceBridge(SubstanceEngine):
             preset_file=preset_file,
             background=background,
             on_queued=on_queued,
+            adopt_recorded_mesh=adopt_recorded_mesh,
         )
 
     # -- Scene I/O (the engine's DCC hooks) -------------------------------

@@ -1067,6 +1067,22 @@ class TestRecordedMeshConflict(unittest.TestCase):
             self.assertIsNone(bridge._produce(["box"], request))
         export.assert_not_called()
 
+    def test_a_confirmed_update_reaches_the_send(self):
+        """The panel's Update answer rides ``send(adopt_recorded_mesh=True)``. A
+        keyword ``send`` does not name falls into its catch-all, is dropped with
+        a warning, and the send is refused again (found in review)."""
+        from unittest import mock
+
+        bridge = self._bridge(here="C:/p/b_v001.ma")
+        with mock.patch.object(bridge, "_run") as run, mock.patch.object(bridge.logger, "warning") as warned:
+            bridge.send(objects=["box"], template="update_mesh", adopt_recorded_mesh=True)
+        request = run.call_args.args[1]
+        self.assertTrue(request.get("adopt_recorded_mesh"))
+        warned.assert_not_called()
+        with mock.patch.object(bridge, "_run") as run:
+            bridge.send(objects=["box"], template="update_mesh")
+        self.assertFalse(run.call_args.args[1].get("adopt_recorded_mesh"), "never adopted unasked")
+
 
 class TestHighPolyPath(unittest.TestCase):
     """The companion high-poly file is derived from the main export path."""

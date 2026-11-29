@@ -232,6 +232,7 @@ class SceneExporter(ptk.SceneExporterBase):
     #: label)``, in the FBX export dialog's own order and words. No Units: the
     #: plug-in writes the working unit whatever the preset says (measured,
     #: FBX 2020.3.6), so the Units row, not the preset, is the delivered unit.
+    #: No Embed Media: every export sets it (:meth:`_pin_self_contained`).
     _PRESET_SUMMARY = (
         ("SmoothingGroups", "Smoothing Groups"),
         ("TangentsandBinormals", "Tangents and Binormals"),
@@ -244,17 +245,22 @@ class SceneExporter(ptk.SceneExporterBase):
         ("Camera", "Cameras"),
         ("Light", "Lights"),
         ("Audio", "Audio"),
-        ("EmbedTexture", "Embed Media"),
         ("UpAxis", "Up Axis"),
         ("AsciiFbx", "Type"),
         ("ExportFileVersion", "Version"),
     )
 
+    #: The rows :meth:`fbx_preset_summary` lists only while the preset bakes.
+    _PRESET_BAKE_RANGE = ("BakeFrameStart", "BakeFrameEnd")
+
     def fbx_preset_summary(self, preset: Optional[str]) -> List[str]:
         """``"<label>: <value>"`` for what *preset* (a value of :attr:`presets`,
         its file) decides, read from the file in the FBX export dialog's words:
         the panel's FBX Preset tooltip. ``[]`` for no preset, or one that cannot
-        be read. Twin of blendertk's."""
+        be read. A bake range is listed only while Bake Animation is on. The
+        file is read, never loaded (``FBXLoadExportPresetFile``): loading one
+        to describe it would change the live export settings. Twin of
+        blendertk's."""
         if not preset or not os.path.isfile(preset):
             return []
         from xml.etree import ElementTree
@@ -264,9 +270,10 @@ class SceneExporter(ptk.SceneExporterBase):
         except (OSError, ElementTree.ParseError):
             return []
         lines = []
+        baking = any(n.get("v") == "1" for n in root.iter("BakeComplexAnimation"))
         for tag, label in self._PRESET_SUMMARY:
             node = next((n for n in root.iter(tag) if n.get("v") is not None), None)
-            if node is None:
+            if node is None or (tag in self._PRESET_BAKE_RANGE and not baking):
                 continue
             kind, value = node.get("dt"), node.get("v")
             if kind == "Bool":
