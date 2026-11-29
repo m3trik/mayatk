@@ -90,6 +90,36 @@ class ManifestHost:
         return []
 
     @staticmethod
+    def frame(nodes: List[str], frame: Optional[float] = None) -> List[str]:
+        """Select *nodes* (revealed in the Outliner), bring the playhead to
+        *frame* (``None``: where it is) and frame them in the active view
+        (``viewFit``) -- a view change, never an undo step.  Returns notes on
+        what could not be (none of them in the scene)."""
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        found = [n for n in nodes if cmds is not None and cmds.objExists(n)]
+        if not found:
+            return ["Nothing of it is in the scene to frame."]
+        with CoreUtils.undo_disabled():
+            if frame is not None:
+                cmds.currentTime(frame, update=True)
+        notes = ManifestHost.reveal(found)
+        with CoreUtils.undo_disabled():
+            try:
+                cmds.viewFit(fitFactor=0.85)
+            except RuntimeError:  # no view to frame in (batch)
+                pass
+        return notes
+
+    @staticmethod
+    def selected_names() -> List[str]:
+        """The selected transforms, each by the shortest name that tells it
+        apart (Maya's partial path: its leaf, else the end of its path)."""
+        if cmds is None:
+            return []
+        return cmds.ls(selection=True, type="transform") or []
+
+    @staticmethod
     def leaf_name(name: str) -> str:
         """*name*'s leaf: its DAG path dropped."""
         from mayatk.core_utils._core_utils import CoreUtils

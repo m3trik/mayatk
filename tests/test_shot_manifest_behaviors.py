@@ -555,12 +555,39 @@ class PlacingHelpersTest(MayaTkTestCase):
         top = set(cmds.ls(assemblies=True, long=True))
         self.assertEqual(top, {"|DELIVERY", "|persp", "|top", "|front", "|side"}, "no stray node")
         rows = [{"word": "pip", "places": "view", "assets": ["BODY"], "settings": {"where": "CAM_FAIL"}}]
-        with mock.patch.object(cmds, "aimConstraint", side_effect=RuntimeError("boom")):
+        with mock.patch.object(cmds, "parent", side_effect=RuntimeError("boom")):
             with self.assertRaises(RuntimeError):
                 mani.place_helpers([BuilderStep("A02", "A", "t", "", rows=rows)])
         self.assertFalse(cmds.objExists("CAM_FAIL"), "a helper it could not finish is gone")
-        self.assertEqual(set(cmds.ls(assemblies=True, long=True)), top, "and so is its aim")
+        self.assertEqual(set(cmds.ls(assemblies=True, long=True)), top, "and nothing else it made")
         self.assertEqual(cmds.ls(selection=True, long=True), ["|DELIVERY|LATCH"])
+
+    def test_a_built_helper_is_to_check_until_looked_at_and_place_again_puts_it_back(self):
+        mani = ShotManifest(self.store)
+        steps = self._steps()
+        mani.place_helpers(steps)
+
+        def state():
+            return {r.name: r.state for r in mani.helper_rows(steps)}
+
+        self.assertEqual([state()[n] for n in ("VIEW_A01", "ARROW_LATCH", "CAM_A01")], ["to_check"] * 3,
+                         "placed by Build: nobody has looked")
+        cmds.xform(self.latch, translation=(20, 150, 32))
+        self.assertEqual(state()["ARROW_LATCH"], "to_check", "its part moving carries it: still not looked at")
+        cmds.xform(self.latch, translation=(20, 110, 32))
+        first = cmds.xform("CAM_A01", query=True, worldSpace=True, matrix=True)
+        cmds.xform("CAM_A01", worldSpace=True, translation=(60.0, 120.0, 90.0))
+        self.assertEqual(state()["CAM_A01"], "placed", "moving it is looking at it")
+
+        self.assertEqual(mani.place_again(steps, ["CAM_A01"]), {"placed": ["CAM_A01"], "skipped": []})
+        back = cmds.xform("CAM_A01", query=True, worldSpace=True, matrix=True)
+        self.assertTrue(all(abs(a - b) < 1e-3 for a, b in zip(first, back)), "where Placement placed it (%s)" % back)
+        self.assertEqual(cmds.ls("CAM_A01", long=True), ["|DELIVERY|LATCH|CAM_A01"], "still riding its part")
+        self.assertEqual(state()["CAM_A01"], "to_check", "placed anew: to check again")
+        self.assertEqual(mani.accept_helpers(["CAM_A01"]), ["CAM_A01"])
+        self.assertEqual(state()["CAM_A01"], "placed")
+        kept = ShotStore.from_dict(self.store.to_dict()).placed_helpers
+        self.assertEqual(sorted(kept), ["ARROW_LATCH", "CAM_A01", "VIEW_A01"], "kept with the scene")
 
 
 class SetStatesTest(MayaTkTestCase):

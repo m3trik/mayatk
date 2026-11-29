@@ -1159,10 +1159,40 @@ class TestEffectWriters(MayaTkTestCase):
             self.assertAlmostEqual(got, want, places=5)
         self.assertEqual({v for _, v in self._keys("visibility")}, {1.0})
 
+    def test_a_ghosts_row_keys_its_own_opacity_and_fade_over_the_recipes(self):
+        """``ghost | DOOR``, Settings ``opacity=0.6; fade=0.25``: the row's own level and fade (seconds), over the
+        scene's recipe (``EffectRecipe.for_row``). Added: 2026-11-27"""
+        recipe = ptk.EffectRecipe(fade_frames=12, ghost_opacity=0.3)
+        RenderEffects.apply_effect(
+            self.cube, "ghost", 10, 100, recipe, fps=24, place="span", settings={"opacity": "0.6", "fade": "0.25"}
+        )
+        keys = self._keys("opacity")
+        self.assertEqual([t for t, _ in keys], [10.0, 16.0, 94.0, 100.0], "a quarter second at 24 fps: 6 frames")
+        for (_, got), want in zip(keys, (1.0, 0.6, 0.6, 1.0)):
+            self.assertAlmostEqual(got, want, places=5)
+
     def test_a_pulse_keys_the_recipes_plan_over_the_range(self):
         recipe = ptk.EffectRecipe(pulse_period=2.0, pulse_duty=0.5)
         RenderEffects.apply_effect(self.cube, "pulse", 0, 240, recipe, fps=24)
         self.assertEqual(self._keys("highlight"), recipe.plan("pulse", 0, 240, 24))
+
+    def test_a_highlights_row_keys_its_own_pulse_count(self):
+        """``highlight | SCREW_1``, Settings ``pulses=1``: one beat, then lit to the
+        span's end (USER 2026-11-28: how many times a highlight pulses, -1 no limit)."""
+        recipe = ptk.EffectRecipe(pulse_period=2.0, pulse_duty=0.5)
+        RenderEffects.apply_effect(self.cube, "pulse", 0, 240, recipe, fps=24, settings={"pulses": "1"})
+        keys = self._keys("highlight")
+        self.assertEqual(keys, recipe.replace(pulse_count=1).plan("pulse", 0, 240, 24))
+        self.assertNotEqual(keys, recipe.plan("pulse", 0, 240, 24))
+        self.assertEqual([v for _, v in keys[-3:]], [1.0, 1.0, 0.0], "up once more, held lit, then the trail-out")
+
+    def test_a_hand_keyed_pulse_beats_the_recipes_count_or_its_own(self):
+        """The panel's Key: the scene's count, or the caller's (-1: no limit)."""
+        recipe = ptk.EffectRecipe(pulse_period=2.0, pulse_duty=0.5, pulse_count=2)
+        RenderEffects.key_pulse([self.cube], start=0, end=240, recipe=recipe)
+        self.assertEqual(self._keys("highlight"), recipe.plan("pulse", 0, 240, 24))
+        RenderEffects.key_pulse([self.cube], start=0, end=240, recipe=recipe, cycles=-1)
+        self.assertEqual(self._keys("highlight"), recipe.replace(pulse_count=-1).plan("pulse", 0, 240, 24))
 
     def test_it_deletes_nothing(self):
         """The build releases its own keys first; a key it does not hold is

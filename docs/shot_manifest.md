@@ -220,6 +220,43 @@ object that exists, so a second Build leaves your framing as it is, and the
 export carries it to the tool that runs the steps, which uses it exactly as
 it stands. A row that names none gets its own, named from what it says (`CAM_B02_DOOR_GRP`: its kind, step and target), which the tool that runs the steps finds by the same name. A word turned Off places nothing.
 
+Each such row shows under its step as a row of its own: the helper's name, a
+chip with its word, and what it owes: **to place** (Build makes it), **to
+check** (a Build placed it and nobody has looked), **can't place** (with why:
+its Target is not in the scene, or two rows would share one name). Its chip
+and its right-click menu hold four actions:
+
+- **Select** selects and frames it, with the scene at its step's first frame.
+  Move, turn and snap it with the scene's own tools; saving the scene keeps it.
+- **Use Selected** makes the selected object the row's: a Local Edit, kept with
+  the scene and marked as one. The sheet is never written, so until its row
+  says `where=<that object>` the swap is this scene's alone: **Copy the Sheet's
+  Fix** puts the words on the clipboard for the sheet's owner. **Back to the
+  Sheet's** drops it.
+- **Place Again** places a helper a Build placed anew, as a first Build would:
+  a move of it goes. An object you or the sheet chose stands where you put it.
+- **Accept** marks a helper looked at where it stands. Moving it does the same.
+
+After a Build that placed helpers, the footer says how many are to check and
+**Next to Check** walks them: each press selects and frames the next, and
+pressing it again accepts the one shown.
+
+### A step's rows
+
+Select a step and its detail lists its sheet rows: each as its sentence, with
+its settings and who builds it. What Build makes here reads plain: a look
+keyed or marked, a helper placed, a state given. What the tool that runs the
+steps builds (a button, a pause, a take played, a look the template leaves to
+it) reads in a dark blue-grey of its own, never struck through: a struck chip
+is a behavior you turned off and may turn on again. Build keys a look as the
+scene's effect recipe has it (Render Effects), so a row naming a look of its
+own (`fade=2`, `color=#FF0000`, `style=steady`) is built by the tool that runs
+the steps; on a linear sheet, where none follows, it is keyed as the recipe has
+it and the row says which of its looks is not keyed. Header menu > **Rows
+Built Elsewhere** leaves the rows built elsewhere out of the list. A Render
+Effects page opened from a row says its fade length and pulse timing are the
+scene's: changing one there changes every object's next Build.
+
 ### States a row names
 
 A `set` row (`set | LED | state=amber`) switches an indicator's light by name
@@ -275,6 +312,12 @@ Above the table:
 Under the table, the selected row's detail: its words, its behaviors' states
 and every issue its tooltips list (drag the splitter to fold it away).
 
+**Notes**, the last column, is hidden until shown from the header's column
+menu: the sheet's Notes, for people and never read. A step's row shows its own
+and those of its rows that name no object; an object's, those of the rows that
+name it. Double-click one to write your own: a Local Edit, as the Unity
+manifest keeps one.
+
 Each object's behaviors are chips in the Behaviors cell, as in the Unity
 manifest: each in its state's colour and led by its glyph (a note to build
 or to re-key, a warning, an error, a pencil where a Local Edit added it;
@@ -284,7 +327,10 @@ it, so its chips start struck: click one and pick Key or Marker for Every Row
 (or set each type in the header menu's Behaviors). Each has its own tooltip and
 menu (on or off for that object while its type is keyed or marked, its Key /
 Marker / Off for every row, the page that edits it), and a
-+ gives the object a behavior its kind offers that it lacks. The Key /
++ gives the object a behavior its kind offers that it lacks: a checkbox list
+titled with the object, each group of words (Placard, Interact, Hints, Scene)
+under its heading, and a search field over them (a word's name or what it
+does; Return ticks the first), as the Unity manifest's. The Key /
 Marker / Off choices are kept with the scene, for its sheet (see
 [Behaviors](#behaviors)).
 
@@ -371,8 +417,9 @@ Revise the manifest without touching the sheet. Double-click a step's name or
 description, or an object's name, to edit it; right-click to add a step, hide
 steps, move an object to another step, rename every row of one object, or
 revert. Edits are kept with the scene and always applied, and Build follows
-them. Edited cells read as redlines, italic and lavender, and their tooltip shows
-the sheet's value.
+them. Edited cells read as redlines, italic and lavender (an edit, never a
+warning: the step keeps its own mark, as the Unity Manifest's edits do), and
+their tooltip shows the sheet's value.
 
 - Renaming a built step renames its shot on the next Build, and the clip it
   exports as. Renaming an object only changes which scene object the step

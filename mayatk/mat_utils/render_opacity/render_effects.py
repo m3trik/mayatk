@@ -758,6 +758,7 @@ class RenderEffects(ptk.LoggingMixin):
         delete_visibility_keys: bool = False,
         whole_frames: bool = True,
         recipe: Optional[ptk.EffectRecipe] = None,
+        cycles: Optional[int] = None,
     ) -> List[str]:
         """Key a repeating bright/dim pulse on a channel over ``start..end``.
 
@@ -796,6 +797,9 @@ class RenderEffects(ptk.LoggingMixin):
                 :meth:`OpacityAttributeMode.key_pulse`.
             recipe: The effect recipe; the scene's (:meth:`scene_recipe`) when
                 omitted.
+            cycles: How many times it beats before it holds bright to the
+                trail-out, -1 as long as the window holds; the recipe's count
+                (``pulse_count``) when omitted.
 
         Returns:
             The keyed objects' short names.
@@ -812,6 +816,7 @@ class RenderEffects(ptk.LoggingMixin):
             "ramp_fraction": ramp_fraction,
             "lead_in": lead_in,
             "lead_out": lead_out,
+            "cycles": cycles,
         }
         if period is not None or ramp_fraction is not None:
             # A caller's own cycle: a lead it does not state is that cycle's
@@ -877,6 +882,7 @@ class RenderEffects(ptk.LoggingMixin):
         fps: Optional[float] = None,
         place=None,
         anchor: Optional[float] = None,
+        settings: Optional[Dict[str, Any]] = None,
     ) -> List[Tuple[str, float]]:
         """Key one recipe effect on *obj*, placed in the range ``start..end``.
 
@@ -898,6 +904,8 @@ class RenderEffects(ptk.LoggingMixin):
             place: ``"start"`` / ``"end"`` / ``"span"`` / a fraction; where
                 the effect naturally goes when omitted.
             anchor: A fraction overriding *place* (the build's spread).
+            settings: The sheet row's own settings over *recipe* (``fade``,
+                ``opacity``: ``ptk.EffectRecipe.for_row``); none: the recipe's.
 
         Returns:
             ``(anim curve, time)`` for every key written.
@@ -910,6 +918,7 @@ class RenderEffects(ptk.LoggingMixin):
             raise ValueError(f"The {effect!r} effect keys no render channel.")
         recipe = recipe or cls.scene_recipe()
         fps = float(fps or cls._scene_fps() or recipe.REFERENCE_FPS)
+        recipe = recipe.for_row(settings, fps)  # the row's own fade and opacity over the scene's
         if place is None:
             place = "end" if effect == "fade_out" else "start"
         plan = recipe.plan(
