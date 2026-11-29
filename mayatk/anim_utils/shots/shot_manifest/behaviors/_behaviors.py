@@ -175,6 +175,7 @@ class Behaviors(_PyBehaviors, _BehaviorsInternal):
         anchor_override: Optional[str] = None,
         recipe: Optional[Any] = None,
         fps: Optional[float] = None,
+        settings: Optional[Dict[str, Any]] = None,
     ) -> List[Tuple[str, float]]:
         """Apply a named behavior template to an object over a time range.
 
@@ -219,6 +220,8 @@ class Behaviors(_PyBehaviors, _BehaviorsInternal):
             recipe: The scene's ``ptk.EffectRecipe`` (an ``effect``
                 template's source); queried when omitted.
             fps: The scene's rate; queried when omitted.
+            settings: The sheet row's own settings (``fade``, ``opacity``) over
+                *recipe* for an ``effect`` template (``ptk.EffectRecipe.for_row``).
         """
         if cmds is None:
             raise RuntimeError("Maya (cmds) is required to apply behaviors")
@@ -243,6 +246,7 @@ class Behaviors(_PyBehaviors, _BehaviorsInternal):
                 fps=fps,
                 place=Behaviors.place_of(template),
                 anchor=anchor_override,
+                settings=settings,
             )
 
         node = str(obj)

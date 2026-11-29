@@ -180,7 +180,7 @@ it bootstraps one with a fresh `Switchboard`. The editor window is cached per-ha
 ## Guides
 
 - **[Shot Sequencer](shot_sequencer.md)** — the per-shot animation timeline: its Standard / Compact / Graph views, the shot, clip and key gestures, the graph editor, keys and header settings (the panel's `?` help links here).
-- **[Shot Manifest](shot_manifest.md)** — a build sheet turned into shots and kept in step with the scene: the sheet's columns and template options, behaviors, Assess, Build, Local Edits and Export, then the rules it keeps (it never creates scene objects or removes shots, never writes the sheet; the panel's `?` help links here).
+- **[Shot Manifest](shot_manifest.md)** — a build sheet turned into shots and kept in step with the scene: the sheet's columns and template options, behaviors, Assess, Build, Local Edits and Export, then the rules it keeps (it never creates the objects a sheet names or removes shots, never writes the sheet; the panel's `?` help links here).
 - **[Scene data nodes](data_nodes.md)** — the `data_internal` / `data_export` carriers every tool keeps scene-wide metadata on: what each record holds, and what an FBX, GLB or USD export carries.
 - **[Shot data in the FBX → Unity](shot_export_unity.md)** — exporting Shots as named Unity AnimationClips plus embedded shot metadata, and side-by-side coexistence with Audio events.
 - **[Texture Combine](texture_combine.md)** — several materials into one atlas and one material, in place: stack-aware packing, per-material / mesh / island scale overrides, lightmap consolidation, and restore / re-combine from a scene record; plus the UV / texture Transfer mode (the panel's `?` help links here).

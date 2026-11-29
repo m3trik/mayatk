@@ -275,6 +275,7 @@ class OpacityAttributeMode(ptk.LoggingMixin):
         auto_create: bool = True,
         spec: ChannelSpec = HIGHLIGHT,
         whole_frames: bool = True,
+        cycles: Optional[int] = None,
     ) -> List[str]:
         """Key a repeating bright/dim pulse on the channel over ``start..end``.
 
@@ -322,6 +323,9 @@ class OpacityAttributeMode(ptk.LoggingMixin):
                 cycle still advances by the exact *period*, so only each key's
                 own placement is rounded. Pass ``False`` for the exact
                 sub-frame cadence.
+            cycles: How many times it beats before it holds bright to the
+                trail-out; ``None`` or below 0: as long as the window holds
+                (``ptk.RampKeys.pulse``).
 
         Returns:
             The keyed objects' short names.
@@ -340,6 +344,7 @@ class OpacityAttributeMode(ptk.LoggingMixin):
             lead_in=lead_in,
             lead_out=lead_out,
             whole_frames=whole_frames,
+            cycles=cycles,
         )
         if not objects or not plan:
             return []
