@@ -19,7 +19,7 @@ engine's :class:`~pythontk.ShotManifest` and overrides only its scene hooks:
 - the placing hooks (``_placement_scene`` / ``_placement_target`` measure the
   scene, ``_make_helper`` / ``_pose_helper`` make or move what
   ``ptk.ManifestPlacement.plan`` says, ``_helper_pose`` reads one back) → the
-  camera (a picture's) or locator (a viewpoint's, an arrow's) a placing row
+  camera (a picture's) or locator (a viewpoint's, a pointer's) a placing row
   happens at, made where the scene has none;
 - ``_ensure_state`` → the Emissive Groups model: the group a row's Target
   wears gets the tool's default states where it has none, so a ``set`` row's
