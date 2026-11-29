@@ -14,9 +14,10 @@ edits the shots it builds, and the [Scene Exporter](scene_exporter.md) carries e
 engine as a [named animation clip](shot_export_unity.md).
 
 ![The Shot Manifest beside the scene it built](images/shot_manifest.png)
-*A ten-step filter service sheet, built: each step has its shot, its objects
-and their fades and highlights, and Assess flags the one object the sheet
-names that the scene does not have yet (B05's new gasket).*
+*A five-step filter service sheet, built: a shot per step on the Shot
+Sequencer's timeline, each step's narration keyed at its start, and Assess
+flagging the one object the sheet names that the scene does not have yet
+(B02's gasket).*
 
 [Watch the whole demo](images/shot_manifest.mp4): a five-step sheet loaded,
 assessed and built, its behaviors set, the scene and the sheet moving on,
@@ -190,10 +191,10 @@ header menu, one for both ways of Visibility:
 Marker and Off take no keys out: a behavior keyed before keeps its keys.
 
 ![A chip's menu, a behavior set to Marker, and one added with +](images/shot_manifest_behaviors.gif)
-*SCREW_1's Fade out chip opens its menu; at Marker, Build keys no fade
-out and puts one marker on the timeline naming every object that fades out (the
-four screws and the filter), and leaves the keys they had. The + gives KEY a
-Fade in the sheet does not ask for.*
+*SCREW_1's Hide chip opens its menu; at Marker, Build keys no Hide and puts
+one marker on the timeline naming every object it hides (the four screws and
+the filter), and leaves the keys they had. The + gives KEY a Show the sheet
+does not ask for.*
 
 The modes are kept with the scene, for its sheet: whoever builds the scene
 builds the same. A scene that keeps none starts each behavior its sheet asks

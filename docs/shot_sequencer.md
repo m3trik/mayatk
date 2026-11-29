@@ -9,10 +9,10 @@ The same panel ships in Maya (`mayatk`) and Blender (`blendertk`); the few
 differences are listed under [Maya and Blender](#maya-and-blender).
 
 ![The Shot Sequencer under the scene it edits](images/shot_sequencer.png)
-*Ten shots a [Shot Manifest](shot_manifest.md) built from a service sheet, on
-one timeline: each object's keys as clips per shot, the six cover bolts coming
-off in turn in B01 and going back in a star pattern in B05, and the playhead in
-B03 as the filter cartridge slides out.*
+*Five shots a [Shot Manifest](shot_manifest.md) built from a service sheet, on
+one timeline: each object's keys a clip in its shot (the door and latch in A01,
+the four screws coming out in turn in B01, the new filter seated in B02), and
+each step's narration on a track of its own.*
 
 [Watch the whole demo](images/shot_sequencer.mp4): the sections below each
 embed their part of it, recorded from the real panel on a five-shot example.
@@ -142,8 +142,8 @@ outliner (object > attribute, with a filter). Shot lane, ruler, playhead and
 markers stay.
 
 ![The Graph view on one shot](images/shot_sequencer_graph.png)
-*The Graph view framed on shot B03: the filter cartridge, picked in the curve
-outliner, slides out of the housing.*
+*The Graph view on shot A01: the door's rotateY, picked through the curve
+outliner's filter and framed with A, as the door swings open above.*
 
 | Gesture | Effect |
 |:---|:---|
