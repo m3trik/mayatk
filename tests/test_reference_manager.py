@@ -738,11 +738,14 @@ class TestRenameOpenSceneSavesAndReopens(unittest.TestCase):
         return engine
 
     @staticmethod
-    def _fake_cmds_file(calls, fail_save=False):
-        """Stand-in for ``cmds.file``: reports the scene modified, records saves."""
+    def _fake_cmds_file(calls, fail_save=False, scene=""):
+        """Stand-in for ``cmds.file``: names *scene* as the open one, reports it
+        modified, records saves."""
 
         def _file(*args, **kwargs):
             if kwargs.get("q") or kwargs.get("query"):
+                if kwargs.get("sceneName") or kwargs.get("sn"):
+                    return scene
                 return True  # scene has unsaved edits
             if kwargs.get("save"):
                 if fail_save:
@@ -762,7 +765,7 @@ class TestRenameOpenSceneSavesAndReopens(unittest.TestCase):
                 ref_engine.cmds,
                 "file",
                 create=True,
-                side_effect=self._fake_cmds_file(calls, fail_save),
+                side_effect=self._fake_cmds_file(calls, fail_save, scene=old),
             ),
             patch.object(ref_engine.os.path, "exists", return_value=False),
             patch.object(

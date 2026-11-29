@@ -10,13 +10,17 @@ scene back in line without touching an animator's keys.
 
 The same panel ships in Maya (`mayatk`) and Blender (`blendertk`) over one
 engine, pythontk's `ShotManifest`. The [Shot Sequencer](shot_sequencer.md)
-edits the shots it builds, and the Scene Exporter carries each shot to the
+edits the shots it builds, and the [Scene Exporter](scene_exporter.md) carries each shot to the
 engine as a [named animation clip](shot_export_unity.md).
 
 ![The Shot Manifest beside the scene it built](images/shot_manifest.png)
 *A ten-step filter service sheet, built: each step has its shot, its objects
 and their fades and highlights, and Assess flags the one object the sheet
 names that the scene does not have yet (B05's new gasket).*
+
+[Watch the whole demo](images/shot_manifest.mp4): a five-step sheet loaded,
+assessed and built, its behaviors set, the scene and the sheet moving on,
+Local Edits and Export.
 
 **Contents:** [Getting started](#getting-started) · [The sheet](#the-sheet) ·
 [Behaviors](#behaviors) · [Assess](#assess) · [Build](#build) · [When the
@@ -26,8 +30,9 @@ owns](#what-it-owns)
 
 ## Getting started
 
-1. Browse to the sheet in the field at the top, or paste its web address and
-   press Enter. The steps fill the table, each with its section, description,
+1. Browse to the sheet in the field at the top (its option box also lists the
+   sheets read lately), or type its path or paste its web address and press
+   Enter. The steps fill the table, each with its section, description,
    objects and behaviors. A sheet written in cells (the Linear and Interactive
    formats) is read with the template it is written for, whatever template you
    used last; what its own check finds wrong shows on its step at once, with
@@ -42,6 +47,11 @@ owns](#what-it-owns)
    change.
 
 The panel's `?` button holds the short form of this page.
+
+![A sheet's path entered, its steps filling the table](images/shot_manifest_load.gif)
+*The sheet, then its path entered: five steps fill the table under their
+sections, each step's Description the sentence its rows mean, each object's
+behaviors chips.*
 
 ## The sheet
 
@@ -102,13 +112,19 @@ description. The tolerant `default` template reads:
 ### The template and its options
 
 The columns button on the field picks the mapping template and sets its
-options for the loaded sheet:
+options for the loaded sheet. Every template offers Behaviors, Match Shots,
+Shots, Audio and Row Colors; the `default` template, the one that reads
+sentences, adds Step IDs, Objects, Object Case, Object Names and Auto-fill
+Missing Assets.
 
-- **Step IDs**: Auto reads `A01.)` sheets and `A01` / `IN_01` sheets alike.
+- **Step IDs** (`default`): Auto reads `A01.)` sheets and `A01` / `IN_01`
+  sheets alike.
 - **Behaviors**: read from the description, the Behaviors column, or the
   column where a row fills it and the description elsewhere.
-- **Objects**: the Assets column, or else what the description names by a
-  behavior ("Highlight Red Door" lists `Red_Door`).
+- **Objects** (`default`): the Assets column, or else what the description
+  names by a behavior ("Highlight Red Door" lists `Red_Door`). **Object
+  Case** and **Object Names** set how such a name is cased and made legal
+  (`Red_Door`, or kept as written).
 - **Match Shots**: by name, or by name and then timeline order, for a scene
   whose shots were named before the sheet existed.
 - **Shots**: every step gets a shot, or only a step one of whose rows names
@@ -132,8 +148,11 @@ options for the loaded sheet:
   shorter than its line grows to hold it, as an edge drag in the Shot
   Sequencer does: the shots after it move with their animation and audio, and
   a take inside it stays on its keys.
-- **Auto-fill Missing Assets**: a step the sheet lists no objects for takes
-  its shot's members, ready for Export to hand back to the sheet's owner.
+- **Auto-fill Missing Assets** (`default`): a step the sheet lists no
+  objects for takes its shot's members, ready for Export to hand back to the
+  sheet's owner.
+- **Row Colors**: each section its own colour, or only the colours you pick:
+  right-click a step for its swatches (the selected steps take it with it).
 
 A template of your own goes in the folder the picker's **Open Folder**
 opens; the panel writes the format's reference, `MAPPING_FORMAT.md`, there.
@@ -142,14 +161,23 @@ opens; the panel writes the format's reference, `MAPPING_FORMAT.md`, there.
 
 | Behavior | The sheet says | Build keys |
 |:---|:---|:---|
-| Fade · in | "... fades in" | The object fading in at the shot's start |
-| Fade · out | "... fades out", "fades away" | The object fading out at the shot's end |
+| Fade in | "... fades in" | The object fading in at the shot's start |
+| Fade out | "... fades out", "fades away" | The object fading out at the shot's end |
 | Highlight | "... is highlighted", "Highlight ..." | A highlight pulsing across the shot |
+| Ghost | `ghost` (a row in cells) | The object see-through across the shot, to show what is behind it |
 | Set Clip | A clip name (the template's Audio option) | The step's audio clip, from the shot's start |
 
+A ghost keys the object's `opacity` down to the recipe's ghost level, holds it
+and brings it back, each ramp a fade's length. It rides the opacity channel
+rather than one of its own, so the delivery carries it wherever a fade already
+goes (the GLB's alpha, Unity's Fade) with nothing new to export or read. It
+never reaches 0, so the stepped `visibility` mirror keeps the object shown:
+a ghosted part is present.
+
 The scene's effect recipe, kept in Render Effects, sets the fade lengths and
-the highlight's cadence and colours. Fade is one behavior set two ways, its
-chips saying which (*Fade · in*, *Fade · out*); a template joins a behavior
+the highlight's cadence and colours; its `ghost_opacity` (0.25) is the ghost's
+level. Fade is one behavior set two ways, its
+chips saying which (*Fade in*, *Fade out*); a template joins a behavior
 the same way (its `family` and `variant`). Each behavior has a mode in the
 header menu, one for both ways of a Fade:
 
@@ -158,6 +186,14 @@ header menu, one for both ways of a Fade:
   timeline where the keys would go, naming the objects, for keying by hand.
   Assess checks the marker is there.
 - **Off**: neither keyed nor marked, and not reported by Assess.
+
+Marker and Off take no keys out: a behavior keyed before keeps its keys.
+
+![A chip's menu, a behavior set to Marker, and one added with +](images/shot_manifest_behaviors.gif)
+*SCREW_1's Fade out chip opens its menu; at Marker, Build keys no fade
+out and puts one marker on the timeline naming every object that fades out (the
+four screws and the filter), and leaves the keys they had. The + gives KEY a
+Fade in the sheet does not ask for.*
 
 The modes are kept with the scene, for its sheet: whoever builds the scene
 builds the same. A scene that keeps none starts each behavior its sheet asks
@@ -207,17 +243,25 @@ assessed yet has no icon. The **Status**
 column beside the step says that issue in a few words ("2 not in scene", "not
 built", "keys missing"), and the row's tooltip lists every issue. While the
 results show, they stay current: an edit, the sheet read again, a hide or a
-shot edited anywhere runs Assess again.
+shot edited anywhere runs Assess again. An object an artist adds to the scene
+is found by the next Assess.
 
 The **Build** button counts the steps a build would change, "Build (3)", and
 its tooltip says the plan: how many shots it creates and updates, how many it
-keeps as a hand left them, how many are locked, and how many wait on a person
-(an object no build can supply).
+keeps as a hand left them, how many are locked, how many have no shot, and how
+many wait on a person (an object no build can supply). With nothing to build,
+it says how many steps are in sync.
+
+![Assess, then Build: five shots on the timeline, one object missing](images/shot_manifest_assess_build.gif)
+*Assess gives each step an icon and a status and Build counts five; Build
+lays the shots on the Shot Sequencer's timeline, each step's narration keyed
+at its start. B02 stays red: the sheet names a GASKET the scene lacks.*
 
 Above the table:
 
-- **Select**: rows (with issues, unbuilt, all, none), or the rows' objects in
-  the scene.
+- **Select**: rows (with issues, unbuilt, all, none), or, in the scene, the
+  selected rows' objects, every object the manifest lists, or the objects it
+  does not list.
 - **Expand** / **Collapse**: every row, the rows with or without issues, those
   holding objects the sheet does not list, or the selected rows.
 - **Hide** / **Show**: the selected steps or their sections, and the steps
@@ -249,9 +293,16 @@ record says how it was made (`mode`: key or marker), and a Unity manifest
 built from the same sheet leaves the keyed ones to the delivery (*in the
 delivery*), building the rest. Used alone, each manifest builds all it can.
 
-Right-click a step to open its shot in the Shot Sequencer, or an object row to
-show it in the Outliner, apply its behaviors, or open Render Effects on that
-object alone.
+Right-click a step to open its shot in the Shot Sequencer or the Shots
+window, or an object row to show it in the Outliner, copy its name, apply its
+behaviors again, or open Render Effects (a narration clip: Audio Clips) on
+that object alone.
+
+The header menu holds the Behaviors' modes and **Edits** (see [Local
+Edits](#local-edits)), **Long Names** (an object's whole path instead of its
+name), and the pages the manifest builds with: **Colors…** (the status
+colours), **Audio Clips…**, **Render Effects…** (the effect recipe) and
+**Shots…** (the shared shot settings).
 
 ## Build
 
@@ -259,7 +310,11 @@ The first Build lays the shots out in sheet order, each at the length the
 Shots settings give, with the gap between them. Type a frame into a step's
 **Start** or **End** first to place it yourself (double-click the cell); later
 steps re-flow. Solid text is a shot's own frame or one you typed; dim italic
-is where Build would place a new shot.
+is where Build would place a new shot. Right-click an unbuilt step's Start or
+End for **Set Start to Current Frame**, **Auto-fill from Gaps** (its typed
+range and the later ones placed again) or **Clear Range**. When the Shots
+settings detect shots from selected keys, Build and Assess read the keys
+selected in the Graph Editor, and say so when none are.
 
 Later Builds update what changed:
 
@@ -274,10 +329,18 @@ Later Builds update what changed:
   behaviors the sheet dropped are removed.
 - A shot's name, description and members follow the step.
 
+![The gasket added, then a step added to the sheet and inserted](images/shot_manifest_stays_current.gif)
+*The gasket added to the scene: Assess finds it and B02 turns green. The
+sheet comes back with A02 added: its Start reads insert, Build asks, and the
+later shots move with their keys.*
+
 Build never changes a locked shot, nor a shot edited by hand since its last
 Build (renamed, resized, its members or description changed) unless **Edits**
 in the header menu is set to **Rebuild Hand-Edited Shots**. It never creates,
-renames or removes a scene object, and never removes a shot.
+renames or removes an object the sheet names, and never removes a shot. What
+it makes is its own: the shots, their keys and the channels they key
+(`opacity`, `highlight`), the narration's audio nodes, and the
+[helpers](#helpers-a-row-names) a placing row names where the scene has none.
 
 A step row leads its right-click menu with its own fix, in bold, for that row
 (or the selection's rows of its kind) alone: **Build** where a Build would
@@ -308,7 +371,7 @@ Revise the manifest without touching the sheet. Double-click a step's name or
 description, or an object's name, to edit it; right-click to add a step, hide
 steps, move an object to another step, rename every row of one object, or
 revert. Edits are kept with the scene and always applied, and Build follows
-them. Edited cells read as redlines, italic and amber, and their tooltip shows
+them. Edited cells read as redlines, italic and lavender, and their tooltip shows
 the sheet's value.
 
 - Renaming a built step renames its shot on the next Build, and the clip it
@@ -318,12 +381,21 @@ the sheet's value.
   or **Compare to Original Sheet**, a read-only view of the sheet as delivered.
   **Reset** beside it drops every edit.
 
+![A step renamed, a step locked, the original compared](images/shot_manifest_local_edits.gif)
+*A02 renamed in place to A02_CHECK (lavender; its tooltip: Build renames its
+shot, and the sheet's A02), A01 locked, then Compare to Original Sheet shows the
+sheet as delivered.*
+
 ## Export
 
 **Export** previews the manifest as CSV, JSON or Markdown: the rows the table
 shows or the selected ones, with Local Edits, frames and status included. Set
 the format, rows, object layout and columns and the preview follows; then
 **Copy** it or **Save As** a file. It never writes the loaded sheet.
+
+![The export preview: CSV, JSON, Markdown, columns](images/shot_manifest_export.gif)
+*The preview opens on CSV, follows JSON and Markdown, and drops the Section
+and Status columns as they are unticked.*
 
 ## Without a sheet
 
@@ -341,9 +413,12 @@ every feature: the sheet owns the plan, the manifest owns what it generates
 as authored), and artists own the scene's content and their keys. Before
 adding a feature, ask which side of that line it writes.
 
-- **It never creates, renames or deletes scene objects.** A missing object is
-  a finding for an artist, never a placeholder. An object's name in the table
-  says which scene object a step means; editing it never renames the object.
+- **It never creates, renames or deletes the objects a sheet names.** A
+  missing one is a finding for an artist, never a placeholder. What Build
+  makes is its own: shots, keys, the channels and audio nodes they need, and
+  the helper cameras and locators a placing row names where the scene has
+  none. An object's name in the table says which scene object a step means;
+  editing it never renames the object.
 - **The panel's Build never removes a shot.** tentacle's Shot Manifest panel
   builds with `remove_missing=False`, so a shot no step pairs with is listed
   and removed by hand, one at a time. That is the panel's choice, not the

@@ -95,6 +95,20 @@ class TestBuiltInScripts(unittest.TestCase):
                 self.assertNotIn("js.evaluate", text)
                 self.assertNotIn("alg.", text)
 
+    def test_no_built_in_queues_a_save_inside_an_undo_entry(self):
+        """A save inside the job's undo entry leaves Painter's undo macro open:
+        the next Update Mesh then hung Painter (2026-11-27, Painter 12.1.5). New
+        Project, Bake Lighting and Bake Mesh Maps queued theirs with the default
+        ``undo=True``; the plugin's save ops now refuse there as well."""
+        import re
+
+        for stem in self.WORKS_ON:
+            text = SubstanceBridge.template_path(stem).read_text(encoding="utf-8")
+            for name, rest in re.findall(r"when_idle\((\w+)([^)]*)\)", text):
+                if "save" in name.lower():
+                    with self.subTest(stem, step=name):
+                        self.assertIn("undo=False", rest)
+
     def test_new_project_builds_the_manifest_and_embeds_textures(self):
         meta = self._meta("new_project")
         self.assertTrue(meta["BUILD_MANIFEST"])
@@ -224,6 +238,22 @@ class TestPickPainter(unittest.TestCase):
         self.assertIsNone(self.bridge.pick_painter("project"))
         self.records = [_record("a"), _record("b")]
         self.assertIsNone(self.bridge.pick_painter("project"), "several: the person picks")
+
+    def test_the_open_project_is_the_painter_holding_one_not_this_bridges_by_default(self):
+        """Auto with no Project ran in this bridge's own Painter though it held no
+        project and the person's Painter did (Bake Lighting + Save When Done baked
+        and saved the wrong project, or failed 'no project open'). The maintainer's
+        call, 2026-11-27: the Painter holding a project; two holding one, the
+        person picks; none, nothing runs."""
+        self.records = [_record("mine"), _record("theirs", {"file_path": "C:/p/hero.spp"})]
+        self.bridge._instances = [_OwnConnection(self.records[0])]
+        self.assertEqual(self.bridge.pick_painter("project"), ("attached", "theirs"))
+        self.records = [_record("mine", {"file_path": "C:/p/crate.spp"}), _record("theirs", {"file_path": "C:/p/hero.spp"})]
+        self.bridge._instances = [_OwnConnection(self.records[0])]
+        self.assertIsNone(self.bridge.pick_painter("project"), "two hold a project: the person picks")
+        self.records = [_record("mine")]
+        self.bridge._instances = [_OwnConnection(self.records[0])]
+        self.assertIsNone(self.bridge.pick_painter("project"), "none holds one: nothing to run on")
 
     def test_the_painter_row_names_one(self):
         self.records = [_record("a"), _record("b", {"file_path": "C:/p/b.spp"})]
@@ -984,6 +1014,59 @@ class TestExportPathRecording(unittest.TestCase):
         self.assertIsNone(SubstanceBridge._recorded_export_path())
         SubstanceBridge._record_export_path("C:/tmp/x.fbx")  # must not raise
 
+    def test_the_record_keeps_the_scene_that_sent_the_mesh(self):
+        """Measured 2026-11-25 on a production pair: a scene made by Save As
+        kept the other's bare-path record, so its Update Mesh overwrote the mesh
+        the other scene's Painter project is built from. The bare path stays
+        under its key (an older install reads it as before), the scene beside."""
+        from unittest.mock import patch
+
+        store = {}
+        with self._patched(store), patch.object(SubstanceBridge, "_scene_path", staticmethod(lambda: "C:/p/a_v001.ma")):
+            SubstanceBridge._record_export_path("C:/cache/a.fbx")
+            self.assertEqual(SubstanceBridge._recorded_export_scene(), "C:/p/a_v001.ma")
+        self.assertEqual(store[SubstanceBridge.EXPORT_RECORD_KEY], "C:/cache/a.fbx")
+        with self._patched({SubstanceBridge.EXPORT_RECORD_KEY: "C:/cache/a.fbx"}):
+            self.assertIsNone(SubstanceBridge._recorded_export_scene(), "an older record names no scene")
+
+
+class TestRecordedMeshConflict(unittest.TestCase):
+    """``recorded_mesh_conflict``: whose recorded mesh an Update Mesh would
+    overwrite, and the refusal a send gets unless the update is confirmed
+    (the maintainer's call, 2026-11-27: the panel asks; no panel, no update)."""
+
+    def _bridge(self, recorded="C:/cache/a.fbx", sender="C:/p/a_v001.ma", here="C:/p/a_v001.ma"):
+        from unittest import mock
+
+        bridge = SubstanceBridge()
+        bridge.logger.setLevel("CRITICAL")
+        for name, value in (("_recorded_export_path", recorded), ("_recorded_export_scene", sender), ("_scene_path", here)):
+            patcher = mock.patch.object(SubstanceBridge, name, staticmethod(lambda v=value: v))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return bridge
+
+    def test_the_scene_that_sent_it_or_none_recorded_is_no_conflict(self):
+        self.assertIsNone(self._bridge().recorded_mesh_conflict())
+        self.assertIsNone(self._bridge(here="c:\\p\\A_V001.ma").recorded_mesh_conflict())
+        self.assertIsNone(self._bridge(recorded=None, sender=None).recorded_mesh_conflict())
+        self.assertIsNone(self._bridge(sender="", here="").recorded_mesh_conflict(), "sent while unsaved, still unsaved")
+
+    def test_another_scene_or_an_older_record_is_named(self):
+        self.assertEqual(self._bridge(here="C:/p/b_v001.ma").recorded_mesh_conflict(), "C:/p/a_v001.ma")
+        self.assertEqual(self._bridge(sender=None).recorded_mesh_conflict(), "", "an older record: asked once")
+
+    def test_an_unconfirmed_update_from_another_scene_exports_nothing(self):
+        from unittest import mock
+
+        bridge = self._bridge(here="C:/p/b_v001.ma")
+        request = mock.MagicMock()
+        request.extras = {"_meta": {"REUSE_RECORDED_EXPORT": True, "WORKS_ON": "mesh"}, "_template_path": mock.MagicMock()}
+        request.get.side_effect = lambda key, default=None: {"adopt_recorded_mesh": False}.get(key, default)
+        with mock.patch.object(bridge, "_export_model") as export:
+            self.assertIsNone(bridge._produce(["box"], request))
+        export.assert_not_called()
+
 
 class TestHighPolyPath(unittest.TestCase):
     """The companion high-poly file is derived from the main export path."""
@@ -1023,9 +1106,12 @@ class TestTemplatesClaimSetupParams(unittest.TestCase):
         self.assertIn("PAINTER_RESOLUTION", keys)
         self.assertIn("BAKE_SOURCE_SET", keys)
 
-    def test_update_mesh_claims_resolution_and_bake_source(self):
+    def test_update_mesh_claims_the_bake_source_but_never_the_resolution(self):
+        """Update Mesh swaps the mesh and leaves the texture sets' size alone, as
+        Painter's own reimport does: with the row it resized a 2K or 8K project
+        to the row's 4096 on every run (the maintainer's call, 2026-11-27)."""
         keys = self._referenced("update_mesh")
-        self.assertIn("PAINTER_RESOLUTION", keys)
+        self.assertNotIn("PAINTER_RESOLUTION", keys)
         self.assertIn("BAKE_SOURCE_SET", keys)
 
     def test_a_script_on_a_project_claims_neither(self):

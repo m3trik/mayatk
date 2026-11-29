@@ -120,8 +120,9 @@ class _TaskDefinitionsMixin:
                         "(.scene_data.json) in your user settings, never beside "
                         "the export.",
                         "This ships the metadata only — it never changes the "
-                        "animation. Every export splits the timeline into one "
-                        "take per shot, named after it.",
+                        "animation. Every export splits the timeline into the "
+                        "takes the shots hold: a shot's own takes, else one "
+                        "take named after it.",
                     ],
                 ),
                 "setChecked": True,
@@ -138,6 +139,10 @@ class _TaskDefinitionsMixin:
                         "The FBX plug-in stamps the file's unit from the working "
                         "unit at write time, so this is the scale the receiving "
                         "engine reads.",
+                        "The FBX preset's own Units do not change it: the plug-in "
+                        "writes the working unit even with Automatic off and "
+                        "another unit chosen (measured, FBX 2020.3.6), so this "
+                        "row is the delivered unit.",
                         "<b>OFF</b> writes in the scene's current unit.",
                     ],
                 ),

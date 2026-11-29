@@ -2,13 +2,14 @@
 
 The single source of truth for authoring a Scene Exporter **export template** (by
 hand or by handing these rules to an agent). An export template captures the
-panel's run configuration — tasks, checks, FBX preset, output format, log
-settings — under a name, so a project setup is one click away.
+panel's run configuration — settings, tasks, checks, FBX preset, output format —
+under a name, so a project setup is one click away.
 
-Templates are managed from the **Preset** combo at the top-left of the panel —
-**Refresh** (reload the active template) and **Save** icons, plus a **⋯** menu
-(Rename / Open Folder / Delete for your own templates). The FBX plug-in preset is
-a row of the **Settings** combo beside it (and a key inside the template).
+Templates are managed from the **Preset** combo, the left one of the two under
+the Output Filename — **Refresh** (reload the active template) and **Save** icons,
+plus a **⋯** menu (Rename / Open Folder / Delete for your own templates). The FBX
+plug-in preset is a row of the **Settings** combo beside it (and a key inside the
+template).
 
 ---
 
@@ -48,15 +49,16 @@ Save — never from a hand-maintained list that can drift.
 |---|---|---|
 | Checkbox (most tasks/checks) | `true` / `false` | `"smart_bake": true`, `"check_hidden_geometry": true` |
 | **FBX preset** (`cmb000`) | the preset **name** (filename, no extension) | `"cmb000": "unity_animation"` |
-| Text field (`txt002` regex) | a string | `"txt002": "_module->"` |
+| Text field (`ignore_groups`, Exclude ▸ **Groups**) | a string of comma-separated name patterns | `"ignore_groups": "temp, proxy"` |
 | Numeric field (`check_texture_file_size` max size in MB) | a number; `0` disables the check | `"check_texture_file_size": 16` |
 | Numeric field (`floor_depth`, the **Max Depth Below Floor** check, scene units) | a number; `0` disables the check | `"floor_depth": 0.5` |
-| Other dropdowns (units, framerate, output format, log level) | the **option's position** (0-based integer) | `"cmb004": 0`  ← FBX |
-| **Texture file type** (`texture_file_type`, a Tasks row) | position: `0` Original, then one per container (PNG … HDR), then `KTX2` and `KTX2 + PNG/JPEG` last. The container EVERY texture ships in — scene maps and a GLB's embedded copies alike; each destination clamps what it cannot carry (both KTX2 entries ride the GLB only: `KTX2` alone needs a basisu-capable viewer, while `KTX2 + PNG/JPEG` — headless value `"ktx2+fallback"` — adds a PNG/JPEG copy of each map so the GLB also imports into Blender/Unreal; a GLB falls back to PNG for anything glTF cannot embed) | `"texture_file_type": 0`  ← Original |
-| **Optimize Textures** (`texture_optimize`, a Tasks row) | position: `0` OFF, `1` Optimize (no resize), then Optimize + Max 512/1024/2048/4096/8192, Optimize + Template Budget last | `"texture_optimize": 1`  ← Optimize |
+| Other dropdowns (units, framerate, output format) | the **option's position** (0-based integer) | `"cmb004": 0`  ← FBX |
+| **Texture file type** (`texture_file_type`, a Tasks row) | the option's **label**: `Original`, a container (`PNG` … `HDR`), `KTX2` or `KTX2 + PNG/JPEG`. The container EVERY texture ships in — scene maps and a GLB's embedded copies alike; each destination clamps what it cannot carry (both KTX2 entries ride the GLB only: `KTX2` alone needs a basisu-capable viewer, while `KTX2 + PNG/JPEG` — headless value `"ktx2+fallback"` — adds a PNG/JPEG copy of each map so the GLB also imports into Blender/Unreal; a GLB falls back to PNG for anything glTF cannot embed) | `"texture_file_type": "Original"` |
+| **Optimize Textures** (`texture_optimize`, a Tasks row) | the option's **label**: `OFF`, `Optimize` (no resize), `Optimize + Max 512` … `Optimize + Max 8192`, `Optimize + Template Budget` | `"texture_optimize": "Optimize"` |
+| **GLB dials** (`secondary_max_size`, `uastc_rdo`, `glb_key_tolerance`) | the option's **label** | `"glb_key_tolerance": "Within 1e-4 (0.1 mm)"` |
 | **Texture template** (`cmb005`, a Tasks row) | position of the map-registry workflow; `0` = As Authored | `"cmb005": 0` |
 | **Texture Output** / **Animation Output** (`texture_write_back`, `animation_write_back`) | position: `0` Export Copies (scene untouched — the default), `1` in place. Whether the texture rows, and the four key-editing rows, leave their edits in your scene or have them restored after the write | `"animation_write_back": 0` |
-| **Bake Range** (`bake_range`, an Animation row) | position: `0` OFF (keep the preset's range), `1` Auto — the declared shots' span, falling back to the keyframe extent when the scene declares none (the default), `2` Keyframe Extent, `3` Scene Animation Range. Every choice is then widened to cover any takes **Animation Clips** declared, so none can ship metadata describing animation the file lacks | `"bake_range": 1` ← Auto |
+| **Bake Range** (`bake_range`, an Animation row) | position: `0` OFF (keep the preset's range), `1` Auto — the declared shots' span, falling back to the keyframe extent when the scene declares none (the default), `2` Keyframe Extent, `3` Scene Animation Range. Every choice is then widened to cover every take the shots declare, so none can ship metadata describing animation the file lacks | `"bake_range": 1` ← Auto |
 | **Hierarchy vs Previous** (`check_hierarchy_vs_existing_fbx`, a Checks row) | position: `0` OFF (the default), `1` Strict — any node missing or new fails, what the old checkbox's `true` did (a saved `true` still reads as it), `2` New Nodes Pass — a node gone, renamed or moved fails, a new node passes and is listed as a warning unless it takes the name of a node that shipped | `"check_hierarchy_vs_existing_fbx": 2` ← New Nodes Pass |
 | **Optimize Keys** (`optimize_level`, an Animation row) | position: `0` OFF, `1` Static Curves Only, `2` Static + Flat Keys (the default — what the old checkbox did), `3` + Simplify (lossy), `4` Reduce To Extremes (was Unbake). Also sets the level used inside **Smart Bake** | `"optimize_level": 2` |
 
@@ -84,6 +86,12 @@ Save — never from a hand-maintained list that can drift.
 > carrying either key loads with that key ignored, and picking it in the panel
 > warns and names the spelling that replaces it.
 
+> `txt002` (the RegEx field) is retired: the regex is written into the Output
+> Filename itself, `{scene:PATTERN->REPLACEMENT}` (`{scene:_module->}` drops
+> `_module`), and the Output Filename is per-export, never templated. The panel
+> folds a RegEx it had saved into its Output Filename once, when it opens; a
+> template carrying `txt002` loads with that key ignored.
+
 > Retired 2026-10-19: `check_mangled_names`, `check_sheared_local_transforms`,
 > `check_duplicate_materials`, `check_untied_keyframes` and
 > `check_floating_point_keys` -- each check now runs after its fix row
@@ -96,10 +104,12 @@ Save — never from a hand-maintained list that can drift.
 > it leaves off (turn the fix on to keep the check), a fix whose check it left
 > off (now checked), a Baked Reflections level other than the recipe's own.
 
-> Dropdowns other than the FBX preset are stored by position, not label — so the
-> reliable way to set them is in the panel, then Save (Rule 0). (If these read as
-> opaque, ask for the "dropdowns by name" change — it makes every dropdown value a
-> readable string like `"FBX + GLB"`.)
+> Most dropdowns are stored by position, not label; the FBX preset, the texture
+> file type, Optimize Textures and the GLB dials by label, because their lists are
+> built from registries that grow (a position saved before one switched still
+> loads). Either way the reliable way to set them is in the panel, then Save
+> (Rule 0). (If the positions read as opaque, ask for the "dropdowns by name"
+> change — it makes every dropdown value a readable string like `"FBX + GLB"`.)
 
 ## Rule 3 — what is *not* templated
 
@@ -123,7 +133,7 @@ Save your own for the exact, complete key set — this just shows the shape:
   "check_hidden_geometry": true,
   "check_valid_paths": true,
   "cmb004": 0,
-  "txt002": "_module->"
+  "ignore_groups": "temp"
 }
 ```
 
@@ -132,6 +142,6 @@ Save your own for the exact, complete key set — this just shows the shape:
 > Build a Maya Scene Exporter export template (JSON). I've attached a template I
 > Saved from the panel — it lists every valid key for my build. Keep `_meta`
 > unchanged. Set checkbox keys to `true`/`false`, set `cmb000` to an FBX preset
-> name, set `txt002` to a regex string, and leave the numeric dropdown keys at the
-> values in the attached file unless I tell you otherwise. Omit any key I don't
-> mention. Return the JSON only.
+> name, set `ignore_groups` to comma-separated group patterns, and leave the
+> numeric dropdown keys at the values in the attached file unless I tell you
+> otherwise. Omit any key I don't mention. Return the JSON only.

@@ -144,10 +144,26 @@ class FbxUtils(ptk.HelpMixin):
         Plugins.load("fbxmaya")
 
     @staticmethod
+    def media_write_root() -> str:
+        """The folder an FBX write wrapped in :meth:`embed_media_write_cwd`
+        resolves a relative texture path from: the workspace root while the
+        live FBX settings embed media (and the root exists), else the process
+        CWD. The one rule the write and a check that probes ahead of it share,
+        so the two never disagree.
+        """
+        try:
+            embed = bool(mel.eval("FBXExportEmbeddedTextures -q"))
+        except Exception:
+            embed = False
+        ws_root = cmds.workspace(query=True, rootDirectory=True) if embed else ""
+        return ws_root if ws_root and os.path.isdir(ws_root) else os.getcwd()
+
+    @staticmethod
     @contextlib.contextmanager
     def embed_media_write_cwd():
-        """Yield with the process CWD at the workspace root when the live FBX
-        settings embed media; restore the caller's CWD afterward.
+        """Yield with the process CWD at :meth:`media_write_root` (the
+        workspace root when the live FBX settings embed media); restore the
+        caller's CWD afterward.
 
         The fbxmaya plugin locates embed-media textures with plain OS path
         resolution — relative ``fileTextureName`` values resolve against the
@@ -159,17 +175,11 @@ class FbxUtils(ptk.HelpMixin):
         needs this.  Wrap the actual FBX write (``cmds.file(type="FBX
         export")`` or MEL ``FBXExport``) *after* presets/options are applied,
         since the gate queries the live ``FBXExportEmbeddedTextures`` value.
-        No-op when embedding is off or the workspace root is unavailable.
+        No change when embedding is off or the workspace root is unavailable.
         """
         original_cwd = os.getcwd()
         try:
-            embed = bool(mel.eval("FBXExportEmbeddedTextures -q"))
-        except Exception:
-            embed = False
-        ws_root = cmds.workspace(query=True, rootDirectory=True) if embed else ""
-        try:
-            if ws_root and os.path.isdir(ws_root):
-                os.chdir(ws_root)
+            os.chdir(FbxUtils.media_write_root())
             yield
         finally:
             os.chdir(original_cwd)

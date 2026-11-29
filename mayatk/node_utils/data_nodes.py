@@ -1021,12 +1021,58 @@ class DataNodes(ptk.SceneStoreBase):
     @classmethod
     def _remember_project(cls, *_args) -> None:
         """The scene's project and file now, and no copy pending: another
-        scene is open, or this one was just written."""
+        scene is open, or this one was just written. A name with no file
+        behind it -- a scene named and not saved yet, where a session's first
+        record installs the hook -- is no file: its next save is its first."""
         state = cls._rebase_state()
+        scene = cls.scene_path()
         state["base"] = cls.project_root()
-        state["scene"] = cls.scene_path()
+        state["scene"] = scene if scene and os.path.isfile(scene) else ""
         state["pending"] = None
         state["clean"] = False
+
+    @classmethod
+    def _spelled_from(cls) -> Optional[str]:
+        """The project the path records are spelled from now -- what a write
+        re-spells them from. A saved scene's is the one its file had at its
+        last open or save: a Save As names the scene before the save hook
+        runs, while the records are still the old file's. An unsaved scene's
+        is its own (:meth:`project_root`), what every writer spells from: none
+        until it is named, its name's project once it is -- never the none
+        remembered at its new, which left a named scene's entries unresolved
+        at its first save."""
+        state = cls._rebase_state()
+        return state["base"] if state["scene"] else cls.project_root()
+
+    @staticmethod
+    def _mark_open_workspace(target: str) -> None:
+        """Write the ``workspace.mel`` of Maya's open workspace now, where the
+        save of *target* is about to and it moves *target* into that project.
+
+        Every save writes it -- between ``kBeforeSave`` and ``kAfterSave``,
+        wherever the scene goes, rewriting it with its own rules (measured,
+        mayapy 2025) -- so a target inside an unmarked open workspace, with
+        no marked folder nearer, lives in that project once written: marked
+        first, the records are spelled for it; a save that then fails leaves
+        it marked, as Maya's next save would. Anywhere else nothing is
+        written, since Maya's own write moves no record. Never raises: a root
+        Maya cannot write (``Cannot Save Workspace.``) stays unmarked through
+        the save too, which goes on as it would.
+        """
+        try:
+            root = cmds.workspace(query=True, rootDirectory=True) or ""
+            if not os.path.isdir(root) or ptk.Workspace(root).is_marked:
+                return
+            if not ptk.FileUtils.is_under(os.path.abspath(target), os.path.abspath(root)):
+                return
+            nearest = ptk.Workspace.find_containing(target)
+            if nearest is not None and ptk.FileUtils.is_under(
+                os.path.abspath(nearest.root), os.path.abspath(root)
+            ):
+                return  # a marked folder nearer than the root: it stays the project
+            cmds.workspace(saveWorkspace=True)
+        except Exception:  # noqa: BLE001 - the save goes on unmarked
+            logger.debug("The open workspace was not marked for the save.", exc_info=True)
 
     @classmethod
     def _after_open(cls, *_args) -> None:
@@ -1086,11 +1132,15 @@ class DataNodes(ptk.SceneStoreBase):
             before = getattr(om1.MFileIO, "beforeSaveFilename", None)
             current = cmds.file(query=True, sceneName=True) or ""
             target = (before() if before else "") or current
+            # Read before the marking below: it can move a named scene's own
+            # project, which is what the records are spelled from until saved.
+            spelled_from = cls._spelled_from()
+            cls._mark_open_workspace(target)
             if not current or not cls._same_path(target, current):
                 # A save of the open scene names it first, so this writes a
                 # copy and the open scene stays put. (Not an autosave: Maya
                 # writes that as an export -- _rebase_before_export.)
-                cls._respell_copy(target)
+                cls._respell_copy(target, spelled_from)
                 return
             from mayatk.core_utils._core_utils import CoreUtils
 
@@ -1102,7 +1152,7 @@ class DataNodes(ptk.SceneStoreBase):
                 with CoreUtils.undo_disabled():
                     cls.respell_for_write(
                         target,
-                        state["base"],
+                        spelled_from,
                         first_save=not saved_from,
                         saved_from=saved_from or "",
                     )
@@ -1137,7 +1187,7 @@ class DataNodes(ptk.SceneStoreBase):
             cls._restore_after_copy()
             import maya.OpenMaya as om1
 
-            cls._respell_copy(om1.MFileIO.beforeExportFilename())
+            cls._respell_copy(om1.MFileIO.beforeExportFilename(), cls._spelled_from())
         except Exception:  # noqa: BLE001 - an export never fails on this
             logger.warning(
                 "Scene-record paths were not re-spelled for the export.",
@@ -1145,25 +1195,26 @@ class DataNodes(ptk.SceneStoreBase):
             )
 
     @classmethod
-    def _respell_copy(cls, target: str) -> None:
+    def _respell_copy(cls, target: str, spelled_from: Optional[str]) -> None:
         """Spell the path records for *target*, a copy of the open scene being
-        written -- an autosave, an export to a Maya scene -- and hold what
-        they were until it is (:meth:`_restore_after_copy`). A copy into the
-        scene's own project needs nothing, and a copy stamps nothing: it is
-        not the scene's first save."""
+        written -- an autosave, an export to a Maya scene -- from
+        *spelled_from* (:meth:`_spelled_from`), and hold what they were until
+        it is (:meth:`_restore_after_copy`). A copy into the project they are
+        spelled from needs nothing, and a copy stamps nothing: it is not the
+        scene's first save."""
         if os.path.splitext(target or "")[1].lower() not in cls._SCENE_EXTENSIONS:
             return
         state = cls._rebase_state()
         new_base = cls.project_root_of(target)
         if new_base is None or (
-            state["base"] and cls._same_path(state["base"], new_base)
+            spelled_from and cls._same_path(spelled_from, new_base)
         ):
             return
         from mayatk.core_utils._core_utils import CoreUtils
 
         with CoreUtils.undo_disabled():
             state["clean"] = not cmds.file(query=True, modified=True)
-            state["pending"] = cls.respell_for_write(target, state["base"])
+            state["pending"] = cls.respell_for_write(target, spelled_from)
 
     @classmethod
     def _restore_after_copy(cls, *_args) -> None:

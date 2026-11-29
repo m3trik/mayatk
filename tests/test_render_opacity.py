@@ -1145,6 +1145,20 @@ class TestEffectWriters(MayaTkTestCase):
             sorted([(opacity, 0.0), (opacity, 10.0), (vis, 0.0), (vis, 10.0)]),
         )
 
+    def test_a_ghost_dips_opacity_and_the_part_stays_present(self):
+        """``ghost | DOOR``: the opacity channel down to the recipe's level and back,
+        its visibility mirror shown throughout (a ghosted part is present).
+        Added: 2026-11-27"""
+        recipe = ptk.EffectRecipe(fade_frames=12, ghost_opacity=0.3)
+        RenderEffects.apply_effect(
+            self.cube, "ghost", 10, 100, recipe, fps=24, place="span"
+        )
+        keys = self._keys("opacity")
+        self.assertEqual([t for t, _ in keys], [10.0, 22.0, 88.0, 100.0])
+        for (_, got), want in zip(keys, (1.0, 0.3, 0.3, 1.0)):
+            self.assertAlmostEqual(got, want, places=5)
+        self.assertEqual({v for _, v in self._keys("visibility")}, {1.0})
+
     def test_a_pulse_keys_the_recipes_plan_over_the_range(self):
         recipe = ptk.EffectRecipe(pulse_period=2.0, pulse_duty=0.5)
         RenderEffects.apply_effect(self.cube, "pulse", 0, 240, recipe, fps=24)

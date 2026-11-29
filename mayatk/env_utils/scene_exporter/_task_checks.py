@@ -519,8 +519,11 @@ class _TaskChecksMixin(_TaskDataMixin):
         check passed workspace-relative paths that the plugin then reported as
         "The following texture(s) will not be embedded" after the export — or,
         in batch (or with embedding off), shipped silently broken with no
-        console warning at all.  The ``set_workspace`` task aligns the CWD
-        with the workspace root, so in the default pipeline both probes agree.
+        console warning at all.  It probes from where the write will run
+        (``FbxUtils.media_write_root``): an embedding write runs from the
+        workspace root whatever the CWD (``embed_media_write_cwd``), so a
+        hand-off that keeps the person's workspace (Auto Set Workspace off, as
+        Send to Unity sets it) passes where its write will embed.
 
         Three texture verdicts, because they have three different remedies:
         *Missing Texture* (Maya resolves nothing — repoint the node),
@@ -538,8 +541,11 @@ class _TaskChecksMixin(_TaskDataMixin):
         Returns:
             tuple: (status: bool, messages: list)
         """
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
         log_messages = []
         all_valid = True
+        write_root = FbxUtils.media_write_root()  # where the write resolves a relative path
 
         # 1. Texture paths — scoped to the maps that will actually ship.
         missing_textures: Dict[str, List[str]] = {}
@@ -583,9 +589,11 @@ class _TaskChecksMixin(_TaskDataMixin):
                 continue
 
             # Maya resolves it — now probe it the way the FBX plugin will at
-            # write time (os.path.abspath resolves relative paths against the
-            # CWD, never the workspace).
-            if probe is None or not os.path.isfile(os.path.abspath(probe)):
+            # write time: plain OS resolution, a relative path from the folder
+            # the write runs in (``FbxUtils.media_write_root``: the workspace
+            # root while the settings embed media, else the CWD), never through
+            # the workspace's rules.
+            if probe is None or not os.path.isfile(os.path.join(write_root, probe)):
                 fbx_unlocatable.setdefault(path, []).append(node)
 
         if missing_textures:

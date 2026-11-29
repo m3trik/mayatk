@@ -293,11 +293,23 @@ class SubstanceBridge(SubstanceEngine):
 
     @classmethod
     def _record_export_path(cls, fbx_path: str) -> None:
-        """Persist *fbx_path* in the scene's fileInfo (forward slashes)."""
+        """Persist *fbx_path* in the scene's fileInfo (forward slashes), and the
+        scene file that sent it (:attr:`EXPORT_SCENE_KEY`)."""
         try:
             cmds.fileInfo(cls.EXPORT_RECORD_KEY, fbx_path.replace("\\", "/"))
+            cmds.fileInfo(cls.EXPORT_SCENE_KEY, (cls._scene_path() or "").replace("\\", "/"))
         except Exception as e:  # noqa: BLE001 -- recording is best-effort
             logger.debug("Could not record export path in fileInfo: %s", e)
+
+    @classmethod
+    def _recorded_export_scene(cls) -> Optional[str]:
+        """The scene file the recorded mesh was sent from (``""`` while it was
+        unsaved), or ``None`` when the record names none."""
+        try:
+            values = cmds.fileInfo(cls.EXPORT_SCENE_KEY, query=True)
+        except Exception:  # noqa: BLE001 -- no Maya / no scene
+            return None
+        return values[0].replace("\\", "/") if values else None
 
     @classmethod
     def source_model_path_for(cls, fbx_path: str) -> str:

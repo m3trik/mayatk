@@ -911,6 +911,28 @@ class TestSavedScenePath(MayaTkTestCase):
         finally:
             os.remove(raw)
 
+    def test_save_open_scene_saves_a_modified_scene_to_its_own_file(self):
+        """The panels' one unsaved-changes guard saves through this (both hosts:
+        ``Slots.confirm_discard_unsaved``); Hierarchy Sync's Open discarded it."""
+        cmds.file(new=True, force=True)
+        path = os.path.join(self.tmp_dir, "kept.ma")
+        cmds.file(rename=path)
+        cmds.file(save=True, type="mayaAscii")
+        self.assertFalse(EnvUtils.scene_has_unsaved_changes())
+        self.assertTrue(EnvUtils.save_open_scene())  # nothing to save
+        cmds.polySphere(name="unsavedWork")
+        self.assertTrue(EnvUtils.scene_has_unsaved_changes())
+        self.assertTrue(EnvUtils.save_open_scene())
+        self.assertFalse(EnvUtils.scene_has_unsaved_changes())
+        with open(path, encoding="utf-8") as fh:
+            self.assertIn("unsavedWork", fh.read())
+
+    def test_save_open_scene_of_a_never_saved_scene_is_none(self):
+        cmds.file(new=True, force=True)
+        cmds.polySphere()
+        self.assertIsNone(EnvUtils.save_open_scene())
+        self.assertTrue(EnvUtils.scene_has_unsaved_changes())
+
 
 class TestSceneWorkspace(MayaTkTestCase):
     """``scene_workspace`` / ``scene_source_images_dir``: the folders a tool's

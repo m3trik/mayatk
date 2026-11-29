@@ -106,22 +106,42 @@ def project_create(mesh_path="", template_path="", mesh_map_paths=None, resoluti
     return project_info()
 
 
+#: Said when a save is asked inside a job's undo entry (:func:`_refuse_in_undo_entry`).
+SAVE_IN_UNDO_ENTRY = (
+    "A save inside the script's undo entry leaves Painter's undo macro open: the "
+    "next mesh reload then hangs Painter, and a close crashes it. Queue the save "
+    "outside one: args.when_idle(save, undo=False)."
+)
+
+
+def _refuse_in_undo_entry():
+    """Raise :data:`SAVE_IN_UNDO_ENTRY` when called inside a job's undo entry."""
+    from . import script_ops  # noqa: PLC0415 -- the runner; imported late, as it reaches these ops
+
+    if script_ops.in_undo_entry():
+        raise RuntimeError(SAVE_IN_UNDO_ENTRY)
+
+
 @register("project.save")
 def project_save():
-    """Save the open project where it is; its info."""
+    """Save the open project where it is; its info. Never inside a job's undo
+    entry (:func:`_refuse_in_undo_entry`)."""
     import substance_painter.project as project  # noqa: PLC0415
 
+    _refuse_in_undo_entry()
     project.save()
     return project_info()
 
 
 @register("project.save_as")
 def project_save_as(path=""):
-    """Save the open project to *path*; its info."""
+    """Save the open project to *path*; its info. Never inside a job's undo
+    entry (:func:`_refuse_in_undo_entry`)."""
     import substance_painter.project as project  # noqa: PLC0415
 
     if not path:
         raise ValueError("No path to save the project to.")
+    _refuse_in_undo_entry()
     project.save_as(path)
     return project_info()
 

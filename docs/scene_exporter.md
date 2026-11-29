@@ -1,0 +1,304 @@
+# Scene Exporter
+
+One press of **Export** prepares the scene, holds it to its checks, writes the
+file, and hands the scene back as it was. The Scene Exporter runs an ordered
+list of fixes (**Tasks**) and gates (**Validation Checks**) over the scene,
+stops at a failed check to ask what to do, and writes FBX, GLB, both, or USD.
+Then it puts back every edit it staged for the write. In an FBX, each of the
+scene's takes rides out under its own name, and the scene's records (its
+shots, audio cues, materials, effects) ride with them.
+
+The same panel ships in Maya (`mayatk`) and Blender (`blendertk`) over one
+engine, pythontk's `SceneExporterBase`; the differences are listed under
+[Maya and Blender](#maya-and-blender). The [Shot Manifest](shot_manifest.md)
+builds the shots it exports and the [Shot Sequencer](shot_sequencer.md) edits
+them.
+
+[Watch the whole demo](images/scene_exporter.mp4): a five-step filter service,
+from the shots the Shot Manifest built to the FBX a Unity task is built from.
+
+**Contents:** [Getting started](#getting-started) · [The panel](#the-panel) ·
+[The file name](#the-file-name) · [Tasks](#tasks) · [Checks](#checks) ·
+[Export](#export) · [What the file carries](#what-the-file-carries) · [How the
+scene is protected](#how-the-scene-is-protected) · [Presets](#presets) · [Maya
+and Blender](#maya-and-blender) · [Calling it from code](#calling-it-from-code)
+
+## Getting started
+
+1. Open it from the Scene menu: **Export ▸ Scene Exporter**.
+2. Set **Output Directory**. Left empty, the file goes beside the saved scene.
+3. Set **Output Filename**, or leave it empty for the scene's own name. Hover
+   the field to see the file the next export writes.
+4. Pick a **Preset**, or check **Settings** (Format first), **Tasks** and
+   **Validation Checks**.
+5. Press **Export**. The footer shows the run's progress and the log below the
+   button shows each step. A check that fails stops the run and asks.
+
+The panel's `?` button holds the short form of this page.
+
+## The panel
+
+![The panel set up: a versioned file name, Format, the Tasks and Checks lists, a preset saved](images/scene_exporter_setup.gif)
+*The file name typed with its tokens, its tooltip naming the file the export
+will write; Format inside Settings; the Tasks and Validation Checks lists; the
+whole setup saved as a preset and picked.*
+
+From the top:
+
+- **Output Directory**: where the file goes. Its option box sets or opens the
+  folder and lists the last ten.
+- **Output Filename**: the file's name, with tokens (see [The file
+  name](#the-file-name)). Its option box names the export after an existing
+  file (the folder follows that file), clears the field, and lists the last
+  ten names.
+- **Preset** and **Settings**: the whole panel under a name (see
+  [Presets](#presets)), and what is written and from what (below).
+- **Tasks** and **Validation Checks**: what runs before the write, each list
+  grouped under titles (see [Tasks](#tasks) and [Checks](#checks)).
+- **Export**, and **Override Checks** under it. Armed, Override Checks drops
+  every check for the next export but one: the output folder must still be
+  writable. A successful export disarms it, and it never comes back armed in a
+  new session.
+- **• • •**: the log. A node named in it is a link that shows the node in the
+  Outliner; the run's last lines open its log file and the output folder.
+- The footer: the run's progress bar. Hold Esc over the panel to cancel before
+  the file is written. It ends on *Export complete*, *Export cancelled* or
+  *Export aborted — see the log*.
+
+A row that cannot apply to what is chosen is hidden, and keeps its value:
+Texture Output shows once Optimize Textures or a Texture Template is set, LOD
+Output only for Generate Missing, the GLB-only rows for a GLB format, and FBX
+Preset, Bake Range, Rig Helpers and Verify The Written File hide for USD.
+
+### Settings
+
+| Section | Row | Default | What it sets |
+|:---|:---|:---|:---|
+| Output | FBX Preset | None | Maya's FBX export preset for the write; its tooltip lists what the chosen preset decides (animation, bake range, audio, embedded media, axis, file type), and the option box opens the preset folder or edits the selected preset. None resets the FBX plug-in to its factory options, then pins what a deliverable needs (embedded media; a GLB's tangents) |
+| | Format | FBX | FBX, GLB, FBX + GLB, or USD |
+| | Units | OFF | The working unit the file is written in, switched back after the write; OFF writes in the scene's own. A preset's own Units do not change it: the FBX plug-in writes the working unit whatever they say |
+| | Auto Set Workspace | on | Points the project and the working directory at the scene's own for the write, so the FBX plug-in finds its textures; both go back after |
+| Scope | Scope | All Scene Objects | All Scene Objects, All Visible Objects (animated visibility counts as visible), or Selected Objects Only |
+| | LODs | As Authored | As Authored, Most Detailed Only (LOD0 alone), or Generate Missing (a LOD group for each mesh that can take one) |
+| | LOD Output | Export Copies (Scene Untouched) | Whether the groups Generate Missing makes stay in the scene |
+| | Export Scene Data Node | on | Ships the `data_export` node, which carries the scene's records (see [What the file carries](#what-the-file-carries)); a scene with shots ships it with its takes either way |
+| Exclude | Groups | `temp` | Top-level groups to leave out: comma-separated name patterns, wildcards allowed; the option box's **Aa** matches case |
+| | HDR Environment | on | Leaves the Arnold skydome out |
+| | Rig Helpers | on | Drops the controls, IK handles and driver joints a bake has made redundant from the written FBX (never from the scene) |
+| | Audio | off | Ships no sound: the audio record and the sound files stay out, and the FBX preset's Audio include is turned off (said when the preset had it on). Off, the preset decides the FBX's own audio layer: a Time Editor clip named by a path beside the file, the absolute path removed |
+
+## The file name
+
+The **Output Filename** field takes a pattern, and its tooltip lists every
+token with its value now and the file the next export writes (*writes →*).
+
+- Empty, or `*`, is the scene's own name. `*` stands for it anywhere else too:
+  `WIP_*_export` wraps it; anything else is literal.
+- `{scene}` the scene's name, `{folder}` the name of its folder, `{date}`
+  (YYYY-MM-DD), `{time}` (HH-MM-SS), `{user}` (the computer's login).
+- `{n}` is the next version: one past the highest this name already has in the
+  output folder, counted among the files the Format writes. `{n:03d}` pads it
+  to three digits, so `*_v{n:03d}` versions every export.
+- Any token reshapes its own value with a regular expression,
+  `{scene:PATTERN->REPLACEMENT}`: `{scene:_bar.*->}` drops `_bar` and
+  everything after it. Leave the replacement empty to delete the match.
+- The extension follows Format; one typed into the name is dropped.
+
+## Tasks
+
+Tasks change the scene so the file ships right. Most are staged for the write
+and put back after it; the repairs are kept (see [How the scene is
+protected](#how-the-scene-is-protected)). The two **Output** rows decide for
+their group: *Export Copies (Scene Untouched)*, the default, puts the edits
+back; *In Place* keeps them.
+
+| Group | Row | Default | What it does | After the write |
+|:---|:---|:---|:---|:---|
+| Materials | Reassign Duplicate Materials | on | Merges materials verified identical (values, placement, texture content) onto one | Kept |
+| | Convert To Relative Paths | on | Rewrites texture paths under `sourceimages` as project-relative; others are left as they are | Kept, unless Auto Set Workspace switched the project |
+| | Resolve Invalid Texture Paths | on | Rebinds a broken texture path to the one file of that name under `sourceimages`; an ambiguous name is reported, not guessed | Kept |
+| Textures | Texture Output | Export Copies (Scene Untouched) | Whether the texture rows' edits stay: Scene Files (In Place) keeps them | |
+| | Texture Template | As Authored | Converts the materials to a workflow (PBR Metallic/Roughness, Unity URP Lit, Unity HDRP, Unreal Engine, glTF 2.0, Godot, PBR Specular/Glossiness) and checks the result | Per Texture Output |
+| | Optimize Textures | OFF | Optimizes each map for its type: Optimize, Optimize + Max 512 to 8192, or Optimize + Template Budget | Per Texture Output |
+| | Texture File Type | Original | The container every shipped texture is written in: PNG, JPG, … HDR, KTX2, or KTX2 + PNG/JPEG | |
+| | Secondary Map Size | Same As Other Maps | A GLB's lower size ceiling for its packed secondary maps | |
+| | KTX2 RDO | OFF | A GLB's KTX2 rate-distortion strength | |
+| Animation | Animation Output | Export Copies (Scene Untouched) | Whether the key edits below stay: Scene Keys (In Place) keeps them | |
+| | Flatten Sheared Chains | on | Re-anchors joints a sheared parent would distort in the file | Put back |
+| | Smart Bake | on | Bakes constraints, IK, driven keys and the like to plain keys on an override layer | Per Animation Output |
+| | Optimize Keys | Static + Flat Keys | OFF, Static Curves Only, Static + Flat Keys, + Simplify (lossy), or Reduce To Extremes | Per Animation Output |
+| | GLB Key Tolerance | Within 1e-4 (0.1 mm) | How closely a GLB's baked keys follow the curves, with Optimize Keys on | |
+| | Tie All Keyframes | on | Bookend keys at the first and last frame | Per Animation Output |
+| | Snap Keys To Frame | on | Rounds key times to whole frames | Per Animation Output |
+| | Bake Range | Auto (Shots → Keyframes) | The frames the FBX bakes: OFF, Auto (the shots' span, else the keys'), Keyframe Extent, or Scene Animation Range, always widened to cover every take | Put back |
+| Hierarchy | Fix Mangled Names | on | Cleans `__uninst_tmp`, `__RZTMP`, `FBXASC###` and runs of underscores, and names each shape after its transform | Kept |
+| | Fix Orig Shapes | on | Puts a deformer's hidden orig shape behind the real one, so the file ships the deformed mesh | Kept |
+
+Each fix arms a check of its own that runs after it, so a duplicate material,
+a mangled name, a sheared joint, an untied or a fractional key it left behind
+fails the export. Every FBX run also splits the shots into takes, and has no
+row for it (see [What the file carries](#what-the-file-carries)).
+
+## Checks
+
+![An export stopped by a check: the dialog, Cancel, the log naming the shape, the material fixed](images/scene_exporter_checks.gif)
+*One screw left on Maya's default material: the run stops at Check For Default
+Materials and asks; Cancel writes nothing, the log names the screw's shape, and
+the screw gets its material back.*
+
+| Group | Row | Default | Fails the export when |
+|:---|:---|:---|:---|
+| General | Check For Referenced Objects | on | The scene holds file references |
+| Hierarchy & Naming | Duplicate Names | Locators | Two nodes in the set share a short name: OFF, Locators, Locators & Joints, Connected & Animated, or All Export Objects, each step including the one before |
+| | Check Root Default Transforms | on | A root group is not at identity |
+| | Hierarchy vs Previous | OFF | The hierarchy changed since the previous export: Strict, or New Nodes Pass (a new node passes and is listed) |
+| Geometry | Check For Hidden Geometry | on | Geometry in the set is hidden by its own visibility or a display layer (animated visibility is content, and passes) |
+| | Check For Overlapping Duplicates | on | Two meshes occupy the same space |
+| | Max Depth Below Floor | 0.5 | Geometry reaches deeper than this below Y=0, in scene units (0 is OFF) |
+| Materials & Paths | Check For Default Materials | on | A mesh is on Maya's fallback shader (lambert1) or on none |
+| | Max Path Length | this system's limit | The destination or a texture path is longer than this (0 is OFF) |
+| | Check For Valid Paths | on | A texture, a lightmap or a reference does not resolve on disk |
+| | Max Size (MB) | 16 | A texture is larger than this on disk (0 is OFF) |
+| Animation | Framerate | OFF | The scene's frame rate is not the one chosen |
+| Deliverable (after the write) | Verify The Written File | off | Opens the file that shipped and checks its bytes: a truncated file, a dropped take, a take keyed short of its window. It reports, and never unwrites the file |
+
+Tasks and checks run as one ordered pipeline: each check runs as soon as the
+tasks it reads have run, so a failure stops the run before the later tasks
+touch the scene. A failed check asks, in a dialog naming the failure and the
+checks still to run:
+
+- **Override All**: write the file, and let every later check through (their
+  failures are still logged).
+- **Override**: carry on past this check; the next one that fails asks again.
+- **Cancel**, also Enter and Esc: stop before anything is written. The log
+  names what the run kept (the repairs that had already run).
+
+The banner of an export that went past a failure lists what was overridden.
+One check needs no row and survives Override Checks: the output folder must be
+writable. A run with nobody to ask (a script, a batch) stops on a failed check.
+
+## Export
+
+![The export that ships: progress, the log, the success banner](images/scene_exporter_export.gif)
+*The same scene exported again: the tasks and checks run in order, every check
+passes, the FBX is written, and the file read back holds the shots' takes; the
+scene's keys, materials and frame are as they were.*
+
+A run, in order:
+
+1. The output path is resolved and the FBX preset loaded (or the plug-in
+   reset).
+2. The tasks and checks run.
+3. The scope is selected and written. An FBX is written to a local folder
+   first, so a synced output folder never holds a half-finished file.
+4. The rig helpers are dropped and every take the shots do not declare is
+   removed; for a GLB format, the GLB is converted from that FBX.
+5. The finished files are moved into the output folder, a record of what
+   shipped is kept in your user settings (never beside the file), and Verify
+   The Written File runs if it is on.
+
+The log ends with the **EXPORT SUCCESSFUL** banner: the path, the time, the
+tasks run, the checks passed and any overridden. Every run's full detail,
+down to debug lines, is appended to the scene's own log file in your user
+cache, linked on the run's last line beside *Open containing folder*; a run
+that ships a GLB adds a link that opens it in the WebXR preview.
+
+## What the file carries
+
+- **One take per take the shots declare.** A shot is one take named after it;
+  a shot the sheet splits into takes ships each under its own name. The
+  example's FBX, read back: `A01_1`, `A01_2`, `B01`, `B02`, each over its own
+  frames. Maya's whole-timeline `Take 001` is removed. A scene with no shots
+  ships one take fitted to its keys. Unity imports each take as a named
+  animation clip: [Shot data in the FBX → Unity](shot_export_unity.md).
+- **The scene's records**, on the `data_export` node: each a JSON user property
+  in the FBX, the same record in a GLB's root `extras`. The example ships
+  `animation` (each shot's clip, description and metadata), `audio` (the
+  narration's cues), `materials`, `render_effects` (its fades and highlight)
+  and `handoff`; a scene with lightmaps, shadow planes, LOD groups or an
+  articulated rig ships those records too. The format is pythontk's
+  [The data a deliverable carries](https://github.com/m3trik/pythontk/blob/main/pythontk/core_utils/engines/scene_export/DELIVERABLE_FORMAT.md),
+  and [Scene data nodes](data_nodes.md) says where each record comes from.
+- **The files the records name**: the FBX embeds the sounds its audio cues
+  play and the maps its lightmap and shadow records name, under the names the
+  records give them. A sound whose file is not found is named in the log and
+  left out.
+- **GLB** is converted from the same FBX, so it carries the same takes, one
+  animation each. **USD** is written by Maya's USD exporter: the FBX preset,
+  the take split and the rig-helper pass do not apply to it, and the log says
+  so.
+
+## How the scene is protected
+
+- Undo is off for the run: the run reverses its own edits, so your next
+  Ctrl+Z is still your own. The viewport stops redrawing, and the selection is
+  put back.
+- Everything staged for the write is put back, last first, however the run
+  ends (written, cancelled, stopped by a check, or failed): the unit, the
+  workspace, the flattened joints, the takes and bake range, and, while their
+  Output row is at Export Copies, the bake, the texture and key edits and the
+  LOD groups Generate Missing made.
+- Kept, as a finished export keeps them: the repairs (Reassign Duplicate
+  Materials, Resolve Invalid Texture Paths, Fix Mangled Names, Fix Orig
+  Shapes, Convert To Relative Paths as noted) and whatever an Output row sets
+  In Place. A stopped run names what it kept; to undo it, revert to the saved
+  file.
+- The records an export publishes stay on the scene's `data_export` node
+  (made on the first export when the scene has none), so the next export and
+  the other tools read them.
+
+## Presets
+
+A preset is the whole panel under a name: every Settings, Tasks and Checks
+row, and the FBX preset's own options with it, so a preset copied to another
+machine brings its FBX preset along. The output folder and file name are never
+part of one: they belong to each export.
+
+- **Save** (the disk icon beside the Preset list): type a name, press Enter. The
+  same name overwrites.
+- Pick a preset from the list to load it. **Refresh** reloads the active one,
+  dropping your edits, and an asterisk marks a preset you have changed since.
+- **⋯**: Rename, Open Folder, Delete.
+
+Presets are kept per user and per application (`mayatk/scene_exporter` under
+the user config folder, `%LOCALAPPDATA%\uitk` by default); Maya ships none.
+Picking a preset saved before a row was retired says what changed. To write
+one by hand, or have one written for you, see
+[the export template rules](../mayatk/env_utils/scene_exporter/TEMPLATE_RULES.md).
+
+## Maya and Blender
+
+| | Maya | Blender |
+|:---|:---|:---|
+| FBX Preset | Maya's FBX export presets | JSON option presets; ships `default` and `game_asset` |
+| Rows only Maya has | Auto Set Workspace, Flatten Sheared Chains, Fix Mangled Names, Fix Orig Shapes (none has a Blender counterpart), Check For Default Materials (not yet in Blender), Verify The Written File | |
+| Hierarchy vs Previous | Available | Shown, not yet available |
+| HDR Environment under All Visible Objects | Hidden (the visible set never holds the skydome) | Shown (it also drops a visible dome mesh) |
+| Presets folder | `mayatk/scene_exporter` | `blendertk/scene_exporter` |
+
+## Calling it from code
+
+The panel's button is one call. `perform_export` returns True when the file
+was written; `tasks` is exact, so a row it leaves out is off. The panel's
+defaults come from its own tables:
+
+```python
+import mayatk as mtk
+
+exporter = mtk.SceneExporter(log_level="INFO")
+config = exporter.run_config_from_values(exporter.panel_defaults())
+config["tasks"]["output_format"] = "fbx"  # or "glb", "fbx_glb", "usd"
+written = exporter.perform_export(
+    export_dir="D:/deliveries",
+    objects=lambda: mtk.SceneExporter.objects_to_export(config["export_mode"]),
+    output_name="*_v{n:03d}",
+    export_visible=config["export_visible"],
+    tasks=config["tasks"],
+)
+```
+
+With nobody to ask, a failed check stops the run. Pass
+`decide_check_failure=handler` to the constructor to answer instead:
+`handler(check, messages, remaining)` returns `ptk.TaskFactory.CHECK_OVERRIDE`,
+`CHECK_OVERRIDE_ALL` or `CHECK_ABORT`. `progress_callback(current, total,
+message)` follows the run; returning False stops it before the write.

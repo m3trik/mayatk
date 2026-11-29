@@ -322,8 +322,10 @@ class AudioUtils(ptk.HelpMixin):
         """The folder the file map's paths are stored relative to: the
         project the scene FILE lives in (``DataNodes.project_root``) --
         never the session's project, which another scene may have set; the
-        lightmap folder record's base too. ``""`` while the scene is unsaved,
-        which stores paths absolute until its first save re-spells them."""
+        lightmap folder record's base too. ``""`` while the scene has no name,
+        which stores paths absolute; a scene named and not yet saved spells
+        them from its name's project. Its first save re-spells them for the
+        project its file has once written (``DataNodes._rebase_before_save``)."""
         return DataNodes.project_root() or ""
 
     @classmethod

@@ -855,8 +855,16 @@ class RenderEffects(ptk.LoggingMixin):
         except Exception:
             return ptk.EffectRecipe()
 
-    #: The channel each recipe effect keys.
-    EFFECT_CHANNELS = {"fade_in": OPACITY, "fade_out": OPACITY, "pulse": HIGHLIGHT}
+    #: The channel each recipe effect keys. A ghost keys the presence channel
+    #: (``opacity``) rather than one of its own: the delivery already carries it
+    #: to every reader (a GLB's alpha, Unity's Fade), and a ghost never reaches 0,
+    #: so its ``visibility`` mirror keeps the part shown -- it is present.
+    EFFECT_CHANNELS = {
+        "fade_in": OPACITY,
+        "fade_out": OPACITY,
+        "pulse": HIGHLIGHT,
+        "ghost": OPACITY,
+    }
 
     @classmethod
     def apply_effect(
@@ -882,7 +890,7 @@ class RenderEffects(ptk.LoggingMixin):
 
         Parameters:
             obj: The node to key.
-            effect: ``"fade_in"``, ``"fade_out"`` or ``"pulse"``.
+            effect: ``"fade_in"``, ``"fade_out"``, ``"pulse"`` or ``"ghost"``.
             start: The range's first frame (a shot's start).
             end: Its last frame.
             recipe: The effect recipe; the scene's when omitted.
