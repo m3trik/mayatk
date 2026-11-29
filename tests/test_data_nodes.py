@@ -1332,6 +1332,19 @@ class TestProjectRelativePaths(MayaTkTestCase):
         self.assertEqual(asked, [])
         self.assertTrue(self._same(DataNodes.project_root(), self.proj_a))
 
+    def test_a_save_that_names_no_file_marks_nothing(self):
+        """A target of no name is no path: read as the working directory, it
+        marked the open workspace whenever the process ran inside it (found in
+        review)."""
+        self._named_unsaved_scene_in_an_unmarked_workspace()
+        asked = self._spy_workspace_saves()
+        inside = os.path.join(cmds.workspace(query=True, rootDirectory=True), "scenes")
+        os.makedirs(inside, exist_ok=True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(inside)
+        DataNodes._mark_open_workspace("")
+        self.assertEqual(asked, [])
+
     def test_an_open_workspace_already_marked_is_not_written(self):
         previous = cmds.workspace(query=True, rootDirectory=True)
         self.addCleanup(cmds.workspace, previous, openWorkspace=True)

@@ -1059,6 +1059,8 @@ class DataNodes(ptk.SceneStoreBase):
         Maya cannot write (``Cannot Save Workspace.``) stays unmarked through
         the save too, which goes on as it would.
         """
+        if not target:
+            return  # no name is no path: read as one, it is the working directory
         try:
             root = cmds.workspace(query=True, rootDirectory=True) or ""
             if not os.path.isdir(root) or ptk.Workspace(root).is_marked:
