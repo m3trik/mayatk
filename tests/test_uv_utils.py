@@ -54,6 +54,20 @@ class TestLightmapUvs(MayaTkTestCase):
         self.assertEqual(cur, "map1", "current set restored to texture primary")
         self.assertTrue(UvDiagnostics.is_bakeable_lightmap(shape, "lightmap"))
 
+    def test_create_leaves_the_selection_as_it_found_it(self):
+        """``polyAutoProjection`` selects the faces it projects. Left so, every
+        mesh a bake gave lightmap UVs stood with all its faces selected, which
+        Viewport 2.0 draws as a stipple over the whole mesh (seen recording the
+        Lightmap Baker's demo: the room went pale and dotted after each bake)."""
+        cube = cmds.polyCube(name="lmCubeSel")[0]
+        other = cmds.polyCube(name="lmCubeKept")[0]
+        cmds.select(other)
+        UvUtils.create_lightmap_uvs([cube], map_size=256)
+        self.assertEqual(cmds.ls(selection=True), [other])
+        cmds.select(clear=True)
+        UvUtils.create_lightmap_uvs([cube], map_size=256, force=True)
+        self.assertEqual(cmds.ls(selection=True), [])
+
     def test_create_freeze_history_bakes_and_orders(self):
         cube = cmds.polyCube(name="lmCubeF")[0]
         shape = self._shape(cube)
