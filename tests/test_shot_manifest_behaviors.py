@@ -386,7 +386,7 @@ class PlacingHelpersTest(MayaTkTestCase):
     def _steps():
         rows = [
             {"word": "travel", "places": "stand", "assets": ["BODY"], "settings": {"where": "VIEW_A01"}},
-            {"word": "indicate", "places": "point", "assets": ["LATCH"], "settings": {"where": "POINT_LATCH"}},
+            {"word": "point", "places": "point", "assets": ["LATCH"], "settings": {"where": "POINT_LATCH"}},
             {"word": "picture", "places": "view", "assets": ["LATCH"], "settings": {"where": "CAM_A01"}},
             {"word": "picture", "places": "view", "assets": ["NO_SUCH_PART"], "settings": {"where": "CAM_NONE"}},
         ]

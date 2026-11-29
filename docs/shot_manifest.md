@@ -206,7 +206,7 @@ starts from the same modes as the panel's Build, and records them with the scene
 
 ### Helpers a row names
 
-A row of a word that places something (`travel`, `indicate`, `picture`) can name
+A row of a word that places something (`travel`, `point`, `picture`) can name
 the object it happens at in its Settings: `where=VIEW_FRONT`, `where=CAM_B02`.
 Where the scene has no object of that name, Build makes it: a camera for a
 picture, a locator for a viewpoint or a pointer's tip, under the part it is for
