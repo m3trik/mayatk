@@ -2667,6 +2667,17 @@ class TestUvSnapshotSideEffects(MayaTkTestCase):
         UvUtils.snapshot_uv_sets([cube])
         self.assertEqual(cmds.polyUVSet(shape, query=True, currentUVSet=True), before)
 
+    def test_snapshot_and_restore_leave_the_selection_as_they_found_it(self):
+        """Copying a set selects its faces: a lightmap bake that snapshots each
+        mesh before re-laying it left every mesh with all its faces selected."""
+        cube = cmds.polyCube(name="snap_sel")[0]
+        kept = cmds.polyCube(name="snap_kept")[0]
+        cmds.select(kept)
+        snapshot = UvUtils.snapshot_uv_sets([cube])
+        self.assertEqual(cmds.ls(selection=True), [kept])
+        UvUtils.restore_uv_snapshot(snapshot)
+        self.assertEqual(cmds.ls(selection=True), [kept])
+
     def test_uv_edits_after_snapshot_survive_discard(self):
         cube = cmds.polyCube(name="snap_edit")[0]
         snapshot = UvUtils.snapshot_uv_sets([cube])

@@ -2810,6 +2810,7 @@ class UvUtils(ptk.HelpMixin):
 
     @staticmethod
     @CoreUtils.undoable
+    @CoreUtils.preserved_selection()  # copying a set selects its faces
     def snapshot_uv_sets(
         objects: Sequence[Union[str, object]], prefix: str = "_uv_snap"
     ) -> List[UvSnapshot]:
@@ -2901,6 +2902,7 @@ class UvUtils(ptk.HelpMixin):
 
     @staticmethod
     @CoreUtils.undoable
+    @CoreUtils.preserved_selection()  # copying a set selects its faces
     def restore_uv_snapshot(snapshots: Sequence[UvSnapshot]) -> None:
         """Restore UVs captured by ``snapshot_uv_sets``.
 
