@@ -120,7 +120,7 @@ follow. The ruler band moves A01 whole.*
 
 | Gesture | Effect |
 |:---|:---|
-| Drag an edge | Move the bound; the neighbouring shots move with their keys to keep the gaps |
+| Drag an edge | Move the bound; the neighboring shots move with their keys to keep the gaps |
 | Ctrl+Drag | Move the bound and no key: the shot grows over the keys beyond it (a neighbour's bound gives way) or shrinks and leaves its keys |
 | Shift+Drag | Retime: the shot's keys scale into the new span |
 | Alt+Drag | Resize about the shot's centre |
