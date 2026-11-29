@@ -10,10 +10,14 @@ mid-bake, mid-load or mid-export) and its shelves have loaded (a Painter just
 launched is still finding its export presets), on the main thread, each piece of it (the
 script, then each idle step) one entry in Painter's undo history named for the
 script (``layerstack.ScopedModification(label)``) when a project is open as
-that piece starts; what Painter itself does not undo (a project created,
-opened or saved) stays done. Painter computes the layer stack only once such
-an entry is closed, so a step that reads what the stack computes (a texture
-export) is queued outside one: ``args.when_idle(fn, undo=False)``.
+that piece starts; what Painter itself does not undo (a project created or
+opened) stays done. A save is never made inside one: it leaves Painter's undo
+macro open, and the next mesh reload then never ends and holds Painter's main
+thread, a close crashes it (measured 2026-11-27, Painter 12.1.5), so the
+shipped save ops refuse there (:func:`in_undo_entry`). Painter computes the
+layer stack only once such an entry is closed, so a step that reads what the
+stack computes (a texture export), or saves, is queued outside one:
+``args.when_idle(fn, undo=False)``.
 
 A script is Python, run as written, with these names given:
 
@@ -170,7 +174,21 @@ def _undo_entry(label):
         yield
         return
     with scope:
-        yield
+        _UNDO_ENTRY["depth"] += 1
+        try:
+            yield
+        finally:
+            _UNDO_ENTRY["depth"] -= 1
+
+
+#: How deep a job's piece is in its undo entry now (0: in none).
+_UNDO_ENTRY = {"depth": 0}
+
+
+def in_undo_entry():
+    """Whether a job's piece is running inside its undo entry now: where a
+    save must not be made (the module docstring)."""
+    return _UNDO_ENTRY["depth"] > 0
 
 
 #: Seconds a job waits for Painter's shelves to finish loading before it runs anyway.

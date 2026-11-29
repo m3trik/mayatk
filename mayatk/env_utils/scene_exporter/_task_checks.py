@@ -519,18 +519,23 @@ class _TaskChecksMixin(_TaskDataMixin):
         check passed workspace-relative paths that the plugin then reported as
         "The following texture(s) will not be embedded" after the export — or,
         in batch (or with embedding off), shipped silently broken with no
-        console warning at all.  The ``set_workspace`` task aligns the CWD
-        with the workspace root, so in the default pipeline both probes agree.
+        console warning at all.  It probes from where the write will run
+        (``FbxUtils.media_write_root``): an embedding write runs from the
+        workspace root whatever the CWD (``embed_media_write_cwd``), so a
+        hand-off that keeps the person's workspace (Auto Set Workspace off, as
+        Send to Unity sets it) passes where its write will embed.
 
         Three texture verdicts, because they have three different remedies:
         *Missing Texture* (Maya resolves nothing — repoint the node),
         *Unresolved tile/frame pattern* (same, but the stored value carries a
         token, so the useful question is whether the tile exists rather than
         whether the filename does) and *Not locatable at write time* (Maya
-        resolves it through the workspace, the plugin's CWD resolution will
-        not — enable Auto Set Workspace).  The token split belongs to the
-        FIRST gate: anything reaching the second has already resolved, so a
-        token there means only that the CWD is wrong.
+        resolves it through the workspace's rules, the plugin's resolution
+        from the folder the write runs in will not — Auto Set Workspace where
+        that folder is not the scene's project, else a path relative to it).
+        The token split belongs to the FIRST gate: anything reaching the
+        second has already resolved, so a token there means only that the
+        write's folder is wrong.
 
         Entries are grouped by path so a texture shared by several file nodes
         logs once.
@@ -538,8 +543,11 @@ class _TaskChecksMixin(_TaskDataMixin):
         Returns:
             tuple: (status: bool, messages: list)
         """
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
         log_messages = []
         all_valid = True
+        write_root = FbxUtils.media_write_root()  # where the write resolves a relative path
 
         # 1. Texture paths — scoped to the maps that will actually ship.
         missing_textures: Dict[str, List[str]] = {}
@@ -583,9 +591,11 @@ class _TaskChecksMixin(_TaskDataMixin):
                 continue
 
             # Maya resolves it — now probe it the way the FBX plugin will at
-            # write time (os.path.abspath resolves relative paths against the
-            # CWD, never the workspace).
-            if probe is None or not os.path.isfile(os.path.abspath(probe)):
+            # write time: plain OS resolution, a relative path from the folder
+            # the write runs in (``FbxUtils.media_write_root``: the workspace
+            # root while the settings embed media, else the CWD), never through
+            # the workspace's rules.
+            if probe is None or not os.path.isfile(os.path.join(write_root, probe)):
                 fbx_unlocatable.setdefault(path, []).append(node)
 
         if missing_textures:
@@ -600,11 +610,13 @@ class _TaskChecksMixin(_TaskDataMixin):
             all_valid = False
             log_messages.append(
                 f"{len(fbx_unlocatable)} texture path(s) resolve in Maya but the "
-                "FBX plug-in will not locate them at write time (it resolves "
-                "relative paths against the process working directory, not the "
-                "workspace) — the export would end with 'The following "
-                "texture(s) will not be embedded'. Enable the 'Auto Set "
-                "Workspace' task to align the working directory."
+                "FBX plug-in will not locate them at write time (it resolves a "
+                f"relative path from the folder the write runs in, {write_root}, "
+                "never through the workspace's file rules) — the export would "
+                "end with 'The following texture(s) will not be embedded'. "
+                "Where that folder is not the scene's project, enable the "
+                "'Auto Set Workspace' task; otherwise store each path relative "
+                "to that folder."
             )
             entries = []
             for path in sorted(fbx_unlocatable):

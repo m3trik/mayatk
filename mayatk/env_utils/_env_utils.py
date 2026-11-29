@@ -188,6 +188,38 @@ class EnvUtils(ptk.HelpMixin):
         return scene_path if os.path.splitext(scene_path)[1] else ""
 
     @staticmethod
+    def scene_has_unsaved_changes() -> bool:
+        """True if replacing the open scene (open / close / new) would lose work:
+        Maya's own modified flag (``file -q -modified``), which tracks real edits.
+        Twin of blendertk's, which corrects Blender's undo-driven dirty flag."""
+        return bool(cmds.file(query=True, modified=True))
+
+    @classmethod
+    def save_open_scene(cls) -> Optional[bool]:
+        """Save the open scene to its own file, so its unsaved edits reach disk.
+
+        Twin of blendertk's ``EnvUtils.save_open_scene``.
+
+        Returns:
+            (bool | None): True when the file on disk is up to date (nothing to
+                save, or saved); None when the scene cannot be written where it
+                came from: never saved, or opened from a format Maya only reads
+                (an ``.fbx`` or USD it opened keeps that file as its scene name,
+                which :attr:`SCENE_SAVE_TYPES` has no save type for).
+
+        Raises:
+            RuntimeError: The save failed.
+        """
+        path = cls.saved_scene_path()
+        file_type = cls.SCENE_SAVE_TYPES.get(os.path.splitext(path)[1].lower())
+        if not file_type:
+            return None
+        if not cls.scene_has_unsaved_changes():
+            return True
+        cmds.file(save=True, type=file_type)
+        return True
+
+    @staticmethod
     def get_linear_unit() -> str:
         """The working linear unit's full name (``"centimeter"``), a key of
         :attr:`SCENE_UNIT_VALUES`. Twin of blendertk's ``EnvUtils.get_linear_unit``."""

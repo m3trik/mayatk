@@ -222,3 +222,6 @@ tests/test_output.txt
 tests/test_stderr.txt
 tests/test_stdout.txt
 tests/cmds_syntax_report.txt
+
+# Crash dumps a shell tool leaves where it ran
+*.stackdump

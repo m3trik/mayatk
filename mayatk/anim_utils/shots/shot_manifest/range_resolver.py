@@ -40,6 +40,8 @@ class RangeResolver:
         from_step_idx: int = 0,
         default_duration: float = 0,
         duration_fn: Optional[Callable[..., float]] = None,
+        snap: Optional[Callable[[float], float]] = None,
+        head: float = 1.0,
     ) -> List[Tuple[str, float, Optional[float], bool]]:
         """Compute a resolved ``(start, end)`` for every step.
 
@@ -63,4 +65,6 @@ class RangeResolver:
             from_step_idx=from_step_idx,
             default_duration=default_duration,
             duration_fn=duration_fn,
+            snap=snap,
+            head=head,
         )

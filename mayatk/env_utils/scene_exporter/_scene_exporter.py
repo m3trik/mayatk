@@ -228,6 +228,61 @@ class SceneExporter(ptk.SceneExporterBase):
         """
         return self._preset_write_dir()
 
+    #: What :meth:`fbx_preset_summary` reads of a preset file: ``(element,
+    #: label)``, in the FBX export dialog's own order and words. No Units: the
+    #: plug-in writes the working unit whatever the preset says (measured,
+    #: FBX 2020.3.6), so the Units row, not the preset, is the delivered unit.
+    #: No Embed Media: every export sets it (:meth:`_pin_self_contained`).
+    _PRESET_SUMMARY = (
+        ("SmoothingGroups", "Smoothing Groups"),
+        ("TangentsandBinormals", "Tangents and Binormals"),
+        ("Instances", "Preserve Instances"),
+        ("Triangulate", "Triangulate"),
+        ("Animation", "Animation"),
+        ("BakeComplexAnimation", "Bake Animation"),
+        ("BakeFrameStart", "Bake Start"),
+        ("BakeFrameEnd", "Bake End"),
+        ("Camera", "Cameras"),
+        ("Light", "Lights"),
+        ("Audio", "Audio"),
+        ("UpAxis", "Up Axis"),
+        ("AsciiFbx", "Type"),
+        ("ExportFileVersion", "Version"),
+    )
+
+    #: The rows :meth:`fbx_preset_summary` lists only while the preset bakes.
+    _PRESET_BAKE_RANGE = ("BakeFrameStart", "BakeFrameEnd")
+
+    def fbx_preset_summary(self, preset: Optional[str]) -> List[str]:
+        """``"<label>: <value>"`` for what *preset* (a value of :attr:`presets`,
+        its file) decides, read from the file in the FBX export dialog's words:
+        the panel's FBX Preset tooltip. ``[]`` for no preset, or one that cannot
+        be read. A bake range is listed only while Bake Animation is on. The
+        file is read, never loaded (``FBXLoadExportPresetFile``): loading one
+        to describe it would change the live export settings. Twin of
+        blendertk's."""
+        if not preset or not os.path.isfile(preset):
+            return []
+        from xml.etree import ElementTree
+
+        try:
+            root = ElementTree.parse(preset).getroot()
+        except (OSError, ElementTree.ParseError):
+            return []
+        lines = []
+        baking = any(n.get("v") == "1" for n in root.iter("BakeComplexAnimation"))
+        for tag, label in self._PRESET_SUMMARY:
+            node = next((n for n in root.iter(tag) if n.get("v") is not None), None)
+            if node is None or (tag in self._PRESET_BAKE_RANGE and not baking):
+                continue
+            kind, value = node.get("dt"), node.get("v")
+            if kind == "Bool":
+                value = "on" if value == "1" else "off"
+            elif kind in ("Enum", "Alias"):
+                value = node.get("enumSelected") or value
+            lines.append(f"{label}: {value}")
+        return lines
+
     def fbx_preset_metadata(self, preset: Optional[str]) -> Dict[str, str]:
         """*preset* -- a value of :attr:`presets`, its file path -- as metadata an
         export preset embeds, so a preset shared to another machine brings its
@@ -377,7 +432,7 @@ class SceneExporter(ptk.SceneExporterBase):
         row (tentacle's ``SceneExporterSlots`` reads them), so a headless caller that wants
         the panel's behaviour passes every row it wants on. The one exception
         is the take split (``apply_declared_takes``), which has one form and
-        no row: every FBX run splits the scene's shots into one take each
+        no row: every FBX run splits the scene into the takes its shots hold
         (``ptk.ExportRun.from_tasks`` arms it).
 
         ``tasks["output_format"]`` picks the deliverable: ``fbx`` (default), ``glb``,
@@ -740,7 +795,7 @@ class SceneExporter(ptk.SceneExporterBase):
                             cmds.ls(selection=True, long=True) or [],
                             logger=self.logger,
                         )
-                    # One take per shot: the whole-timeline take Maya writes
+                    # The shots' takes only: the whole-timeline take Maya writes
                     # beside them leaves the file before anything reads it --
                     # the GLB is converted from this file, one animation per
                     # take, a GLB-only run's intermediate included.

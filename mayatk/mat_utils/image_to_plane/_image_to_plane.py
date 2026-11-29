@@ -150,10 +150,13 @@ class ImageToPlane(ptk.LoggingMixin):
     @classmethod
     @CoreUtils.undoable
     def remove(cls, objects=None) -> int:
-        """Remove planes and their materials created by this tool.
+        """Remove planes, and what of their materials nothing else uses.
 
-        Deletes the shading group, shader, file node, and place2dTexture
-        upstream of each object, then deletes the object itself.
+        Deletes each object, then its shading group, shader, file node and
+        place2dTexture in that order, each only once it is orphaned: a shading
+        group with no members left, any other node feeding nothing but Maya's
+        own bookkeeping lists. A material another object still wears stays
+        whole. Mirrors blendertk's ``ImageToPlane.remove`` (orphans only).
 
         Parameters:
             objects: Objects to remove.  If *None*, uses the current
@@ -171,9 +174,7 @@ class ImageToPlane(ptk.LoggingMixin):
         for obj in list(objects):
             try:
                 obj_str = str(obj)
-                # Collect all nodes to delete, then batch-delete
-                to_delete = []
-
+                network = []  # downstream first: each is orphaned by the one before
                 shapes = (
                     cmds.listRelatives(
                         obj_str, shapes=True, noIntermediate=True, fullPath=True
@@ -181,43 +182,47 @@ class ImageToPlane(ptk.LoggingMixin):
                     or []
                 )
                 for shape in shapes:
-                    sgs = cmds.listConnections(shape, type="shadingEngine") or []
-                    for sg in sgs:
+                    for sg in cmds.listConnections(shape, type="shadingEngine") or []:
                         if sg.split("|")[-1].split(":")[-1] == "initialShadingGroup":
                             continue
-                        # Shader connected to surfaceShader
-                        shaders = cmds.listConnections(f"{sg}.surfaceShader") or []
-                        for shader in shaders:
-                            # File nodes upstream of the shader
-                            files = (
+                        network.append(sg)
+                        for shader in cmds.listConnections(f"{sg}.surfaceShader") or []:
+                            network.append(shader)
+                            for f in (
                                 cmds.listConnections(
                                     shader, type="file", source=True, destination=False
                                 )
                                 or []
-                            )
-                            for f in files:
-                                p2ds = (
+                            ):
+                                network.append(f)
+                                network += (
                                     cmds.listConnections(f, type="place2dTexture") or []
                                 )
-                                to_delete.extend(p2ds)
-                                to_delete.append(f)
-                            to_delete.append(shader)
-                        to_delete.append(sg)
-
-                # Delete upstream nodes first, then the object
-                for node in to_delete:
-                    try:
-                        if cmds.objExists(node):
-                            cmds.delete(node)
-                    except Exception:
-                        pass
 
                 if cmds.objExists(obj_str):
                     cmds.delete(obj_str)
+                for node in dict.fromkeys(network):
+                    if cmds.objExists(node) and cls._orphaned(node):
+                        cmds.delete(node)
                 count += 1
             except Exception:
                 cls.logger.debug("Could not fully clean %s", obj, exc_info=True)
         return count
+
+    #: Maya's own lists every shader, texture and utility is registered in: a
+    #: link to one of them is no use.
+    _BOOKKEEPING_LISTS = frozenset(
+        ("defaultShaderList", "defaultTextureList", "defaultRenderUtilityList")
+    )
+
+    @classmethod
+    def _orphaned(cls, node: str) -> bool:
+        """Whether nothing uses *node* any more: a shading group with no members,
+        any other node with nothing downstream but :attr:`_BOOKKEEPING_LISTS`."""
+        if cmds.nodeType(node) == "shadingEngine":
+            return not cmds.sets(node, query=True)
+        users = cmds.listConnections(node, source=False, destination=True) or []
+        return all(cmds.nodeType(u) in cls._BOOKKEEPING_LISTS for u in users)
 
     # ------------------------------------------------------------------
     # Internal helpers

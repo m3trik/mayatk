@@ -1187,7 +1187,9 @@ class TestProjectRelativePaths(MayaTkTestCase):
         spec = ptk.SceneRecords.LIGHTMAP_DIRS
         self._save_as(os.path.join(self.proj_a, "scenes", "shot.ma"))
         spec.save(DataNodes, {"in.exr": "sourceimages/lm"})
-        DataNodes._respell_copy(os.path.join(self.proj_b, "scenes", "shot.fbx"))
+        DataNodes._respell_copy(
+            os.path.join(self.proj_b, "scenes", "shot.fbx"), DataNodes._spelled_from()
+        )
         self.assertEqual(spec.load(DataNodes), {"in.exr": "sourceimages/lm"})
         self.assertIsNone(DataNodes._rebase_state()["pending"])
 
@@ -1231,6 +1233,125 @@ class TestProjectRelativePaths(MayaTkTestCase):
         self.assertTrue(
             self._same(os.path.join(self.proj_b, moved["in.exr"]), self.maps), moved
         )
+
+    def _named_unsaved_scene_in_an_unmarked_workspace(self):
+        """A scene named into ``<work>/scene`` and never saved, Maya's open
+        workspace ``<work>`` not marked yet, one wav in ``<work>/sounds``.
+        Returns ``(work, wav)``."""
+        import wave
+
+        work = os.path.join(self._tmp.dir_path(), "work")
+        for folder in ("scene", "sounds"):
+            os.makedirs(os.path.join(work, folder), exist_ok=True)
+        wav = os.path.join(work, "sounds", "line_a.wav")
+        with wave.open(wav, "wb") as fh:
+            fh.setnchannels(1)
+            fh.setsampwidth(2)
+            fh.setframerate(8000)
+            fh.writeframes(b"\x00\x00" * 800)
+        previous = cmds.workspace(query=True, rootDirectory=True)
+        self.addCleanup(cmds.workspace, previous, openWorkspace=True)
+        cmds.workspace(work.replace(os.sep, "/"), openWorkspace=True)
+        cmds.file(rename=os.path.join(work, "scene", "demo.ma"))
+        return work, wav
+
+    def test_a_clip_keyed_before_the_first_save_keeps_its_file(self):
+        """REGRESSION (2026-11-27, demo recording): narration keyed in a scene
+        named but not yet saved was stored relative to ``<work>/scene``; the
+        first save marks Maya's open workspace (it writes ``workspace.mel``
+        between ``kBeforeSave`` and ``kAfterSave``, measured mayapy 2025), the
+        scene's project became ``<work>`` and the entry, never re-spelled,
+        named a file one folder too high -- the FBX shipped without it. The
+        hook here is installed before the scene was named, as the UI handler
+        installs it: it re-spells from where the records are spelled now, to
+        the project the file has once written."""
+        from mayatk.audio_utils._audio_utils import AudioUtils
+
+        work, wav = self._named_unsaved_scene_in_an_unmarked_workspace()
+        track = AudioUtils.add_clip(wav, 1)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        self.assertTrue(os.path.isfile(os.path.join(work, "workspace.mel")))
+        self.assertTrue(self._same(DataNodes.project_root(), work))
+        found = AudioUtils.track_files([track])
+        self.assertEqual(len(found), 1, AudioUtils.load_file_map())
+        self.assertTrue(self._same(found[0][1], wav))
+
+    def test_a_session_whose_first_record_follows_the_naming_saves_it_first(self):
+        """The same scene in a session whose first record installs the hook
+        (mayapy): a name with no file behind it is not a saved scene, so the
+        save is its first -- its clip keeps its file and what was stamped
+        unsaved is stamped with the file written."""
+        from mayatk.audio_utils._audio_utils import AudioUtils
+
+        DataNodes.remove_path_rebase()
+        work, wav = self._named_unsaved_scene_in_an_unmarked_workspace()
+        writers = ptk.SceneRecords.LIGHTMAP_WRITERS
+        writers.save(DataNodes, {"a.exr": ""})
+        track = AudioUtils.add_clip(wav, 1)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        self.assertEqual(len(AudioUtils.track_files([track])), 1)
+        self.assertEqual(writers.load(DataNodes), {"a.exr": "scene/demo.ma"})
+
+    def _spy_workspace_saves(self, fail=False):
+        """``cmds.workspace`` as is, recording each ``saveWorkspace`` the hook
+        asks for -- refused like an unwritable root's (``Cannot Save
+        Workspace.``, measured mayapy 2025) when *fail*. Returns the record."""
+        real, asked = cmds.workspace, []
+
+        def workspace(*args, **kwargs):
+            if kwargs.get("saveWorkspace"):
+                asked.append(kwargs)
+                if fail:
+                    raise RuntimeError("Cannot Save Workspace.")
+            return real(*args, **kwargs)
+
+        patcher = mock.patch.object(cmds, "workspace", side_effect=workspace)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return asked
+
+    def test_a_marker_maya_cannot_write_costs_the_save_nothing(self):
+        """Review 2026-11-27: the marking ran inside the hook's one ``try``, so
+        a root Maya cannot write -- where its own save still succeeds,
+        unmarked -- skipped the re-spelling, the first save's stamps and the
+        pending files. It is asked, refused, and the save goes on."""
+        self._named_unsaved_scene_in_an_unmarked_workspace()
+        writers = ptk.SceneRecords.LIGHTMAP_WRITERS
+        writers.save(DataNodes, {"a.exr": ""})
+        asked = self._spy_workspace_saves(fail=True)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        self.assertEqual(len(asked), 1, "the marker was asked for")
+        self.assertNotEqual(writers.load(DataNodes), {"a.exr": ""}, "stamped")
+
+    def test_a_save_outside_the_open_workspace_marks_nothing(self):
+        """Marking moves no record of a scene saved into another project:
+        Maya's own write is left to Maya."""
+        self._named_unsaved_scene_in_an_unmarked_workspace()
+        asked = self._spy_workspace_saves()
+        self._save_as(os.path.join(self.proj_a, "scenes", "shot.ma"))
+        self.assertEqual(asked, [])
+        self.assertTrue(self._same(DataNodes.project_root(), self.proj_a))
+
+    def test_a_save_that_names_no_file_marks_nothing(self):
+        """A target of no name is no path: read as the working directory, it
+        marked the open workspace whenever the process ran inside it (found in
+        review)."""
+        self._named_unsaved_scene_in_an_unmarked_workspace()
+        asked = self._spy_workspace_saves()
+        inside = os.path.join(cmds.workspace(query=True, rootDirectory=True), "scenes")
+        os.makedirs(inside, exist_ok=True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(inside)
+        DataNodes._mark_open_workspace("")
+        self.assertEqual(asked, [])
+
+    def test_an_open_workspace_already_marked_is_not_written(self):
+        previous = cmds.workspace(query=True, rootDirectory=True)
+        self.addCleanup(cmds.workspace, previous, openWorkspace=True)
+        cmds.workspace(self.proj_a.replace(os.sep, "/"), openWorkspace=True)
+        asked = self._spy_workspace_saves()
+        self._save_as(os.path.join(self.proj_a, "scenes", "shot.ma"))
+        self.assertEqual(asked, [])
 
     def test_install_is_idempotent_and_remove_takes_it_out(self):
         DataNodes.install_path_rebase()

@@ -794,11 +794,12 @@ class _AnimationTasksMixin(_TaskDataMixin):
             )
 
     def apply_declared_takes(self, enabled: bool = True):
-        """Split the write into one take per shot.
+        """Split the write into the takes the shots hold.
 
-        One form (the Animation Clips modes retired 2026-11-05): each shot the
-        scene's shot store declares is one FBX take, named after it and
-        spanning its range (``FbxUtils.declared_takes``, the store's
+        One form (the Animation Clips modes retired 2026-11-05): each take the
+        scene's shot store declares -- a shot's own takes, else the shot
+        itself -- is one FBX take, named and spanning its range
+        (``FbxUtils.declared_takes``, the store's
         ``ShotStore.declared_takes``), and the take the shots do not name --
         Maya's ``Take 001`` -- is dropped from the written file
         (:meth:`ship_declared_takes`). Every deliverable takes its clips from

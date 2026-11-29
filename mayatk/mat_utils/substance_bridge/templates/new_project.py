@@ -79,4 +79,4 @@ def _save():
 
 args.when_idle(_set_up)
 if args.get("PAINTER_SAVE"):
-    args.when_idle(_save)
+    args.when_idle(_save, undo=False)  # never inside an undo entry: script_ops.in_undo_entry

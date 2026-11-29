@@ -2978,7 +2978,9 @@ class TestSceneExporter(MayaTkTestCase):
         os.makedirs(elsewhere, exist_ok=True)
         os.chdir(elsewhere)  # anywhere that is NOT the project root
         try:
-            passed, messages = tm.check_valid_paths()
+            # Embedding off: nothing moves the write, so it resolves from here.
+            with self._fbx_embedding(False):
+                passed, messages = tm.check_valid_paths()
         finally:
             os.chdir(original_cwd)
 
@@ -2986,6 +2988,50 @@ class TestSceneExporter(MayaTkTestCase):
             passed, "workspace-resolvable but FBX-unlocatable path must fail"
         )
         self.assertTrue(any("ws_only.png" in m for m in messages))
+
+    def test_check_valid_paths_probes_from_where_an_embedding_write_runs(self):
+        """Embedding media, the write runs from the workspace root
+        (``FbxUtils.embed_media_write_cwd``), so a path the workspace resolves
+        is locatable there whatever the CWD at check time. A Send to Unity
+        export (Auto Set Workspace off: the person's workspace kept) with
+        project-relative textures was refused although its write embeds them
+        (2026-11-28, the demos' decals).
+        """
+        sourceimages = self._set_project(self.temp_dir)
+        tex = os.path.join(sourceimages, "embedded.png")
+        with open(tex, "wb") as f:
+            f.write(b"PNGDATA")
+        file_node = self._assign_texture(self.cube, "sourceimages/embedded.png")
+        self._set_ftn_verbatim(file_node, "sourceimages/embedded.png")
+
+        tm = self.exporter.task_manager
+        tm.objects = [cmds.ls(str(self.cube), l=True)[0]]
+
+        original_cwd = os.getcwd()
+        elsewhere = os.path.join(self.temp_dir, "elsewhere_embedding")
+        os.makedirs(elsewhere, exist_ok=True)
+        os.chdir(elsewhere)  # not the project root, as Send to Unity leaves it
+        try:
+            with self._fbx_embedding(True):
+                passed, messages = tm.check_valid_paths()
+        finally:
+            os.chdir(original_cwd)
+
+        self.assertTrue(passed, f"the write runs from the project root: {messages}")
+
+    @_contextmanager
+    def _fbx_embedding(self, on):
+        """The FBX plug-in's live Embed Media setting *on* for the block, then as it was."""
+        import maya.mel as mel
+
+        if not cmds.pluginInfo("fbxmaya", q=True, loaded=True):
+            cmds.loadPlugin("fbxmaya")
+        was = bool(mel.eval("FBXExportEmbeddedTextures -q"))
+        mel.eval("FBXExportEmbeddedTextures -v %s" % ("true" if on else "false"))
+        try:
+            yield
+        finally:
+            mel.eval("FBXExportEmbeddedTextures -v %s" % ("true" if was else "false"))
 
     def test_check_valid_paths_passes_relative_path_with_cwd_at_project_root(self):
         """The same relative path passes once the CWD sits at the project root
@@ -3039,7 +3085,10 @@ class TestSceneExporter(MayaTkTestCase):
         os.makedirs(elsewhere, exist_ok=True)
         os.chdir(elsewhere)  # anywhere that is NOT the project root
         try:
-            passed, messages = tm.check_valid_paths()
+            # Embedding off: nothing moves the write, so it resolves from here
+            # (an earlier test in the session may have left it on).
+            with self._fbx_embedding(False):
+                passed, messages = tm.check_valid_paths()
         finally:
             os.chdir(original_cwd)
 
@@ -9319,6 +9368,43 @@ class TestPresetDirectoryScan(QuickTestCase):
     def test_presets_lists_files_in_the_directory(self):
         self._write_preset("alpha")
         self.assertEqual(sorted(self.exporter.presets), ["None", "alpha"])
+
+    def test_a_presets_summary_reads_its_file_in_the_dialogs_words(self):
+        """The panel's FBX Preset tooltip lists what the chosen preset decides
+        (2026-11-27, the maintainer's call). Its Units are left out: the plug-in
+        writes the working unit whatever they say (measured, FBX 2020.3.6). So
+        is Embed Media, which every export sets itself, and a bake range while
+        Bake Animation is off (found in review: the tooltip said "decides"
+        of values the run overrides)."""
+        path = os.path.join(self.preset_dir, "summary.fbxexportpreset")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(
+                '<?xml version="1.0" encoding="UTF-8"?>\n<Export>\n'
+                '  <Animation dt="Bool" v="1"/>\n'
+                '  <Audio dt="Bool" v="0"/>\n'
+                '  <EmbedTextureGrp><EmbedTexture dt="Bool" v="1"/></EmbedTextureGrp>\n'
+                '  <BakeComplexAnimation dt="Bool" v="{bake}"/>\n'
+                '  <BakeFrameStart dt="Integer" v="12"/>\n'
+                '  <UnitsGrp><UnitsSelector dt="Enum" enumSelected="Meters" v="3"/></UnitsGrp>\n'
+                '  <AxisConvGrp><UpAxis dt="Enum" enumSelected="Y" v="0"/></AxisConvGrp>\n'
+                "</Export>\n"
+            )
+        template = open(path, encoding="utf-8").read()
+
+        def summary(bake):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(template.replace("{bake}", bake))
+            return self.exporter.fbx_preset_summary(path)
+
+        self.assertEqual(
+            summary("1"),
+            ["Animation: on", "Bake Animation: on", "Bake Start: 12", "Audio: off", "Up Axis: Y"],
+        )
+        self.assertEqual(
+            summary("0"), ["Animation: on", "Bake Animation: off", "Audio: off", "Up Axis: Y"]
+        )
+        self.assertEqual(self.exporter.fbx_preset_summary(None), [])
+        self.assertEqual(self.exporter.fbx_preset_summary(self._write_preset("not_xml")), [])
 
     def test_the_preset_directory_is_mayas_own_fbx_preset_folder(self):
         """Where Open FBX Preset Directory points: Maya's FBX/Presets under the

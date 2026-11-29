@@ -845,6 +845,89 @@ class TestNormalizeToRelative(MayaTkTestCase):
             shutil.rmtree(outside_si, ignore_errors=True)
 
 
+class TestRepoint(MayaTkTestCase):
+    """``repoint``: a texture-file tool's result takes the source's place (the Color Swap's Use the Result in the
+    Scene): every file node reading the source, by its stored form, reads the result; the rest keep theirs."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp_root = tempfile.mkdtemp(prefix="repoint_test_")
+        self.si_dir = os.path.join(self.tmp_root, "sourceimages")
+        os.makedirs(self.si_dir, exist_ok=True)
+        self._original_get_env_info = EnvUtils.get_env_info
+
+        def fake_get_env_info(key):
+            if key == "sourceimages":
+                return self.si_dir
+            if key == "workspace":
+                return self.tmp_root
+            return self._original_get_env_info(key)
+
+        EnvUtils.get_env_info = staticmethod(fake_get_env_info)
+        self.editor = TexturePathEditor()
+
+    def tearDown(self):
+        EnvUtils.get_env_info = staticmethod(self._original_get_env_info)
+        super().tearDown()
+        shutil.rmtree(self.tmp_root, ignore_errors=True)
+
+    def _file(self, name, path):
+        node = cmds.shadingNode("file", asTexture=True, name=name)
+        cmds.setAttr(f"{node}.fileTextureName", path, type="string")
+        return node
+
+    def test_every_reader_of_the_source_reads_the_result(self):
+        source = os.path.join(self.si_dir, "tools_BaseColor.png")
+        result = os.path.join(self.si_dir, "tools_BaseColor_swapped.png")
+        other = os.path.join(self.si_dir, "other.png")
+        for path in (source, result, other):
+            with open(path, "wb") as handle:
+                handle.write(b"PNG")
+        absolute = self._file("tex_rp_abs", source.replace("\\", "/"))
+        relative = self._file("tex_rp_rel", "sourceimages/tools_BaseColor.png")
+        keep = self._file("tex_rp_keep", other.replace("\\", "/"))
+
+        self.assertEqual(self.editor.repoint(source, result), 2)
+        for node in (absolute, relative):
+            stored = cmds.getAttr(f"{node}.fileTextureName")
+            self.assertEqual(os.path.normcase(self.editor.resolve_path(stored)[1]), os.path.normcase(result), node)
+        self.assertEqual(cmds.getAttr(f"{keep}.fileTextureName"), other.replace("\\", "/"))
+        self.assertEqual(self.editor.repoint(os.path.join(self.si_dir, "none.png"), result), 0)
+
+    def _readers(self, names):
+        source = os.path.join(self.si_dir, "tools_BaseColor.png")
+        result = os.path.join(self.si_dir, "tools_BaseColor_swapped.png")
+        for path in (source, result):
+            with open(path, "wb") as handle:
+                handle.write(b"PNG")
+        return source, result, [self._file(name, source.replace("\\", "/")) for name in names]
+
+    def _reads(self, node, path):
+        stored = cmds.getAttr(f"{node}.fileTextureName")
+        return os.path.normcase(self.editor.resolve_path(stored)[1]) == os.path.normcase(path)
+
+    def test_one_undo_puts_every_reader_back(self):
+        was = cmds.undoInfo(query=True, state=True)
+        cmds.undoInfo(state=True)
+        self.addCleanup(cmds.undoInfo, state=was)
+        source, result, nodes = self._readers(("tex_rp_u1", "tex_rp_u2"))
+        self.assertEqual(self.editor.repoint(source, result), 2)
+        cmds.undo()
+        for node in nodes:
+            self.assertTrue(self._reads(node, source), node)
+
+    def test_a_node_that_refuses_leaves_every_reader_on_the_source(self):
+        """All or none: a refusal part-way left the nodes before it on the result
+        while the caller said the scene kept the source (found in review)."""
+        source, result, (free, locked) = self._readers(("tex_rp_a", "tex_rp_z"))
+        cmds.setAttr(f"{locked}.fileTextureName", lock=True)
+        self.addCleanup(cmds.setAttr, f"{locked}.fileTextureName", lock=False)
+        with self.assertRaises(Exception):
+            self.editor.repoint(source, result)
+        for node in (free, locked):
+            self.assertTrue(self._reads(node, source), node)
+
+
 class TestMakePathsAbsolute(MayaTkTestCase):
     """Behavioral tests for make_paths_absolute (inverse of Normalize Paths)."""
 

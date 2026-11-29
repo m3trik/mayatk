@@ -7,15 +7,14 @@
 WORKS_ON = "mesh"
 REUSE_RECORDED_EXPORT = True
 
-# Rows: __SCOPE__ __CARRIER__ __PAINTER_RESOLUTION__ __BAKE_SOURCE_SET__ __PAINTER__
+# Rows: __SCOPE__ __CARRIER__ __BAKE_SOURCE_SET__ __PAINTER__
+# (no Map Resolution: the reload keeps the texture sets' size, as Painter's
+# own reimport does; resolution is New Project's)
 
 from substance_rpc.ops import project_ops, setup_ops  # noqa: E402
 
-# The setup first: the reload is asynchronous, so texture sets are changed on
-# a settled project, and the baking settings survive the reload that follows.
-if int(args.get("PAINTER_RESOLUTION") or 0) > 0:
-    setup_ops.set_resolution(size=int(args["PAINTER_RESOLUTION"]))
-    args.report(f"Resolution: {args['PAINTER_RESOLUTION']}.")
+# The setup first: the reload is asynchronous, so the baking settings are
+# set on a settled project and survive the reload that follows.
 if args.get("HIGH_POLY"):
     setup_ops.set_high_poly(mesh_path=args["HIGH_POLY"])
     args.report(f"Baking's high poly: {args['HIGH_POLY']}.")

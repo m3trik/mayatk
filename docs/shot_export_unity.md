@@ -4,16 +4,18 @@
 > for the `data_internal` / `data_export` two-node model this page assumes.
 
 mayatk's Shots system can publish a self-describing **export view** onto the
-shared `data_export` node, so it rides into **any** FBX export (the Scene
-Exporter, File ▸ Export, Game Exporter, scripts). One record, a plain string
+shared `data_export` node, so it rides into **any** FBX export (the [Scene
+Exporter](scene_exporter.md), File ▸ Export, Game Exporter, scripts). One record, a plain string
 (JSON) attr on the `data_export` transform:
 
 | Channel (attr) | Shape | Consumed by |
 |---|---|---|
-| `animation` | `{ "version": 3, "shots": [{ "clip", "description", "metadata" }, …], "fps" }` | engine-side scripts (this doc); each `clip` names the take the FBX exporter realizes for its shot (`FbxUtils.apply_takes_from_node`) — one **AnimStack (Unity AnimationClip)** per shot |
+| `animation` | `{ "version": 3, "shots": [{ "clip", "description", "metadata" }, …], "fps" }` | engine-side scripts (this doc); each `clip` names a take the FBX exporter realizes (`FbxUtils.apply_takes_from_node`) — one **AnimStack (Unity AnimationClip)** per take: a shot's own takes, else one named after the shot |
 
 **One take per shot.** Every export splits the timeline into one take per
-shot, named after it and spanning its range, and ships no other: Maya's
+shot, named after it and spanning its range (a shot holding takes, as a
+sheet's Clip cells split one, ships each of them under its own name instead:
+`A01_1`, `A01_2`), and ships no other: Maya's
 whole-timeline `Take 001` leaves a file with shots right after the write
 (`FbxUtils.drop_undeclared_takes`), before anything reads it. A scene with no
 shots ships Maya's one whole-timeline take, and its record states the rate

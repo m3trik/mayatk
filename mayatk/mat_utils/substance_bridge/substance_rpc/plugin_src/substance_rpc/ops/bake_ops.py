@@ -515,9 +515,9 @@ def lighting_to_diffuse(
 
     if save_project and not result["errors"]:
         try:
-            import substance_painter.project as project
+            from .project_ops import project_save  # the one save: it refuses inside a job's undo entry
 
-            project.save()
+            project_save()
             result["saved"] = True
         except Exception as e:
             result["errors"].append(f"save: {type(e).__name__}: {e}")

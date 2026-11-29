@@ -169,6 +169,20 @@ class SubstanceEngine(ptk.HandoffBridge):
     #: an Update Mesh from a later session still finds it).
     EXPORT_RECORD_KEY = "substance_bridge_last_fbx"
 
+    #: Scene key holding the scene file that sent that mesh, beside it: a Save As
+    #: copies both, so the copy can tell its record is another scene's
+    #: (:meth:`recorded_mesh_conflict`). The bare path keeps its own key, which
+    #: an older install reads as before; a record without this key predates it.
+    EXPORT_SCENE_KEY = "substance_bridge_last_fbx_scene"
+
+    #: Said when an Update Mesh would overwrite a mesh another scene sent.
+    RECORDED_MESH_CONFLICT = (
+        "This scene's Painter mesh ({mesh}) was sent from {sender}: updating it "
+        "from here would overwrite the mesh that scene's Painter project is built "
+        "from. Run New Project from this scene, or confirm the update (the panel "
+        "asks; a call passes adopt_recorded_mesh=True)."
+    )
+
     #: Seconds a launched Painter has to start serving.
     LAUNCH_TIMEOUT = 180.0
 
@@ -302,8 +316,9 @@ class SubstanceEngine(ptk.HandoffBridge):
         Painter with none open (one this bridge launched first) else a launch;
         for the sent mesh's project, the Painter whose project was made from
         *mesh*; for a named *project*, the Painter holding it, else one with
-        no project open, else a launch; for the open project, this bridge's
-        latest Painter, else the only one serving. A Painter paused in Painter
+        no project open, else a launch; for the open project, the one Painter
+        holding a project, whoever launched it (several: refused, the person
+        picks; none: refused, nothing to run on). A Painter paused in Painter
         is never taken as a free one. Without *launch*, where it would launch
         one it returns :data:`PAINTER_NEW` (the caller launches).
         """
@@ -342,17 +357,33 @@ class SubstanceEngine(ptk.HandoffBridge):
             found = next((r for r in ordered if self._holds(r, "file_path", project)), None)
             found = found or next((r for r in ordered if self._empty(r)), None)
             return self._connection_for(found) if found else launch()
-        if own:
-            return self._connection_for(own[-1])
-        if len(records) == 1:
-            return self._connection_for(records[0])
+        # The open project: the Painter holding one, whichever launched it.
+        holding = [r for r in ordered if (r.get("state") or {}).get("project")]
+        if len(holding) == 1:
+            return self._connection_for(holding[0])
         self.logger.error(
-            "No project to run on: open one in Painter (with the plugin ticked), "
+            "Several Painters have a project open: pick the one to run in (Painter)."
+            if holding
+            else "No project to run on: open one in Painter (with the plugin ticked), "
             "name one in Project, or pick the Painter."
-            if not records
-            else "Several Painters are running: pick the one to run in (Painter)."
         )
         return None
+
+    def recorded_mesh_conflict(self) -> Optional[str]:
+        """The scene that sent the mesh this scene's record names, when that is
+        not this scene: an Update Mesh from here would overwrite the mesh
+        another scene's Painter project is built from (a Save As copies the
+        record). ``""`` for a record that names no scene (written before
+        :attr:`EXPORT_SCENE_KEY`); None when nothing is recorded, or this scene
+        sent it (both unsaved counts as this one).
+        """
+        if not self._recorded_export_path():
+            return None
+        sender = self._recorded_export_scene()
+        here = self._scene_path() or ""
+        if sender is not None and (sender == here or (sender and here and PainterRpcClient._same_file(sender, here))):
+            return None
+        return sender or ""
 
     # -- Public API -------------------------------------------------------
 
@@ -469,6 +500,13 @@ class SubstanceEngine(ptk.HandoffBridge):
         recorded_fbx = (
             self._recorded_export_path() if meta.get("REUSE_RECORDED_EXPORT") else None
         )
+        if recorded_fbx and not given_mesh and not request.get("adopt_recorded_mesh"):
+            sender = self.recorded_mesh_conflict()
+            if sender is not None:  # another scene's mesh: never overwritten unasked
+                self.logger.error(
+                    self.RECORDED_MESH_CONFLICT.format(mesh=recorded_fbx, sender=sender or "another scene, or this one before its first save")
+                )
+                return None
         if given_mesh:
             fbx_path = given_mesh
             base = os.path.splitext(os.path.basename(given_mesh))[0]
@@ -1491,5 +1529,12 @@ class SubstanceEngine(ptk.HandoffBridge):
 
     @classmethod
     def _record_export_path(cls, fbx_path: str) -> None:
-        """Persist *fbx_path* on the scene (best-effort; never raises)."""
+        """Persist *fbx_path* on the scene, and the scene file that sent it
+        (:attr:`EXPORT_SCENE_KEY`; best-effort; never raises)."""
         raise NotImplementedError
+
+    @classmethod
+    def _recorded_export_scene(cls) -> Optional[str]:
+        """The scene file the recorded mesh was sent from (``""`` while it was
+        unsaved), or None when the record names none."""
+        return None

@@ -1308,33 +1308,26 @@ class ReferenceManager(
             return ""
 
     def scene_modified(self) -> bool:
-        """True if the open scene has unsaved changes (``file -q -modified``)."""
+        """True if the open scene has unsaved changes
+        (``EnvUtils.scene_has_unsaved_changes``)."""
         try:
-            return bool(cmds.file(q=True, modified=True))
+            return EnvUtils.scene_has_unsaved_changes()
         except Exception:  # noqa: BLE001 - no Maya (mock tests)
             return False
 
     def save_open_scene(self) -> Optional[bool]:
-        """Flush the open scene to its own file so its unsaved edits reach disk.
-
-        Returns True when the file on disk is up to date (nothing to save, or
-        saved), and None when the scene cannot be written where it came from: never
-        saved, or opened from a format Maya only reads (an ``.fbx`` or USD row keeps
-        that file as its scene name, which ``EnvUtils.SCENE_SAVE_TYPES`` has no save
-        type for) -- a browser then saves it under a new name instead.
+        """Flush the open scene to its own file so its unsaved edits reach disk
+        (``EnvUtils.save_open_scene``), logged. None when it cannot be written
+        where it came from -- a browser then saves it under a new name instead.
 
         Raises:
             RuntimeError: The save failed.
         """
-        path = self.current_scene()
-        file_type = EnvUtils.SCENE_SAVE_TYPES.get(os.path.splitext(path)[1].lower())
-        if not file_type:
-            return None
-        if not self.scene_modified():
-            return True
-        cmds.file(save=True, type=file_type)
-        self.logger.info(f"Saved the open scene: {path}")
-        return True
+        unsaved = self.scene_modified()
+        saved = EnvUtils.save_open_scene()
+        if saved and unsaved:
+            self.logger.info(f"Saved the open scene: {self.current_scene()}")
+        return saved
 
     def save_scene(self, path: str) -> str:
         """Save the open scene as *path* in Maya's own format, by its extension (an

@@ -62,7 +62,7 @@ from mayatk.anim_utils.shots.shot_manifest.range_resolver import RangeResolver
 def _make_steps(*names, behaviors=None):
     """Create a list of BuilderSteps with one object each."""
     if behaviors is None:
-        behaviors = ["fade_in", "fade_out"]
+        behaviors = ["show", "hide"]
     steps = []
     for name in names:
         step = BuilderStep(
@@ -87,20 +87,20 @@ def _fresh_store():
 
 
 class TestDetectBehaviors(unittest.TestCase):
-    def test_fade_in(self):
+    def test_show(self):
         self.assertEqual(
-            ManifestModel.detect_behaviors("Object fades in from black"), ["fade_in"]
+            ManifestModel.detect_behaviors("Object fades in from black"), ["show"]
         )
 
-    def test_fade_out(self):
+    def test_hide(self):
         self.assertEqual(
-            ManifestModel.detect_behaviors("Object fades out slowly"), ["fade_out"]
+            ManifestModel.detect_behaviors("Object fades out slowly"), ["hide"]
         )
 
-    def test_fade_in_and_out(self):
+    def test_show_and_hide(self):
         self.assertEqual(
             ManifestModel.detect_behaviors("Fades in then fades out"),
-            ["fade_in", "fade_out"],
+            ["show", "hide"],
         )
 
     def test_no_behavior(self):
@@ -1542,17 +1542,17 @@ class TestDefaultBehaviors(unittest.TestCase):
     def test_appends_to_existing_behaviors(self):
         """New behaviors are appended alongside existing ones."""
         proc = Mapping._build_default_behaviors({"audio": ["set_clip"]})
-        obj = BuilderObject(name="clip", kind="audio", behaviors=["fade_in"])
+        obj = BuilderObject(name="clip", kind="audio", behaviors=["show"])
         step = self._step(obj)
         proc(step)
-        self.assertEqual(obj.behaviors, ["fade_in", "set_clip"])
+        self.assertEqual(obj.behaviors, ["show", "set_clip"])
 
     def test_multiple_kinds(self):
         """Config can target multiple kinds simultaneously."""
         proc = Mapping._build_default_behaviors(
             {
                 "audio": ["set_clip"],
-                "scene": ["fade_in"],
+                "scene": ["show"],
             }
         )
         audio = BuilderObject(name="clip", kind="audio")
@@ -1560,7 +1560,7 @@ class TestDefaultBehaviors(unittest.TestCase):
         step = self._step(audio, scene)
         proc(step)
         self.assertEqual(audio.behaviors, ["set_clip"])
-        self.assertEqual(scene.behaviors, ["fade_in"])
+        self.assertEqual(scene.behaviors, ["show"])
 
     def test_empty_config_is_noop(self):
         """Empty config dict leaves objects unchanged."""
@@ -1578,8 +1578,10 @@ class TestDefaultDurationResolveRanges(unittest.TestCase):
     Bug: Without animation, auto-detect fell through to sequential
     placement using compute_duration (behavior-derived ~30f), producing
     tiny unusable ranges.  Now passes default_duration=200 for uniform
-    placement starting at frame 0.
+    placement.
     Fixed: 2026-04-16
+    Changed 2026-11-28: placement starts at the timeline's head frame (1), where
+    a build puts the first shot -- frame 0 planned what no build made.
     """
 
     def setUp(self):
@@ -1587,7 +1589,7 @@ class TestDefaultDurationResolveRanges(unittest.TestCase):
 
     @patch("mayatk.anim_utils.shots.shot_manifest.behaviors.Behaviors.compute_duration")
     def test_uniform_200_frame_ranges(self, mock_dur):
-        """Three steps with default_duration=200 yield [0,200], [200,400], [400,600]."""
+        """Three steps with default_duration=200 yield [1,201], [201,401], [401,601]."""
         mock_dur.return_value = 30.0
 
         resolved = RangeResolver.resolve_ranges(
@@ -1602,9 +1604,9 @@ class TestDefaultDurationResolveRanges(unittest.TestCase):
         )
 
         self.assertEqual(len(resolved), 3)
-        self.assertEqual(resolved[0], ("A01", 0.0, 200.0, False))
-        self.assertEqual(resolved[1], ("A02", 200.0, 400.0, False))
-        self.assertEqual(resolved[2], ("A03", 400.0, 600.0, False))
+        self.assertEqual(resolved[0], ("A01", 1.0, 201.0, False))
+        self.assertEqual(resolved[1], ("A02", 201.0, 401.0, False))
+        self.assertEqual(resolved[2], ("A03", 401.0, 601.0, False))
         mock_dur.assert_not_called()
 
     @patch("mayatk.anim_utils.shots.shot_manifest.behaviors.Behaviors.compute_duration")
@@ -1623,11 +1625,11 @@ class TestDefaultDurationResolveRanges(unittest.TestCase):
             default_duration=200,
         )
 
-        self.assertEqual(resolved[0], ("A01", 0.0, 200.0, False))
-        # 200 + 10 gap = 210
-        self.assertEqual(resolved[1], ("A02", 210.0, 410.0, False))
-        # 410 + 10 gap = 420
-        self.assertEqual(resolved[2], ("A03", 420.0, 620.0, False))
+        self.assertEqual(resolved[0], ("A01", 1.0, 201.0, False))
+        # 201 + 10 gap = 211
+        self.assertEqual(resolved[1], ("A02", 211.0, 411.0, False))
+        # 411 + 10 gap = 421
+        self.assertEqual(resolved[2], ("A03", 421.0, 621.0, False))
 
     @patch("mayatk.anim_utils.shots.shot_manifest.behaviors.Behaviors.compute_duration")
     def test_user_range_overrides_default(self, mock_dur):
@@ -1645,7 +1647,7 @@ class TestDefaultDurationResolveRanges(unittest.TestCase):
             default_duration=200,
         )
 
-        self.assertEqual(resolved[0][:2], ("A01", 0.0))
+        self.assertEqual(resolved[0][:2], ("A01", 1.0))
         self.assertEqual(resolved[1], ("A02", 500.0, 700.0, True))
         # A03 follows after A02's end
         self.assertEqual(resolved[2][1], 700.0)
@@ -1692,8 +1694,10 @@ class TestDefaultDurationResolveRanges(unittest.TestCase):
         self.assertEqual(resolved[1][1], 100.0)
         self.assertEqual(resolved[2][1], 200.0)
 
-    def test_starts_at_zero_not_one(self):
-        """Default ranges start at frame 0, not frame 1."""
+    def test_starts_at_the_head_frame_where_a_build_puts_the_first_shot(self):
+        """Default ranges start at the timeline's head frame, 1, where a build puts the first shot
+        (``ShotSequencer.insert_placement``). They started at 0, so the plan (0-200) was not what
+        Build made (1-201). Changed: 2026-11-28"""
         with patch(
             "mayatk.anim_utils.shots.shot_manifest.behaviors.Behaviors.compute_duration"
         ) as mock_dur:
@@ -1710,8 +1714,8 @@ class TestDefaultDurationResolveRanges(unittest.TestCase):
                 default_duration=200,
             )
 
-            self.assertEqual(resolved[0][1], 0.0)
-            self.assertEqual(resolved[0][2], 200.0)
+            self.assertEqual(resolved[0][1], 1.0)
+            self.assertEqual(resolved[0][2], 201.0)
 
 
 class TestHasAnimation(unittest.TestCase):

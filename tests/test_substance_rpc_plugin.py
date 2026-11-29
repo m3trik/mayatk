@@ -630,6 +630,49 @@ class TestScriptRunner(unittest.TestCase):
         status = self.client.job(job)
         self.assertEqual((status["state"], status["report"]), ("done", ["created", "saved"]))
 
+    def test_a_save_inside_an_undo_entry_is_refused_and_says_how_to_queue_it(self):
+        """Measured 2026-11-27 (Painter 12.1.5, hidden and visible): a save inside
+        a job's undo entry leaves Painter's undo macro open ("Destroying a
+        controller with a nonempty macro stack"), and the next mesh reload then
+        never ends and holds Painter's main thread; a close crashes it. The
+        shipped save ops refuse there; queued with ``undo=False`` they save."""
+        project = self.painter.modules["substance_painter.project"]
+        saved = []
+        project.save = lambda: saved.append("save")
+        status = self._run("from substance_rpc.ops import project_ops\nproject_ops.project_save()")
+        self.assertEqual(status["state"], "failed", status)
+        self.assertIn("undo=False", status["error"])
+        self.assertEqual(saved, [])
+        job = self.client.run_script(
+            "from substance_rpc.ops import project_ops\nargs.when_idle(project_ops.project_save, undo=False)",
+            path="probe.py",
+            label="Probe",
+        )
+        self._drain()
+        self.assertEqual(self.client.job(job)["state"], "done")
+        self.assertEqual(saved, ["save"])
+
+    def test_a_bake_asked_to_save_inside_an_undo_entry_refuses_as_the_save_ops_do(self):
+        """Bug: Bake Lighting's own ``save_project=True`` called Painter's save directly, past the refusal the
+        save ops make inside a job's undo entry (the hang measured 2026-11-27). Fixed: 2026-11-29 -- it saves
+        through the same op, so the refusal is one rule."""
+        project = self.painter.modules["substance_painter.project"]
+        saved = []
+        project.save = lambda: saved.append("save")
+        script = (
+            "import substance_painter.baking as baking\n"
+            "from substance_rpc.ops import bake_ops\n"
+            "baking.MeshMapUsage = type('MeshMapUsage', (), dict(AO='ao', Curvature='curvature'))\n"  # the fake has none
+            "bake_ops._resolve_texture_sets = lambda texture_set: []\n"  # no set: nothing bakes, the save is asked
+            "{queue}(lambda: args.report(' | '.join(bake_ops.lighting_to_diffuse(save_project=True)['errors']) or 'saved'){undo})"
+        )
+        status = self._run(script.format(queue="args.when_idle", undo=""))
+        self.assertEqual(status["state"], "done", status)
+        self.assertIn("undo=False", status["report"][0], "inside the job's undo entry: refused, with how to queue it")
+        self.assertEqual(saved, [])
+        status = self._run(script.format(queue="args.when_idle", undo=", undo=False"))
+        self.assertEqual((status["report"], saved), (["saved"], ["save"]), "queued outside one: it saves")
+
     def test_a_step_that_reads_the_stack_runs_outside_an_undo_entry(self):
         """Painter computes the layer stack only once an undo entry is closed
         (measured: an export inside one wrote the textures of before the job's

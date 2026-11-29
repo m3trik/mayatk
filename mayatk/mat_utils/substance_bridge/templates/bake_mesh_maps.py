@@ -49,4 +49,6 @@ def _save():
 
 
 if args.get("PAINTER_SAVE"):
-    args.when_idle(_save)  # a save while Painter computes the new maps is refused
+    # a save while Painter computes the new maps is refused, and one inside an
+    # undo entry leaves Painter's macro open (script_ops.in_undo_entry)
+    args.when_idle(_save, undo=False)

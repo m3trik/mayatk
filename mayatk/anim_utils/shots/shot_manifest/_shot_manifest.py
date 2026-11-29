@@ -16,9 +16,11 @@ engine's :class:`~pythontk.ShotManifest` and overrides only its scene hooks:
 - ``_discover_scene_objects`` / ``_filter_to_animated`` → animCurve walks;
 - assess seams (``_object_exists`` / ``_verify_behavior`` / ``_keyframe_range``
   / ``_audio_exists``) → ``cmds`` / audio-track queries;
-- ``_make_helper`` → the camera (a picture's) or locator (a viewpoint's, an
-  arrow's) a placing row names in ``where``, made where the scene has none, at
-  ``ptk.ManifestPlacement``'s plain first pose;
+- the placing hooks (``_placement_scene`` / ``_placement_target`` measure the
+  scene, ``_make_helper`` / ``_pose_helper`` make or move what
+  ``ptk.ManifestPlacement.plan`` says, ``_helper_pose`` reads one back) → the
+  camera (a picture's) or locator (a viewpoint's, a pointer's) a placing row
+  happens at, made where the scene has none;
 - ``_ensure_state`` → the Emissive Groups model: the group a row's Target
   wears gets the tool's default states where it has none, so a ``set`` row's
   state is one the delivery carries;
@@ -39,6 +41,7 @@ The pure model classes (:class:`BuilderStep`, :class:`ColumnMap`,
 CSV/behavior helpers are called as ``ManifestModel.parse_csv`` etc.
 """
 
+import contextlib
 import functools
 import logging
 from typing import Callable, Dict, List, Optional, Tuple
@@ -366,97 +369,15 @@ class ShotManifest(_EngineShotManifest, _ShotManifestInternal):
         under = found + (_cmds.listRelatives(found[0], allDescendents=True, type="transform", fullPath=True) or [])
         return EmissiveGroups.ensure_state(EmissiveGroups.groups_on(under), state)
 
-    def _make_helper(self, name: str, purpose: str, target: str, frame: Optional[float]) -> Optional[str]:
-        """A camera (a picture's) or a locator (a viewpoint's, an arrow's) named
-        *name*, made by *target* as the scene stands at *frame*.
-
-        Its first pose is ``ptk.ManifestPlacement.first_pose`` of the target's
-        and its delivery's (its top-level ancestor's) world bounds -- a target
-        with no shape under it (an empty group) a point where it stands -- over
-        rays through every mesh the scene shows at *frame*
-        (``ptk.SpotPlacement``: a picture stands where its part is seen, never
-        behind what hides it); its forward -- a locator's ``+Z``, a camera's
-        view -- is turned to the pose's aim; it is parented with that pose
-        kept, under what ``ManifestPlacement.RIDES`` says.  A camera's lens
-        gives ``ManifestPlacement.VIEW_ANGLE`` over its film's height.  The
-        selection and the playhead are left as they were, and a helper it
-        could not finish is removed.
-
-        Returns:
-            The helper's name, or ``None`` where *target* is not one node of
-            the scene.
-        """
+    @contextlib.contextmanager
+    def _placing(self):
+        """The playhead and the selection as they were, once the helpers are placed."""
         import maya.cmds as _cmds
-        from mayatk.core_utils.units import Units
-        from mayatk.core_utils.mesh_rays import MeshRays
-        from mayatk.rig_utils._rig_utils import RigUtils
 
-        node, reason = self._resolve_object(target)
-        found = _cmds.ls(node, long=True) if reason == "found" else []
-        if len(found) != 1:
-            return None
-        part = found[0]
-        delivery = "|" + part.split("|")[1]
-        up = 2 if _cmds.upAxis(query=True, axis=True) == "z" else 1
-        unit = 1.0 / Units.metres_per("working")
         was = _cmds.currentTime(query=True)
         selected = _cmds.ls(selection=True, long=True) or []
-        made = at = None
         try:
-            if frame is not None:
-                _cmds.currentTime(frame, update=True)
-            here = _cmds.xform(part, query=True, worldSpace=True, rotatePivot=True)
-            box = self._shape_bounds(part) or (here, here)
-            whole = self._shape_bounds(delivery) or box
-            # The floor is the scene's: the lowest point of everything it shows (a part's own group may start above it).
-            scene = self._shape_bounds([n for n in _cmds.ls(assemblies=True, long=True) or [] if n not in ("|persp", "|top", "|front", "|side")])
-            # What the scene shows at its step blocks a line of sight; the part's own meshes are what is looked at.
-            # The placement runs in Maya's internal unit, as the rays answer (``MFnMesh``: centimetres whatever the
-            # scene's unit): the bounds go in scaled, the pose comes back in the scene's unit.
-            meshes = list(dict.fromkeys(_cmds.listRelatives(_cmds.ls(type="mesh", noIntermediate=True, visible=True, long=True) or [], parent=True, fullPath=True) or []))
-            owners = [m for m in meshes if m == part or m.startswith(part + "|")]
-            k = Units.metres_per("working") / Units.INTERNAL_M
-            pose = ptk.ManifestPlacement.first_pose(
-                purpose,
-                tuple([c * k for c in corner] for corner in box),
-                tuple([c * k for c in corner] for corner in whole),
-                up=up,
-                unit=1.0 / Units.INTERNAL_M,
-                floor=scene[0][up] * k if scene else None,
-                rays=MeshRays().rays(meshes) if meshes else None,
-                owners=owners,
-            )
-            position, aim = ([c / k for c in point] for point in pose)
-            if ptk.ManifestPlacement.KINDS[purpose] == "camera":
-                # Named after it is made: `camera -name CAM_A01` makes CAM_A1 (it reads the digits as a count).
-                made = _cmds.rename(_cmds.camera()[0], name)
-                shape = _cmds.listRelatives(made, shapes=True, fullPath=True)[0]
-                film = _cmds.getAttr(shape + ".verticalFilmAperture") * 25.4  # inches, as Maya keeps a film back
-                _cmds.setAttr(shape + ".focalLength", ptk.ManifestPlacement.focal_length(film))
-                forward = (0.0, 0.0, -1.0)
-            else:
-                made = RigUtils.create_locator(name=name, size=0.1 * unit)  # 10 cm: a distance, in the scene's unit
-                forward = (0.0, 0.0, 1.0)
-            _cmds.xform(made, worldSpace=True, translation=position)
-            # Its forward to the aim; where that is straight up or down (an arrow over its part), its up lies level.
-            level = [0.0, 0.0, 0.0]
-            level[up] = 1.0
-            if all(abs(aim[i] - position[i]) < 1e-9 for i in range(3) if i != up):
-                level = list(ptk.ManifestPlacement.outer(box, whole, up))
-            at = _cmds.spaceLocator()[0]
-            _cmds.xform(at, worldSpace=True, translation=aim)
-            _cmds.delete(
-                _cmds.aimConstraint(at, made, aimVector=forward, upVector=(0.0, 1.0, 0.0), worldUpType="vector", worldUpVector=level)
-            )
-            _cmds.delete(at)
-            at = None
-            # Parented as the scene stands at its step: it rides its part from there.
-            made = _cmds.parent(made, part if ptk.ManifestPlacement.RIDES[purpose] == "target" else delivery)[0]
-        except Exception:
-            stray = [n for n in (at, made) if n and _cmds.objExists(n)]
-            if stray:
-                _cmds.delete(stray)
-            raise
+            yield
         finally:
             _cmds.currentTime(was, update=True)
             kept = _cmds.ls(selected, long=True) if selected else []  # what of it the scene still holds
@@ -464,7 +385,124 @@ class ShotManifest(_EngineShotManifest, _ShotManifestInternal):
                 _cmds.select(kept, replace=True)
             else:
                 _cmds.select(clear=True)
+
+    def _placement_scene(self, frame: Optional[float]) -> "ptk.PlacementScene":
+        """The scene at *frame*, in Maya's internal unit -- the rays' (``MFnMesh``:
+        centimetres, whatever the scene's unit): its up axis, its floor (the lowest
+        point of everything it shows: a part's own group may start above it) and
+        rays through every mesh it shows then (``ptk.SpotPlacement``: a picture
+        stands where its part is seen, never behind what hides it)."""
+        import maya.cmds as _cmds
+        from mayatk.core_utils.units import Units
+        from mayatk.core_utils.mesh_rays import MeshRays
+
+        if frame is not None:
+            _cmds.currentTime(frame, update=True)
+        up = 2 if _cmds.upAxis(query=True, axis=True) == "z" else 1
+        k = Units.metres_per("working") / Units.INTERNAL_M  # a scene unit in the internal one
+        shown = [n for n in _cmds.ls(assemblies=True, long=True) or [] if n not in ("|persp", "|top", "|front", "|side")]
+        floor = self._shape_bounds(shown) if shown else None
+        meshes = list(dict.fromkeys(_cmds.listRelatives(_cmds.ls(type="mesh", noIntermediate=True, visible=True, long=True) or [], parent=True, fullPath=True) or []))
+        return ptk.PlacementScene(
+            up=up,
+            unit=1.0 / Units.INTERNAL_M,
+            scale=1.0 / k,
+            floor=floor[0][up] * k if floor else None,
+            rays=MeshRays().rays(meshes) if meshes else None,
+        )
+
+    def _placement_target(self, target: str, scene: "ptk.PlacementScene") -> Optional["ptk.PlacementTarget"]:
+        """*target* and its delivery (its top-level ancestor) by their world bounds,
+        scaled into *scene*'s unit -- a target with no shape under it (an empty
+        group) a point where it stands -- with the meshes under it as the rays'
+        owners that are it; ``None`` where it is not one node of the scene."""
+        import maya.cmds as _cmds
+
+        node, reason = self._resolve_object(target)
+        found = _cmds.ls(node, long=True) if reason == "found" else []
+        if len(found) != 1:
+            return None
+        part = found[0]
+        delivery = "|" + part.split("|")[1]
+        here = _cmds.xform(part, query=True, worldSpace=True, rotatePivot=True)
+        box = self._shape_bounds(part) or (here, here)
+        whole = self._shape_bounds(delivery) or box
+        k = 1.0 / scene.scale
+
+        def scaled(bounds):
+            return tuple([c * k for c in corner] for corner in bounds)
+
+        owners = [m for m in getattr(scene.rays, "owners", None) or () if m == part or str(m).startswith(part + "|")]
+        return ptk.PlacementTarget(part, delivery, scaled(box), scaled(whole), owners)
+
+    def _target_problem(self, target: str) -> str:
+        """Why no helper is placed by *target*: it is not one node of the scene."""
+        _node, reason = self._resolve_object(target)
+        if reason == "ambiguous":
+            return "several nodes of the scene answer to '%s': name it by the end of its path that tells it apart" % target
+        return "" if reason == "found" else "'%s' is not in the scene" % target
+
+    def _make_helper(self, name: str, plan: "ptk.HelperPlan") -> Optional[str]:
+        """A camera (a picture's) or a locator (a viewpoint's, an arrow's) named
+        *name*, as *plan* says: its world matrix, then made a child of what it
+        rides with that pose kept.  A camera's lens gives
+        ``ManifestPlacement.VIEW_ANGLE`` over its film's height.  A helper it
+        could not finish is removed.
+
+        Returns:
+            The helper's name.
+        """
+        import maya.cmds as _cmds
+        from mayatk.rig_utils._rig_utils import RigUtils
+
+        made = None
+        try:
+            if plan.kind == "camera":
+                # Named after it is made: `camera -name CAM_A01` makes CAM_A1 (it reads the digits as a count).
+                made = _cmds.rename(_cmds.camera()[0], name)
+                shape = _cmds.listRelatives(made, shapes=True, fullPath=True)[0]
+                film = _cmds.getAttr(shape + ".verticalFilmAperture") * 25.4  # inches, as Maya keeps a film back
+                _cmds.setAttr(shape + ".focalLength", ptk.ManifestPlacement.focal_length(film))
+            else:
+                made = RigUtils.create_locator(name=name, size=plan.size)
+            _cmds.xform(made, worldSpace=True, matrix=self._internal_matrix(plan))
+            # Parented as the scene stands at its step: it rides its part from there.
+            made = _cmds.parent(made, plan.rides)[0]
+        except Exception:
+            if made and _cmds.objExists(made):
+                _cmds.delete(made)
+            raise
         return made.split("|")[-1]
+
+    @staticmethod
+    def _internal_matrix(plan: "ptk.HelperPlan") -> List[float]:
+        """*plan*'s world matrix as ``xform -matrix`` reads one: its position in
+        Maya's internal centimetres, whatever the scene's unit."""
+        from mayatk.core_utils.units import Units
+
+        k = Units.metres_per("working") / Units.INTERNAL_M
+        matrix = plan.matrix
+        matrix[12:15] = [c * k for c in plan.position]
+        return matrix
+
+    def _pose_helper(self, name: str, plan: "ptk.HelperPlan") -> bool:
+        """Helper *name* put where *plan* says, under the parent it has now."""
+        import maya.cmds as _cmds
+
+        found = _cmds.ls(name, long=True, type="transform") or []
+        if len(found) != 1:
+            return False
+        _cmds.xform(found[0], worldSpace=True, matrix=self._internal_matrix(plan))
+        return True
+
+    def _helper_pose(self, name: str) -> Optional[List[float]]:
+        """Helper *name*'s matrix under its parent (``xform -objectSpace``)."""
+        import maya.cmds as _cmds
+
+        found = _cmds.ls(name, long=True, type="transform") or []
+        if len(found) != 1:
+            return None
+        return [float(c) for c in _cmds.xform(found[0], query=True, objectSpace=True, matrix=True)]
 
     # ---- scene walks (animCurve acquisition) -------------------------------
 

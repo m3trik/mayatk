@@ -480,6 +480,26 @@ class TestImageToPlane(MayaTkTestCase):
         self.assertEqual(removed, 1)
         self.assertFalse(cmds.objExists("sel_rm"))
 
+    def test_remove_keeps_a_material_another_object_uses(self):
+        """A plane's material assigned to another object too stays, with its
+        file and place2dTexture: only the plane goes (blendertk's orphan rule).
+        Removing a selected plane deleted the whole network, leaving the other
+        object with no shading group."""
+        img = _create_test_image(64, 64, "shared", self._tmp_dir)
+        plane = ImageToPlane.create([img], mat_type="standard")["shared"]
+        sg = cmds.listConnections(
+            cmds.listRelatives(plane, shapes=True, fullPath=True)[0], type="shadingEngine"
+        )[0]
+        network = [sg, "shared_MAT"] + (cmds.listConnections("shared_MAT", type="file") or [])
+        other = cmds.polyCube(name="usesTheMaterial")[0]
+        cmds.sets(other, edit=True, forceElement=sg)
+
+        self.assertEqual(ImageToPlane.remove([plane]), 1)
+        self.assertFalse(cmds.objExists(plane))
+        self.assertEqual([n for n in network if not cmds.objExists(n)], [])
+        shape = cmds.listRelatives(other, shapes=True, fullPath=True)[0]
+        self.assertEqual(cmds.listConnections(shape, type="shadingEngine"), [sg])
+
     def test_remove_returns_zero_on_empty(self):
         """remove() with nothing selected returns 0."""
         cmds.select(clear=True)
