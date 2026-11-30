@@ -519,8 +519,10 @@ class ShadowRig(ptk.LoggingMixin):
             sources: The source names a selection may hold (never casters).
             recursive: Whether a group's descendants cast (Include Children).
         """
-        from mayatk.core_utils.preview import OperationError
-
+        try:
+            from mayatk.core_utils.preview import OperationError
+        except ImportError:  # no Qt (a bare batch): shadow_targets cannot run either
+            return cls.DEFAULT_SOURCE_POSITION
         try:
             targets = cls.shadow_targets(CoreUtils.as_strings(objects or []), sources, recursive)
             box = cls._mesh_bounds(targets)
