@@ -70,6 +70,17 @@ class TestShadowRig(MayaTkTestCase):
         self.cube = cmds.polyCube(name="Box", width=2, height=2, depth=2)[0]
         self._textures = []
 
+    def test_a_new_source_stands_above_what_it_shadows(self):
+        """Bug: a source was created at (5, 10, 5) whatever it shadowed: 10 cm off the floor in a centimeter
+        scene, under a 1 m cart's top, the first preview fanned its shadow across the room. Fixed: 2026-11-30."""
+        cart = cmds.polyCube(name="Cart", width=80, height=100, depth=60)[0]
+        cmds.move(22, 50, 74, cart)
+        x, y, z = ShadowRig.source_position([cart])
+        self.assertGreaterEqual(y, 200.0 - 1e-6, "its top (100) and its size (100) above the floor")
+        rise, run = y - 100.0, math.hypot(x - 22.0, z - 74.0)
+        self.assertTrue(40.0 <= math.degrees(math.atan2(rise, run)) <= 70.0)
+        self.assertEqual(tuple(ShadowRig.source_position([])), (5, 10, 5), "nothing to measure: the default")
+
     def tearDown(self):
         for path in self._textures:
             try:

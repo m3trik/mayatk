@@ -492,6 +492,25 @@ class ShadowRig(ptk.LoggingMixin):
         DisplayUtils.add_to_isolation_set(light)
         return light
 
+    @classmethod
+    def source_position(cls, objects) -> tuple:
+        """Where a new source stands for *objects*: above them at a key light's
+        angle, as far out as they are large, in the scene's units and up axis
+        (``ptk.ShadowProjection.default_source``). :meth:`ensure_source`'s own
+        default where there is nothing to measure.
+
+        Parameters:
+            objects: The objects the shadow is cast by (transforms or shapes).
+        """
+        from mayatk.xform_utils._xform_utils import XformUtils
+
+        objects = [o for o in CoreUtils.as_strings(objects or []) if cmds.objExists(o)]
+        if not objects:
+            return (5, 10, 5)
+        box = XformUtils.get_bounding_box(objects, "box")
+        up = 2 if cmds.upAxis(query=True, axis=True) == "z" else 1
+        return ptk.ShadowProjection.default_source(box.min, box.max, up=up)
+
     def get_or_create_shadow_source(
         self, position=(5, 10, 5), source_name=DEFAULT_SOURCE_NAME
     ):
