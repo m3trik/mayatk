@@ -54,6 +54,20 @@ class TestLightmapUvs(MayaTkTestCase):
         self.assertEqual(cur, "map1", "current set restored to texture primary")
         self.assertTrue(UvDiagnostics.is_bakeable_lightmap(shape, "lightmap"))
 
+    def test_create_leaves_the_selection_as_it_found_it(self):
+        """``polyAutoProjection`` selects the faces it projects. Left so, every
+        mesh a bake gave lightmap UVs stood with all its faces selected, which
+        Viewport 2.0 draws as a stipple over the whole mesh (seen recording the
+        Lightmap Baker's demo: the room went pale and dotted after each bake)."""
+        cube = cmds.polyCube(name="lmCubeSel")[0]
+        other = cmds.polyCube(name="lmCubeKept")[0]
+        cmds.select(other)
+        UvUtils.create_lightmap_uvs([cube], map_size=256)
+        self.assertEqual(cmds.ls(selection=True), [other])
+        cmds.select(clear=True)
+        UvUtils.create_lightmap_uvs([cube], map_size=256, force=True)
+        self.assertEqual(cmds.ls(selection=True), [])
+
     def test_create_freeze_history_bakes_and_orders(self):
         cube = cmds.polyCube(name="lmCubeF")[0]
         shape = self._shape(cube)
@@ -2653,6 +2667,17 @@ class TestUvSnapshotSideEffects(MayaTkTestCase):
         UvUtils.snapshot_uv_sets([cube])
         self.assertEqual(cmds.polyUVSet(shape, query=True, currentUVSet=True), before)
 
+    def test_snapshot_and_restore_leave_the_selection_as_they_found_it(self):
+        """Copying a set selects its faces: a lightmap bake that snapshots each
+        mesh before re-laying it left every mesh with all its faces selected."""
+        cube = cmds.polyCube(name="snap_sel")[0]
+        kept = cmds.polyCube(name="snap_kept")[0]
+        cmds.select(kept)
+        snapshot = UvUtils.snapshot_uv_sets([cube])
+        self.assertEqual(cmds.ls(selection=True), [kept])
+        UvUtils.restore_uv_snapshot(snapshot)
+        self.assertEqual(cmds.ls(selection=True), [kept])
+
     def test_uv_edits_after_snapshot_survive_discard(self):
         cube = cmds.polyCube(name="snap_edit")[0]
         snapshot = UvUtils.snapshot_uv_sets([cube])
@@ -3962,6 +3987,18 @@ class TestUvPanelOperations(MayaTkTestCase):
             u0, v0, u1, v1 = UvUtils.get_uv_bounds(cube)
             self.assertGreaterEqual(min(u0, v0), -1e-4)
             self.assertLessEqual(max(u1, v1), 1.0 + 1e-4)
+
+    def test_auto_project_leaves_the_selection_as_it_found_it(self):
+        """Bug: ``polyAutoProjection`` selects the faces it maps, so every projected mesh was left face-selected
+        (the viewport's stipple). Fixed: 2026-11-29."""
+        cubes = [cmds.polyCube(ch=False)[0] for _ in range(2)]
+        kept = cmds.polyCube(ch=False, name="ap_kept")[0]
+        cmds.select(kept)
+        UvUtils.auto_project(cubes)
+        self.assertEqual(cmds.ls(selection=True), [kept])
+        cmds.select(cubes)
+        UvUtils.auto_project()
+        self.assertEqual(cmds.ls(selection=True), cubes)
 
     def test_auto_project_progress_can_stop_the_run(self):
         cubes = [cmds.polyCube(ch=False)[0] for _ in range(3)]

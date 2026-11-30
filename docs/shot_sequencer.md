@@ -8,6 +8,9 @@ stays the source of truth: the sequencer reads it and writes back to it.
 The same panel ships in Maya (`mayatk`) and Blender (`blendertk`); the few
 differences are listed under [Maya and Blender](#maya-and-blender).
 
+The panel's `?` holds the short form, and links the [Shot Sequencer guide](https://github.com/m3trik/tentacle/blob/main/docs/tools/shot_sequencer.md):
+what sets it apart, at a glance. This page is the complete reference.
+
 ![The Shot Sequencer under the scene it edits](images/shot_sequencer.png)
 *Five shots a [Shot Manifest](shot_manifest.md) built from a service sheet, on
 one timeline: each object's keys a clip in its shot (the door and latch in A01,
@@ -120,10 +123,10 @@ follow. The ruler band moves A01 whole.*
 
 | Gesture | Effect |
 |:---|:---|
-| Drag an edge | Move the bound; the neighbouring shots move with their keys to keep the gaps |
-| Ctrl+Drag | Move the bound and no key: the shot grows over the keys beyond it (a neighbour's bound gives way) or shrinks and leaves its keys |
+| Drag an edge | Move the bound; the neighboring shots move with their keys to keep the gaps |
+| Ctrl+Drag | Move the bound and no key: the shot grows over the keys beyond it (a neighbor's bound gives way) or shrinks and leaves its keys |
 | Shift+Drag | Retime: the shot's keys scale into the new span |
-| Alt+Drag | Resize about the shot's centre |
+| Alt+Drag | Resize about the shot's center |
 | Drag the ruler band | Move the shot with its keys |
 
 A gap's edge belongs to the shot beyond it: drag it to slide that shot, Ctrl
@@ -152,7 +155,7 @@ outliner's filter and framed with A, as the door swings open above.*
 | Drag a key, or Middle-drag | Move in time and value |
 | Shift+Drag | Move along the axis the drag starts on |
 | Ctrl+Drag | Snap time to whole frames |
-| Drag the selection frame's edge / corner | Scale time or value about the far edge / both (Alt: about the centre) |
+| Drag the selection frame's edge / corner | Scale time or value about the far edge / both (Alt: about the center) |
 | Double-click a curve | Insert a key there |
 | Drag a handle | Reshape the tangent (Alt breaks it; Shift gives every selected key this tangent) |
 | Alt+Middle-drag | Pan (Alt+Shift: along one axis) |
@@ -197,7 +200,7 @@ a key inserted by double-click and its tangent broken with Alt.*
   Right-click for Hide, Delete, Reveal in Outliner, Copy Names, the Attribute
   Spreadsheet (Maya) and Show Hidden.
 - **Markers** — M, or double-click the ruler, adds one. Drag to move;
-  right-click to edit the note, colour or style.
+  right-click to edit the note, color or style.
 - **Audio** — discovered from the scene's audio (see below); Move to Shot
   groups audio with the animation.
 - Right-click the ruler, or the tracks clear of any shot, for the timeline's
@@ -225,7 +228,7 @@ Header menu > **Shortcuts…** lists and rebinds them.
 - **Snap** — the frame interval clip edges snap to (0 = free).
 - **Snap to Keys** — pull clip and key drags onto frames that carry keys.
 - **Extend to Keys** + **Extend Distance** — grow the current shot to cover
-  keys set outside it, within that many frames (never into a neighbouring
+  keys set outside it, within that many frames (never into a neighboring
   shot).
 - **Shortcut Overlay** — Off, On, or On Modifier (while Ctrl, Shift or Alt is
   held).
@@ -255,14 +258,14 @@ For anyone changing the gestures. Keep the legends (`TrackEditor.gestures`,
 
 - **A shot's own edge never moves its keys**; only Shift retimes them, and a
   retime scales the content, never the member list. The modifier decides what
-  else moves. Plain: the neighbours ripple rigidly, each with its keys and the
+  else moves. Plain: the neighbors ripple rigidly, each with its keys and the
   gap after it (a bound change also carries what sits in its own trailing
-  gap). Ctrl: nothing else moves; the bound pushes into the neighbour, whose
+  gap). Ctrl: nothing else moves; the bound pushes into the neighbor, whose
   facing bound gives way (keeping at least one frame), and an object moving in
   the frames that change hands changes shots with them.
 - **A plain grow never claims the keys it passes over** (that is Ctrl's job);
   a plain shrink stops at the shot's content, and a slide stops where its
-  content would enter the neighbour.
+  content would enter the neighbor.
 - **The caps are bounds, not gaps.** Before the first shot and after the last,
   a drag moves that shot's own bound and never slides the shot.
 - **Modifiers**: Shift wins over Ctrl. A drag follows them to its release (a

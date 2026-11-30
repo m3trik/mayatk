@@ -47,7 +47,7 @@ owns](#what-it-owns)
 4. Click **Build**. It is enabled once Assess finds something a build would
    change.
 
-The panel's `?` button holds the short form of this page.
+The panel's `?` holds the short form, and links the [Shot Manifest guide](https://github.com/m3trik/tentacle/blob/main/docs/tools/shot_manifest.md): what sets it apart, at a glance. This page is the complete reference.
 
 ![A sheet's path entered, its steps filling the table](images/shot_manifest_load.gif)
 *The sheet, then its path entered: five steps fill the table under their
@@ -152,7 +152,7 @@ Missing Assets.
 - **Auto-fill Missing Assets** (`default`): a step the sheet lists no
   objects for takes its shot's members, ready for Export to hand back to the
   sheet's owner.
-- **Row Colors**: each section its own colour, or only the colours you pick:
+- **Row Colors**: each section its own color, or only the colors you pick:
   right-click a step for its swatches (the selected steps take it with it).
 
 A template of your own goes in the folder the picker's **Open Folder**
@@ -176,7 +176,7 @@ never reaches 0, so the stepped `visibility` mirror keeps the object shown:
 a ghosted part is present.
 
 The scene's effect recipe, kept in Render Effects, sets the fade lengths and
-the highlight's cadence and colours; its `ghost_opacity` (0.25) is the ghost's
+the highlight's cadence and colors; its `ghost_opacity` (0.25) is the ghost's
 level. Visibility is one behavior set two ways, its
 chips saying which (*Show*, *Hide*); a template joins a behavior
 the same way (its `family` and `variant`). Each behavior has a mode in the
@@ -248,7 +248,7 @@ Select a step and its detail lists its sheet rows: each as its sentence, with
 its settings and who builds it. What Build makes here reads plain: a look
 keyed or marked, a helper placed, a state given. What the tool that runs the
 steps builds (a button, a pause, a take played, a look the template leaves to
-it) reads in a dark blue-grey of its own, never struck through: a struck chip
+it) reads in a dark blue-gray of its own, never struck through: a struck chip
 is a behavior you turned off and may turn on again. Build keys a look as the
 scene's effect recipe has it (Render Effects), so a row naming a look of its
 own (`fade=2`, `color=#FF0000`, `style=steady`) is built by the tool that runs
@@ -273,7 +273,7 @@ states itself.
 ## Assess
 
 Assess compares the manifest with the scene and writes nothing. A step row's
-icon is its state, a shape for each in that state's colour: a check when the
+icon is its state, a shape for each in that state's color: a check when the
 row is in order, a note where Build has work for it (not built, to update), a
 warning triangle, an error cross (such as an object missing from the scene), a
 pencil for a shot edited by hand, a padlock for a locked one. A step not
@@ -320,7 +320,7 @@ name it. Double-click one to write your own: a Local Edit, as the Unity
 manifest keeps one.
 
 Each object's behaviors are chips in the Behaviors cell, as in the Unity
-manifest: each in its state's colour and led by its glyph (a note to build
+manifest: each in its state's color and led by its glyph (a note to build
 or to re-key, a warning, an error, a pencil where a Local Edit added it;
 built ones plain), a type set to Marker led by ◆, and one off or taken away
 here struck through. A behavior a sentence only implies is Off until you set
@@ -348,7 +348,7 @@ that object alone.
 The header menu holds the Behaviors' modes and **Edits** (see [Local
 Edits](#local-edits)), **Long Names** (an object's whole path instead of its
 name), and the pages the manifest builds with: **Colors…** (the status
-colours), **Audio Clips…**, **Render Effects…** (the effect recipe) and
+colors), **Audio Clips…**, **Render Effects…** (the effect recipe) and
 **Shots…** (the shared shot settings).
 
 ## Build

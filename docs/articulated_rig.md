@@ -37,7 +37,8 @@ grab all solve with the same model (`ptk.ArticulationModel`, pinned by
 ## Using it
 
 **Panel:** tentacle ▸ Rigging ▸ Quick Rig ▸ **Articulated Rig**
-(`MayaUiHandler.instance().get("articulated_rig")`).
+(`MayaUiHandler.instance().get("articulated_rig")`). Its [guide](https://github.com/m3trik/tentacle/blob/main/docs/tools/articulated_rig.md)
+holds the panel's card, a recorded GIF and what sets the tool apart; this page is the complete reference.
 
 The panel has three groups.
 

@@ -612,6 +612,20 @@ class TestLightmapBakerArnold(MayaTkTestCase):
         self.assertGreater(mean, 0.28, f"lightmap too dark: {mean:.4f}")
         self.assertLess(mean, 0.35, f"lightmap too bright: {mean:.4f}")
 
+    def test_a_bake_leaves_the_selection_as_it_found_it(self):
+        """Its UV passes select the faces they lay out (a projection, an atlas
+        cell's re-layout); left so, every mesh it baked stood with all its faces
+        selected, which Viewport 2.0 draws as a stipple over the whole mesh."""
+        floor = cmds.polyPlane(name="selFloor", w=2, h=2, sx=1, sy=1)[0]
+        box = cmds.polyCube(name="selBox", w=0.5, h=0.5, d=0.5)[0]
+        light = cmds.directionalLight(intensity=1.0)
+        cmds.setAttr(f"{cmds.listRelatives(light, parent=True)[0]}.rotateX", -90)
+        cmds.select(box)
+        LightmapBaker(resolution=32, samples=1).bake(
+            cmds.ls(floor, box), packing="atlas", output_dir=self.tmp
+        )
+        self.assertEqual(cmds.ls(selection=True), [box])
+
     def test_an_excluded_object_still_shadows_the_objects_that_bake(self):
         """The Exclude set's promise, rendered: an excluded object gets no map,
         but it stays in the render. A box excluded over a floor darkens the
