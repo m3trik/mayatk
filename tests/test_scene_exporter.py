@@ -597,7 +597,7 @@ class TestSceneExporter(MayaTkTestCase):
         )
         self.assertFalse(result)
         self.assertFalse(os.path.exists(os.path.join(self.temp_dir, "Cancelled.fbx")))
-        self.assertTrue(any("cancelled" in m.lower() for m in log_output), log_output)
+        self.assertTrue(any("canceled" in m.lower() for m in log_output), log_output)  # pythontk 232165d
         self.assertEqual(
             cmds.currentUnit(q=True, linear=True),
             before,
