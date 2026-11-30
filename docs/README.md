@@ -20,16 +20,16 @@
 
 | Principle | In practice |
 |:--|:--|
-| **Primitives that combine** | Small classes such as `NodeUtils`, `Attributes` and `XformUtils` take node names and return plain values. Combined, they stay predictable: a compound operation is one undo step, and a scope like `Attributes.pinned` restores what it changed, even after an error. |
+| **Primitives that combine** | Small classes such as `NodeUtils`, `Attributes` and `XformUtils` take node names and return plain values, with no wrapper objects, so they mix freely with your own `maya.cmds` code. A compound operation is still one undo step. |
 | **Logic without UI** | Every tool is a plain Python class with no UI; its panel only calls it. A script, a test or an AI agent runs exactly what an artist runs, on the selection by default or on the objects it is given. |
 | **One API, two hosts** | [blendertk](https://github.com/m3trik/blendertk) mirrors each operation by name, and shared logic is written once in [pythontk](https://github.com/m3trik/pythontk) behind an adapter. One panel serves Maya and Blender; CI fails when it calls what one library lacks. |
-| **Self-describing exports** | Shots, audio cues, lightmaps and materials travel inside the exported file, where Unity and the WebXR viewer read them through types generated from one declaration. A tool's private data is kept on a node type Maya never writes into an FBX, so it cannot leak into a delivery. |
-| **Reversible after a save** | Smart Bake and Texture Combine record what they change inside the scene itself, not in a side file. Either can be reversed exactly after the scene is saved, closed and reopened, and Smart Bake finds its nodes by UUID if they were renamed. |
-| **OpenMaya speed, native undo** | Edits made through OpenMaya normally bypass Maya's undo queue. `UndoRecorder` routes them through a command that ships with Maya, so a fast API edit undoes as one ordinary step, with no custom plug-in to install or trust. |
+| **Self-describing exports** | Shots, audio cues, lightmaps and materials travel inside the exported file, where Unity and the WebXR viewer read them through types generated from one declaration. A shot arrives in Unity as a named animation clip, and a lightmap binds to its object with no setup. |
+| **Non-destructive** | The exporter stages what it changes for the file and puts it back, however the run ends. Smart Bake and Texture Combine record what they change inside the scene itself, so either is reversed exactly after the scene is saved, closed and reopened. |
+| **Exact undo** | Edits made through OpenMaya normally bypass Maya's undo queue; `UndoRecorder` routes them through a command that ships with Maya, so a fast API edit undoes as one ordinary step. A live preview stays out of the undo history until it is committed, then counts as a single step. |
 | **Faster, and proven equal** | Smart Bake samples the timeline in a single OpenMaya pass in place of Maya's `bakeResults`. A test requires the same keys from both; on a production scene they matched across 1.2 million keys, in 4.8 s instead of 144.8 s. |
-| **Test-driven, inside Maya** | Every bug is reproduced as a failing test before it is fixed, and the test stays in the suite. More than 9,000 tests run inside Maya itself, in fresh instances the runner starts, so a run never touches an open session. A release requires a full passing run recorded against that exact source. |
+| **Test-driven, inside Maya** | Every bug is reproduced as a failing test before it is fixed, and the test stays in the suite. More than 9,000 tests run inside Maya itself, and a release requires a full passing run recorded against that exact source. |
 
-The reasoning behind each rule is in the [code standard](https://github.com/m3trik/m3trik/blob/main/docs/CODE_STANDARD.md). Checks hold the package to it: CI rejects an import that breaks its layering, and no version ships with a public name removed and no pointer to its replacement.
+Public names are a contract: one that moves raises an error naming its new home. The reasoning behind each rule is in the [code standard](https://github.com/m3trik/m3trik/blob/main/docs/CODE_STANDARD.md).
 
 ## What's in it
 
