@@ -29,7 +29,7 @@
 | **Faster, and proven equal** | Smart Bake samples the timeline in a single OpenMaya pass in place of Maya's `bakeResults`. A test requires the same keys from both; on a production scene they matched across 1.2 million keys, in 4.8 s instead of 144.8 s. |
 | **Test-driven, inside Maya** | Every bug is reproduced as a failing test before it is fixed, and the test stays in the suite. More than 9,000 tests run inside Maya itself, in fresh instances the runner starts, so a run never touches an open session. A release requires a full passing run recorded against that exact source. |
 
-The reasoning behind each rule is in the [code standard](https://github.com/m3trik/m3trik/blob/main/docs/CODE_STANDARD.md). CI holds the package to it: an import that breaks its layering is rejected, and a public name cannot disappear between versions without a pointer to its replacement.
+The reasoning behind each rule is in the [code standard](https://github.com/m3trik/m3trik/blob/main/docs/CODE_STANDARD.md). Checks hold the package to it: CI rejects an import that breaks its layering, and no version ships with a public name removed and no pointer to its replacement.
 
 ## What's in it
 
