@@ -69,7 +69,7 @@ mtk.SmartBake.restore()             # the drivers resume
 
 ### Texture Combine
 
-[Several materials become one atlas and one material](https://github.com/m3trik/mayatk/blob/main/docs/texture_combine.md), in place: the meshes keep their geometry, their UVs are repacked into one layout, and every map is resampled into it. The originals are recorded in the scene, so a combine is restored exactly, or run again when a source map is revised.
+[Several materials become one atlas and one material](https://github.com/m3trik/tentacle/blob/main/docs/tools/texture_combine.md), in place: the meshes keep their geometry, their UVs are repacked into one layout, and every map is resampled into it. The originals are recorded in the scene, so a combine is restored exactly, or run again when a source map is revised.
 
 ### Rigs for mechanical parts
 
@@ -132,8 +132,8 @@ The whole public surface, searched live from the installed source: `python -m py
 | [Shot data in the FBX → Unity](shot_export_unity.md) | Shots as named Unity animation clips, with their metadata and audio events |
 | [Scene data nodes](data_nodes.md) | What each record holds, and what an FBX, GLB or USD export carries |
 | [Lightmap Baker](lightmap_baker.md) | The panel, presets, which lights light a bake, where the maps land, re-baking what changed |
-| [Light Rigs](light_rig.md) | A scene's lights saved as a named rig, swapped and restored exactly |
-| [Texture Combine](texture_combine.md) | Packing, scale overrides per material, mesh and island, restore and re-combine, UV / texture transfer |
+| [Light Rigs](https://github.com/m3trik/tentacle/blob/main/docs/tools/light_rig.md) | A scene's lights saved as a named rig, swapped and restored exactly |
+| [Texture Combine](https://github.com/m3trik/tentacle/blob/main/docs/tools/texture_combine.md) | Packing, scale overrides per material, mesh and island, restore and re-combine, UV / texture transfer |
 | [Articulated Rig](articulated_rig.md) | The joint types and how they are found, the rig, the record the runtimes pose, grab semantics |
 | [Shadow Rig: the Horizon type](shadow_rig_morphing.md) | A design review: the options weighed and the contract Maya, Unity and the WebXR viewer are built against |
 | [Emissive groups](emissive_groups.md) | Regions whose glow plays on its own, as materials, and what each package holds |

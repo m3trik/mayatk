@@ -59,8 +59,9 @@ action block the
 panel ends with, so the two are worked the same way: pick a preset, then run.
 
 The header's menu holds the [Bake Report](#bake-report); every operation on
-the bakes the scene holds is the Manage page's. The header's **?** holds a
-short version of this page.
+the bakes the scene holds is the Manage page's. The header's **?** holds the
+short form, and links the [Lightmap Baker guide](https://github.com/m3trik/tentacle/blob/main/docs/tools/lightmap_baker.md): what sets
+it apart, at a glance. This page is the complete reference.
 
 ### Manage page
 
