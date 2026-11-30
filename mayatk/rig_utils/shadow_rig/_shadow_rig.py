@@ -108,6 +108,8 @@ class ShadowRig(ptk.LoggingMixin):
 
     MODES = ("orbit",)
     DEFAULT_SOURCE_NAME = "shadow_source"
+    #: Where a new source stands when there is nothing to measure (:meth:`source_position`).
+    DEFAULT_SOURCE_POSITION = (5, 10, 5)
     # Lift above the ground plane to avoid z-fighting (build + expression).
     GROUND_OFFSET = 0.01
     # The RenderOpacity preset's attr: the plane's authored opacity, which the
@@ -331,8 +333,14 @@ class ShadowRig(ptk.LoggingMixin):
         locator sits at min-Y, so including it inflates ``objectHeight``
         by its display size). Mirrors blendertk's empty-skipping bounds.
         """
+        return self._mesh_bounds(self.targets)
+
+    @staticmethod
+    def _mesh_bounds(targets):
+        """:meth:`_world_bbox` for *targets*: their mesh geometry's
+        ``exactWorldBoundingBox`` (six floats), intermediate shapes left out."""
         shapes = []
-        for t in self.targets:
+        for t in targets:
             shapes += cmds.ls(t, type="mesh") or []  # target may BE a shape
             shapes += cmds.listRelatives(t, ad=True, type="mesh", fullPath=True) or []
         # Intermediate (Orig) shapes hold pre-deformation geometry — a skinned
@@ -340,7 +348,7 @@ class ShadowRig(ptk.LoggingMixin):
         # measurement, skewing objectHeight / plane size / center.
         shapes = cmds.ls(shapes, noIntermediate=True) or []
         if not shapes:
-            return cmds.exactWorldBoundingBox(self.targets)
+            return cmds.exactWorldBoundingBox(targets)
         return cmds.exactWorldBoundingBox(shapes)
 
     @staticmethod
@@ -431,8 +439,10 @@ class ShadowRig(ptk.LoggingMixin):
 
     # -------------------------------------------------------------- source
     @classmethod
-    def ensure_source(cls, source_name=DEFAULT_SOURCE_NAME, position=(5, 10, 5)):
-        """The transform named *source_name*, created as a locator if absent.
+    def ensure_source(cls, source_name=DEFAULT_SOURCE_NAME, position=None, targets=None):
+        """The transform named *source_name*, created as a locator if absent:
+        at *position*, else above *targets* (:meth:`source_position`), else at
+        :attr:`DEFAULT_SOURCE_POSITION`. An existing source is never moved.
 
         Any transform is a valid source — the rig reads its world position —
         so a light (e.g. one built by ``LightUtils.lights_from_geometry``)
@@ -471,6 +481,8 @@ class ShadowRig(ptk.LoggingMixin):
                 )
             return existing[0]
 
+        if position is None:
+            position = cls.source_position(targets) if targets else cls.DEFAULT_SOURCE_POSITION
         light = cmds.spaceLocator(name=source_name)[0]
         cmds.setAttr(
             f"{light}.translate",
@@ -493,35 +505,41 @@ class ShadowRig(ptk.LoggingMixin):
         return light
 
     @classmethod
-    def source_position(cls, objects) -> tuple:
-        """Where a new source stands for *objects*: above them at a key light's
-        angle, as far out as they are large, in the scene's units and up axis
-        (``ptk.ShadowProjection.default_source``). :meth:`ensure_source`'s own
-        default where there is nothing to measure.
+    def source_position(cls, objects, sources=None, recursive=True) -> tuple:
+        """Where a new source stands for *objects*: above the shadow casters
+        among them (:meth:`shadow_targets`, as Preview builds from: a component
+        picks its object, a light or locator is left out), measured as a rig
+        measures them (:meth:`_mesh_bounds`), at a key light's angle and as far
+        out as they are large (``ptk.ShadowProjection.default_source``; Y up,
+        as the rig reads height). :attr:`DEFAULT_SOURCE_POSITION` where nothing
+        casts.
 
         Parameters:
-            objects: The objects the shadow is cast by (transforms or shapes).
+            objects: A selection: objects, their shapes or components.
+            sources: The source names a selection may hold (never casters).
+            recursive: Whether a group's descendants cast (Include Children).
         """
-        from mayatk.xform_utils._xform_utils import XformUtils
+        from mayatk.core_utils.preview import OperationError
 
-        objects = [o for o in CoreUtils.as_strings(objects or []) if cmds.objExists(o)]
-        if not objects:
-            return (5, 10, 5)
-        box = XformUtils.get_bounding_box(objects, "box")
-        up = 2 if cmds.upAxis(query=True, axis=True) == "z" else 1
-        return ptk.ShadowProjection.default_source(box.min, box.max, up=up)
+        try:
+            targets = cls.shadow_targets(CoreUtils.as_strings(objects or []), sources, recursive)
+            box = cls._mesh_bounds(targets)
+            return ptk.ShadowProjection.default_source(box[:3], box[3:], up=1)
+        except (OperationError, ValueError):
+            return cls.DEFAULT_SOURCE_POSITION
 
     def get_or_create_shadow_source(
-        self, position=(5, 10, 5), source_name=DEFAULT_SOURCE_NAME
+        self, position=None, source_name=DEFAULT_SOURCE_NAME
     ):
         """Bind this rig to :meth:`ensure_source`'s transform for *source_name*.
 
         Args:
-            position: Initial position if creating new.
+            position: Initial position if creating new; ``None``: above the
+                rig's targets (:meth:`source_position`).
             source_name: Name for the shadow source locator.
         """
         existed = cmds.objExists(str(source_name or self.DEFAULT_SOURCE_NAME))
-        self.light = self.ensure_source(source_name, position)
+        self.light = self.ensure_source(source_name, position, targets=self.targets)
         if existed:
             self.logger.info(f"Using existing shadow source: {self.light}")
         return self.light
@@ -2025,7 +2043,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         build()
         self._link_members(set(cmds.ls(long=True)) - pre)
 
-    def set_source(self, source_name, position=(5, 10, 5), size=None):
+    def set_source(self, source_name, position=None, size=None):
         """Re-point this rig at another source — an existing transform or
         light, or a locator to create at *position* — and re-render its
         silhouette from there. A baked plane has its expression restored
@@ -2034,7 +2052,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         Returns:
             The source transform now linked.
         """
-        self.light = self.ensure_source(source_name, position)
+        self.light = self.ensure_source(source_name, position, targets=self.targets)
         if self.shadow_plane and self.plane_is_baked(self.shadow_plane):
             self._clear_baked_keys(self.shadow_plane)
         self._stamp_rig_links()
@@ -3890,7 +3908,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
     def create(
         cls,
         targets,
-        light_pos=(5, 10, 5),
+        light_pos=None,
         texture_res=512,
         *,
         source_name=DEFAULT_SOURCE_NAME,
@@ -3915,7 +3933,8 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             horizon_size, horizon_spans: The horizon map's footprint pixels
                 per side and solid spans per column;
                 ``pythontk.ShadowHorizon``'s measured defaults when None.
-            light_pos: Initial position for a source locator this call creates.
+            light_pos: Initial position for a source locator this call creates;
+                ``None``: above the targets (:meth:`source_position`).
             texture_res: Resolution of silhouette texture, which is always the
                   projection through the source.
             source_name: The shadow source — any existing transform's name
