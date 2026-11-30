@@ -1494,6 +1494,53 @@ class TestNondestructiveRestore(unittest.TestCase):
         cmds.currentTime(10)
         self.assertAlmostEqual(cmds.getAttr(f"{cube}.tx"), 5.0, places=3)
 
+    def test_restore_takes_the_root_layer_the_bake_made(self):
+        """REGRESSION: Maya makes its root layer (BaseAnimation) with a scene's first animation layer and keeps it
+        when that layer is deleted, so a scene with no layers had one after an export that baked (measured
+        2026-11-30 on a recorded export: layers [] before, ['BaseAnimation'] after). A root layer that stood before
+        the bake is the scene's own, and stays. Fixed: 2026-11-30"""
+        from maya import cmds
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        cube, loc, constraint = self._constraint_scene()
+        self.assertEqual(cmds.ls(type="animLayer"), [])
+        SmartBake(objects=[cube]).execute()
+        self.assertTrue(cmds.ls(type="animLayer"), "the case: the bake made its layer, and Maya the root with it")
+        self.assertTrue(SmartBake.restore().success)
+        self.assertEqual(cmds.ls(type="animLayer"), [], "no layer of the bake's is left")
+
+        own = cmds.animLayer("ARTIST_LAYER")  # the scene's own layer: Maya makes the root with it
+        root = cmds.animLayer(query=True, root=True)
+        SmartBake(objects=[cube]).execute()
+        self.assertTrue(SmartBake.restore().success)
+        self.assertEqual(sorted(cmds.ls(type="animLayer")), sorted([root, own]), "the scene's own layers stay")
+
+        cmds.delete(own)  # the scene's root, left empty by its last layer: Maya keeps it
+        self.assertEqual(cmds.ls(type="animLayer"), [root])
+        SmartBake(objects=[cube]).execute()
+        self.assertTrue(SmartBake.restore().success)
+        self.assertEqual(cmds.ls(type="animLayer"), [root], "an empty root the scene had stays")
+
+    def test_the_root_the_bake_made_goes_however_its_layer_goes(self):
+        """Review of the release (2026-11-30): the root stayed when the bake's layer was deleted by hand before the
+        restore, and when two bakes were restored oldest first (the second never knew the first made it). Added:
+        2026-11-30"""
+        from maya import cmds
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        cube, loc, constraint = self._constraint_scene()
+        result = SmartBake(objects=[cube]).execute()
+        cmds.delete(result.override_layer)  # by hand
+        SmartBake.restore()
+        self.assertEqual(cmds.ls(type="animLayer"), [], "its layer gone first: the restore still takes the root")
+
+        first = SmartBake(objects=[cube]).execute()
+        second = SmartBake(objects=[cube]).execute()
+        self.assertTrue(SmartBake.restore(first.session_id).success)
+        self.assertTrue(cmds.ls(type="animLayer"), "the second bake's layer still stands under the root")
+        self.assertTrue(SmartBake.restore(second.session_id).success)
+        self.assertEqual(cmds.ls(type="animLayer"), [], "restored oldest first, the root still goes")
+
     # -- IK (latent-bug regression) ---------------------------------------
 
     def test_ik_survives_layer_bake_and_restore(self):

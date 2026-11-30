@@ -2864,13 +2864,19 @@ class SmartBake(_SmartBakeInternal):
         """
         from mayatk.anim_utils._anim_utils import AnimUtils
 
-        return AnimUtils.create_animation_layer(
+        # Maya makes its root layer with a scene's first layer and keeps it when
+        # that layer goes: marked here when the bake made it, so whichever
+        # removal of the override layer comes last takes it too.
+        had_root = AnimUtils._has_root_layer()
+        layer = AnimUtils.create_animation_layer(
             name="SmartBake_Override",
             override=True,
             preferred=True,
             timestamp_suffix=True,
             unique_name=True,
         )
+        AnimUtils._mark_made_root(had_root)
+        return layer
 
     def _mute_driver_nodes(
         self, to_bake: Dict[str, BakeAnalysis], live: Iterable[str] = ()

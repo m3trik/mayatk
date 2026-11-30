@@ -13,7 +13,7 @@ engine, pythontk's `ShotManifest`. The [Shot Sequencer](shot_sequencer.md)
 edits the shots it builds, and the [Scene Exporter](scene_exporter.md) carries each shot to the
 engine as a [named animation clip](shot_export_unity.md).
 
-![The Shot Manifest beside the scene it built](images/shot_manifest.png)
+![The Shot Manifest under the timeline it built](images/shot_manifest.png)
 *A five-step filter service sheet, built: a shot per step on the Shot
 Sequencer's timeline, each step's narration keyed at its start, and Assess
 flagging the one object the sheet names that the scene does not have yet

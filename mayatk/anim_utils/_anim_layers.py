@@ -17,6 +17,38 @@ except Exception:
 class _AnimLayerInternal:
     """Private helpers and ``AnimUtils`` method bodies; see the module docstring."""
 
+    #: The mark on Maya's root animation layer when a transient layer (a bake's override, a preview) made it: Maya
+    #: makes the root with a scene's first layer and keeps it when that layer goes, so a scene with no layers had one
+    #: after an export that baked or a preview. The mark rides the root node, so whichever transient layer goes last
+    #: takes the root, in any order and with no record of its own.
+    MADE_ROOT_ATTR = "mtkTransientRoot"
+
+    @staticmethod
+    def _has_root_layer():
+        """Whether the scene has Maya's root animation layer now: what a transient layer's maker asks first."""
+        return bool(cmds.animLayer(query=True, root=True))
+
+    @classmethod
+    def _mark_made_root(cls, had_root):
+        """Mark the root animation layer as a transient layer's (*had_root* False: the scene had none before it), so
+        :meth:`_drop_made_root` takes it once nothing is under it."""
+        root = cmds.animLayer(query=True, root=True)
+        if had_root or not root or cmds.attributeQuery(cls.MADE_ROOT_ATTR, node=root, exists=True):
+            return
+        cmds.addAttr(root, longName=cls.MADE_ROOT_ATTR, attributeType="bool", defaultValue=True)
+
+    @classmethod
+    def _drop_made_root(cls):
+        """Delete the root animation layer where a transient layer made it (:meth:`_mark_made_root`) and no layer is
+        under it now; a root the scene had before keeps. ``True`` when it went."""
+        root = cmds.animLayer(query=True, root=True)
+        if not root or not cmds.attributeQuery(cls.MADE_ROOT_ATTR, node=root, exists=True):
+            return False
+        if cmds.animLayer(root, query=True, children=True):
+            return False
+        cmds.delete(root)
+        return True
+
     @staticmethod
     def _create_animation_layer(
         name,
@@ -164,9 +196,11 @@ class _AnimLayerInternal:
         """Body of :meth:`AnimUtils.create_preview_layer`."""
         # ``preferred=False``: a preferred layer becomes the target of the
         # user's own setKeyframe — a preview must never capture their keys.
+        had_root = cls._has_root_layer()
         layer = cls.create_animation_layer(
             name, override=True, unique_name=True, preferred=False
         )
+        cls._mark_made_root(had_root)
         pasted = 0
         for plug, src in sources.items():
             times = cmds.keyframe(src, query=True, timeChange=True) or []
@@ -199,6 +233,7 @@ class _AnimLayerInternal:
             pasted += len(times)
         if not pasted:
             cmds.delete(layer)
+            cls._drop_made_root()
             raise ValueError("create_preview_layer: no source curve holds a key")
         if gate is not None:
             start, end = float(gate[0]), float(gate[1])
@@ -208,12 +243,13 @@ class _AnimLayerInternal:
                 )
         return layer
 
-    @staticmethod
-    def _remove_preview_layer(layer):
+    @classmethod
+    def _remove_preview_layer(cls, layer):
         """Body of :meth:`AnimUtils.remove_preview_layer`."""
         if not layer or not cmds.objExists(layer):
             return False
         if cmds.nodeType(layer) != "animLayer":
             raise ValueError(f"remove_preview_layer: {layer!r} is not an animLayer")
         cmds.delete(layer)
+        cls._drop_made_root()
         return True

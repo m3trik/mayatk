@@ -161,7 +161,14 @@ class XformUtils(_XformUtilsInternal, ptk.HelpMixin):
 
         def deformed(shape: str) -> bool:
             # Its deformers, what feeds them (a bend's keyed curvature is outside its history), the transforms they read.
-            history = cmds.listHistory(shape, pruneDagObjects=True) or []
+            # Never the sets it is a member of: a shading group its faces wear is in its history too (through the
+            # assignment's groupId), and what feeds a set is every other member, so a wall wearing one material by face
+            # with a keyed door read as moved by it.
+            history = [
+                node
+                for node in cmds.listHistory(shape, pruneDagObjects=True) or []
+                if not cmds.objectType(node, isAType="objectSet")
+            ]
             feeds = (cmds.listConnections(history, source=True, destination=False, skipConversionNodes=True) or []) if history else []
             near = list(set(history + feeds))
             if cmds.ls(near, type="expression") or any(not holds(c) for c in cmds.ls(near, type="animCurve")):

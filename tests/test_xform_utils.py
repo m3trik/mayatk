@@ -3321,6 +3321,30 @@ class TestMovingAndAtRest(MayaTkTestCase):
         found = XformUtils.moving([base, target, clustered, latticed, bent, still, held])
         self.assertEqual(sorted(m.rsplit("|", 1)[-1] for m in found), ["BENT", "BS_BASE", "CLUSTERED", "LATTICED"])
 
+    def test_a_still_mesh_wearing_a_material_by_face_with_a_moving_one_stands_still(self):
+        """REGRESSION: a mesh's history holds the shading groups its faces are assigned to (through their groupId
+        nodes), and what feeds a shading group is every mesh that wears it. A wall sharing one material by face with
+        a keyed door was taken to move, and a lightmap bake silently left out the whole room but its floor (measured
+        2026-11-30: a recorded delivery baked 1 of its 10 still parts). Fixed: 2026-11-30"""
+        door = self._cube("DOOR")
+        cmds.setKeyframe(door, attribute="rotateY", time=1, value=0)
+        cmds.setKeyframe(door, attribute="rotateY", time=24, value=-70)
+        wall = self._cube("WALL")
+        groups = []
+        for name in ("STEEL", "TRIM"):
+            shader = cmds.shadingNode("lambert", asShader=True, name=name)
+            group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=name + "_SG")
+            cmds.connectAttr(shader + ".outColor", group + ".surfaceShader")
+            groups.append(group)
+        for mesh in (door, wall):  # by face: one material on half of each, the other on the rest
+            cmds.sets(mesh + ".f[0:2]", edit=True, forceElement=groups[0])
+            cmds.sets(mesh + ".f[3:5]", edit=True, forceElement=groups[1])
+            cmds.delete(mesh, constructionHistory=True)  # as a cleaned or combined mesh stands in a production scene
+        shape = cmds.listRelatives(wall, shapes=True, fullPath=True)[0]
+        self.assertIn("shadingEngine", {cmds.nodeType(n) for n in cmds.listHistory(shape, pruneDagObjects=True) or []},
+                      "the case: a by-face assignment puts the shading group in the mesh's history")
+        self.assertEqual(XformUtils.moving([wall, door]), [door])
+
     def test_at_rest_poses_the_animations_first_frame_and_puts_the_frame_back(self):
         cmds.currentTime(20)
         with XformUtils.at_rest():
