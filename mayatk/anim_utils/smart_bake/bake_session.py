@@ -826,6 +826,9 @@ class BakeSessionStore(_BakeSessionStoreInternal):
         an export, where the scene authored them in centimetres (a cf=100 on
         the loom auto-bend channels). So the factors the session recorded
         before the bake (``layer_conversions``) are re-pinned right after.
+        The root layer Maya made with the bake's (``made_root_layer``: the
+        scene had no layer before) goes with it, so a scene with no layers has
+        none again; a root that stood before the bake is the scene's own.
         Step 1 of :meth:`restore_session`, and the whole of what a caller
         holding only the layer has left to do when that restore fails.
 
@@ -854,6 +857,12 @@ class BakeSessionStore(_BakeSessionStoreInternal):
         if not cmds.objExists(layer):
             return None
         cmds.delete(layer)
+        if session.get("made_root_layer"):
+            # The root layer Maya made with the bake's (the scene had none):
+            # gone with it, unless a layer was added under it since.
+            root = cmds.animLayer(query=True, root=True)
+            if root and not (cmds.animLayer(root, query=True, children=True) or []):
+                cmds.delete(root)
         for entry in session.get("layer_conversions", []):
             obj = BakeSessionStore.resolve_ref(entry.get("ref"))
             if not obj:

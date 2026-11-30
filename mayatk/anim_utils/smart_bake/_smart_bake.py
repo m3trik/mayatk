@@ -3198,6 +3198,7 @@ class SmartBake(_SmartBakeInternal):
         # Create override layer for standard channels (excludes visibility)
         override_layer = None
         if self.use_override_layer and remaining_to_bake:
+            had_root = bool(cmds.animLayer(query=True, root=True))
             override_layer = self._create_override_layer()
             result.override_layer = override_layer
             if session is not None:
@@ -3205,6 +3206,10 @@ class SmartBake(_SmartBakeInternal):
                 session["override_layer"] = bake_session.BakeSessionStore.node_ref(
                     override_layer
                 )
+                # Maya makes its root layer (BaseAnimation) with a scene's first
+                # layer and keeps it when that layer goes: said here, so the
+                # restore takes it too and a scene with no layers has none again.
+                session["made_root_layer"] = not had_root
 
         start, end = time_range
 

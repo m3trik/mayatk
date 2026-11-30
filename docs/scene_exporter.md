@@ -1,12 +1,14 @@
 # Scene Exporter
 
-One press of **Export** prepares the scene, holds it to its checks, writes the
-file, and hands the scene back as it was. The Scene Exporter runs an ordered
-list of fixes (**Tasks**) and gates (**Validation Checks**) over the scene,
-stops at a failed check to ask what to do, and writes FBX, GLB, both, or USD.
-Then it puts back every edit it staged for the write. In an FBX, each of the
-scene's takes rides out under its own name, and the scene's records (its
-shots, audio cues, materials, effects) ride with them.
+One press of **Export** takes a scene to its target. Its **Validation Checks**
+hold the scene to what a delivery must be, and a failed one stops the run
+before anything is written, naming the object. It writes FBX and USD, and GLB,
+which Maya does not export itself. What a target needs changed (**Tasks**:
+constraints and IK baked to keys, textures packed into the target's layout) is
+changed for the file only, on a layer and in staged copies, then put back, so
+one authored scene serves several targets, each a saved **Preset**. In an FBX,
+each of the scene's takes rides out under its own name, and the scene's
+records (its shots, audio cues, materials, effects) ride with them.
 
 The same panel ships in Maya (`mayatk`) and Blender (`blendertk`) over one
 engine, pythontk's `SceneExporterBase`; the differences are listed under
@@ -38,10 +40,11 @@ The panel's `?` holds the short form, and links the [Scene Exporter guide](https
 
 ## The panel
 
-![The panel set up: a versioned file name, Format, the Tasks and Checks lists, a preset saved](images/scene_exporter_setup.gif)
-*The file name typed with its tokens, its tooltip naming the file the export
-will write; Format inside Settings; the Tasks and Validation Checks lists; the
-whole setup saved as a preset and picked.*
+![The panel set up for a target: a versioned file name, FBX + GLB, the target's texture layout, the checks, a preset saved](images/scene_exporter_setup.gif)
+*The panel set up for a target: the file name typed with its version token,
+Format set to FBX + GLB, Texture Template set to Unity URP Lit (its Output row
+and Animation Output both at Export Copies: the scene untouched), the
+Validation Checks list, and the whole setup saved as a preset.*
 
 From the top:
 
@@ -141,10 +144,12 @@ row for it (see [What the file carries](#what-the-file-carries)).
 
 ## Checks
 
-![An export stopped by a check: the dialog, Cancel, the log naming the shape, the material fixed](images/scene_exporter_checks.gif)
-*One screw left on Maya's default material: the run stops at Check For Default
-Materials and asks; Cancel writes nothing, the log names the screw's shape, and
-the screw gets its material back.*
+![An export stopped by a check: the dialog and the log name the shape; fixed, every check passes and the FBX and GLB are written](images/scene_exporter_checks.gif)
+*The Validation Checks list, then an export with one screw left on Maya's
+default material: the run stops at Check For Default Materials and asks,
+naming the shape; Cancel writes nothing, and the log names it too. With the
+screw's material assigned, the same press passes every check and writes the
+FBX and the GLB.*
 
 | Group | Row | Default | Fails the export when |
 |:---|:---|:---|:---|
@@ -179,10 +184,13 @@ writable. A run with nobody to ask (a script, a batch) stops on a failed check.
 
 ## Export
 
-![The export that ships: progress, the log, the success banner](images/scene_exporter_export.gif)
-*The same scene exported again: the tasks and checks run in order, every check
-passes, the FBX is written, and the file read back holds the shots' takes; the
-scene's keys, materials and frame are as they were.*
+![The passing run's log: what it changed for the file alone, and put back](images/scene_exporter_export.gif)
+*The passing run's log, read for what it did for the file alone: the tools'
+metallic and roughness maps packed into one for Unity URP Lit, in staged
+copies; the gasket's constraint baked to keys on a layer of its own; eight
+takes named for the shots; the FBX, and the GLB converted from it. Then the
+lines that say what was put back: the scene's constraint, maps and keys are as
+they were.*
 
 A run, in order:
 
@@ -207,8 +215,8 @@ that ships a GLB adds a link that opens it in the WebXR preview.
 
 - **One take per take the shots declare.** A shot is one take named after it;
   a shot the sheet splits into takes ships each under its own name. The
-  example's FBX, read back: `A01_1`, `A01_2`, `B01`, `B02`, each over its own
-  frames. Maya's whole-timeline `Take 001` is removed. A scene with no shots
+  example's FBX, read back: `A01_1`, `A01_2`, `B01_1` to `B01_5`, `B02`, each
+  over its own frames. Maya's whole-timeline `Take 001` is removed. A scene with no shots
   ships one take fitted to its keys. Unity imports each take as a named
   animation clip: [Shot data in the FBX → Unity](shot_export_unity.md).
 - **The scene's records**, on the `data_export` node: each a JSON user property

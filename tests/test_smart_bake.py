@@ -1494,6 +1494,27 @@ class TestNondestructiveRestore(unittest.TestCase):
         cmds.currentTime(10)
         self.assertAlmostEqual(cmds.getAttr(f"{cube}.tx"), 5.0, places=3)
 
+    def test_restore_takes_the_root_layer_the_bake_made(self):
+        """REGRESSION: Maya makes its root layer (BaseAnimation) with a scene's first animation layer and keeps it
+        when that layer is deleted, so a scene with no layers had one after an export that baked (measured
+        2026-11-30 on a recorded export: layers [] before, ['BaseAnimation'] after). A root layer that stood before
+        the bake is the scene's own, and stays. Fixed: 2026-11-30"""
+        from maya import cmds
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        cube, loc, constraint = self._constraint_scene()
+        self.assertEqual(cmds.ls(type="animLayer"), [])
+        SmartBake(objects=[cube]).execute()
+        self.assertTrue(cmds.ls(type="animLayer"), "the case: the bake made its layer, and Maya the root with it")
+        self.assertTrue(SmartBake.restore().success)
+        self.assertEqual(cmds.ls(type="animLayer"), [], "no layer of the bake's is left")
+
+        own = cmds.animLayer("ARTIST_LAYER")  # the scene's own layer: Maya makes the root with it
+        root = cmds.animLayer(query=True, root=True)
+        SmartBake(objects=[cube]).execute()
+        self.assertTrue(SmartBake.restore().success)
+        self.assertEqual(sorted(cmds.ls(type="animLayer")), sorted([root, own]), "the scene's own layers stay")
+
     # -- IK (latent-bug regression) ---------------------------------------
 
     def test_ik_survives_layer_bake_and_restore(self):
