@@ -94,15 +94,16 @@ class UvDiagnostics:
         """
         before = cls.find_non_manifold_uvs(objects)
         total = sum(len(v) for v in before.values())
-        for shape, uvs in before.items():
-            faces = cmds.ls(
-                cmds.polyListComponentConversion(uvs, fromUV=True, toFace=True),
-                flatten=True,
-            )
-            if not faces:
-                continue
-            cmds.polyMapDel(faces)
-            cmds.polyAutoProjection(faces, ch=False, insertBeforeDeformers=True)
+        with CoreUtils.preserved_selection():  # polyAutoProjection selects the faces it maps
+            for shape, uvs in before.items():
+                faces = cmds.ls(
+                    cmds.polyListComponentConversion(uvs, fromUV=True, toFace=True),
+                    flatten=True,
+                )
+                if not faces:
+                    continue
+                cmds.polyMapDel(faces)
+                cmds.polyAutoProjection(faces, ch=False, insertBeforeDeformers=True)
         remaining = sum(len(v) for v in cls.find_non_manifold_uvs(objects).values())
         return {"total": total, "fixed": total - remaining, "remaining": remaining}
 

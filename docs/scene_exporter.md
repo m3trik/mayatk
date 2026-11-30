@@ -62,7 +62,7 @@ From the top:
 - **• • •**: the log. A node named in it is a link that shows the node in the
   Outliner; the run's last lines open its log file and the output folder.
 - The footer: the run's progress bar. Hold Esc over the panel to cancel before
-  the file is written. It ends on *Export complete*, *Export cancelled* or
+  the file is written. It ends on *Export complete*, *Export canceled* or
   *Export aborted — see the log*.
 
 A row that cannot apply to what is chosen is hidden, and keeps its value:

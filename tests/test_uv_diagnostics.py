@@ -500,6 +500,14 @@ class TestNonManifoldUvs(MayaTkTestCase):
             "polyInfo should agree the mesh is clean",
         )
 
+    def test_repair_leaves_the_selection_as_it_found_it(self):
+        """Bug: re-projecting the repaired faces left them selected. Fixed: 2026-11-29."""
+        xform, _shape = self._make_corrupt_strip()
+        kept = cmds.polyCube(ch=False, name="repair_kept")[0]
+        cmds.select(kept)
+        UvDiagnostics.repair_non_manifold_uvs([xform])
+        self.assertEqual(cmds.ls(selection=True), [kept])
+
     def test_repaired_mesh_unfolds(self):
         from mayatk import Plugins
 

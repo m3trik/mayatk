@@ -3988,6 +3988,18 @@ class TestUvPanelOperations(MayaTkTestCase):
             self.assertGreaterEqual(min(u0, v0), -1e-4)
             self.assertLessEqual(max(u1, v1), 1.0 + 1e-4)
 
+    def test_auto_project_leaves_the_selection_as_it_found_it(self):
+        """Bug: ``polyAutoProjection`` selects the faces it maps, so every projected mesh was left face-selected
+        (the viewport's stipple). Fixed: 2026-11-29."""
+        cubes = [cmds.polyCube(ch=False)[0] for _ in range(2)]
+        kept = cmds.polyCube(ch=False, name="ap_kept")[0]
+        cmds.select(kept)
+        UvUtils.auto_project(cubes)
+        self.assertEqual(cmds.ls(selection=True), [kept])
+        cmds.select(cubes)
+        UvUtils.auto_project()
+        self.assertEqual(cmds.ls(selection=True), cubes)
+
     def test_auto_project_progress_can_stop_the_run(self):
         cubes = [cmds.polyCube(ch=False)[0] for _ in range(3)]
         result = UvUtils.auto_project(cubes, progress_callback=lambda *a: False)

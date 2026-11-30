@@ -1828,6 +1828,7 @@ class UvUtils(ptk.HelpMixin):
 
     @classmethod
     @CoreUtils.undoable
+    @CoreUtils.preserved_selection()  # polyAutoProjection selects the faces it maps
     @CoreUtils.selected
     def auto_project(
         cls,
