@@ -826,9 +826,10 @@ class BakeSessionStore(_BakeSessionStoreInternal):
         an export, where the scene authored them in centimetres (a cf=100 on
         the loom auto-bend channels). So the factors the session recorded
         before the bake (``layer_conversions``) are re-pinned right after.
-        The root layer Maya made with the bake's (``made_root_layer``: the
-        scene had no layer before) goes with it, so a scene with no layers has
-        none again; a root that stood before the bake is the scene's own.
+        The root layer Maya made with the bake's (marked as the bake's when the
+        scene had no layer before) goes once no layer is under it, however its
+        layer went, so a scene with no layers has none again; a root that stood
+        before the bake is the scene's own.
         Step 1 of :meth:`restore_session`, and the whole of what a caller
         holding only the layer has left to do when that restore fails.
 
@@ -842,6 +843,8 @@ class BakeSessionStore(_BakeSessionStoreInternal):
         Returns:
             The deleted layer's name, or None when there was none to delete.
         """
+        from mayatk.anim_utils._anim_utils import AnimUtils
+
         warnings = warnings if warnings is not None else []
         layer_ref = session.get("override_layer")
         if layer is None:
@@ -853,16 +856,13 @@ class BakeSessionStore(_BakeSessionStoreInternal):
                     f"Override layer '{layer_ref.get('name')}' not found — "
                     "already deleted?"
                 )
+                AnimUtils._drop_made_root()  # gone by hand: its root goes still
                 return None
         if not cmds.objExists(layer):
+            AnimUtils._drop_made_root()
             return None
         cmds.delete(layer)
-        if session.get("made_root_layer"):
-            # The root layer Maya made with the bake's (the scene had none):
-            # gone with it, unless a layer was added under it since.
-            root = cmds.animLayer(query=True, root=True)
-            if root and not (cmds.animLayer(root, query=True, children=True) or []):
-                cmds.delete(root)
+        AnimUtils._drop_made_root()
         for entry in session.get("layer_conversions", []):
             obj = BakeSessionStore.resolve_ref(entry.get("ref"))
             if not obj:

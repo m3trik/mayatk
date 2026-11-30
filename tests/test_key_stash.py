@@ -603,10 +603,26 @@ class KeyStashTestCase(MayaTkTestCase):
         empty = cmds.createNode("animCurveTL", name="empty_curve")
         with self.assertRaises(ValueError):
             AnimUtils.create_preview_layer({f"{self.cube}.translateX": empty})
-        # The root layer Maya creates alongside the first layer stays; ours is gone.
-        self.assertEqual(
-            [lyr for lyr in cmds.ls(type="animLayer") if lyr != "BaseAnimation"], []
-        )
+        # Ours is gone, and the root layer Maya made with it (the scene had none). Fixed: 2026-11-30
+        self.assertEqual(cmds.ls(type="animLayer"), [])
+
+    def test_a_removed_preview_takes_the_root_it_made_and_leaves_one_the_scene_had(self):
+        """Maya makes its root layer with a scene's first layer and keeps it when that layer goes: a preview left
+        BaseAnimation in a scene that had no layers (the review of 2026-11-30, a sibling of Smart Bake's). Added:
+        2026-11-30"""
+        cmds.setKeyframe(self.cube, attribute="translateX", time=1, value=0)
+        cmds.setKeyframe(self.cube, attribute="translateX", time=10, value=5)
+        curve = cmds.listConnections(f"{self.cube}.translateX", type="animCurve")[0]
+        source = cmds.duplicate(curve, name="preview_source")[0]
+        layer = AnimUtils.create_preview_layer({f"{self.cube}.translateX": source})
+        self.assertTrue(AnimUtils.remove_preview_layer(layer))
+        self.assertEqual(cmds.ls(type="animLayer"), [])
+
+        own = cmds.animLayer("ARTIST_LAYER")
+        root = cmds.animLayer(query=True, root=True)
+        layer = AnimUtils.create_preview_layer({f"{self.cube}.translateX": source})
+        self.assertTrue(AnimUtils.remove_preview_layer(layer))
+        self.assertEqual(sorted(cmds.ls(type="animLayer")), sorted([root, own]), "the scene's own layers stay")
 
     def test_remove_preview_layer_refuses_non_layers(self):
         self.assertFalse(AnimUtils.remove_preview_layer(None))
