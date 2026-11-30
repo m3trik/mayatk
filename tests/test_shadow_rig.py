@@ -70,6 +70,38 @@ class TestShadowRig(MayaTkTestCase):
         self.cube = cmds.polyCube(name="Box", width=2, height=2, depth=2)[0]
         self._textures = []
 
+    def test_a_new_source_stands_above_what_it_shadows(self):
+        """Bug: a source was created at (5, 10, 5) whatever it shadowed: 10 cm off the floor in a centimeter
+        scene, under a 1 m cart's top, the first preview fanned its shadow across the room. Fixed: 2026-11-30."""
+        cart = cmds.polyCube(name="Cart", width=80, height=100, depth=60)[0]
+        cmds.move(22, 50, 74, cart)
+        x, y, z = ShadowRig.source_position([cart])
+        self.assertGreaterEqual(y, 200.0 - 1e-6, "its top (100) and its size (100) above the floor")
+        rise, run = y - 100.0, math.hypot(x - 22.0, z - 74.0)
+        self.assertTrue(40.0 <= math.degrees(math.atan2(rise, run)) <= 70.0)
+        self.assertEqual(tuple(ShadowRig.source_position([])), ShadowRig.DEFAULT_SOURCE_POSITION, "nothing casts")
+
+    def test_a_source_is_placed_by_what_casts_not_by_the_raw_selection(self):
+        """A vertex picks its object, a light in the selection is no caster, and a source made through any path
+        stands there; an existing one is never moved (the second review, 2026-11-30)."""
+        cart = cmds.polyCube(name="Cart", width=80, height=100, depth=60)[0]
+        cmds.move(22, 50, 74, cart)
+        light = cmds.spotLight(name="farLight")
+        cmds.move(800, 900, 800, cmds.listRelatives(light, parent=True)[0])
+        expected = ShadowRig.source_position([cart])
+        self.assertEqual(ShadowRig.source_position([cart + ".vtx[0]"]), expected, "a vertex measures its object")
+        self.assertEqual(ShadowRig.source_position([cart, "farLight"]), expected, "a light is no caster")
+        made = ShadowRig.ensure_source("placedSource", targets=[cart])
+        self.assertAlmostEqual(cmds.xform(made, query=True, translation=True, worldSpace=True)[1], expected[1], 3)
+        cmds.move(0, 5, 0, made)
+        ShadowRig.ensure_source("placedSource", targets=[cart])
+        self.assertAlmostEqual(cmds.xform(made, query=True, translation=True, worldSpace=True)[1], 5.0, 3)
+        rig = ShadowRig.create([cart], texture_res=32, source_name="createdSource")
+        self.assertAlmostEqual(
+            cmds.xform(rig.light, query=True, translation=True, worldSpace=True)[1], expected[1], 3,
+            "create() places its new source above its targets too",
+        )
+
     def tearDown(self):
         for path in self._textures:
             try:
