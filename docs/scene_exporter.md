@@ -34,7 +34,7 @@ and Blender](#maya-and-blender) · [Calling it from code](#calling-it-from-code)
 5. Press **Export**. The footer shows the run's progress and the log below the
    button shows each step. A check that fails stops the run and asks.
 
-The panel's `?` button holds the short form of this page.
+The panel's `?` holds the short form, and links the [Scene Exporter guide](https://github.com/m3trik/tentacle/blob/main/docs/tools/scene_exporter.md): what sets it apart, at a glance. This page is the complete reference.
 
 ## The panel
 
@@ -234,7 +234,7 @@ that ships a GLB adds a link that opens it in the WebXR preview.
   Ctrl+Z is still your own. The viewport stops redrawing, and the selection is
   put back.
 - Everything staged for the write is put back, last first, however the run
-  ends (written, cancelled, stopped by a check, or failed): the unit, the
+  ends (written, canceled, stopped by a check, or failed): the unit, the
   workspace, the flattened joints, the takes and bake range, and, while their
   Output row is at Export Copies, the bake, the texture and key edits and the
   LOD groups Generate Missing made.
