@@ -54,7 +54,7 @@ Every class is available from the package root (`mtk.NodeUtils`) and loads on fi
 | `uv_utils` | Unwrap, pack and transfer UVs, [Texture Combine](texture_combine.md), Rizom bridge |
 | `xform_utils` | Freeze and restore transforms, pivots, alignment and placement, matrices |
 
-To find any public name, search the installed source: `python -m pythontk ops run api.search "query=<words>"`. See also: [changelog](../CHANGELOG.md) · [tests](../tests/README.md) · [contributing](../AGENTS.md) · [issues](https://github.com/m3trik/mayatk/issues).
+To find any public name, search the installed source: `python -m pythontk ops run api.search "query=<words>"`. Over MCP, an agent gets the same search and runs its calls in a Maya started for it ([setup](https://github.com/m3trik/m3trik/blob/main/docs/AGENT_INSTRUCTIONS.md#elsewhere)). See also: [changelog](../CHANGELOG.md) · [tests](../tests/README.md) · [contributing](../AGENTS.md) · [issues](https://github.com/m3trik/mayatk/issues).
 
 ## Install
 
