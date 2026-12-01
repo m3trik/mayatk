@@ -310,13 +310,17 @@ Above the table:
   whose words match every word typed show (a step's ID, name and status, its
   objects' names and behaviors); a view alone, too.
 
-**The Task line** heads the table, as the Unity manifest's: the sheet it reads
-and a chip each behavior the steps use, with what Build does with it for every
-row (Key, Marker ◆, Off struck). Click it: the detail is the task's, each
-behavior a component whose choice is its mode (the header menu's, kept with the
-scene). A step's line carries its column rows (its page, its voice, its going
-on: what its own cells make, `BuilderStep.made`) as quiet chips, built by the
-tool that runs the steps.
+**Settings**, at the end of the sheet's row (as the Unity manifest's): the
+detail shows the sheet it reads and each behavior the steps use as a component
+whose choice is what Build does with it for every row (Key, Marker ◆, Off: the
+header menu's, kept with the scene), with its eye. Choosing a line shows that
+line again; the table is the sheet alone. A step's line carries its column rows
+(its page, its voice, its going on: what its own cells make,
+`BuilderStep.made`) as quiet chips, built by the tool that runs the steps. Its
+Description cell says the step's name where the sheet writes one (Step Name),
+its whole Description on a hover and in its header; **Add Object** there gives
+the step the object selected in the scene, then its first behavior (a Local
+Edit: `ManifestEdits.add_object`).
 
 Under the table, the selected line as an inspector (drag the splitter to fold
 it away): its header (a step's ID, name, words, status, issues and Notes; an
@@ -343,7 +347,7 @@ it, so its chips start struck: right-click one and pick Key or Marker for Every 
 (or set each type in the header menu's Behaviors). A chip's click shows its
 component alone below the table (Show All for the rest). A behavior's several
 rows on one line (a step's buttons or answers) are one chip, its rows the
-entries of its component. The Task line's detail gives each behavior an eye:
+entries of its component. Settings gives each behavior an eye:
 hidden, its chips leave the table until one needs a look (Advance starts
 hidden; the header menu's Show Edited Hidden Behaviors shows an edited one
 too), and the header menu's Chip Labels sets how much a chip says, from Type
