@@ -191,7 +191,7 @@ header menu, one for both ways of Visibility:
 Marker and Off take no keys out: a behavior keyed before keeps its keys.
 
 ![A chip's menu, a behavior set to Marker, and one added with +](images/shot_manifest_behaviors.gif)
-*SCREW_1's Hide chip opens its menu; at Marker, Build keys no Hide and puts
+*SCREW_1's Hide chip opens its menu (its right-click; a click shows its component below the table); at Marker, Build keys no Hide and puts
 one marker on the timeline naming every object it hides (the four screws and
 the filter), and leaves the keys they had. The + gives KEY a Show the sheet
 does not ask for.*
@@ -310,8 +310,23 @@ Above the table:
   whose words match every word typed show (a step's ID, name and status, its
   objects' names and behaviors); a view alone, too.
 
-Under the table, the selected row's detail: its words, its behaviors' states
-and every issue its tooltips list (drag the splitter to fold it away).
+**The Task line** heads the table, as the Unity manifest's: the sheet it reads
+and a chip each behavior the steps use, with what Build does with it for every
+row (Key, Marker ◆, Off struck). Click it: the detail is the task's, each
+behavior a component whose choice is its mode (the header menu's, kept with the
+scene). A step's line carries its column rows (its page, its voice, its going
+on: what its own cells make, `BuilderStep.made`) as quiet chips, built by the
+tool that runs the steps.
+
+Under the table, the selected line as an inspector (drag the splitter to fold
+it away): its header (a step's ID, name, words, status, issues and Notes; an
+object's name and step), then a component each behavior: its tick keeps it or
+takes it away here (a Local Edit), its state, its menu, what it keys, its row's
+own Notes (one to one with the sheet), and the
+look values its recipe takes from a row (fade, opacity, pulses) at the object's
+level, one it has of its own edged in the redline's colour, its right-click
+Revert taking the sheet's again. Several object lines selected show the
+behaviors they share, a value or a tick set on each.
 
 **Notes**, the last column, is hidden until shown from the header's column
 menu: the sheet's Notes, for people and never read. A step's row shows its own
@@ -324,8 +339,15 @@ manifest: each in its state's color and led by its glyph (a note to build
 or to re-key, a warning, an error, a pencil where a Local Edit added it;
 built ones plain), a type set to Marker led by ◆, and one off or taken away
 here struck through. A behavior a sentence only implies is Off until you set
-it, so its chips start struck: click one and pick Key or Marker for Every Row
-(or set each type in the header menu's Behaviors). Each has its own tooltip and
+it, so its chips start struck: right-click one and pick Key or Marker for Every Row
+(or set each type in the header menu's Behaviors). A chip's click shows its
+component alone below the table (Show All for the rest). A behavior's several
+rows on one line (a step's buttons or answers) are one chip, its rows the
+entries of its component. The Task line's detail gives each behavior an eye:
+hidden, its chips leave the table until one needs a look (Advance starts
+hidden; the header menu's Show Edited Hidden Behaviors shows an edited one
+too), and the header menu's Chip Labels sets how much a chip says, from Type
+Only to Full. Each has its own tooltip and
 menu (on or off for that object while its type is keyed or marked, its Key /
 Marker / Off for every row, the page that edits it), and a
 + gives the object a behavior its kind offers that it lacks: a checkbox list
