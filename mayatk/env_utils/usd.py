@@ -1616,7 +1616,7 @@ class UsdUtils(ptk.HelpMixin):
         options: Optional[Dict[str, Any]] = None,
         return_new_nodes: bool = True,
         read_animation: bool = True,
-        conform: bool = False,
+        conform: bool = True,
         material_names: str = "shader",
     ) -> List[str]:
         """Import a USD file, optionally isolated into a namespace.
@@ -1646,8 +1646,11 @@ class UsdUtils(ptk.HelpMixin):
                 wins over this flag.
             conform: Parent the imported roots under a group that brings a
                 stage in another unit or up axis into this scene's
-                (:meth:`stage_conform`, :meth:`conform_roots`) -- for a foreign
-                layer. Off for a layer the bridge wrote for this scene.
+                (:meth:`stage_conform`, :meth:`conform_roots`); default on, so
+                a stage lands at the size and orientation it states (mayaUsd
+                converts neither). A stage in Maya's own frame (centimetres,
+                +Y up) needs none and gets no group. Off only for a layer
+                written for this scene in another frame on purpose.
             material_names: What carries an imported material's name --
                 ``"shader"`` (default): the surface shader takes the Material
                 prim's name and its group ``<name>SG``, Maya's own spelling and

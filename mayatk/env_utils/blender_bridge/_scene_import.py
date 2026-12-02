@@ -1126,7 +1126,10 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 # mayaUsd's own shading names: the replay below keys each
                 # material on its shading GROUP (the Material prim's name).
                 new_nodes = UsdUtils.import_scene(
-                    maya_path, namespace=ns, material_names="shading_group"
+                    maya_path,
+                    namespace=ns,
+                    material_names="shading_group",
+                    conform=False,  # the conversion wrote it in this scene's frame
                 )
                 # Empties -> correct node types, the USD way round: every
                 # Empty arrives SHAPELESS (Xform prims), so the point markers

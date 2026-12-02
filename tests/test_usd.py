@@ -1126,6 +1126,22 @@ class TestForeignLayerImport(_AuthoredLayers):
     """What ``import_scene`` owes a layer neither DCC wrote: the motion the file
     states between its samples, and each material under its own name."""
 
+    def test_a_stage_lands_at_the_size_it_states_by_default(self):
+        """mayaUsd converts no unit: a metre stage read as Maya's centimetres
+        landed 100x small (measured 2026-12-02: a CAD master's screw at 0.005
+        for 0.5 cm). ``import_scene`` conforms by default."""
+        from pxr import Gf, UsdGeom
+
+        path, stage = self._new_stage("metres.usda")
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+        UsdGeom.Xform.Define(stage, "/marker").AddTranslateOp().Set(Gf.Vec3d(1, 0, 0))
+        stage.GetRootLayer().Save()
+
+        UsdUtils.import_scene(path)
+        (marker,) = cmds.ls("marker", long=True)
+        self.assertAlmostEqual(cmds.xform(marker, q=True, ws=True, t=True)[0], 100.0, places=4)
+
     def test_sparse_samples_read_as_usd_interpolates_them(self):
         """USD is linear between samples. mayaUsd's reader keys with Maya's
         GLOBAL default tangent, so under the stock ``auto`` a two-sample move
