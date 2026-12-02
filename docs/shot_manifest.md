@@ -323,12 +323,15 @@ the step the object selected in the scene, then its first behavior (a Local
 Edit: `ManifestEdits.add_object`).
 
 Under the table, the selected line as an inspector (drag the splitter to fold
-it away): its header (a step's ID, name, words, status, issues and Notes; an
-object's name and step), then a component each behavior: its tick keeps it or
+it away): its header, a property grid of its cells (a step's Step, Name,
+Description, Voice, Placard, Sound and Notes, then its status and issues; an
+object's Object, Step and Notes): each Local Edits may change a field, an edit
+in the redline's colour with Sheet's to go back, each it may not text saying
+why on a hover. Then a component each behavior: its tick keeps it or
 takes it away here (a Local Edit), its state, its menu, what it keys, its row's
 own Notes (one to one with the sheet), and the
 look values its recipe takes from a row (fade, opacity, pulses) at the object's
-level, one it has of its own edged in the redline's colour, its right-click
+level, one it has of its own edged and written in the redline's colour, its right-click
 Revert taking the sheet's again. Several object lines selected show the
 behaviors they share, a value or a tick set on each.
 
@@ -336,7 +339,9 @@ behaviors they share, a value or a tick set on each.
 menu: the sheet's Notes, for people and never read. A step's row shows its own
 and those of its rows that name no object; an object's, those of the rows that
 name it. Double-click one to write your own: a Local Edit, as the Unity
-manifest keeps one.
+manifest keeps one. A double-click edits what any editable cell shows (a step's
+shot name, the name or description in its Description cell, an object's name,
+Notes), the same edit its header's field makes.
 
 Each object's behaviors are chips in the Behaviors cell, as in the Unity
 manifest: each in its state's color and led by its glyph (a note to build
@@ -345,7 +350,8 @@ built ones plain), a type set to Marker led by ◆, and one off or taken away
 here struck through. A behavior a sentence only implies is Off until you set
 it, so its chips start struck: right-click one and pick Key or Marker for Every Row
 (or set each type in the header menu's Behaviors). A chip's click shows its
-component alone below the table (Show All for the rest). A behavior's several
+behavior alone below the table, under a line naming it, with no header (Show
+All, or Show the Whole Line, for the rest). A behavior's several
 rows on one line (a step's buttons or answers) are one chip, its rows the
 entries of its component. Settings gives each behavior an eye:
 hidden, its chips leave the table until one needs a look (Advance starts
