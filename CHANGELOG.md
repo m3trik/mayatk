@@ -1,6 +1,7 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-02 -- Changed: the Scene Exporter's USD format writes the run's `materials` record as its materials (`env_utils/scene_exporter/_scene_exporter.py` `_write_usd` -> `ptk.SceneExporterBase._state_usd_materials`), each map in `textures/` beside the layer.** The FBX's and the GLB's statement, where mayaUsd drops a `bump2d` / `aiNormalMap` normal map. Its UV set: `map1` (Maya keeps its set names).
 - **2026-12-02 -- Changed: `UsdUtils.import_scene` conforms a stage to this scene by default (`conform=True`; `env_utils/usd.py`): a stage lands at the size and up axis it states, where mayaUsd converts neither; a stage in Maya's own frame gets no group. The Blender bridge's payload, written for this scene, passes `conform=False` (`blender_bridge/_scene_import.py`).** Measured 2026-12-02: a metre CAD master's screw landed at 0.005 for 0.5 cm.
   - Test(s): `tests/test_usd.py` new `TestForeignLayerImport.test_a_stage_lands_at_the_size_it_states_by_default`; `test_usd`, `test_scene_import`, `test_blender_bridge`, `test_scene_exporter`, `test_lods`: 1010 tests, 0 failures, 0 skipped. blendertk's five USD modules: 965 checks passed.
 - **2026-12-02 -- Moved: `UsdUtils.author_lod_variants`, `expand_lod_variants` and `skinning_methods` to pythontk's `UsdLayers` (`env_utils/usd.py`; `MOVED_NAMES` rows).** Pure `pxr`, identical in mayatk and blendertk: written once there, over the host's own USD (`ptk.UsdLayers.author_lod_variants`). The Scene Exporter's USD write and `UsdUtils.import_scene` call it; nothing else changes.
