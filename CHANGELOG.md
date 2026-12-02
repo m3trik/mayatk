@@ -1,6 +1,8 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-02 -- Moved: `UsdUtils.author_lod_variants`, `expand_lod_variants` and `skinning_methods` to pythontk's `UsdLayers` (`env_utils/usd.py`; `MOVED_NAMES` rows).** Pure `pxr`, identical in mayatk and blendertk: written once there, over the host's own USD (`ptk.UsdLayers.author_lod_variants`). The Scene Exporter's USD write and `UsdUtils.import_scene` call it; nothing else changes.
+  - Test(s): the 49 modules it reaches, 3676 tests, 0 failures (44 skipped); `test_scene_exporter`'s USD LOD export alone, in Maya: 1 passed, 0 skipped (`ptk.UsdLayers` over mayaUsd's own pxr).
 - **2026-12-01 -- Docs: the default template's Step Name and Notes columns; where a sentence sheet's Notes show (`docs/shot_manifest.md`).**
 - **2026-12-01 -- Docs: the Shot Manifest's Name and Description columns and a header of the line's own cells (`docs/shot_manifest.md`).**
 - **2026-12-01 -- Docs: the Shot Manifest's header as a property grid, a chip's click its behavior alone, in-place edits (`docs/shot_manifest.md`).**

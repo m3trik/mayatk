@@ -272,6 +272,11 @@ DEFAULT_INCLUDE = {
 #: read raises MovedNameError naming the new home. ``{name: (new home, version)}``;
 #: a move adds its names here in the same change set.
 MOVED_NAMES = {
+    # Pure pxr, identical in mayatk and blendertk: written once in pythontk,
+    # over the host's own USD (2026-12-02).
+    "UsdUtils.author_lod_variants": ("pythontk.UsdLayers.author_lod_variants", "0.37.0"),
+    "UsdUtils.expand_lod_variants": ("pythontk.UsdLayers.expand_lod_variants", "0.37.0"),
+    "UsdUtils.skinning_methods": ("pythontk.UsdLayers.skinning_methods", "0.37.0"),
     # The Scene Exporter's informational LOD listing retired with its row
     # (2026-11-10): every export reads the LOD groups, and the LODs row
     # decides what ships.

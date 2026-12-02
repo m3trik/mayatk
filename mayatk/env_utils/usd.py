@@ -1057,168 +1057,6 @@ class UsdUtils(ptk.HelpMixin):
         merged.update(options or {})
         return {"type": cls.IMPORT_TRANSLATOR, "options": cls.options_string(merged)}
 
-    @staticmethod
-    def author_lod_variants(usd_path: str, plan: List[Dict[str, Any]]) -> List[str]:
-        """State each LOD group of *plan* as a variant set ``LOD`` in the layer
-        at *usd_path*, in place: variants ``LOD0..n`` (the convention engines'
-        USD importers read), each holding its one level, LOD0 selected -- what
-        a reader without LOD support composes. *plan* is
-        ``ptk.LodChain.variant_plan``.
-
-        A group is found by name among the layer's prims, its levels among its
-        children (each host's writer re-roots or sanitizes its paths its own
-        way); a group found nowhere is left out of the return, for the caller
-        to say. A layer this session already holds is read again from disk
-        first (the writer just replaced it), and a group whose levels the
-        layer cannot move is left as written. Identical in mayatk and
-        blendertk (``check_dcc_twins.py``): pure pxr.
-
-        Returns:
-            The groups stated, by prim path.
-        """
-        from pxr import Sdf
-
-        layer = Sdf.Layer.Find(str(usd_path))
-        if layer is not None:
-            layer.Reload(True)  # forced: an unforced reload trusts the file's time stamp
-        else:
-            layer = Sdf.Layer.FindOrOpen(str(usd_path))
-        if layer is None:
-            return []
-        prims: List[Any] = []
-        layer.Traverse(
-            Sdf.Path.absoluteRootPath,
-            lambda path: prims.append(path)
-            if path.IsPrimPath() and not path.ContainsPrimVariantSelection()
-            else None,
-        )
-        def children(p):
-            spec = layer.GetPrimAtPath(p)
-            return set(spec.nameChildren.keys()) if spec is not None else set()
-
-        # Every group found before any is edited, then the deepest first: an
-        # outer group's edit moves the inner one's prims into its variant, so
-        # read after it they were gone (2026-11-10 review: nested groups raised).
-        found = []
-        for entry in plan:
-            levels = list(entry["levels"])
-            path = next((p for p in prims if p.name == entry["group"] and set(levels) <= children(p)), None)
-            if path is not None:
-                found.append((path, entry, levels))
-        found.sort(key=lambda item: -item[0].pathElementCount)
-        stated = []
-        for path, entry, levels in found:
-            spec = layer.GetPrimAtPath(path)
-            if spec is None or "LOD" in spec.variantSets:
-                continue
-            edit = Sdf.BatchNamespaceEdit()
-            for level in levels:
-                edit.Add(path.AppendChild(level), Sdf.Path.emptyPath)
-            if not layer.CanApply(edit):
-                continue
-            variant_set = Sdf.VariantSetSpec(spec, "LOD")
-            for variant, level in zip(entry["variants"], levels):
-                Sdf.VariantSpec(variant_set, variant)
-                Sdf.CopySpec(
-                    layer,
-                    path.AppendChild(level),
-                    layer,
-                    path.AppendVariantSelection("LOD", variant).AppendChild(level),
-                )
-            spec.variantSetNameList.Prepend("LOD")
-            layer.Apply(edit)
-            spec.variantSelections["LOD"] = entry["variants"][0]
-            stated.append(str(path))
-        if stated:
-            layer.Save()
-        return stated
-
-    @staticmethod
-    def expand_lod_variants(usd_path: str, dst: Optional[str] = None) -> Optional[str]:
-        """A copy of the layer at *usd_path* with every ``LOD`` variant set
-        expanded into its levels as plain children, for a host import that
-        would otherwise read the selected variant alone.
-
-        A set is expanded only when every variant is named ``LOD<n>`` within
-        ``ptk.LodChain.MAX_LEVELS`` (any other set called ``LOD`` is no level
-        set, and stays). A variant holding one prim gives it the level's name,
-        ``<group>_LOD<n>``; one holding several keeps their names, each name
-        another variant already took getting ``_LOD<n>`` -- so no level
-        overwrites another. Read off the layer's own specs (no stage is
-        composed), written to *dst* (default a ``ptk.TempArtifacts`` file),
-        its asset paths made absolute so the copy reads the source's textures
-        and sublayers from anywhere. Identical in mayatk and blendertk
-        (``check_dcc_twins.py``): pure pxr.
-
-        Returns:
-            The expanded copy's path, or None when the layer states no LOD
-            variant set (import the source as it is).
-        """
-        import os
-        import re
-
-        from pxr import Sdf
-        from pxr import UsdUtils as PxrUsdUtils
-
-        layer = Sdf.Layer.FindOrOpen(str(usd_path))
-        if layer is None:
-            return None
-        named = re.compile(r"^LOD(\d+)$")
-
-        def levels_of(spec) -> Optional[List[Tuple[int, Any]]]:
-            if spec is None or "LOD" not in spec.variantSets:
-                return None
-            variants = spec.variantSets["LOD"].variants
-            indices = {name: named.match(name) for name in variants.keys()}
-            if not indices or not all(indices.values()):
-                return None
-            levels = sorted((int(m.group(1)), variants[name]) for name, m in indices.items())
-            return levels if levels[-1][0] < ptk.LodChain.MAX_LEVELS else None
-
-        found: List[Any] = []
-        layer.Traverse(
-            Sdf.Path.absoluteRootPath,
-            lambda path: found.append(path)
-            if path.IsPrimPath()
-            and not path.ContainsPrimVariantSelection()
-            and levels_of(layer.GetPrimAtPath(path))
-            else None,
-        )
-        if not found:
-            return None
-        copy = Sdf.Layer.CreateAnonymous(".usda")
-        copy.TransferContent(layer)
-        for path in found:
-            spec = copy.GetPrimAtPath(path)
-            taken = set(spec.nameChildren.keys())
-            for index, variant in levels_of(spec):
-                children = list(variant.primSpec.nameChildren.values())
-                for child in children:
-                    if len(children) == 1:
-                        target = ptk.LodChain.level_name(path.name, index)
-                    else:
-                        target = child.name if child.name not in taken else f"{child.name}_LOD{index}"
-                    if target in taken:
-                        continue  # a direct child of that name stays as authored
-                    taken.add(target)
-                    Sdf.CopySpec(copy, child.path, copy, path.AppendChild(target))
-            del spec.variantSets["LOD"]
-            if "LOD" in spec.variantSelections:
-                del spec.variantSelections["LOD"]
-            names = spec.variantSetNameList
-            for items in (names.explicitItems, names.prependedItems, names.appendedItems):
-                if "LOD" in items:
-                    items.remove("LOD")
-        PxrUsdUtils.ModifyAssetPaths(
-            copy,
-            lambda asset: layer.ComputeAbsolutePath(asset)
-            if asset and not os.path.isabs(asset)
-            else asset,
-        )
-        dst = dst or ptk.TempArtifacts("usd_lods").path(extension=".usda")
-        copy.Export(dst)
-        return dst
-
     @classmethod
     def single_root(cls, usd_path: str, name: Optional[str] = None) -> Optional[str]:
         """Put every root prim of the layer at *usd_path* under ONE root prim,
@@ -1358,32 +1196,6 @@ class UsdUtils(ptk.HelpMixin):
         layer.Save()
         return f"/{name}"
 
-    @staticmethod
-    def skinning_methods(usd_path: str) -> Dict[str, str]:
-        """``{prim path: skinning method}`` for every prim of the stage that authors
-        one -- ``"dualQuaternion"`` or ``"classicLinear"`` (``UsdSkelBindingAPI``'s
-        ``skinningMethod``). ``{}`` when the stage opens to nothing; a layer pxr
-        cannot read raises its ``Tf.ErrorException`` (a ``RuntimeError``) --
-        measured on damaged, truncated and empty layers alike.
-
-        The mirror of ``btk.UsdUtils.skinning_methods``, and the pull side of the
-        same contract: mayaUsd WRITES this attribute for a dual-quaternion
-        skinCluster but does not read it back, so an incoming skin binds linear
-        whatever the layer says. :meth:`BlenderSceneImport._apply_skinning_methods`
-        is what closes that.
-        """
-        from pxr import Usd, UsdSkel
-
-        stage = Usd.Stage.Open(str(usd_path))
-        if stage is None:
-            return {}
-        out: Dict[str, str] = {}
-        for prim in stage.Traverse():
-            attr = UsdSkel.BindingAPI(prim).GetSkinningMethodAttr()
-            if attr and attr.HasAuthoredValue():
-                out[str(prim.GetPath())] = str(attr.Get())
-        return out
-
     #: The ``skinningMethod`` value mayaUsd 0.30's importer CRASHES on -- see
     #: :meth:`dq_safe_source`. Maya segfaults; there is no exception to catch.
     _CRASHING_SKINNING_METHOD = "dualQuaternion"
@@ -1410,9 +1222,9 @@ class UsdUtils(ptk.HelpMixin):
             The prim paths, sorted; ``[]`` when there are none.
 
         Raises:
-            RuntimeError: pxr cannot read the layer (:meth:`skinning_methods`).
+            RuntimeError: pxr cannot read the layer (``ptk.UsdLayers.skinning_methods``).
         """
-        return cls._crashing_prims(cls.skinning_methods(usd_path))
+        return cls._crashing_prims(ptk.UsdLayers.skinning_methods(usd_path))
 
     @classmethod
     def live_read_options(
@@ -1500,7 +1312,7 @@ class UsdUtils(ptk.HelpMixin):
         A stage authoring no dangerous value is returned unchanged, so the common
         path allocates nothing.
         """
-        methods = cls.skinning_methods(usd_path)
+        methods = ptk.UsdLayers.skinning_methods(usd_path)
         risky = cls._crashing_prims(methods)
         if not risky:
             return usd_path, methods
@@ -1874,7 +1686,7 @@ class UsdUtils(ptk.HelpMixin):
         # test_usd_leg_cleans_namespace_when_import_itself_fails.
         # A layer stating LOD groups as variant sets (Unreal's, this exporter's)
         # imports one variant alone; expand them so every level arrives.
-        expanded = cls.expand_lod_variants(usd_path)
+        expanded = ptk.UsdLayers.expand_lod_variants(usd_path)
         if expanded:
             usd_path = expanded.replace("\\", "/")
         source, skin_methods = cls.dq_safe_source(usd_path)

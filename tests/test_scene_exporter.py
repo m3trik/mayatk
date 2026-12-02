@@ -5602,7 +5602,7 @@ class TestLodsOption(MayaTkTestCase):
         self.assertEqual([c.GetName() for c in chair.GetChildren()], ["chair_LOD0"])
         variants.SetVariantSelection("LOD2")
         self.assertEqual([c.GetName() for c in chair.GetChildren()], ["chair_LOD2"])
-        expanded = UsdUtils.expand_lod_variants(path, os.path.join(self.temp_dir, "expanded.usda"))
+        expanded = ptk.UsdLayers.expand_lod_variants(path, os.path.join(self.temp_dir, "expanded.usda"))
         flat = Usd.Stage.Open(expanded)
         chair = next(p for p in flat.Traverse() if p.GetName() == "chair")
         self.assertEqual(sorted(c.GetName() for c in chair.GetChildren()), ["chair_LOD0", "chair_LOD1", "chair_LOD2"])

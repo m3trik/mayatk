@@ -1170,12 +1170,12 @@ class SceneExporter(ptk.SceneExporterBase):
 
     def _author_lod_variants(self, written: str, selection: List[str]) -> None:
         """State the written LOD groups (authored and generated) as USD
-        variant sets ``LOD`` (``UsdUtils.author_lod_variants``). A ``.usdz`` is
+        variant sets ``LOD`` (``ptk.UsdLayers.author_lod_variants``). A ``.usdz`` is
         packaged already, and AR Quick Look reads no LOD: said, left as is."""
         from mayatk.edit_utils.lods import LodUtils
 
         plan = ptk.LodChain.variant_plan(LodUtils.groups(selection))
-        self._state_lod_variants(written, plan, UsdUtils.author_lod_variants)
+        self._state_lod_variants(written, plan, ptk.UsdLayers.author_lod_variants)
 
     #: What a GLB deliverable cannot ship without, whoever configured the run
     #: (see :meth:`_default_fbx_options` for each measurement): FBX2glTF embeds
