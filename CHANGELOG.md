@@ -1,6 +1,7 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-01 -- Docs: the Shot Manifest's header as a property grid, a chip's click its behavior alone, in-place edits (`docs/shot_manifest.md`).**
 - **2026-12-01 -- Docs: the Shot Manifest's Settings, Add Object and Description cell (`docs/shot_manifest.md`).** The Task line's paragraph says Settings now, as tentacle's panel has it.
 - **2026-12-01 -- Docs: the Shot Manifest guide says a chip's click and right-click, one chip a behavior on a line, the Task line's eye, Show Edited Hidden Behaviors and Chip Labels (`docs/shot_manifest.md`).**
 - **2026-11-30 -- Docs: the Shot Sequencer's and Shot Manifest's clips show the scene only where it acts (`docs/images/shot_sequencer_*`, `shot_manifest_*`, their stills and MP4s; `docs/shot_manifest.md`).** The Shot Sequencer's ripple, clips, tracks and shots clips are the panel alone (the viewport above them never changed); its overview and graph clips keep it, where the scene plays and Live Update moves the door. The Shot Manifest's clips have no viewport: the Shot Sequencer's timeline, where a build's shots land, spans the strip above the panel. The stories and captions are as before.
