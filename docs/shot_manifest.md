@@ -97,10 +97,12 @@ description. The tolerant `default` template reads:
 | Column | Headers it accepts | Holds |
 |:---|:---|:---|
 | Step | Step, ID, Number | The step ID: `A01.)`, or `A01`, `IN_01`, `B03.5` |
+| Step Name | Step Name | The step's name: the Name column |
 | Description | Description, Step Contents, Contents, Details | What happens; the behaviors are read from it |
 | Assets | Assets, Asset Names, Asset, Objects | The step's objects, one per line |
 | Voice | Audio, Voice, Voice Support, VO | Narration (optional) |
 | Behaviors | Behaviors, Behavior | Behavior names, when the template reads them from a column (optional) |
+| Notes | Notes | Production notes, for people and never read: the step's (optional) |
 
 | Step | Description | Assets |
 |:---|:---|:---|
@@ -317,17 +319,18 @@ header menu's, kept with the scene), with its eye. Choosing a line shows that
 line again; the table is the sheet alone. A step's line carries its column rows
 (its page, its voice, its going on: what its own cells make,
 `BuilderStep.made`) as quiet chips, built by the tool that runs the steps. Its
-Description cell says the step's name where the sheet writes one (Step Name),
-its whole Description on a hover and in its header; **Add Object** there gives
+Name cell holds its sheet's Step Name and its Description cell its description
+(the whole on a hover), as the Unity manifest's columns do; **Add Object** in its
+header gives
 the step the object selected in the scene, then its first behavior (a Local
 Edit: `ManifestEdits.add_object`).
 
 Under the table, the selected line as an inspector (drag the splitter to fold
-it away): its header, a property grid of its cells (a step's Step, Name,
-Description, Voice, Placard, Sound and Notes, then its status and issues; an
-object's Object, Step and Notes): each Local Edits may change a field, an edit
-in the redline's colour with Sheet's to go back, each it may not text saying
-why on a hover. Then a component each behavior: its tick keeps it or
+it away): its header, a property grid of its own cells (a step's Step, Name,
+Description and Notes, then its status and issues; an object's Object, Step and
+Notes): each Local Edits may change a field, an edit in the redline's colour
+with Sheet's to go back. What its rows say (its voice, its page) is their
+components'. Then a component each behavior: its tick keeps it or
 takes it away here (a Local Edit), its state, its menu, what it keys, its row's
 own Notes (one to one with the sheet), and the
 look values its recipe takes from a row (fade, opacity, pulses) at the object's
@@ -336,12 +339,13 @@ Revert taking the sheet's again. Several object lines selected show the
 behaviors they share, a value or a tick set on each.
 
 **Notes**, the last column, is hidden until shown from the header's column
-menu: the sheet's Notes, for people and never read. A step's row shows its own
-and those of its rows that name no object; an object's, those of the rows that
-name it. Double-click one to write your own: a Local Edit, as the Unity
+menu: the sheet's Notes, for people and never read. In a sheet written in cells
+a step's row shows its own and those of its rows that name no object, an
+object's those of the rows that name it; a sheet of sentences gives its step
+every row's. Double-click one to write your own: a Local Edit, as the Unity
 manifest keeps one. A double-click edits what any editable cell shows (a step's
-shot name, the name or description in its Description cell, an object's name,
-Notes), the same edit its header's field makes.
+shot name, its Name, its Description, an object's name, Notes), the same edit
+its header's field makes.
 
 Each object's behaviors are chips in the Behaviors cell, as in the Unity
 manifest: each in its state's color and led by its glyph (a note to build

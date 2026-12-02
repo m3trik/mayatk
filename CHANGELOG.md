@@ -1,6 +1,8 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-01 -- Docs: the default template's Step Name and Notes columns; where a sentence sheet's Notes show (`docs/shot_manifest.md`).**
+- **2026-12-01 -- Docs: the Shot Manifest's Name and Description columns and a header of the line's own cells (`docs/shot_manifest.md`).**
 - **2026-12-01 -- Docs: the Shot Manifest's header as a property grid, a chip's click its behavior alone, in-place edits (`docs/shot_manifest.md`).**
 - **2026-12-01 -- Docs: the Shot Manifest's Settings, Add Object and Description cell (`docs/shot_manifest.md`).** The Task line's paragraph says Settings now, as tentacle's panel has it.
 - **2026-12-01 -- Docs: the Shot Manifest guide says a chip's click and right-click, one chip a behavior on a line, the Task line's eye, Show Edited Hidden Behaviors and Chip Labels (`docs/shot_manifest.md`).**
