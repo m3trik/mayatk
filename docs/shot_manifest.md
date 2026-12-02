@@ -97,10 +97,12 @@ description. The tolerant `default` template reads:
 | Column | Headers it accepts | Holds |
 |:---|:---|:---|
 | Step | Step, ID, Number | The step ID: `A01.)`, or `A01`, `IN_01`, `B03.5` |
+| Step Name | Step Name | The step's name: the Name column |
 | Description | Description, Step Contents, Contents, Details | What happens; the behaviors are read from it |
 | Assets | Assets, Asset Names, Asset, Objects | The step's objects, one per line |
 | Voice | Audio, Voice, Voice Support, VO | Narration (optional) |
 | Behaviors | Behaviors, Behavior | Behavior names, when the template reads them from a column (optional) |
+| Notes | Notes | Production notes, for people and never read: the step's (optional) |
 
 | Step | Description | Assets |
 |:---|:---|:---|
@@ -337,9 +339,10 @@ Revert taking the sheet's again. Several object lines selected show the
 behaviors they share, a value or a tick set on each.
 
 **Notes**, the last column, is hidden until shown from the header's column
-menu: the sheet's Notes, for people and never read. A step's row shows its own
-and those of its rows that name no object; an object's, those of the rows that
-name it. Double-click one to write your own: a Local Edit, as the Unity
+menu: the sheet's Notes, for people and never read. In a sheet written in cells
+a step's row shows its own and those of its rows that name no object, an
+object's those of the rows that name it; a sheet of sentences gives its step
+every row's. Double-click one to write your own: a Local Edit, as the Unity
 manifest keeps one. A double-click edits what any editable cell shows (a step's
 shot name, its Name, its Description, an object's name, Notes), the same edit
 its header's field makes.
