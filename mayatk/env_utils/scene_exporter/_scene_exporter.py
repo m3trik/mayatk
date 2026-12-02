@@ -1166,23 +1166,18 @@ class SceneExporter(ptk.SceneExporterBase):
         )
         self.logger.info(f"USD written: {written}")
         self._author_lod_variants(written, selection)
-        from mayatk.env_utils.fbx_utils import FbxUtils
-
         # The record's materials over mayaUsd's own conversion (which drops a
         # bump2d / aiNormalMap normal map); Maya keeps its UV set names: map1.
-        from mayatk.env_utils._env_utils import EnvUtils
+        from mayatk.env_utils.fbx_utils import FbxUtils
         from mayatk.env_utils.material_records import MaterialRecords
 
-        # A USD names every map (an FBX embeds its material maps itself): each
-        # found as the file the scene uses, else where the delivery looks.
-        search_dirs, walk_root, _ = FbxUtils._dependency_inputs(written, None, None, (), self.logger)
-        self._state_usd_materials(
-            written,
-            MaterialRecords.entries(selection),
-            ("map1",),
-            list(search_dirs) + EnvUtils.texture_search_dirs(),
-            walk_root,
-        )
+        def read_inputs():
+            # A USD names every map (an FBX embeds its material maps itself):
+            # each found as the file the scene uses, else where the delivery looks.
+            dirs, walk_root, _ = FbxUtils._dependency_inputs(written, None, None, (), self.logger)
+            return MaterialRecords.entries(selection), list(dirs) + EnvUtils.texture_search_dirs(), walk_root
+
+        self._state_usd_materials(written, ("map1",), read_inputs)
         return written
 
     def _author_lod_variants(self, written: str, selection: List[str]) -> None:
