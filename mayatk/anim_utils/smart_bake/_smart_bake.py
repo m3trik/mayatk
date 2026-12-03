@@ -112,7 +112,10 @@ class BakeResult:
     """Source nodes deleted (if delete_inputs=True)."""
 
     optimized: List[str] = field(default_factory=list)
-    """Objects that had keys optimized (if optimize_keys=True)."""
+    """Objects whose baked curves went through ``AnimUtils.optimize_keys()``
+    (when ``optimize_keys`` names a level). A visibility the bake merged into
+    the artist's own curve is not reduced, so an object baked for it alone
+    is not here."""
 
     override_layer: Optional[str] = None
     """Name of override layer created (if use_override_layer=True)."""
@@ -332,6 +335,39 @@ class _SmartBakeInternal:
                 else:
                     frontier.append(n)
         return outside
+
+    @staticmethod
+    def _baked_curves(
+        baked: Dict[str, List[str]],
+        layer: Optional[str] = None,
+        skip_visibility: Iterable[str] = (),
+    ) -> Dict[str, Set[str]]:
+        """``{object: the curves keying its baked channels}``, for each
+        object with any.
+
+        A plug the override *layer* holds keeps its curve behind the layer's
+        blend node, which a direct connection query does not see; every other
+        baked plug (a base-layer bake, the matrix pass, which no layer can
+        hold, the inherited-visibility keys) is keyed directly. The visibility
+        of an object in *skip_visibility* is the artist's curve the bake
+        merged into, not the bake's.
+        """
+        layer = layer if layer and cmds.objExists(layer) else None
+        skip_visibility = set(skip_visibility)
+        found: Dict[str, Set[str]] = {}
+        for obj, channels in baked.items():
+            for ch in channels:
+                if ch == "v" and obj in skip_visibility:
+                    continue
+                plug = f"{obj}.{ch}"
+                curves = cmds.listConnections(
+                    plug, type="animCurve", source=True, destination=False
+                )
+                if not curves and layer:
+                    curves = cmds.animLayer(layer, query=True, findCurveForPlug=plug)
+                if curves:
+                    found.setdefault(obj, set()).update(curves)
+        return found
 
     @staticmethod
     def _long_names(names: List[str]) -> Dict[str, str]:
@@ -2771,7 +2807,11 @@ class SmartBake(_SmartBakeInternal):
             AnimUtils.optimize_keys(
                 curves, recursive=False, quiet=True, **self._optimize_kwargs
             )
-            result.optimized.extend(moved.values())
+            # A moved node the standard pass also optimized (its visibility,
+            # say) is already listed, under the path it has now.
+            result.optimized.extend(
+                now for now in moved.values() if now not in result.optimized
+            )
         return moved
 
     @staticmethod
@@ -3723,43 +3763,16 @@ class SmartBake(_SmartBakeInternal):
                             except RuntimeError:
                                 pass  # Node already deleted or protected
 
-        # Optimize keys if requested — only on baked channels, not the
-        # entire object.  Passing whole objects would let optimize_keys
-        # delete pre-existing curves (e.g. stepped keys the user placed
-        # manually) that happen to be constant-valued.
+        # Optimize keys if requested -- on every curve this bake wrote, read
+        # plug by plug from the channels it baked, never the whole object:
+        # that would let optimize_keys delete pre-existing curves (e.g.
+        # stepped keys the user placed manually) that happen to be
+        # constant-valued.
         if self._optimize_kwargs and result.baked:
-            baked_curves = []
-            # When an override layer exists, query its curves directly.
-            # listConnections(plug) won't traverse animBlendNodes.
-            if override_layer and cmds.objExists(override_layer):
-                layer_curves = (
-                    cmds.animLayer(override_layer, query=True, animCurves=True) or []
-                )
-                baked_curves = list(set(layer_curves))
-
-            # Also include base-layer visibility curves.
-            if result.visibility_curves:
-                baked_curves.extend(result.visibility_curves.values())
-                baked_curves = list(set(baked_curves))
-
-            if not baked_curves:
-                for obj, channels in result.baked.items():
-                    for ch in channels:
-                        if ch == "v" and obj in merged_vis_objects:
-                            # The artist's own curve, merged into — optimizing
-                            # it would delete keys this bake never wrote.
-                            continue
-                        plug = f"{obj}.{ch}"
-                        curves = cmds.listConnections(
-                            plug,
-                            type="animCurve",
-                            source=True,
-                            destination=False,
-                        )
-                        if curves:
-                            baked_curves.extend(curves)
-                baked_curves = list(set(baked_curves))
-
+            optimizing = self._baked_curves(
+                result.baked, override_layer, skip_visibility=merged_vis_objects
+            )
+            baked_curves = sorted(set().union(*optimizing.values()))
             if baked_curves:
                 AnimUtils.optimize_keys(
                     baked_curves,
@@ -3767,7 +3780,7 @@ class SmartBake(_SmartBakeInternal):
                     quiet=True,
                     **self._optimize_kwargs,
                 )
-            result.optimized = list(result.baked.keys())
+            result.optimized = list(optimizing)
 
         # The flatten moves its nodes LAST, once every pass above has run on
         # the hierarchy it analysed (see _prepare_flatten); the result's

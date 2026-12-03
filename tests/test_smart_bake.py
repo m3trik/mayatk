@@ -2069,6 +2069,138 @@ class TestDriversTheBakeDoesNotOwn(unittest.TestCase):
         self.assertEqual(sorted(result.kept_drivers), ["driver_LOC", shared])
 
 
+class TestOptimizeEveryBakedCurve(unittest.TestCase):
+    """``optimize_keys`` reduces every curve the bake wrote, and only those,
+    and ``result.optimized`` names the objects whose curves it reduced.
+
+    It gathered the override layer's curves and the inherited-visibility
+    curves, and read each baked plug only when both were empty: on a layer the
+    matrix pass's curves (keyed on the base, no layer can hold them) went
+    unreduced, and on the base one object's visibility bake left every other
+    channel unreduced. ``optimized`` listed every baked object either way
+    (measured 2026-12-03).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from maya import standalone
+
+            try:
+                standalone.initialize(name="python")
+            except (RuntimeError, TypeError):
+                pass
+            cls.maya_available = True
+        except ImportError:
+            cls.maya_available = False
+
+    def setUp(self):
+        if not self.maya_available:
+            self.skipTest("Maya not available")
+        cmds.file(new=True, force=True)
+        cmds.playbackOptions(minTime=1, maxTime=10)
+
+    def tearDown(self):
+        if self.maya_available:
+            cmds.file(new=True, force=True)
+
+    @staticmethod
+    def _curves(node):
+        return sorted(
+            set(
+                cmds.listConnections(
+                    node, type="animCurve", source=True, destination=False
+                )
+                or []
+            )
+        )
+
+    @staticmethod
+    def _key(node, attr, values):
+        for frame, value in values:
+            cmds.setKeyframe(node, attribute=attr, time=frame, value=value)
+
+    def test_a_layer_bake_reduces_the_matrix_pass_curves(self):
+        """A joint placed by ``offsetParentMatrix`` moves in X alone: of the
+        nine curves the matrix pass keys, eight hold still and go."""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        cube = cmds.polyCube(name="con_cube")[0]
+        con = cmds.spaceLocator(name="con_LOC")[0]
+        self._key(con, "tx", ((1, 0), (10, 10)))
+        cmds.pointConstraint(con, cube)
+        loc = cmds.spaceLocator(name="opm_LOC")[0]
+        self._key(loc, "tx", ((1, 0), (10, 10)))
+        jnt = cmds.createNode("joint", name="opm_JNT")
+        cmds.connectAttr(f"{loc}.worldMatrix[0]", f"{jnt}.offsetParentMatrix")
+
+        result = SmartBake(
+            objects=[cube, jnt], optimize_keys=True, use_override_layer=True
+        ).execute()
+
+        self.assertIsNotNone(result.override_layer, "the cube bakes on a layer")
+        self.assertEqual(
+            [c.rsplit("_", 1)[-1] for c in self._curves(jnt)],
+            ["translateX"],
+            "the joint's still channels kept their curves",
+        )
+        self.assertIn(jnt, [n.rsplit("|", 1)[-1] for n in result.optimized])
+
+    def test_a_visibility_bake_leaves_no_channel_unreduced(self):
+        """A cube under a group whose visibility is keyed, held at the origin
+        by a point constraint: its visibility is baked, and its translate
+        curves, still at their default, go."""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        grp = cmds.group(empty=True, name="vis_GRP")
+        self._key(grp, "visibility", ((3, 1), (6, 0)))
+        cube = cmds.polyCube(name="vis_cube")[0]
+        cube = cmds.parent(cube, grp)[0]
+        con = cmds.spaceLocator(name="still_LOC")[0]
+        self._key(con, "tx", ((1, 0), (10, 0)))
+        cmds.pointConstraint(con, cube)
+
+        result = SmartBake(
+            objects=[cube],
+            optimize_keys=True,
+            use_override_layer=False,
+            bake_inherited_visibility=True,
+        ).execute()
+
+        self.assertTrue(result.visibility_curves, "its visibility is baked")
+        self.assertEqual(
+            [c.rsplit("_", 1)[-1] for c in self._curves(cube)],
+            ["visibility"],
+            "the still translate curves were never reduced",
+        )
+
+    def test_optimized_names_only_objects_whose_curves_it_reduced(self):
+        """A child whose own visibility curve the bake merged into is the
+        artist's, never reduced: it is baked, and not optimized."""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        grp = cmds.group(empty=True, name="anc_GRP")
+        self._key(grp, "visibility", ((3, 1), (6, 0)))
+        kid = cmds.polyCube(name="own_vis_kid")[0]
+        kid = cmds.parent(kid, grp)[0]
+        self._key(kid, "visibility", ((1, 1), (8, 1)))
+        moving = cmds.polyCube(name="moving_cube")[0]
+        con = cmds.spaceLocator(name="moving_LOC")[0]
+        self._key(con, "tx", ((1, 0), (10, 10)))
+        cmds.pointConstraint(con, moving)
+
+        result = SmartBake(
+            objects=[kid, moving],
+            optimize_keys=True,
+            use_override_layer=False,
+            bake_inherited_visibility=True,
+        ).execute()
+
+        short = lambda names: sorted(n.rsplit("|", 1)[-1] for n in names)
+        self.assertEqual(short(result.baked), ["moving_cube", "own_vis_kid"])
+        self.assertEqual(short(result.optimized), ["moving_cube"])
+
+
 class TestInheritedVisibilityBake(unittest.TestCase):
     """Fade-safety and range correctness of the inherited-visibility bake.
 
@@ -2869,6 +3001,23 @@ class TestShearedMatrixFlatten(unittest.TestCase):
             )
         self.assertEqual(result.declined, {})
         self.assertLess(self._drift(before, self._worlds(uuids)), 1e-6)
+
+    def test_a_moved_node_is_reported_optimized_once(self):
+        """A sheared joint whose visibility an expression drives: the standard
+        pass bakes the visibility, the flatten keys the world, and the report
+        names the joint once."""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        _, joints = self._stretch_chain()
+        short = joints[1].rsplit("|", 1)[-1]
+        cmds.expression(string=f"{short}.visibility = frame < 15;")
+
+        result = SmartBake(objects=joints, optimize_keys=True).execute()
+
+        self.assertTrue(result.flattened)
+        self.assertEqual(
+            len(result.optimized), len(set(result.optimized)), result.optimized
+        )
 
     def test_unbake_returns_the_chain_its_drives_and_nothing_else(self):
         from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
