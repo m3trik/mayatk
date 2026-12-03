@@ -4084,6 +4084,31 @@ class TestPerObjectBakeRanges(unittest.TestCase):
         self.assertEqual(result.object_time_ranges[cube], (1, 30))
         self.assertEqual(self._keys(cube), 30)
 
+    def test_a_motion_path_covers_its_up_object_and_its_curves_transform(self):
+        """A motion path's output follows every input: its uValue, the curve's
+        world space (a keyed curve transform moves it) and an up object's
+        matrix. Bug: its range was read from uValue alone, so an up object or
+        a curve transform keyed past uValue's keys lost its motion past them.
+        Fixed: 2026-12-03"""
+        self._spanning_object(1, 100)
+        up = self._keyed_locator("up_LOC", 1, 40, attr="translateY")
+        curve = cmds.curve(degree=1, point=[(0, 0, 0), (10, 0, 0)], name="path_crv")
+        follower = cmds.polyCube(name="follower")[0]
+        cmds.pathAnimation(
+            follower, curve, fractionMode=True, follow=True, startTimeU=1,
+            endTimeU=10, worldUpType="object", worldUpObject=up,
+        )
+        carried = cmds.curve(degree=1, point=[(0, 0, 5), (10, 0, 5)], name="carried_crv")
+        cmds.setKeyframe(carried, attribute="translateZ", time=1, value=0)
+        cmds.setKeyframe(carried, attribute="translateZ", time=60, value=8)
+        rider = cmds.polyCube(name="rider")[0]
+        cmds.pathAnimation(rider, carried, fractionMode=True, startTimeU=1, endTimeU=10)
+
+        result = self._bake([follower, rider])
+
+        self.assertEqual(result.object_time_ranges[follower], (1, 40))
+        self.assertEqual(result.object_time_ranges[rider], (1, 60))
+
     def test_staggered_drivers_get_their_own_ranges(self):
         loc_a = self._keyed_locator("a_LOC", 10, 20)
         loc_b = self._keyed_locator("b_LOC", 100, 200)

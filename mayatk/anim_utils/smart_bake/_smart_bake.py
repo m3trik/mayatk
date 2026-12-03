@@ -1043,16 +1043,13 @@ class _TimeDependency:
         elif source_type == "ik":
             found = self.ik(node)
         elif source_type == "motion_path":
-            path_nodes = (
-                cmds.listConnections(
-                    f"{node}.geometryPath", source=True, destination=False
-                )
-                or []
+            # A pure function of its inputs: the uValue, the curve's world
+            # space (its transform and deformers walked too) and an up
+            # object's matrix or a twist -- each moves what rides the path.
+            sources = self._sources(node)
+            found = (
+                self.combine(self.source(s) for s in sources) if sources else self.STATIC
             )
-            shape_live = any(NodeUtils.incoming_connections([p]) for p in path_nodes)
-            found = self.UNKNOWN if shape_live else self.plug(f"{node}.uValue")
-            if found[0] == "static":
-                found = self.UNKNOWN  # an unkeyed uValue still sits ON the path
         elif source_type.startswith("inherited_visibility"):
             times = AnimUtils.get_driver_animation_range(node, driver_type=source_type)
             found = ("known", [min(times), max(times)]) if times else self.UNKNOWN
