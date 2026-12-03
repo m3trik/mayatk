@@ -1001,5 +1001,149 @@ class TestFindOrCreateFileNode(MayaTkTestCase):
         self.assertNotEqual(a, b)
 
 
+class TestValues(MayaTkTestCase):
+    """A material's values: read into the reading's ``props`` off the
+    attributes ``ShaderAttributeMap`` names, and set by
+    ``MatManifest.set_values``, by one row of the table."""
+
+    #: Every value a hand-off carries, each off every shader's default.
+    PROPS = {
+        "base_color": [0.2, 0.4, 0.6],
+        "base_weight": 0.75,
+        "metallic": 0.35,
+        "roughness": 0.45,
+        "emission_color": [1.0, 0.5, 0.25],
+        "emission_weight": 2.0,
+        "opacity": 0.5,
+        "transmission": 0.15,
+        "specular_weight": 0.65,
+        "specular_color": [0.9, 0.8, 0.7],
+        "specular_ior": 1.33,
+        "coat_weight": 0.55,
+        "coat_color": [0.6, 0.7, 0.8],
+        "coat_roughness": 0.12,
+        "coat_ior": 1.45,
+    }
+    #: A shader attribute is a 32-bit float.
+    TOLERANCE = 1e-6
+
+    def _assert_values(self, got, want):
+        self.assertEqual(sorted(got), sorted(want))
+        for name, number in want.items():
+            held = got[name]
+            if name == "opacity":  # a color on one shader, a number on another
+                held = ptk.MaterialFamilies.opacity_scalar(held)
+            held, number = list(ptk.make_iterable(held)), list(ptk.make_iterable(number))
+            self.assertEqual(len(held), len(number), name)
+            for a, b in zip(held, number):
+                self.assertAlmostEqual(a, b, delta=self.TOLERANCE, msg=name)
+
+    def test_the_table_holds_the_attribute_maps_values(self):
+        from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
+
+        for node_type in ShaderAttributeMap.SHADER_ATTRS:
+            held = ShaderAttributeMap.value_attrs(node_type)
+            scales = ShaderAttributeMap.VALUE_SCALES.get(node_type, {})
+            rows = {
+                attr: {"name": value, "scale": scales[value]} if value in scales else value
+                for attr, value in held.items()
+            }
+            self.assertEqual(MatManifest.NODE_TABLE[node_type].get("values", {}), rows, node_type)
+            for attr in held:
+                self.assertIn(attr, MatManifest._ASKED, "a listing states it")
+
+    def test_a_surface_shader_states_what_it_is_set(self):
+        for node_type in ("standardSurface", "openPBRSurface"):
+            with self.subTest(node_type):
+                mat = cmds.shadingNode(node_type, asShader=True)
+                self.assertEqual(len(MatManifest.set_values(mat, self.PROPS)), len(self.PROPS))
+                reading = MatManifest.reading(mat)
+                self.assertEqual(ptk.MaterialReading.check(reading), [])
+                self._assert_values(reading["props"], self.PROPS)
+
+    def test_an_openpbr_luminance_is_stated_as_the_weight_it_renders(self):
+        """OpenPBR's emission luminance is in nits, and Arnold renders 1000 of
+        them as a Standard Surface's emission weight of 1 (measured 2026-12-03,
+        mtoa 5.4.5, a white emitter baked to a texture: 0.979 at luminance
+        1000 and at weight 1, 0.00098 at luminance 1). The number crossed as
+        it was, so the 1000 nits this toolkit's own engine gives an emissive
+        map arrived in Blender as an Emission Strength of 1000.
+        Fixed: 2026-12-03."""
+        mat = cmds.shadingNode("openPBRSurface", asShader=True)
+        cmds.setAttr(f"{mat}.emissionLuminance", 1000.0)
+        self.assertAlmostEqual(
+            MatManifest.reading(mat)["props"]["emission_weight"], 1.0, delta=self.TOLERANCE
+        )
+        MatManifest.set_values(mat, {"emission_weight": 2.0})
+        self.assertAlmostEqual(cmds.getAttr(f"{mat}.emissionLuminance"), 2000.0, delta=1e-3)
+        # A Standard Surface's weight is the number as it is.
+        mat = cmds.shadingNode("standardSurface", asShader=True)
+        MatManifest.set_values(mat, {"emission_weight": 2.0})
+        self.assertAlmostEqual(cmds.getAttr(f"{mat}.emission"), 2.0, delta=self.TOLERANCE)
+
+    def test_an_untouched_shader_states_its_defaults(self):
+        props = MatManifest.reading(cmds.shadingNode("standardSurface", asShader=True))["props"]
+        self._assert_values(
+            {name: props[name] for name in ("base_color", "base_weight", "roughness", "emission_weight", "coat_weight")},
+            {"base_color": [0.8, 0.8, 0.8], "base_weight": 1.0, "roughness": 0.2, "emission_weight": 0.0, "coat_weight": 0.0},
+        )
+
+    def test_a_value_a_map_drives_is_neither_stated_nor_set(self):
+        mat = cmds.shadingNode("standardSurface", asShader=True)
+        tex = cmds.shadingNode("file", asTexture=True, isColorManaged=True)
+        cmds.setAttr(f"{tex}.fileTextureName", "C:/maps/T_BaseColor.png", type="string")
+        cmds.connectAttr(f"{tex}.outColor", f"{mat}.baseColor")
+        cmds.connectAttr(f"{tex}.outColorR", f"{mat}.specularRoughness")
+        props = MatManifest.reading(mat)["props"]
+        self.assertNotIn("base_color", props)
+        self.assertNotIn("roughness", props)
+        self.assertIn("base_weight", props, "a weight stands beside its map")
+        set_ = MatManifest.set_values(mat, self.PROPS, driven=("baseColor", "roughness"))
+        self.assertNotIn("baseColor", set_)
+        self.assertNotIn("specularRoughness", set_)
+        self.assertEqual(cmds.listConnections(f"{mat}.baseColor", plugs=True), [f"{tex}.outColor"])
+
+    def test_an_attribute_a_node_feeds_is_left_as_it_is(self):
+        # The reading names no map on it, yet something drives it in this scene.
+        mat = cmds.shadingNode("standardSurface", asShader=True)
+        ramp = cmds.shadingNode("ramp", asTexture=True)
+        cmds.connectAttr(f"{ramp}.outColor", f"{mat}.baseColor")
+        self.assertNotIn("baseColor", MatManifest.set_values(mat, self.PROPS))
+        self.assertEqual(cmds.listConnections(f"{mat}.baseColor", plugs=True), [f"{ramp}.outColor"])
+
+    def test_a_stingray_takes_what_its_graph_holds(self):
+        from mayatk.mat_utils._mat_utils import MatUtils
+
+        try:
+            mat = MatUtils.create_stingray_shader("vl_stingray")
+        except RuntimeError as error:  # no shaderFX plugin on this install
+            self.skipTest(f"StingrayPBS unavailable: {error}")
+        set_ = MatManifest.set_values(mat, self.PROPS)
+        self.assertEqual(
+            sorted(set(set_) - {"opacity"}), ["base_color", "emissive", "emissive_intensity", "metallic", "roughness"]
+        )
+        props = MatManifest.reading(mat)["props"]
+        props.pop("opacity", None)  # only its transparent graph holds one
+        # It has no base weight: the color it shows is the product.
+        self._assert_values(
+            props,
+            {
+                "base_color": [0.15, 0.3, 0.45],
+                "metallic": 0.35,
+                "roughness": 0.45,
+                "emission_color": [1.0, 0.5, 0.25],
+                "emission_weight": 2.0,
+            },
+        )
+
+    def test_a_model_fbx_states_itself_states_no_values(self):
+        mat = cmds.shadingNode("lambert", asShader=True)
+        self.assertNotIn("props", MatManifest.reading(mat))
+        self.assertEqual(MatManifest.set_values(mat, self.PROPS), [])
+
+    def test_a_shader_that_is_not_there_is_set_nothing(self):
+        self.assertEqual(MatManifest.set_values("definitely_not_here", self.PROPS), [])
+
+
 if __name__ == "__main__":
     unittest.main()

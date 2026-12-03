@@ -223,6 +223,27 @@ _NODE_TABLE = {
             "Sheen Tint": "sheenColor",
             "Sheen Roughness": "sheenRoughness",
         },
+        # The sockets that hold the values a reading states beside its maps
+        # (its ``props``), by each value's name; the specular level is half of
+        # OpenPBR's weight.
+        "values": {
+            "Base Color": "base_color",
+            "Metallic": "metallic",
+            "Roughness": "roughness",
+            "Emission Color": "emission_color",
+            "Emission": "emission_color",
+            "Alpha": "opacity",
+            "Transmission Weight": "transmission",
+            "Specular IOR Level": {"name": "specular_weight", "scale": 2.0},
+            "Specular": {"name": "specular_weight", "scale": 2.0},
+            "Specular Tint": "specular_color",
+            "Coat Weight": "coat_weight",
+            "Coat Tint": "coat_color",
+            "Coat Roughness": "coat_roughness",
+            "Emission Strength": "emission_weight",
+            "IOR": "specular_ior",
+            "Coat IOR": "coat_ior",
+        },
     },
 }
 
@@ -233,9 +254,10 @@ _GROUP_DEPTH = 6
 def _material_document(bpy, tree, depth=0):
     """*tree* listed as the walk's capture form (a ``pythontk.MaterialGraph``
     document that kept its files): each node by its name and type, with the
-    choices it holds (its enum settings) and the numbers on its unlinked inputs,
-    an image by its own path and tiles, a group by its own tree; each link by
-    the identifiers of the sockets it joins.
+    choices it holds (its enum settings) and what its unlinked inputs hold (a
+    number, or a color's or a vector's numbers), an image by its own path and
+    tiles, a group by its own tree; each link by the identifiers of the sockets
+    it joins.
 
     A plain listing: what a node IS, and which of its sockets is which, is the
     table's (``_NODE_TABLE``) and the walk's to say.
@@ -252,12 +274,18 @@ def _material_document(bpy, tree, depth=0):
                     pass
         if settings:
             entry["settings"] = settings
-        values = {
-            socket.identifier: socket.default_value
-            for socket in node.inputs
-            if not socket.is_linked
-            and isinstance(getattr(socket, "default_value", None), (int, float))
-        }
+        values = {}
+        for socket in node.inputs:
+            if socket.is_linked or not getattr(socket, "enabled", True):
+                continue
+            held = getattr(socket, "default_value", None)
+            if isinstance(held, (int, float)):
+                values[socket.identifier] = held
+            elif held is not None and not isinstance(held, str):
+                try:  # a color's or a vector's numbers
+                    values[socket.identifier] = [float(part) for part in held]
+                except (TypeError, ValueError):
+                    pass
         if values:
             entry["values"] = values
         image = getattr(node, "image", None)
@@ -287,8 +315,9 @@ def _material_document(bpy, tree, depth=0):
 
 def _material_reading(bpy, mat):
     """*mat* as a ``pythontk.MaterialReading``'s mapping: each image by the
-    channel of its Principled BSDF it drives and how it reaches it, and what no
-    one image drives. None where it renders through no tree, or pythontk -- the
+    channel of its Principled BSDF it drives and how it reaches it, what no one
+    image drives, and the values the shader holds beside them (its ``props``).
+    None where it renders through no tree, or pythontk -- the
     parent's own, on ``EXTRA_SYS_PATH`` -- cannot be imported (printed)."""
     tree = _node_tree(mat)
     if tree is None:
@@ -343,15 +372,20 @@ def _material_entry(bpy, mat, files, objects):
 
 
 def collect_texture_manifest(bpy):
-    """Manifest entries for every textured material on an exportable object,
-    plus the full list of scene-material names (returned as a pair).
+    """Manifest entries for every material on an exportable object that
+    states something, plus the full list of scene-material names (returned as
+    a pair).
 
     One entry per material (Blender shares material datablocks natively -- the
     Maya-side memoization problem cannot arise here); ``objects`` merges every
     user so the Maya side has an object-level fallback when the FBX importer
-    renames materials. Materials with no image nodes are skipped (their flat
-    colors ride the FBX fine); materials whose image nodes all failed to resolve
-    to disk files are written file-less so the Maya side warns BY NAME.
+    renames materials. A material with no image is an entry of its values (its
+    Principled BSDF's, ``props``: a carrier's own material model holds a color
+    and little else); one with no image and no value to state is skipped, and
+    the carrier's material stands. A material whose images are all off disk
+    has an entry with no file that says so in ``unread`` (a stated map's by
+    its channel, ``MaterialReading.entry``; the rest in one line here), so the
+    Maya side warns BY NAME.
     """
     entries = []
     by_material = {}
@@ -378,14 +412,20 @@ def collect_texture_manifest(bpy):
                     entry["objects"].append(obj.name)
                 continue
             files, image_nodes = _material_files(bpy, mat)
-            if image_nodes == 0:
-                continue
             entry = _material_entry(bpy, mat, files, [obj.name])
+            if image_nodes == 0 and not entry.get("props"):
+                continue  # nothing to state: the carrier's material stands
+            if image_nodes and not (entry["maps"] or entry.get("files") or entry.get("unread")):
+                # Images, none on disk and none a map states: said, or its
+                # values would build the material with no word of them.
+                entry["unread"] = [
+                    "its {} image(s) are not there to open".format(image_nodes)
+                ]
             by_material[mat.name] = entry
             entries.append(entry)
             print(
-                "manifest: {} ({} texture file(s) resolved of {} image node(s))".format(
-                    mat.name, len(files), image_nodes
+                "manifest: {} ({} texture file(s) resolved of {} image node(s), {} value(s))".format(
+                    mat.name, len(files), image_nodes, len(entry.get("props") or ())
                 )
             )
     return entries, scene_materials

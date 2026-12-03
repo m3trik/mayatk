@@ -462,7 +462,10 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         ``blendertk/env_utils/maya_bridge/templates/_import_scene.py`` (kept in
         step by hand -- that copy is dependency-free by template contract and
         runs the whole scene; this one is in-process and scoped to the exported
-        set): one entry per material with its resolved image files, plus
+        set): one entry per material that states something -- its maps, its
+        image files, or the values its shader holds (a surface shader's or a
+        StingrayPBS's, ``MatManifest.reading``; a Lambert's flat color is
+        FBX's own model and rides the carrier) -- plus
         ``scene_materials`` naming EVERY material on the set so the Blender
         side's rename-on-clash matching can't claim an untextured sibling, plus
         ``transforms`` -- ``{leaf name: "locator" | "group"}`` for the shapeless
@@ -587,8 +590,10 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             files = MatUtils.get_texture_paths(
                 materials=[mat_name], absolute=True, exclude_bundled=True
             )
-            if not reading["maps"] and not files:
-                continue  # flat values ride the carrier
+            if not reading["maps"] and not files and not reading.get("props"):
+                # Nothing to state (a Lambert's flat color is FBX's own model,
+                # and rides the carrier); a surface shader's values are an entry.
+                continue
             # Each map by the file its node holds (a tile set by that tile), as
             # the manifest names it; the reading keeps a tile set's pattern.
             on_disk = slots_by_mat.get(mat_name) or {}
@@ -1331,7 +1336,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             scene_data.get(manifest_cls.RECORDS) or {}
         )
         self.logger.info(
-            f"Manifest: {len(entries)} textured material(s), "
+            f"Manifest: {len(entries)} material(s), "
             f"{len(node_types)} group/locator transform(s), "
             f"{len(lights)} light(s)"
             + (f", sky dome {world['name']} as the world" if world else "")

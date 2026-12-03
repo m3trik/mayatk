@@ -3269,9 +3269,13 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         """Rebuild manifest materials natively from the conversion's sidecar.
 
         The FBX carries only the classic-model approximation (color / normal /
-        emissive); the manifest carries each textured material as its source
-        read it (a ``ptk.MaterialReading`` and what binds it; the shape
-        hand-offs wrote before is read too, ``MaterialReading.from_entry``).
+        emissive); the manifest carries each material as its source read it (a
+        ``ptk.MaterialReading`` and what binds it; the shape hand-offs wrote
+        before is read too, ``MaterialReading.from_entry``): its maps, and the
+        values its shader holds beside them (``props``), which are set on the
+        rebuilt shader wherever no map placed here drives the channel
+        (``MatManifest.set_values``). A material of values alone is rebuilt
+        from them.
         Each map goes one of two ways (``MaterialReading.placement``). On a
         shader that takes a map through nodes (``MatManifest.builds``: the
         surface shaders) it is built as stated, from its image where it lives
@@ -3289,8 +3293,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         name, as a folder of textures is. What cannot be placed is logged by
         material: what the source's reader could not read, a file left
         unwired, a map this shader has no input for. An entry that places
-        nothing keeps its FBX material (logged). Per-entry failures degrade,
-        never abort the import.
+        nothing and states no value keeps its FBX material (logged); one whose
+        images could not be placed is built from its values, and warned of by
+        name. Per-entry failures degrade, never abort the import.
 
         *shader_type* selects which shader the rebuild targets
         (``standard_surface`` / ``open_pbr`` / ``stingray`` -- ``GameShader``'s
@@ -3417,28 +3422,41 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                         f"{name}: {file} is left unwired: it is named for a "
                         "channel a stated map drives."
                     )
+                props = entry.get("props") or {}
                 if not files and not maps:
                     # Never silent: untextured materials with no explanation
                     # cost a debugging session (live production report on the
-                    # mirror direction).
+                    # mirror direction). A material that never had an image
+                    # is its values, and warns of nothing.
+                    stays = "is built from its values alone" if props else "stays untextured"
+                    unread = list(entry.get("unread") or ())
                     if missing:
                         self.logger.warning(
                             f"{name}: manifest texture file(s) missing on disk, "
-                            f"e.g. {missing[0]} -- material stays untextured."
+                            f"e.g. {missing[0]} -- material {stays}."
                         )
-                    else:
+                    elif not props:
                         self.logger.warning(
                             f"{name}: no texture paths resolved during conversion "
                             "-- the .blend's images may be packed into the file "
                             "or need relinking. Material stays untextured."
                         )
-                    continue
-                if missing:
+                    elif unread:
+                        self.logger.warning(
+                            f"{name}: none of its images could be placed "
+                            f"({len(unread)} not read at its source, e.g. "
+                            f"{unread[0]}) -- material {stays}."
+                        )
+                    if not props:
+                        continue
+                elif missing:
                     self.logger.warning(
                         f"{name}: {len(missing)} manifest texture file(s) missing "
                         f"on disk, e.g. {missing[0]} -- left out."
                     )
-                new_sg = self._rebuild_material(files, name, maps, shader_type=shader_type)
+                new_sg = self._rebuild_material(
+                    files, name, maps, shader_type=shader_type, props=props
+                )
                 if new_sg is None:  # nothing placed -- keep the FBX material
                     self.logger.warning(
                         f"{name}: no texture classified by filename and no map "
@@ -3446,6 +3464,12 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                     )
                     continue
                 count = len(files) + len({m["file"] for m in maps})
+                # What it was rebuilt from, for the log.
+                built = " and ".join(
+                    part
+                    for part in (f"{count} file(s)" if count else "", "its values" if props else "")
+                    if part
+                )
 
                 # Primary: transfer members at the SHADING-GROUP level, keyed by
                 # the FBX-spelled material name (the importer may rename-on-clash
@@ -3478,8 +3502,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                     self._purge_orphans(replaced)
                     self._claim_material_name(new_sg, desired)
                     self.logger.info(
-                        f"Rebuilt material {name} from {count} "
-                        f"file(s) into {swapped} shading group(s)."
+                        f"Rebuilt material {name} from {built} "
+                        f"into {swapped} shading group(s)."
                     )
                     continue
 
@@ -3503,7 +3527,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 cmds.sets(targets, forceElement=new_sg)
                 self._claim_material_name(new_sg, desired)
                 self.logger.info(
-                    f"Rebuilt material {name} from {count} file(s) "
+                    f"Rebuilt material {name} from {built} "
                     f"on {len(targets)} object(s) (object-level fallback)."
                 )
             except Exception as e:
@@ -3516,9 +3540,12 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         name: str,
         maps: Optional[List[Dict[str, Any]]] = None,
         shader_type: str = "stingray",
+        props: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
-        """Build a native shader network from *files* (placed by name) and
-        *maps* (built as stated); return its shading group.
+        """Build a native shader network from *files* (placed by name),
+        *maps* (built as stated) and *props* (the values the source's shader
+        held beside them); return its shading group, or None where there is
+        nothing of the three to build from.
 
         *shader_type* is ``GameShader``'s own vocabulary -- ``stingray``
         (default), ``open_pbr`` or ``standard_surface`` -- so the bridge exposes
@@ -3552,10 +3579,20 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         absolute path: it is referenced where it lives, and no image is
         written for it. So a hop onto a shader that builds its maps with nodes
         names the files the source named.
+
+        *props* are a ``ptk.MaterialReading``'s, in the ``pbr`` family's
+        vocabulary: each is set on the attribute of the built shader that
+        holds it (:meth:`MatManifest.set_values`), after the maps and never on
+        a channel one of them drives (``ptk.MaterialReading.driven``). Values
+        alone build a bare shader of the type asked for. An opacity under 1
+        asks a StingrayPBS for its transparent graph, the one that holds an
+        opacity; it makes no surface shader thin-walled, which is a cutout
+        map's.
         """
         import maya.cmds as cmds
 
         from mayatk.mat_utils.game_shader import GameShader
+        from mayatk.mat_utils.mat_manifest import MatManifest
 
         flags = {
             "Metallic_Smoothness": "metallic_smoothness",
@@ -3592,6 +3629,21 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             kwargs["opacity"] = True
             kwargs["opacity_mode"] = "transparent"
 
+        # The same for an opacity only a VALUE states: a StingrayPBS holds one
+        # on its transparent graph alone. Asked of that shader only -- to a
+        # surface shader the mode means a cutout (thin walls), which a number
+        # is not.
+        props = dict(props or {})
+        driven = ptk.MaterialReading.driven(maps, files)
+        see_through = (
+            "opacity" in props
+            and "opacity" not in driven
+            and ptk.MaterialFamilies.opacity_scalar(props["opacity"]) < 1.0
+        )
+        by_value = see_through and not opacity and kwargs["shader_type"] == "stingray"
+        if by_value:
+            kwargs["opacity_mode"] = "transparent"
+
         # Blender datablock names ("Material.001") are not legal Maya node
         # names -- sanitize for the created network (matching elsewhere uses
         # the manifest strings, so this is cosmetic only).
@@ -3612,19 +3664,22 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 f"({error}); falling back to standardSurface."
             )
             kwargs["shader_type"] = "standard_surface"
+            if by_value:
+                del kwargs["opacity_mode"]
             node = engine.create_network(files, name=safe, **kwargs)
-        if not node and not maps:
+        if not node and not maps and not props:
             return None
 
         if not node:
             # No file was placed by name, but the manifest states where these
-            # images belong -- stand up a bare surface of the REQUESTED type
-            # (each setup_* builds its own shading group) rather than dropping
-            # them. Falls back the same way the network build above does.
+            # images belong, or what the shader holds -- stand up a bare
+            # surface of the REQUESTED type (each setup_* builds its own
+            # shading group) rather than dropping them. Falls back the same
+            # way the network build above does.
             builders = {
                 "open_pbr": lambda: engine.setup_open_pbr_node(safe, opacity),
                 "stingray": lambda: engine.setup_stringray_node(
-                    safe, opacity_mode="transparent" if opacity else None
+                    safe, opacity_mode="transparent" if opacity or by_value else None
                 ),
             }
             builder = builders.get(kwargs["shader_type"])
@@ -3649,8 +3704,6 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             shader = sources[0] if sources else None
 
         if maps and shader:
-            from mayatk.mat_utils.mat_manifest import MatManifest
-
             # ``wire`` owns what a stated map needs of this node: the slot it
             # HAS (openPBR's normal is declared on the spec's ``geometryNormal``
             # and Maya 2025's node exposes ``normalCamera``), a bump node for a
@@ -3668,6 +3721,16 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 _logger.warning(
                     f"{name}: building the manifest's stated maps failed ({e}); "
                     "the maps placed by name are unaffected."
+                )
+
+        if props and shader:
+            # After the maps: a value is the shader's wherever none drives it.
+            try:
+                MatManifest.set_values(shader, props, driven=driven)
+            except Exception as e:  # noqa: BLE001
+                _logger.warning(
+                    f"{name}: setting the manifest's values failed ({e}); "
+                    "the maps are unaffected."
                 )
 
         if cmds.nodeType(node) == "shadingEngine":

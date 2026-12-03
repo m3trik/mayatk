@@ -776,12 +776,51 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
         )
         self.assertNotIn("files", entry)
 
+    def _shaded_cube(self, shader_type, name):
+        """A cube wearing a new shader of *shader_type*: ``(cube, shader)``."""
+        cube = cmds.polyCube(name=f"{name}_cube")[0]
+        shader = cmds.shadingNode(shader_type, asShader=True, name=name)
+        sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=f"{name}SG")
+        cmds.connectAttr(f"{shader}.outColor", f"{sg}.surfaceShader", force=True)
+        cmds.sets(cube, edit=True, forceElement=sg)
+        return cube, shader
+
     def test_untextured_material_writes_no_sidecar(self):
-        """A flat color rides the FBX fine -- no sidecar, no spurious warning."""
-        cube = cmds.polyCube(name="mfx_plain")[0]
+        """A Lambert's flat color rides the FBX fine (it is FBX's own model):
+        no sidecar, no spurious warning."""
+        cube, _ = self._shaded_cube("lambert", "mfx_plain")
         fbx = os.path.join(self.tmp, "plain.fbx")
         BlenderBridge()._write_manifest([cube], fbx)
         self.assertFalse(os.path.isfile(fbx + ".manifest.json"))
+
+    def test_a_surface_shader_of_values_alone_is_an_entry_of_them(self):
+        """A surface shader with no texture had no entry ("flat values ride
+        the carrier"), and FBX's material model holds no metal, roughness or
+        coat: they never crossed. Its entry states them. Fixed: 2026-12-03."""
+        import json
+
+        cube, shader = self._shaded_cube("standardSurface", "mfx_flat")
+        cmds.setAttr(f"{shader}.baseColor", 0.2, 0.4, 0.6, type="double3")
+        cmds.setAttr(f"{shader}.metalness", 0.35)
+        cmds.setAttr(f"{shader}.specularRoughness", 0.45)
+        cmds.setAttr(f"{shader}.coat", 0.55)
+        fbx = os.path.join(self.tmp, "flat.fbx")
+        BlenderBridge()._write_manifest([cube], fbx)
+        with open(fbx + ".manifest.json", encoding="utf-8") as fh:
+            data = json.load(fh)
+        (entry,) = [e for e in data["materials"] if e["name"] == "mfx_flat"]
+        self.assertEqual(ptk.MaterialReading.check(entry), [])
+        self.assertEqual((entry["maps"], entry["objects"]), ([], ["mfx_flat_cube"]))
+        self.assertNotIn("files", entry)
+        for name, number in (
+            ("base_color", [0.2, 0.4, 0.6]),
+            ("metallic", 0.35),
+            ("roughness", 0.45),
+            ("coat_weight", 0.55),
+            ("base_weight", cmds.getAttr(f"{shader}.base")),
+        ):
+            for got, want in zip(ptk.make_iterable(entry["props"][name]), ptk.make_iterable(number)):
+                self.assertAlmostEqual(got, want, places=6, msg=name)
 
     def test_manifest_spells_namespaced_names_as_blender_will_see_them(self):
         """A referenced asset's nodes are namespaced; FBX keeps the colon, USD
@@ -937,7 +976,14 @@ class TestBlenderBridgeShotManifest(MayaTkTestCase):
 
     def test_the_artist_can_opt_out(self):
         cube, _shot = self._scene_with_a_shot()
-        self.assertIsNone(self._manifest(objects=[cube], include_scene_data=False))
+        # The cube's default surface shader states its values, so the send
+        # still has a manifest: one with no scene data in it.
+        manifest = self._manifest(objects=[cube], include_scene_data=False)
+        self.assertNotIn("shots", manifest)
+        self.assertNotIn(ptk.HandoffManifest.RECORDS, manifest)
+        self.assertIsNone(
+            self._manifest(objects=[cube], include_scene_data=False, include_materials=False)
+        )
 
     def test_the_retired_parameter_name_is_gone(self):
         """``INCLUDE_SHOTS`` became ``INCLUDE_SCENE_DATA`` and warned until 0.19.0,
@@ -3760,14 +3806,16 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
         self.addCleanup(Path(fbx).unlink, missing_ok=True)
         self.addCleanup(manifest.unlink, missing_ok=True)
 
-        self.bridge._write_manifest([cube], fbx, include_environment=True)
+        # Materials left out: the cube's default shader states its values,
+        # which is another section's business.
+        self.bridge._write_manifest([cube], fbx, include_environment=True, include_materials=False)
         self.assertFalse(manifest.exists(), "no dome, nothing to say")
         self._dome(intensity=1.0)
-        self.bridge._write_manifest([cube], fbx, include_environment=True)
+        self.bridge._write_manifest([cube], fbx, include_environment=True, include_materials=False)
         world = json.loads(manifest.read_text(encoding="utf-8"))["world"]
         self.assertAlmostEqual(world["strength"], 1.0, places=6)
         manifest.unlink()
-        self.bridge._write_manifest([cube], fbx)
+        self.bridge._write_manifest([cube], fbx, include_materials=False)
         self.assertFalse(manifest.exists(), "a send without the world has none")
 
     def test_only_the_bake_asks_for_the_world(self):

@@ -722,5 +722,94 @@ class TestOpenPBRLobes(MayaTkTestCase):
         self.assertEqual(ShaderAttributeMap.slot_attrs("bogus"), ())
 
 
+class TestValueAttrs(QuickTestCase):
+    """value_attrs -- the attribute that holds each value of the ``pbr``
+    family a hand-off carries, from the tables that already name it."""
+
+    def test_a_standard_surface_holds_every_value(self):
+        self.assertEqual(
+            ShaderAttributeMap.value_attrs("standardSurface"),
+            {
+                "baseColor": "base_color",
+                "base": "base_weight",
+                "metalness": "metallic",
+                "specularRoughness": "roughness",
+                "emissionColor": "emission_color",
+                "emission": "emission_weight",
+                "opacity": "opacity",
+                "transmission": "transmission",
+                "specular": "specular_weight",
+                "specularColor": "specular_color",
+                "specularIOR": "specular_ior",
+                "coat": "coat_weight",
+                "coatColor": "coat_color",
+                "coatRoughness": "coat_roughness",
+                "coatIOR": "coat_ior",
+            },
+        )
+
+    def test_arnolds_surface_shares_its_names(self):
+        self.assertEqual(
+            ShaderAttributeMap.value_attrs("aiStandardSurface"),
+            ShaderAttributeMap.value_attrs("standardSurface"),
+        )
+
+    def test_openpbr_holds_them_under_the_specs_names(self):
+        held = ShaderAttributeMap.value_attrs("openPBRSurface")
+        for attr, value in (
+            ("baseWeight", "base_weight"),
+            ("baseMetalness", "metallic"),
+            ("geometryOpacity", "opacity"),
+            ("transmissionWeight", "transmission"),
+            ("specularWeight", "specular_weight"),
+            ("coatWeight", "coat_weight"),
+            ("specularIOR", "specular_ior"),
+            ("coatIOR", "coat_ior"),
+            # The luminance, in nits: VALUE_SCALES states what it is as a weight.
+            ("emissionLuminance", "emission_weight"),
+        ):
+            with self.subTest(attr):
+                self.assertEqual(held[attr], value)
+        self.assertEqual(len(held), 15)
+
+    def test_a_stingray_holds_its_uniforms_never_a_sampler(self):
+        self.assertEqual(
+            ShaderAttributeMap.value_attrs("StingrayPBS"),
+            {
+                "base_color": "base_color",
+                "metallic": "metallic",
+                "roughness": "roughness",
+                "emissive": "emission_color",
+                "emissive_intensity": "emission_weight",
+                "opacity": "opacity",
+            },
+        )
+
+    def test_the_models_fbx_states_itself_hold_none(self):
+        # A Lambert, a Phong or a Blinn is FBX's own model: the carrier holds its values.
+        for shader_type in ("lambert", "blinn", "phong", "phongE", "surfaceShader", "bogus"):
+            with self.subTest(shader_type):
+                self.assertEqual(ShaderAttributeMap.value_attrs(shader_type), {})
+
+    def test_a_scale_is_of_a_value_its_shader_holds(self):
+        """A value a shader keeps in another unit states its scale: OpenPBR's
+        luminance, in nits, a thousand of them a weight of 1."""
+        self.assertEqual(ShaderAttributeMap.VALUE_SCALES["openPBRSurface"], {"emission_weight": 0.001})
+        for shader_type, scales in ShaderAttributeMap.VALUE_SCALES.items():
+            with self.subTest(shader_type):
+                self.assertLessEqual(
+                    set(scales), set(ShaderAttributeMap.value_attrs(shader_type).values())
+                )
+
+    def test_every_value_is_one_the_family_carries(self):
+        import pythontk as ptk
+
+        carried = set(ptk.MaterialFamilies.VALUE_CHANNELS["pbr"])
+        for shader_type in ShaderAttributeMap.VALUE_TYPES:
+            held = ShaderAttributeMap.value_attrs(shader_type)
+            self.assertLessEqual(set(held.values()), carried, shader_type)
+            self.assertEqual(len(set(held.values())), len(held), shader_type)
+
+
 if __name__ == "__main__":
     unittest.main()

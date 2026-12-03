@@ -66,8 +66,10 @@ def _shader_rows() -> Dict[str, Dict[str, Any]]:
     """Each shader type ``ShaderAttributeMap`` declares, as a row of the walk's
     table: its slots by logical channel (the alternates a node may carry
     instead too), a slot declared on ``outTransparency`` as the inverse of the
-    opacity it holds, the scalars it reads a plain map of from the red, and
-    the inputs set aside (``None``: no channel, and nothing to say of them)."""
+    opacity it holds, the scalars it reads a plain map of from the red, the
+    inputs set aside (``None``: no channel, and nothing to say of them), and
+    the attributes that hold its values (``ShaderAttributeMap.value_attrs``),
+    one kept in another unit with its scale (``VALUE_SCALES``)."""
     rows: Dict[str, Dict[str, Any]] = {}
     for node_type, attrs in ShaderAttributeMap.SHADER_ATTRS.items():
         slots = [(channel, slot) for channel, slot in attrs._asdict().items() if slot]
@@ -85,6 +87,13 @@ def _shader_rows() -> Dict[str, Dict[str, Any]]:
                 plain[channel] = "r"
         inputs.update(dict.fromkeys(_SET_ASIDE.get(node_type, ())))
         rows[node_type] = {"kind": "shader", "inputs": inputs, "plain": plain}
+        values = ShaderAttributeMap.value_attrs(node_type)
+        scales = ShaderAttributeMap.VALUE_SCALES.get(node_type, {})
+        if values:
+            rows[node_type]["values"] = {
+                attr: {"name": value, "scale": scales[value]} if value in scales else value
+                for attr, value in values.items()
+            }
     return rows
 
 
@@ -120,6 +129,8 @@ class MatManifest(ptk.HelpMixin):
     #: a ``multiplyDivide`` that multiplies, and a ``blendColors``, is its one
     #: image's map; a shader reads a plain scalar map from its red, and an
     #: input of its own that it lists with no channel is no map of the material.
+    #: A shader's ``values`` are the attributes that hold what a reading states
+    #: of it beside its maps, read and set by this one row.
     NODE_TABLE: Dict[str, Dict[str, Any]] = {
         "file": {
             "kind": "image",
@@ -160,7 +171,8 @@ class MatManifest(ptk.HelpMixin):
         **_shader_rows(),
     }
 
-    #: What the table's choices follow: the values a listing states of a node.
+    #: What the table's choices follow and its shaders' values are read from:
+    #: the attributes a listing states of a node.
     _ASKED: Tuple[str, ...] = ptk.MaterialWalk.asks(NODE_TABLE)
 
     @classmethod
@@ -207,6 +219,11 @@ class MatManifest(ptk.HelpMixin):
         the channel of its shader it drives and how it reaches it (the output
         read, a scale and bias), and, in ``unread``, each channel no one image
         drives, with why.
+
+        Its ``props`` are the values its shader holds beside those maps, in
+        the ``pbr`` family's vocabulary (``ShaderAttributeMap.value_attrs``): a
+        surface shader's and a StingrayPBS's, each where no map drives its
+        channel and nothing feeds its attribute.
 
         The one read of a Maya material (``ptk.MaterialWalk`` over its network
         as data): through a correction, a component plug (a packed map's
@@ -400,6 +417,50 @@ class MatManifest(ptk.HelpMixin):
                 refused.append(f"{stated['channel']}: {why}")
             under = under or (not why and stated["channel"] == "normal")
         return refused
+
+    # ------------------------------------------------------------------
+    # Values
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def set_values(cls, mat, props: Optional[Mapping[str, Any]], driven=()) -> List[str]:
+        """Set *mat* to a reading's values: each on the attribute of its
+        shader that holds it, by the row of :attr:`NODE_TABLE` :meth:`reading`
+        reads it by (``ptk.MaterialWalk.inputs``), so a value set here reads
+        back as the number it was given.
+
+        Parameters:
+            mat: A shader node.
+            props: A ``ptk.MaterialReading``'s ``props``, in the ``pbr``
+                family's vocabulary.
+            driven: The channels a map of the reading drives: a value of one
+                is not set.
+
+        A value the shader has no attribute for is not set (a StingrayPBS
+        holds a color, metal, roughness and emission; its base weight goes
+        into the color). An attribute a node feeds is left as it is. A color
+        into a number is its mean, and a number into a color fills it.
+
+        Returns:
+            The attributes set.
+        """
+        from mayatk.mat_utils.shader_converter import ShaderConverter
+
+        mat = str(mat)
+        try:
+            node_type = cmds.nodeType(mat)
+        except RuntimeError:
+            return []
+        done: List[str] = []
+        for attr, number in ptk.MaterialWalk.inputs(cls.NODE_TABLE.get(node_type), props, driven).items():
+            if not cmds.attributeQuery(attr, node=mat, exists=True):
+                continue
+            plugs = [attr, *(cmds.attributeQuery(attr, node=mat, listChildren=True) or ())]
+            if any(cmds.listConnections(f"{mat}.{plug}", source=True, destination=False) for plug in plugs):
+                continue
+            if ShaderConverter._set_constant(mat, attr, number):
+                done.append(attr)
+        return done
 
     #: A map's scale and bias as a node here makes them: as it is, or inverted.
     _TURNS = ((1.0, 0.0), (-1.0, 1.0))

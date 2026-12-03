@@ -776,6 +776,68 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
         except (RuntimeError, ValueError, TypeError):
             return 1.0
 
+    #: The shader types a reading states the values of, in the ``pbr``
+    #: family's vocabulary (``ptk.MaterialFamilies.VALUE_CHANNELS``): the
+    #: surface shaders, and a StingrayPBS by its graph's uniforms. A Lambert,
+    #: a Phong or a Blinn is FBX's own model, whose values the carrier holds
+    #: as they are; the unlit model holds none of the family's.
+    VALUE_TYPES = ("standardSurface", "aiStandardSurface", "openPBRSurface", "StingrayPBS")
+
+    #: ``{shader type: {attribute: value}}`` for the values no channel's slot
+    #: and no weight table holds: the indices of refraction.
+    INDEX_ATTRS: Dict[str, Dict[str, str]] = {
+        shader_type: {"specularIOR": "specular_ior", "coatIOR": "coat_ior"}
+        for shader_type in ("standardSurface", "aiStandardSurface", "openPBRSurface")
+    }
+
+    #: ``{shader type: {value: scale}}``: a value the shader keeps in another
+    #: unit than the family's, by what its number is multiplied by to state
+    #: it. OpenPBR's emission luminance is in nits, and Arnold renders 1000 of
+    #: them as a Standard Surface's emission weight of 1 (measured 2026-12-03,
+    #: mtoa 5.4.5, a white emitter baked to a texture: 0.979 at luminance 1000
+    #: and at weight 1, 0.00098 at luminance 1). MaterialX's translation
+    #: between the two copies the number as it is, which Arnold does not
+    #: render alike; what the artist sees is what crosses.
+    VALUE_SCALES: Dict[str, Dict[str, float]] = {"openPBRSurface": {"emission_weight": 0.001}}
+
+    @classmethod
+    def value_attrs(cls, shader_type: str) -> Dict[str, str]:
+        """The attribute of a *shader_type* that holds each value a hand-off
+        carries: ``{attribute: value}``, the value by its name in the ``pbr``
+        family (``ptk.MaterialFamilies.VALUE_CHANNELS``).
+
+        Nothing here is named twice: a value with a channel is on that
+        channel's :meth:`constant_attr`, the weights on
+        :attr:`BASE_WEIGHT_ATTRS` and :attr:`EMISSION_WEIGHT_ATTRS`, and the
+        indices on :attr:`INDEX_ATTRS`. Each is the number as the attribute
+        holds it, which is OpenPBR's (MaterialX's own translation between
+        Standard Surface and OpenPBR copies each of them across), but one a
+        shader keeps in another unit, which :attr:`VALUE_SCALES` states: an
+        OpenPBR surface's emission luminance (a delivery reads that
+        luminance as a gate, :meth:`emission_weight`).
+
+        Parameters:
+            shader_type (str): Maya node type.
+
+        Returns:
+            dict: Empty for a type outside :attr:`VALUE_TYPES`.
+        """
+        if shader_type not in cls.VALUE_TYPES:
+            return {}
+        held: Dict[str, str] = {}
+        for value, channel in ptk.MaterialFamilies.VALUE_CHANNELS["pbr"].items():
+            attr = cls.constant_attr(shader_type, channel) if channel else None
+            if attr:
+                held[attr] = value
+        base = cls.BASE_WEIGHT_ATTRS.get(shader_type)
+        if base:
+            held[base] = "base_weight"
+        emission = cls.EMISSION_WEIGHT_ATTRS.get(shader_type)
+        if emission:
+            held[emission[0]] = "emission_weight"
+        held.update(cls.INDEX_ATTRS.get(shader_type, {}))
+        return held
+
     @classmethod
     def read_constant(
         cls,

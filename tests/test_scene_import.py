@@ -721,6 +721,115 @@ class TestPullManifestEntries(unittest.TestCase):
             [{"channel": "roughness", "file": paths["crate.png"], "scale": -1.0, "bias": 1.0}],
         )
 
+    # -- values (2026-12-03) ----------------------------------------------------
+    #: A Principled BSDF's sockets as Blender holds them, off their defaults.
+    SOCKETS = {
+        "Base Color": (0.2, 0.4, 0.6, 1.0),
+        "Metallic": 0.35,
+        "Roughness": 0.45,
+        "Specular IOR Level": 0.325,
+        "Emission Color": (1.0, 0.5, 0.25, 1.0),
+        "Emission Strength": 2.0,
+        "Alpha": 0.5,
+        "Coat Weight": 0.55,
+        "IOR": 1.33,
+    }
+    #: What a reading states of them: OpenPBR's names and units (the level is
+    #: half of OpenPBR's weight; a color is its three).
+    VALUES = {
+        "base_color": [0.2, 0.4, 0.6],
+        "metallic": 0.35,
+        "roughness": 0.45,
+        "specular_weight": 0.65,
+        "emission_color": [1.0, 0.5, 0.25],
+        "emission_weight": 2.0,
+        "opacity": 0.5,
+        "coat_weight": 0.55,
+        "specular_ior": 1.33,
+    }
+
+    def _scene(self, *materials):
+        """A ``bpy`` whose scene holds one mesh per material, named after it."""
+        objects = [
+            SimpleNamespace(
+                type="MESH", name=f"{mat.name}_object", material_slots=[SimpleNamespace(material=mat)]
+            )
+            for mat in materials
+        ]
+        return SimpleNamespace(
+            path=self.bpy.path, context=SimpleNamespace(scene=SimpleNamespace(objects=objects))
+        )
+
+    def test_a_material_of_values_alone_has_an_entry_of_them(self):
+        """A material with no image was skipped ("its flat colors ride the FBX
+        fine"), so its metal, roughness and every lobe -- which FBX's own
+        material model cannot hold -- never crossed. Its entry states them
+        (``props``). Fixed: 2026-12-03."""
+        flat = self._material([self._Node("BSDF", "ShaderNodeBsdfPrincipled", values=self.SOCKETS)], [])
+        flat.name = "Flat"
+        for template in self.TEMPLATES:
+            ns = self._template_ns(template)
+            entries, scene_materials = ns["collect_texture_manifest"](self._scene(flat))
+            with self.subTest(template=template.name):
+                self.assertEqual([entry["name"] for entry in entries], ["Flat"])
+                (entry,) = entries
+                self.assertEqual(ptk.MaterialReading.check(entry), [])
+                self.assertEqual((entry["maps"], entry["objects"]), ([], ["Flat_object"]))
+                self.assertNotIn("files", entry)
+                self.assertEqual(sorted(entry["props"]), sorted(self.VALUES))
+                for name, number in self.VALUES.items():
+                    for got, want in zip(ptk.make_iterable(entry["props"][name]), ptk.make_iterable(number)):
+                        self.assertAlmostEqual(got, want, places=6, msg=name)
+                self.assertEqual(scene_materials, ["Flat"])
+
+    def test_images_that_are_all_off_disk_are_said(self):
+        """A material whose images are not on disk had an entry with no file,
+        which the Maya side warned of by name. With its values in the entry
+        that warning had nothing to go on for an image no map states (a node
+        linked to nothing): it is said in ``unread``, as a stated map's is.
+        Fixed: 2026-12-03."""
+        gone = os.path.join(self.tmp, "nowhere", "gone.png")
+        bsdf, img = self._Node("BSDF", "ShaderNodeBsdfPrincipled", values=self.SOCKETS), self._image("img", gone)
+        loose = self._material([img, bsdf], [])
+        loose.name = "Loose"
+        bsdf, img = self._Node("BSDF", "ShaderNodeBsdfPrincipled", values=self.SOCKETS), self._image("img", gone)
+        linked = self._material([img, bsdf], [self._Link(img, "Color", bsdf, "Base Color")])
+        linked.name = "Linked"
+        for template in self.TEMPLATES:
+            ns = self._template_ns(template)
+            entries, _ = ns["collect_texture_manifest"](self._scene(loose, linked))
+            for entry in entries:
+                with self.subTest(template=template.name, material=entry["name"]):
+                    self.assertEqual((entry["maps"], entry.get("files")), ([], None))
+                    self.assertEqual(len(entry.get("unread") or ()), 1, entry)
+                    self.assertIn("not there to open", entry["unread"][0])
+                    self.assertEqual(ptk.MaterialReading.check(entry), [])
+            self.assertEqual([entry["name"] for entry in entries], ["Loose", "Linked"])
+
+    def test_a_material_that_states_nothing_still_rides_the_carrier(self):
+        """No image and no Principled BSDF to read a value from: no entry (the
+        carrier's material stands), though the scene's names still list it."""
+        bare = self._material([self._Node("Emit", "ShaderNodeEmission", values={"Strength": 3.0})], [])
+        bare.name = "Bare"
+        for template in self.TEMPLATES:
+            ns = self._template_ns(template)
+            entries, scene_materials = ns["collect_texture_manifest"](self._scene(bare))
+            with self.subTest(template=template.name):
+                self.assertEqual(entries, [])
+                self.assertEqual(scene_materials, ["Bare"])
+
+    def test_a_value_stands_beside_a_map_never_in_its_place(self):
+        bsdf = self._Node("BSDF", "ShaderNodeBsdfPrincipled", values=self.SOCKETS)
+        img = self._image("img", os.path.join(self.tmp, "crate.png"))
+        with open(img.image.filepath, "w") as fh:
+            fh.write("x")
+        mat = self._material([img, bsdf], [self._Link(img, "Color", bsdf, "Base Color")])
+        ns = self._template_ns(self.TEMPLATES[0])
+        entry = ns["_material_entry"](self.bpy, mat, ns["_material_files"](self.bpy, mat)[0], ["Crate"])
+        self.assertEqual([stated["channel"] for stated in entry["maps"]], ["baseColor"])
+        self.assertNotIn("base_color", entry["props"])
+        self.assertEqual(sorted(entry["props"]), sorted(set(self.VALUES) - {"base_color"}))
+
     def test_the_pull_manifest_states_a_map_for_a_token_less_texture(self):
         graphs, paths, _ = self._graphs()
         mat = graphs["color + alpha off one image"]
@@ -3168,8 +3277,10 @@ class _StubbedImport(BlenderSceneImport):
         return calls["import_result"]()
 
     @staticmethod
-    def _rebuild_material(files, name, maps=None, shader_type="stingray"):
+    def _rebuild_material(files, name, maps=None, shader_type="stingray", props=None):
         calls = _StubbedImport.calls
+        if props:  # the values the entry states, by material
+            calls.setdefault("values", {})[name] = props
         # ``maps`` and ``shader_type`` are recorded in the SAME tuple, not
         # parallel lists: the entry's stated maps are what let a texture whose
         # filename says no map type be rebuilt at all, and the shader type is
@@ -3763,6 +3874,105 @@ class TestRebuildMaterialRescue(MayaTkTestCase):
         )
         self.assertEqual(self._read_back(shader), maps)
 
+    # -- values (2026-12-03) ----------------------------------------------------
+    PROPS = {
+        "base_color": [0.2, 0.4, 0.6],
+        "base_weight": 0.75,
+        "metallic": 0.35,
+        "roughness": 0.45,
+        "emission_color": [1.0, 0.5, 0.25],
+        "emission_weight": 2.0,
+        "opacity": 0.5,
+        "specular_weight": 0.65,
+        "coat_weight": 0.55,
+        "coat_roughness": 0.12,
+        "specular_ior": 1.33,
+    }
+
+    def _assert_values(self, got, want):
+        self.assertEqual(sorted(got), sorted(want))
+        for name, number in want.items():
+            held = got[name]
+            if name == "opacity":  # a color on one shader, a number on another
+                held = ptk.MaterialFamilies.opacity_scalar(held)
+            for a, b in zip(ptk.make_iterable(held), ptk.make_iterable(number)):
+                self.assertAlmostEqual(a, b, delta=1e-6, msg=name)
+
+    def _values(self, shader, names):
+        from mayatk.mat_utils.mat_manifest import MatManifest
+
+        props = MatManifest.reading(shader).get("props") or {}
+        return {name: props[name] for name in names if name in props}
+
+    def test_values_alone_build_the_shader_asked_for(self):
+        """An entry of values and no image built nothing (``None``: "keeping
+        the FBX-carried material"), so a flat material arrived as FBX's
+        approximation of it. Fixed: 2026-12-03."""
+        shader = self._shader(
+            si.BlenderSceneImport._rebuild_material([], "M_flat", [], shader_type="standard_surface", props=self.PROPS)
+        )
+        self.assertEqual(cmds.nodeType(shader), "standardSurface")
+        self._assert_values(self._values(shader, self.PROPS), self.PROPS)
+        # A number makes nothing a cutout: thin walls are an opacity MAP's.
+        self.assertFalse(cmds.getAttr(f"{shader}.thinWalled"))
+
+    def test_values_alone_build_the_default_shader_with_what_its_graph_holds(self):
+        shader = self._shader(si.BlenderSceneImport._rebuild_material([], "M_flat_game", [], props=self.PROPS))
+        if cmds.nodeType(shader) != "StingrayPBS":
+            self.skipTest("StingrayPBS unavailable in this session")
+        # It has no base weight (the color is the product), and an opacity
+        # only on its transparent graph, which a value under 1 asks for.
+        self._assert_values(
+            self._values(shader, self.PROPS),
+            {
+                "base_color": [0.15, 0.3, 0.45],
+                "metallic": 0.35,
+                "roughness": 0.45,
+                "emission_color": [1.0, 0.5, 0.25],
+                "emission_weight": 2.0,
+                "opacity": 0.5,
+            },
+        )
+
+    def test_an_opaque_value_keeps_the_default_shaders_opaque_graph(self):
+        from mayatk.mat_utils._mat_utils import MatUtils
+
+        opaque = dict(self.PROPS, opacity=1.0)
+        shader = self._shader(si.BlenderSceneImport._rebuild_material([], "M_solid", [], props=opaque))
+        if cmds.nodeType(shader) != "StingrayPBS":
+            self.skipTest("StingrayPBS unavailable in this session")
+        self.assertEqual(MatUtils.get_stingray_opacity_mode(shader), "none")
+
+    def test_a_value_is_set_beside_a_map_never_over_it(self):
+        path = self._image("crate.png")
+        maps = [{"channel": "baseColor", "file": path}]
+        shader = self._shader(
+            si.BlenderSceneImport._rebuild_material(
+                [], "M_mapped", maps, shader_type="standard_surface", props=self.PROPS
+            )
+        )
+        self.assertEqual(self._read_back(shader), maps)
+        rest = {name: number for name, number in self.PROPS.items() if name != "base_color"}
+        self._assert_values(self._values(shader, self.PROPS), rest)
+
+    def test_a_value_of_a_channel_a_named_file_drives_is_not_set(self):
+        """A file placed by its name drives the channel the name says: the
+        value the source held under an unwired image is not the look."""
+        from mayatk.mat_utils._mat_utils import MatUtils
+
+        try:
+            fresh = MatUtils.create_stingray_shader("M_default")
+        except RuntimeError as error:
+            self.skipTest(f"StingrayPBS unavailable: {error}")
+        default = cmds.getAttr(f"{fresh}.roughness")
+        named = self._image("crate_Roughness.png")
+        shader = self._shader(si.BlenderSceneImport._rebuild_material([named], "M_named", [], props=self.PROPS))
+        self.assertAlmostEqual(cmds.getAttr(f"{shader}.roughness"), default, places=6)
+        self.assertAlmostEqual(cmds.getAttr(f"{shader}.metallic"), 0.35, places=6)
+
+    def test_nothing_to_place_and_no_value_builds_nothing(self):
+        self.assertIsNone(si.BlenderSceneImport._rebuild_material([], "M_none", [], props={}))
+
     def test_a_map_the_shader_cannot_take_is_said_with_who_can(self):
         path = self._image("pack.png")
         maps = [{"channel": "roughness", "file": path, "output": "g"}]
@@ -3957,6 +4167,75 @@ class TestSceneImportOrchestration(MayaTkTestCase):
         self.assertIn("emission: two images mixed into one channel", log)
         # The carrier's material is the entry's own name where it states no other.
         self.assertTrue(cmds.sets("M_testSG1" if cmds.objExists("M_testSG1") else "M_testSG", q=True))
+
+    # -- values (2026-12-03) ----------------------------------------------------
+    VALUES = {"base_color": [0.2, 0.4, 0.6], "metallic": 0.35, "roughness": 0.45}
+
+    def test_an_entry_of_values_alone_is_rebuilt_and_warns_of_nothing(self):
+        """A material that never had an image got the "no texture paths
+        resolved ... may be packed into the file" warning, or (having no entry)
+        was left as the carrier's. Its values are the material. Fixed: 2026-12-03."""
+        engine_log = _StubbedImport().logger
+        entry = {"name": "M_test", "family": "pbr", "props": self.VALUES, "maps": [], "objects": ["objA"]}
+        said = self._apply({"version": ptk.HandoffManifest.VERSION, "materials": [entry]})
+        self.assertEqual(_StubbedImport.calls["created"], [((), "M_test", [], "stingray")])
+        self.assertEqual(_StubbedImport.calls["values"], {"M_test": self.VALUES})
+        log = "\n".join(said)
+        self.assertNotIn("WARNING", log)
+        self.assertIn("Rebuilt material M_test from its values", log)
+        self.assertTrue(cmds.sets("M_testSG1" if cmds.objExists("M_testSG1") else "M_testSG", q=True))
+        self.assertIsNotNone(engine_log)
+
+    def test_an_entry_whose_images_cannot_be_placed_is_built_from_its_values_and_said(self):
+        unread = ["baseColor: its image is not there to open (X:/gone/crate.png)"]
+        entry = {
+            "name": "M_test",
+            "family": "pbr",
+            "props": self.VALUES,
+            "maps": [],
+            "objects": ["objA"],
+            "unread": unread,
+        }
+        said = self._apply({"version": ptk.HandoffManifest.VERSION, "materials": [entry]})
+        self.assertEqual(_StubbedImport.calls["created"], [((), "M_test", [], "stingray")])
+        warned = "\n".join(line for line in said if line.startswith("WARNING"))
+        self.assertIn("M_test", warned)
+        self.assertIn("X:/gone/crate.png", warned)
+        self.assertIn("its values", warned)
+
+    def test_an_entry_whose_files_are_gone_is_built_from_its_values_and_said(self):
+        entry = {
+            "name": "M_test",
+            "family": "pbr",
+            "props": self.VALUES,
+            "maps": [{"channel": "baseColor", "file": "X:/missing/crate.png"}],
+            "objects": ["objA"],
+        }
+        said = self._apply({"version": ptk.HandoffManifest.VERSION, "materials": [entry]})
+        self.assertEqual(_StubbedImport.calls["created"], [((), "M_test", [], "stingray")])
+        warned = "\n".join(line for line in said if line.startswith("WARNING"))
+        self.assertIn("X:/missing/crate.png", warned)
+        self.assertIn("missing on disk", warned)
+
+    def test_an_entry_with_nothing_to_place_and_no_value_keeps_the_carriers_material(self):
+        entry = {"name": "M_test", "family": "pbr", "maps": [], "objects": ["objA"]}
+        said = self._apply({"version": ptk.HandoffManifest.VERSION, "materials": [entry]})
+        self.assertNotIn("created", _StubbedImport.calls)
+        self.assertIn("no texture paths resolved", "\n".join(said))
+        self.assertEqual(cmds.nodeType("M_test"), "phong")
+
+    def test_values_cross_beside_the_maps_of_an_entry(self):
+        entry = {
+            "name": "M_test",
+            "family": "pbr",
+            "props": self.VALUES,
+            "maps": [{"channel": "baseColor", "file": self.tex}],
+            "objects": ["objA"],
+        }
+        said = self._apply({"version": ptk.HandoffManifest.VERSION, "materials": [entry]})
+        self.assertEqual(_StubbedImport.calls["created"], [((self.tex,), "M_test", [], "stingray")])
+        self.assertEqual(_StubbedImport.calls["values"], {"M_test": self.VALUES})
+        self.assertIn("Rebuilt material M_test from 1 file(s) and its values", "\n".join(said))
 
     def test_a_shader_that_builds_a_map_with_nodes_takes_it_as_stated_whatever_its_name(self):
         """On a surface shader a stated map is built from its image where it
@@ -4962,7 +5241,7 @@ class TestUsdInstanceReplayStrict(MayaTkTestCase):
         txt = (si._TEMPLATE_DIR / "_import_scene_usd.py").read_text(encoding="utf-8")
         # The manifest is ALWAYS written (empty groups included) so the Maya side
         # can tell "no instances" from "sidecar lost"...
-        self.assertIn('"version": 3', txt)
+        self.assertIn(f'"version": {ptk.HandoffManifest.VERSION}', txt)
         self.assertIn("def _sanitize_prim_name", txt)
         # ...and a failed sidecar withholds the USD -- for any failure, on both
         # routes: see TestAFailedConversionWithholdsItsArtifact.
