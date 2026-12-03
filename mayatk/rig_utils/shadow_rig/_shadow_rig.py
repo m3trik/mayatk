@@ -2454,7 +2454,14 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                 # packed: the raster overwrites this file and the tile is then
                 # copied into the atlas in place.
                 path = rig.texture_path
-                res = size or cls._texture_size(path) or 512
+                packed = cls._packed_tile_size(plane)
+                if packed and size and size != packed:
+                    cls.logger.warning(
+                        f"{plane}: packed in the shadow atlas at {packed} px, so it is "
+                        f"drawn at {packed} px, not {size}; to change its size, unpack "
+                        "it, recalculate, and pack it again."
+                    )
+                res = packed or size or cls._texture_size(path) or 512
                 recursive = True
                 if cmds.attributeQuery(cls._RECURSIVE_ATTR, node=plane, exists=True):
                     recursive = bool(cmds.getAttr(f"{plane}.{cls._RECURSIVE_ATTR}"))
@@ -3351,6 +3358,18 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             cls._repack_atlased(previous)
             cls.refresh_export_metadata()
         return done
+
+    @classmethod
+    def _packed_tile_size(cls, plane):
+        """The silhouette's packed width in pixels while *plane* samples the
+        atlas (a tile is square), else None: a Recalculate draws at it, since
+        the tile is rewritten in place into its rect."""
+        if not cls.plane_is_atlased(plane):
+            return None
+        _row0, _row1, col0, col1 = (
+            int(cls._plane_attr(plane, a, 0) or 0) for a in cls._ATLAS_PIXEL_ATTRS
+        )
+        return (col1 - col0) or None
 
     @classmethod
     def _write_atlas_tile(cls, plane, kind):

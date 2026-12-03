@@ -1705,6 +1705,48 @@ class TestShadowRig(_ShadowCase):
         )
         self.assertNotIn("atlas", self._record("Box_shadow")["silhouette"])
 
+    def test_recalculate_at_another_size_keeps_a_packed_tile_its_size(self):
+        """A packed plane is drawn at its tile's size: asked for another (Set
+        Source passes the panel's resolution), it says so, and its own PNG and
+        its atlas cell stay alike. A PNG left at another size is drawn at the
+        packed size again. Bug: the tile was drawn at the size asked, the
+        atlas refused it (ValueError), and the two disagreed.
+        Fixed: 2026-12-03"""
+        from PIL import Image
+
+        other = cmds.polyCube(name="Crate", width=1, height=1, depth=1)[0]
+        cmds.setAttr(f"{other}.translateX", 4.0)
+        rigs = ShadowRig.create_per_object(
+            [self.cube, other], ["shadow_source"], texture_res=32
+        )
+        self._textures.extend(r.texture_path for r in rigs)
+        atlas = ShadowRig.pack_atlas([r.shadow_plane for r in rigs])["projected"]
+        self._textures.append(atlas)
+        box = rigs[0].shadow_plane
+        own = ShadowRig._plane_texture_path(box)
+
+        def tile_and_cell():
+            with Image.open(own) as im:
+                tile = np.asarray(im.convert("RGBA")).copy()
+            with Image.open(atlas) as im:
+                self.assertEqual(im.size, (64, 32))
+                cell = np.asarray(im.convert("RGBA"))[0:32, 0:32].copy()
+            return tile, cell
+
+        cmds.setAttr("shadow_source.translateX", -6.0)
+        with self.assertLogs(ShadowRig.logger, level="WARNING") as caught:
+            self.assertEqual(ShadowRig.refresh_silhouette([box], size=64), [box])
+        self.assertIn("32", " ".join(caught.output))
+        tile, cell = tile_and_cell()
+        self.assertEqual(tile.shape[:2], (32, 32))
+        self.assertTrue((tile == cell).all())
+
+        Image.new("RGBA", (16, 16)).save(own)
+        self.assertEqual(ShadowRig.refresh_silhouette([box]), [box])
+        tile, cell = tile_and_cell()
+        self.assertEqual(tile.shape[:2], (32, 32))
+        self.assertTrue((tile == cell).all())
+
     def test_a_packed_plane_whose_tile_vanished_leaves_the_atlas(self):
         """Its rect would otherwise be handed to another plane by the next
         repack, and it would wear that plane's shadow."""
