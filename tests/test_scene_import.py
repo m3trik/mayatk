@@ -2503,6 +2503,44 @@ class TestInstanceReplayOnTheFbxRoute(MayaTkTestCase):
             # Ungated, this is what the import would have reported every time.
             BlenderSceneImport()._apply_instance_manifest(path, [])
 
+    def test_a_member_renamed_on_a_clash_costs_only_its_own_set(self):
+        """This route imports into the open scene, where Maya gives a member whose
+        name is taken its clash digit. The replay matched members by exact name
+        and raised for the whole section, so one clash cost every set its rebuild.
+        A member now resolves by its clash digit where exactly one imported object
+        can be it; a set it cannot resolve is named in a warning, and the others
+        are rebuilt. The strict route (USD, isolated in a namespace) still refuses.
+        Added: 2026-12-03"""
+        cmds.polyCube(name="clash_cube")  # the scene's own: it holds the name
+        renamed = cmds.polyCube(name="clash_cube")[0]
+        self.assertEqual(renamed, "clash_cube1")
+        twin = cmds.polyCube(name="clash_twin")[0]
+        lone = cmds.polyCube(name="lone_twin")[0]
+        path = self._manifest(
+            [["clash_cube", "clash_twin"], ["lone_gone", "lone_twin"]]
+        )
+        engine = BlenderSceneImport()
+
+        with self.assertRaises(RuntimeError):
+            engine._apply_instance_manifest(path, [renamed, twin, lone])
+        with self.assertLogs(engine.logger, level=logging.WARNING) as caught:
+            rebuilt = engine._apply_instance_manifest(
+                path, [renamed, twin, lone], strict=False
+            )
+
+        self.assertEqual(rebuilt, 1)
+        shared = [
+            cmds.ls(cmds.listRelatives(t, shapes=True, fullPath=True)[0], uuid=True)
+            for t in (renamed, twin)
+        ]
+        self.assertEqual(shared[0], shared[1], "the renamed member's set is shared")
+        self.assertEqual(len(caught.output), 1, caught.output)
+        self.assertIn("lone_gone", caught.output[0])
+        self.assertNotIn("clash_", caught.output[0])
+        self.assertEqual(
+            len(cmds.listRelatives(lone, shapes=True) or []), 1, "left as it landed"
+        )
+
     def test_a_member_that_already_shares_is_left_alone(self):
         master = cmds.polyCube(name="inst_master")[0]
         shape = cmds.listRelatives(master, shapes=True, fullPath=True)[0]

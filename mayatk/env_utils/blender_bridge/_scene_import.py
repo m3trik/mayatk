@@ -331,6 +331,13 @@ class _BlenderSceneImportInternal(object):
         and Blender 5.0+'s ``BLENDER<size>-<fmt>v<ver>`` (32-byte block headers).
         ``None`` when the file cannot be read (unknown compression, truncated,
         not a ``.blend``) -- the caller decides what "unknown" costs.
+
+        Built, not adopted. Blender reads the file exactly, but sparing the
+        browser a Blender launch is the probe's whole point; Blender Asset
+        Tracer, the maintained reader, runs inside Blender since 2.0 and is GPL
+        (2.x GPL-3.0-or-later, 1.x GPL-2.0-or-later), a dependency mayatk's
+        license (MIT with the Commons Clause) does not take. The block headers
+        and the file's own DNA catalog are all this needs.
         """
         import struct
 
@@ -490,8 +497,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         Reads the file's block headers against its own DNA catalog
         (:meth:`_blend_block_structs`). A ``.blend`` that cannot be read here --
         zstd-compressed with no decoder in this interpreter
-        (``ptk.FileDependencies.open_decompressed``) -- counts as True: the cost of that guess is one unneeded question, never a wrong
-        conversion. ``False`` for anything that is not an existing ``.blend``.
+        (``ptk.FileDependencies.open_decompressed``) -- counts as True: the cost
+        of that guess is one unneeded question, never a wrong conversion.
+        ``False`` for anything that is not an existing ``.blend``.
         """
         ext = os.path.splitext(str(src_path))[1].lower()
         if ext not in SUPPORTED_EXTENSIONS or not os.path.isfile(src_path):
@@ -1288,14 +1296,18 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                     # Best-effort HERE, where the USD route rolls the import back and
                     # raises. That guarantee rests on the isolation namespace, which
                     # makes prim->node names exact AND the rollback atomic; this route
-                    # has neither, so a member Maya renamed on clash (importing into a
-                    # populated scene) would abort an import whose geometry already
-                    # landed. Under-delivering is never silent: the replay logs what it
-                    # rebuilt and what the carrier had already shared.
+                    # has neither, so the replay is not strict: a member Maya renamed
+                    # on a clash (an import into a populated scene) resolves by its
+                    # clash digit where that is unambiguous, and a set it cannot
+                    # resolve is named and left as the carrier landed it. Under-
+                    # delivering is never silent: the replay logs what it rebuilt, what
+                    # the carrier had already shared, and what it left.
                     if manifest.carries(manifest.INSTANCES):
                         self._best_effort(
                             "Instance rebuild (keeping the carrier's own sharing)",
-                            lambda: self._apply_instance_manifest(manifest_path, new_nodes),
+                            lambda: self._apply_instance_manifest(
+                                manifest_path, new_nodes, strict=False
+                            ),
                         )
                     # Structurally non-fatal: a bad sidecar must never abort an
                     # import whose FBX already landed (materials just stay classic).
@@ -3022,7 +3034,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             )
         return removed
 
-    def _apply_instance_manifest(self, manifest_path: str, new_nodes: List[str]) -> int:
+    def _apply_instance_manifest(
+        self, manifest_path: str, new_nodes: List[str], strict: bool = True
+    ) -> int:
         """Rebuild real Maya instances from Blender's linked-duplicate groups.
 
         Mirror of blendertk's method. The sharing relationship travels in the
@@ -3067,10 +3081,16 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         the master's shader, so a follower with its own material would
         otherwise inherit the master's.
 
-        GUARANTEED-OR-FAIL: any member the import can't account for raises.
-        A partially-shared scene renders correctly and only betrays itself when
-        an artist edits one "instance" and its siblings don't follow, so the
-        conversion must fail loudly instead (callers roll the import back).
+        GUARANTEED-OR-FAIL when *strict* (the USD route): any member the import
+        can't account for raises. A partially-shared scene renders correctly and
+        only betrays itself when an artist edits one "instance" and its siblings
+        don't follow, so the conversion must fail loudly instead (callers roll the
+        import back). Not *strict* (the FBX route, which imports into the open
+        scene with no namespace to isolate it), a member Maya renamed on a clash
+        resolves by its clash digit where exactly one imported transform can be it
+        -- never another member's own name -- and a group with a member that
+        resolves to none or to several is left as it landed, named in one warning,
+        while the others are rebuilt.
 
         Returns the number of transforms re-instanced.
         """
@@ -3115,18 +3135,37 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 by_name[leaf] = node
 
         wanted = [n for group in groups for n in group]
-        problems = sorted({n for n in wanted if n in ambiguous})
-        if problems:
-            raise RuntimeError(
-                "Instance sidecar names are ambiguous in the import (duplicate "
-                "leaf names): " + ", ".join(problems)
-            )
-        problems = sorted({n for n in wanted if n not in by_name})
-        if problems:
-            raise RuntimeError(
-                "Instance sidecar members not found in the import: "
-                + ", ".join(problems)
-            )
+        if strict:
+            problems = sorted({n for n in wanted if n in ambiguous})
+            if problems:
+                raise RuntimeError(
+                    "Instance sidecar names are ambiguous in the import (duplicate "
+                    "leaf names): " + ", ".join(problems)
+                )
+            problems = sorted({n for n in wanted if n not in by_name})
+            if problems:
+                raise RuntimeError(
+                    "Instance sidecar members not found in the import: "
+                    + ", ".join(problems)
+                )
+        exact = set(wanted)
+
+        def member(name: str) -> Optional[str]:
+            """The transform *name* landed as: its own leaf, else Maya's clash
+            rename of it where exactly one leaf can be that, and never a leaf that
+            is another member's own name (the materials replay's sibling guard)."""
+            if name in ambiguous:
+                return None
+            if name in by_name:
+                return by_name[name]
+            hits = [
+                leaf
+                for leaf in by_name
+                if leaf not in exact
+                and leaf not in ambiguous
+                and self._matches_fbx_name(leaf, name)
+            ]
+            return by_name[hits[0]] if len(hits) == 1 else None
 
         from mayatk.mat_utils._mat_utils import MatUtils
 
@@ -3146,12 +3185,18 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         rebuilt = 0
         shared_already = 0
         failures: List[str] = []
+        unresolved: List[str] = []
         for group in groups:
             if len(group) < 2:
                 raise RuntimeError(
                     f"Malformed instance sidecar group (needs >= 2 members): {group}"
                 )
-            members = [by_name[n] for n in group]
+            members = [member(n) for n in group]
+            if None in members:  # off the strict route only: that one raised above
+                unresolved.append(
+                    ", ".join(n for n, node in zip(group, members) if node is None)
+                )
+                continue
             # Whose shape the rest take. NOT the sidecar's first member: that is just
             # an order, and on the FBX route the carrier has already shared most of
             # the group, so the first member is as likely as any to be one the
@@ -3234,6 +3279,13 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 )
                 if lost:
                     failures.append(f"{transform}: shading re-assign lost {lost}")
+        if unresolved:
+            self.logger.warning(
+                "Instances not rebuilt for "
+                f"{ptk.StrUtils.counted(len(unresolved), 'linked-duplicate set')}, "
+                "a member matching no imported object or several: "
+                f"{ptk.StrUtils.listed(unresolved, sep='; ')}."
+            )
         if failures:
             raise RuntimeError("Instance rebuild failed for: " + "; ".join(failures))
         if rebuilt or shared_already:
