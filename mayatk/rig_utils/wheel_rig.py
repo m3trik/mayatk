@@ -221,7 +221,12 @@ class WheelRig(ptk.LoggingMixin):
         """
         exprs = self.get_expressions(filter_by_rig=filter_by_rig)
         if exprs:
-            cmds.delete(exprs)
+            # The rig's own World Space nodes feeding them go with them.
+            feeds = cmds.listConnections(
+                exprs, source=True, destination=False, type="decomposeMatrix"
+            )
+            own = {n for n in feeds or () if n.startswith(f"{self.rig_name}_")}
+            cmds.delete(exprs + sorted(own))
             self.logger.info(
                 f"Deleted {len(exprs)} expressions for rig: {self.rig_name}"
             )
@@ -233,6 +238,35 @@ class WheelRig(ptk.LoggingMixin):
         if cmds.objExists(decomp_name):
             cmds.delete(decomp_name)
             self.logger.info(f"Deleted decomposeMatrix node: {decomp_name}")
+
+    def _travel(self, wheel, movement_axis: str, use_world_space: bool) -> str:
+        """What *wheel*'s expression reads as its distance (``rig_rotation``'s
+        *use_world_space*): the control's translate, or its world position
+        over the world scale of *wheel*'s parent, each read live through a
+        ``decomposeMatrix`` of the rig's own (a reparented wheel brings its new
+        parent's)."""
+        if not use_world_space:
+            return f"{self.control}.{movement_axis}"
+        axis = movement_axis[-1]
+        position = self._decompose(
+            f"{self.rig_name}_decompose", f"{self.control}.worldMatrix[0]"
+        )
+        scale = self._decompose(
+            f"{self.rig_name}_{CoreUtils.short_name(wheel)}_parentScale",
+            f"{wheel}.parentMatrix[0]",
+        )
+        return (
+            f"{position}.outputTranslate{axis} / "
+            f"max(abs({scale}.outputScale{axis}), 1e-6)"
+        )
+
+    @staticmethod
+    def _decompose(name: str, matrix: str) -> str:
+        """The ``decomposeMatrix`` *name* reading *matrix*, made when missing."""
+        if not cmds.objExists(name):
+            name = cmds.createNode("decomposeMatrix", name=name, skipSelect=True)
+            cmds.connectAttr(matrix, f"{name}.inputMatrix", force=True)
+        return name
 
     @CoreUtils.undoable
     def rig_rotation(
@@ -257,7 +291,12 @@ class WheelRig(ptk.LoggingMixin):
                 and read world-space position so that parent movement is
                 captured.  When ``False`` (default), the expression reads
                 the control's local translate directly — simpler and
-                sufficient when the control itself is being animated.
+                sufficient when the control itself is being animated. The
+                world travel is read in each wheel's parent's units (its world
+                scale along *movement_axis* divided out, a uniform scale
+                exactly), the units *wheel_height* is measured in
+                (:meth:`wheel_size`), so a scaled hierarchy rolls each wheel
+                by its own size.
         """
         if wheels is None:
             wheels = self.wheels
@@ -357,31 +396,6 @@ class WheelRig(ptk.LoggingMixin):
         # Get the control's reference vector for alignment check
         control_vec = get_axis_vector(self.control, rotation_axis)
 
-        # Determine how to read the control's position for the expression.
-        if use_world_space:
-            # Create or reuse a decomposeMatrix node for world-space position.
-            # This captures parent movement, not just local translate.
-            decomp_name = f"{self.rig_name}_decompose"
-            if cmds.objExists(decomp_name):
-                decomp = decomp_name
-            else:
-                decomp = cmds.createNode("decomposeMatrix", name=decomp_name)
-                cmds.connectAttr(
-                    f"{self.control}.worldMatrix[0]",
-                    f"{decomp}.inputMatrix",
-                    force=True,
-                )
-
-            _ws_attr_map = {
-                "translateX": f"{decomp_name}.outputTranslateX",
-                "translateY": f"{decomp_name}.outputTranslateY",
-                "translateZ": f"{decomp_name}.outputTranslateZ",
-            }
-            distance_attr = _ws_attr_map[movement_axis]
-        else:
-            # Read from the control's local translate directly.
-            distance_attr = f"{self.control}.{movement_axis}"
-
         for wheel in wheels:
             attr = f"{wheel}.{rotation_axis}"
 
@@ -400,10 +414,14 @@ class WheelRig(ptk.LoggingMixin):
             expr_name = f"{self.rig_name}_{wheel.split('|')[-1].split(':')[-1]}_expr"
             if cmds.objExists(expr_name):
                 cmds.delete(expr_name)
+            # Read only now: Maya deletes a node whose only reader the old
+            # expression was (a one-wheel World Space re-run lost its
+            # decomposeMatrix and failed).
+            distance = self._travel(wheel, movement_axis, use_world_space)
 
             # Build new expression
             expr_text = (
-                f"float $distance = {distance_attr};\n"
+                f"float $distance = {distance};\n"
                 f"float $height = {self.control}.{height_attr_name};\n"
                 f"float $enable = {self.control}.enableRotation;\n"
                 f"float $dir = {self.control}.spinDirection;\n"
