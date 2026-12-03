@@ -117,6 +117,8 @@ class TestTelescopeRig(unittest.TestCase):
                 return True
             if kwargs.get("lock"):
                 return False
+            if plug.endswith(".distance"):
+                return 10.0  # the driver's reading at the build pose
             return 1.0  # build-pose scale
 
         mock_cmds.getAttr.side_effect = getattr_side_effect

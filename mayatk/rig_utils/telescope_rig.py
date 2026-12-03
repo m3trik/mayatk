@@ -36,6 +36,9 @@ class TelescopeRigBundle:
     initial_distance: float
     collapsed_distance: float
     distance_node: Optional[str] = None
+    #: The ``multMatrix`` nodes that bring the locators into the interiors'
+    #: parent space for the distance (none when the interiors sit at the root).
+    space_nodes: List[str] = field(default_factory=list)
     constraints: List[str] = field(default_factory=list)
     driven_plugs: List[str] = field(default_factory=list)
     anim_curves: List[str] = field(default_factory=list)
@@ -613,21 +616,36 @@ class TelescopeRig(ptk.LoggingMixin):
         scale_attr = bundle.scale_attr
         neg_aim_vector = tuple(-c for c in aim_vector)
 
-        # World-space distance driver. worldMatrix (not .translate) so parented
-        # locators still measure true world distance; Maya uniquifies the node
-        # name on collision and the bundle records whatever it returns. Only
-        # interiors read it, so a two-segment strut never creates one.
+        # The distance driver, measured where the interiors' scale applies:
+        # in their parent's space (world when they sit at the root). A world
+        # distance grows with a scaled parent the interiors inherit already,
+        # so they were scaled twice. worldMatrix (not .translate), so parented
+        # locators measure true distance; Maya uniquifies the node names on
+        # collision and the bundle records whatever it returns. Only interiors
+        # read it, so a two-segment strut never creates one.
         if has_interiors:
             distance_node = cmds.shadingNode(
                 "distanceBetween", asUtility=True, name=f"{bundle.name}_distance"
             )
             bundle.distance_node = distance_node
-            cmds.connectAttr(
-                f"{base_locator}.worldMatrix[0]", f"{distance_node}.inMatrix1"
-            )
-            cmds.connectAttr(
-                f"{end_locator}.worldMatrix[0]", f"{distance_node}.inMatrix2"
-            )
+            parents = cmds.listRelatives(segments[1], parent=True, fullPath=True)
+            space = (parents or [""])[0]
+            for side, locator, plug in (
+                ("base", base_locator, "inMatrix1"),
+                ("end", end_locator, "inMatrix2"),
+            ):
+                source = f"{locator}.worldMatrix[0]"
+                if space:
+                    mm = cmds.shadingNode(
+                        "multMatrix", asUtility=True, name=f"{bundle.name}_{side}_MM"
+                    )
+                    bundle.space_nodes.append(mm)
+                    cmds.connectAttr(source, f"{mm}.matrixIn[0]")
+                    cmds.connectAttr(
+                        f"{space}.worldInverseMatrix[0]", f"{mm}.matrixIn[1]"
+                    )
+                    source = f"{mm}.matrixSum"
+                cmds.connectAttr(source, f"{distance_node}.{plug}")
 
         # Locators aim at each other (position-only inputs — no cycle), so the
         # end segments they carry stay oriented along the strut.
@@ -705,6 +723,9 @@ class TelescopeRig(ptk.LoggingMixin):
         if has_interiors:
             ratio = bundle.collapsed_distance / bundle.initial_distance
             driver = f"{bundle.distance_node}.distance"
+            # The keys sit in the driver's space: the build pose's distance is
+            # its own reading there, and the collapse keeps its ratio to it.
+            extended = cmds.getAttr(driver)
             for segment in segments[1:-1]:
                 plug = f"{segment}.{scale_attr}"
                 build_scale = cmds.getAttr(plug)
@@ -712,7 +733,7 @@ class TelescopeRig(ptk.LoggingMixin):
                 cmds.setDrivenKeyframe(
                     plug,
                     currentDriver=driver,
-                    driverValue=bundle.initial_distance,
+                    driverValue=extended,
                     value=build_scale,
                     inTangentType="spline",
                     outTangentType="spline",
@@ -720,7 +741,7 @@ class TelescopeRig(ptk.LoggingMixin):
                 cmds.setDrivenKeyframe(
                     plug,
                     currentDriver=driver,
-                    driverValue=bundle.collapsed_distance,
+                    driverValue=extended * ratio,
                     value=build_scale * ratio,
                     inTangentType="spline",
                     outTangentType="spline",
@@ -825,6 +846,7 @@ class TelescopeRig(ptk.LoggingMixin):
         """Delete every node *bundle* records; optionally restore locks/scales."""
         nodes = list(bundle.anim_curves) + list(bundle.constraints)
         nodes.append(bundle.distance_node)
+        nodes.extend(bundle.space_nodes)
         for node in nodes:
             if node and cmds.objExists(node):
                 cmds.delete(node)
@@ -859,7 +881,7 @@ class TelescopeRig(ptk.LoggingMixin):
     ) -> bool:
         """Remove a telescope rig built by this class.
 
-        Deletes the distance node, constraints, driven-key curves, and any
+        Deletes the distance nodes, constraints, driven-key curves, and any
         locators the build itself created; unlocks the channels it locked and
         restores the segments' build-pose scales. User-supplied
         locators/segments are left in place (the build never re-parents them).

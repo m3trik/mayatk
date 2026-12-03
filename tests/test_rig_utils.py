@@ -1071,6 +1071,34 @@ class TestRigUtils(MayaTkTestCase):
             cmds.getAttr(f"{bundle.distance_node}.distance"), 14.1421, places=3
         )
 
+    def test_telescope_rig_interiors_scale_once_under_a_scaled_parent(self):
+        """The interiors' driven scale tracked the WORLD distance, which grows
+        with a scaled parent they inherit already: an assembly scaled 2x
+        after the build scaled them 4x while the ends scaled 2x. The distance
+        is measured in the interiors' parent space. Fixed: 2026-12-03"""
+        assembly = cmds.group(empty=True, name="assembly_GRP")
+        base = cmds.parent(cmds.spaceLocator(n="base_loc")[0], assembly)[0]
+        end = cmds.parent(cmds.spaceLocator(n="end_loc")[0], assembly)[0]
+        cmds.setAttr(f"{end}.translateY", 10.0)
+        segs = []
+        for i in range(3):
+            seg = cmds.polyCube(n=f"seg{i + 1}")[0]
+            cmds.setAttr(f"{seg}.translateY", 1 + i * 2)
+            segs.append(cmds.parent(seg, assembly)[0])
+        bundle = TelescopeRig().setup_telescope_rig(
+            base, end, segs, collapsed_distance=2.0
+        )
+
+        cmds.setAttr(f"{assembly}.scale", 2.0, 2.0, 2.0, type="double3")
+        for seg in segs:
+            world = cmds.xform(seg, q=True, ws=True, s=True)[1]
+            self.assertAlmostEqual(world, 2.0, places=3, msg=seg)
+        cmds.setAttr(f"{end}.translateY", 16.0)  # extended, in the assembly
+        self.assertAlmostEqual(cmds.getAttr(f"{segs[1]}.scaleY"), 1.6, places=3)
+        self.assertTrue(bundle.space_nodes)
+        self.assertTrue(TelescopeRig().teardown(bundle))
+        self.assertFalse(cmds.ls(bundle.space_nodes))
+
     def test_telescope_rig_axis_parameter(self):
         """aim_axis remaps the driven scale channel and the lock set."""
         base = cmds.spaceLocator(n="base_loc")[0]
