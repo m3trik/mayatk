@@ -86,7 +86,9 @@ class LightmapBakeResult:
             already had. Always empty in blendertk, whose bakes include
             hidden objects.
         unbaked: Objects the bake was asked for and produced nothing for (a
-            cancel, a failed render). They keep any map they already had.
+            cancel, a failed render, a re-bake's way of baking that was
+            refused while another baked: the log says why). They keep any map
+            they already had.
         moving: Objects left out because the scene's animation moves them
             (``XformUtils.moving``): a map baked in one pose is wrong in every
             other (a door baked shut shows the cabinet's dark on its inside
@@ -1188,9 +1190,11 @@ class LightmapBaker(ptk.LoggingMixin):
 
         One :meth:`bake` per way of baking -- packed (atlases first; *packing*
         forces one way) and lit (the recorded rule, :meth:`_lit_as`; ``None``:
-        none recorded) -- the reflection probe after the last. The shared body
-        of :meth:`rebake_changed` and :meth:`rebake`; the caller holds the
-        folders (:meth:`_keeping_folders`).
+        none recorded) -- the reflection probe after the last. A way refused
+        (its lights all off, say) costs only its own objects: they are
+        reported unbaked and the rest still bake; ``refused`` only when every
+        way was. The shared body of :meth:`rebake_changed` and :meth:`rebake`;
+        the caller holds the folders (:meth:`_keeping_folders`).
         """
         result = LightmapBakeResult(report=report)
         if not report.targets:
@@ -1224,6 +1228,7 @@ class LightmapBaker(ptk.LoggingMixin):
             return keep
 
         probe = self.reflection_probe
+        not_baked: List[str] = []
         try:
             for i, (chosen, rule, targets) in enumerate(passes):
                 # One probe, of the room as the LAST bake leaves it.
@@ -1236,12 +1241,23 @@ class LightmapBaker(ptk.LoggingMixin):
                         **bake_kwargs,
                     )
                 self._merge_result(result, part)
-                if cancelled or (part.refused and not part.maps):
+                if cancelled:
                     break
+                if part.refused and not part.maps:
+                    # The objects the refusal did not already report (one
+                    # left nothing to bake names its hidden, excluded, moving).
+                    told = set(part.excluded) | set(part.hidden) | set(part.moving)
+                    missed = [t for t in targets if t not in told]
+                    if missed:
+                        self.logger.warning(
+                            "%s: %d not baked: %s", label, len(missed), part.refused
+                        )
+                    not_baked.extend(missed)
         finally:
             self.reflection_probe = probe
         if result.maps:
             result.refused = None
+            result.unbaked.extend(o for o in not_baked if o not in result.unbaked)
         result.report = replace(
             report, in_place=tuple(result.in_place), repack=dict(result.repacked)
         )
@@ -1249,14 +1265,16 @@ class LightmapBaker(ptk.LoggingMixin):
 
     def map_folders(self, objects: Optional[List[str]] = None) -> Dict[str, List[str]]:
         """``{folder: [map file names]}`` -- where the maps *objects* read are
-        on disk (default: every baked object). A missing map is in none. What
-        a panel weighs an Output Directory against before a re-bake
-        (``relocate``)."""
+        on disk (default: every baked object), a map waiting in the session
+        for the save by its home, the folder the save puts it in. A missing
+        map is in none. What a panel weighs an Output Directory against
+        before a re-bake (``relocate``)."""
         wanted = None if objects is None else set(objects)
         out: Dict[str, List[str]] = {}
         for transform, name, path in LightmapRecords._reads():
             if path and (wanted is None or transform in wanted):
-                names = out.setdefault(os.path.normpath(os.path.dirname(path)), [])
+                home = os.path.dirname(LightmapRecords._home(path))
+                names = out.setdefault(os.path.normpath(home), [])
                 if name not in names:
                     names.append(name)
         return out

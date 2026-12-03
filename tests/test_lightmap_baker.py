@@ -8387,6 +8387,59 @@ class TestRebakeChanged(MayaTkTestCase):
         self.assertEqual(refused.maps, {})
         self.assertIn("None of these objects is baked yet", refused.refused)
 
+    def _two_ways(self):
+        """rcA and rcB baked into the atlas, rcC into a map of its own: a
+        re-bake of all three is two bakes, the atlas first."""
+        a, b, c = self._crates()
+        self._bake([a, b])
+        own = self._baker().bake([c], packing="per_object", output_dir=self.out)
+        self.assertTrue(own.maps, own.refused)
+        return a, b, c
+
+    @staticmethod
+    def _refusing(refused_packing):
+        """``LightmapBaker.bake``, refusing every bake packed *refused_packing*."""
+        real_bake = LightmapBaker.bake
+
+        def bake(baker, objects=None, packing="atlas", **kwargs):
+            if packing == refused_packing:
+                return lmb_module.LightmapBakeResult(refused="No light can light this bake.")
+            return real_bake(baker, objects, packing=packing, **kwargs)
+
+        return bake
+
+    def test_map_folders_names_a_waiting_maps_home(self):
+        """A map waiting in the session for the save was reported in the session
+        folder, so the panel asked whether to keep or move maps that already
+        belong in its Output Directory, naming a temp folder."""
+        a, b, c = self._crates()
+        self._bake([a, b, c])  # unsaved: the atlas waits in the session
+        folders = list(self._baker().map_folders())
+        self.assertEqual(
+            [os.path.normcase(f) for f in folders],
+            [os.path.normcase(os.path.normpath(self.out))],
+        )
+
+    def test_a_bake_after_a_refused_one_still_runs(self):
+        """A re-bake is one bake per way its objects were baked. A refused one
+        ended the re-bake, so the ways after it never ran."""
+        a, b, c = self._two_ways()
+        with mock.patch.object(LightmapBaker, "bake", self._refusing("atlas")):
+            result = self._baker().rebake([a, b, c], output_dir=self.out)
+        self.assertEqual(list(result.maps), [c])
+        self.assertIsNone(result.refused, "one bake baked")
+        self.assertEqual(sorted(result.unbaked), sorted([a, b]))
+
+    def test_a_refused_bake_beside_one_that_baked_is_reported_not_baked(self):
+        """The refusal was dropped once any map came back, so its objects stayed
+        as they were and the result said nothing of them."""
+        a, b, c = self._two_ways()
+        with mock.patch.object(LightmapBaker, "bake", self._refusing("per_object")):
+            result = self._baker().rebake([a, b, c], output_dir=self.out)
+        self.assertEqual(sorted(result.maps), sorted([a, b]))
+        self.assertIsNone(result.refused, "one bake baked")
+        self.assertEqual(result.unbaked, [c])
+
     def test_a_renamed_atlas_keeps_its_baseline(self):
         """``rename_lightmap`` re-stamped the markers and records but not the
         bake baseline, whose entries still named the old file: the next
