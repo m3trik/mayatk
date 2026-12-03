@@ -7938,6 +7938,26 @@ class TestRebakeChanged(MayaTkTestCase):
 
         self.assertEqual(sorted(result.maps), sorted([a, b, c]))
 
+    @unittest.expectedFailure
+    def test_combine_dilates_each_tile_from_its_uv_coverage(self):
+        """Combine asks ``_dilate_lightmap`` to grow each tile's gutter from
+        its UV coverage and keep a 0/1 coverage alpha for the pack. The tile is
+        cut from its map as RGB, and ``_dilate_lightmap`` returns False before
+        it starts on an image without alpha, so no tile is dilated. Backlog
+        2026-12-03 "Combine never dilates a tile". Only the returns are
+        asserted: a combine that stopped asking would pass, unexpectedly."""
+        self._split(True, legacy=True)
+        real = LightmapBaker._dilate_lightmap.__func__
+        returned = []
+
+        def spy(cls, *args, **kwargs):
+            returned.append(real(cls, *args, **kwargs))
+            return returned[-1]
+
+        with mock.patch.object(LightmapBaker, "_dilate_lightmap", classmethod(spy)):
+            self._baker().combine()
+        self.assertTrue(all(returned), returned)
+
     # -- saved with the scene ----------------------------------------------
     def _saved_room(self):
         """The legacy split saved as ``room.ma``, in a project that holds its
