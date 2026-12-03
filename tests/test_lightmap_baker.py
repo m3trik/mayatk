@@ -3095,6 +3095,36 @@ class TestIncludeEnvironment(MayaTkTestCase):
         baker.device = "CPU"
         self.assertEqual(baker.baker.device, "CPU")
 
+    def test_a_quality_dial_set_later_reaches_the_render(self):
+        """resolution, samples, gi_depth and gi_samples set after the baker is
+        made reach the TextureBaker that renders, as device and adaptive do:
+        set on the workflow alone, a map was planned and recorded at one size
+        and rendered at another, and the bake baseline recorded bounces the
+        render never used (blendertk's forward the same way)."""
+        baker = LightmapBaker(resolution=1024, samples=4, gi_depth=4, gi_samples=2)
+        baker.resolution, baker.samples = 2048, 8
+        baker.gi_depth, baker.gi_samples = 6, 3
+        self.assertEqual((baker.baker.resolution, baker.baker.samples), (2048, 8))
+        self.assertEqual(
+            baker.baker.render_settings, {"GIDiffuseDepth": 6, "GIDiffuseSamples": 3}
+        )
+        self.assertEqual(
+            (baker.resolution, baker.samples, baker.gi_depth, baker.gi_samples),
+            (2048, 8, 6, 3),
+        )
+
+    def test_an_injected_baker_keeps_its_dials_until_one_is_set(self):
+        """As documented: the constructor leaves an injected baker's own
+        resolution and render settings alone; a dial set later is asked for
+        here, so it reaches the baker as device= does."""
+        injected = lmb_module.TextureBaker(resolution=16, samples=1)
+        baker = LightmapBaker(resolution=64, baker=injected)
+        self.assertEqual((injected.resolution, injected.samples), (16, 1))
+        self.assertEqual(baker.resolution, 64)  # what the workflow plans by
+        baker.resolution, baker.gi_depth = 32, 5
+        self.assertEqual(injected.resolution, 32)
+        self.assertEqual(injected.render_settings.get("GIDiffuseDepth"), 5)
+
 
 class TestIncludeSceneLighting(MayaTkTestCase):
     """Which of the scene's lights light a bake -- the same three switches in

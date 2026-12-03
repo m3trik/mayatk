@@ -313,8 +313,10 @@ class LightmapBaker(ptk.LoggingMixin):
         # (:meth:`preflight`). Off when that is the point: a bake meant to be
         # lit by emission alone (an emission light layer, LightLayerBaker).
         self.refuse_unlit = bool(refuse_unlit)
-        self.resolution = resolution
-        self.samples = samples
+        # The quality dials (properties below): set later, each reaches the
+        # baker that renders; set here, an injected baker keeps its own.
+        self._resolution = resolution
+        self._samples = samples
         # Which of the scene's lights light a bake (see :meth:`_bake_lights`).
         # Every one, wherever it sits, by default: a room's lights are rarely
         # parented inside what is baked. Off, only the lights in the objects
@@ -363,11 +365,12 @@ class LightmapBaker(ptk.LoggingMixin):
         # defaults (or whatever the user last rendered with). Multi-bounce
         # indirect is the single biggest lightmap quality lever, so it is a
         # first-class dial here and in the presets.
-        self.gi_depth = gi_depth
-        self.gi_samples = gi_samples
+        self._gi_depth = gi_depth
+        self._gi_samples = gi_samples
         # Dependency-injected so tests / callers can swap the bake backend;
         # the default targets the HDR path (Arnold + EXR). An injected
-        # baker keeps its own render_settings (caller's responsibility).
+        # baker keeps its own resolution, samples and render_settings until
+        # a dial is set (caller's responsibility).
         self.baker = baker or TextureBaker(
             resolution=resolution,
             samples=samples,
@@ -435,6 +438,58 @@ class LightmapBaker(ptk.LoggingMixin):
     @adaptive.setter
     def adaptive(self, value: bool) -> None:
         self.baker.adaptive = bool(value)
+
+    @property
+    def resolution(self) -> int:
+        """The map size in px a bake plans, packs and records by. Set, it
+        reaches the baker that renders, as :attr:`device` does."""
+        return self._resolution
+
+    @resolution.setter
+    def resolution(self, value: int) -> None:
+        self._resolution = value
+        self.baker.resolution = value
+
+    @property
+    def samples(self) -> int:
+        """Camera (AA) samples per texel; reaches the baker like
+        :attr:`resolution`."""
+        return self._samples
+
+    @samples.setter
+    def samples(self, value: int) -> None:
+        self._samples = value
+        self.baker.samples = value
+
+    @property
+    def gi_depth(self) -> int:
+        """Diffuse bounces (``GIDiffuseDepth``), which the bake baseline
+        records; reaches the baker's render settings like :attr:`resolution`."""
+        return self._gi_depth
+
+    @gi_depth.setter
+    def gi_depth(self, value: int) -> None:
+        self._gi_depth = value
+        self._set_render_setting("GIDiffuseDepth", value)
+
+    @property
+    def gi_samples(self) -> int:
+        """Diffuse samples per bounce (``GIDiffuseSamples``); reaches the
+        baker's render settings like :attr:`resolution`."""
+        return self._gi_samples
+
+    @gi_samples.setter
+    def gi_samples(self, value: int) -> None:
+        self._gi_samples = value
+        self._set_render_setting("GIDiffuseSamples", value)
+
+    def _set_render_setting(self, key: str, value: Any) -> None:
+        """*key* in the baker's ``render_settings``, which a stand-in baker
+        may not have yet."""
+        settings = getattr(self.baker, "render_settings", None)
+        if settings is None:
+            self.baker.render_settings = settings = {}
+        settings[key] = value
 
     # ------------------------------------------------------------------
     # Quality-tier presets (pythontk PresetStore: built-in + user tiers)
@@ -5378,13 +5433,14 @@ class LightmapBaker(ptk.LoggingMixin):
 
     @contextlib.contextmanager
     def _at_resolution(self, size: int):
-        """This baker at *size* px for the block -- its plan and pack."""
-        was = self.resolution
-        self.resolution = int(size)
+        """This baker at *size* px for the block -- its plan and pack; the
+        baker that renders is left alone (nothing renders in one)."""
+        was = self._resolution
+        self._resolution = int(size)
         try:
             yield
         finally:
-            self.resolution = was
+            self._resolution = was
 
     @classmethod
     def _merge_duplicates(cls, objects: List[str]) -> None:
