@@ -1630,6 +1630,11 @@ class UsdUtils(ptk.HelpMixin):
         USD interpolates between its samples (:meth:`_linear_key_defaults`);
         the session's default tangents are put back.
 
+        Not undoable, as Maya's own import is not: the import clears the undo
+        queue, so nothing after it is recorded either (the shader names, the
+        skinning methods, the conform). Recorded, each was a Ctrl+Z that
+        unpicked the import.
+
         Parameters:
             file_path: Source USD file (``$VAR``/``~`` expanded).
             namespace: If given, created if absent and set active for the
@@ -1694,58 +1699,59 @@ class UsdUtils(ptk.HelpMixin):
             usd_path = expanded.replace("\\", "/")
         source, skin_methods = cls.dq_safe_source(usd_path)
 
-        restore_ns = None
-        if namespace:
-            if not cmds.namespace(exists=namespace):
-                cmds.namespace(add=namespace)
-            restore_ns = cmds.namespaceInfo(currentNamespace=True, absoluteName=True)
-            cmds.namespace(setNamespace=namespace)
-        try:
-            with cls._linear_key_defaults():
-                new_nodes = cmds.file(
-                    source,
-                    i=True,
-                    returnNewNodes=return_new_nodes,
-                    ignoreVersion=True,
-                    **read,
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        with CoreUtils.undo_disabled():
+            restore_ns = None
+            if namespace:
+                if not cmds.namespace(exists=namespace):
+                    cmds.namespace(add=namespace)
+                restore_ns = cmds.namespaceInfo(currentNamespace=True, absoluteName=True)
+                cmds.namespace(setNamespace=namespace)
+            try:
+                with cls._linear_key_defaults():
+                    new_nodes = cmds.file(
+                        source,
+                        i=True,
+                        returnNewNodes=return_new_nodes,
+                        ignoreVersion=True,
+                        **read,
+                    )
+            finally:
+                if restore_ns is not None:
+                    cmds.namespace(setNamespace=restore_ns)
+
+            logger.info(
+                f"Imported USD: {usd_path}"
+                + (f" into namespace '{namespace}'" if namespace else "")
+            )
+            # cmds.file returns the new-node list only with returnNewNodes; without
+            # it the return is the filename string — honor the List[str] contract.
+            new_nodes = new_nodes if isinstance(new_nodes, list) else []
+            if material_names == "shader" and new_nodes:
+                renamed = cls.name_shaders_after_materials(new_nodes, source)
+                new_nodes = [renamed.get(node, node) for node in new_nodes]
+            if skin_methods and not new_nodes:
+                # Nothing to apply the method TO. Scanning the scene instead would
+                # touch skins this import did not create, so say so rather than
+                # guess -- a silently linear skin is the defect this restores.
+                logger.warning(
+                    f"{len(skin_methods)} skinning method(s) could not be restored: "
+                    "the import returned no node list (return_new_nodes=False). The "
+                    "skins bind classicLinear."
                 )
-        finally:
-            if restore_ns is not None:
-                cmds.namespace(setNamespace=restore_ns)
-
-        logger.info(
-            f"Imported USD: {usd_path}"
-            + (f" into namespace '{namespace}'" if namespace else "")
-        )
-        # cmds.file returns the new-node list only with returnNewNodes; without
-        # it the return is the filename string — honor the List[str] contract.
-        new_nodes = new_nodes if isinstance(new_nodes, list) else []
-        if material_names == "shader" and new_nodes:
-            renamed = cls.name_shaders_after_materials(new_nodes, source)
-            new_nodes = [renamed.get(node, node) for node in new_nodes]
-        if skin_methods and not new_nodes:
-            # Nothing to apply the method TO. Scanning the scene instead would
-            # touch skins this import did not create, so say so rather than
-            # guess -- a silently linear skin is the defect this restores.
-            logger.warning(
-                f"{len(skin_methods)} skinning method(s) could not be restored: "
-                "the import returned no node list (return_new_nodes=False). The "
-                "skins bind classicLinear."
-            )
-        cls.apply_skinning_methods(new_nodes, skin_methods)
-        to_conform = cls.stage_conform(usd_path) if conform and new_nodes else None
-        if to_conform:
-            from mayatk.core_utils._core_utils import CoreUtils
-
-            # Taken before the group re-parents the roots: the DAG paths the
-            # import returned name nothing once the roots sit under it.
-            handles = CoreUtils.node_handles(new_nodes)
-            stem = os.path.splitext(os.path.basename(usd_path))[0]
-            group = cls.conform_roots(
-                cls.top_transforms(new_nodes),
-                to_conform,
-                f"{namespace or stem}_conform",
-            )
-            if group:
-                new_nodes = CoreUtils.resolve_handles(handles) + [group]
-        return new_nodes
+            cls.apply_skinning_methods(new_nodes, skin_methods)
+            to_conform = cls.stage_conform(usd_path) if conform and new_nodes else None
+            if to_conform:
+                # Taken before the group re-parents the roots: the DAG paths the
+                # import returned name nothing once the roots sit under it.
+                handles = CoreUtils.node_handles(new_nodes)
+                stem = os.path.splitext(os.path.basename(usd_path))[0]
+                group = cls.conform_roots(
+                    cls.top_transforms(new_nodes),
+                    to_conform,
+                    f"{namespace or stem}_conform",
+                )
+                if group:
+                    new_nodes = CoreUtils.resolve_handles(handles) + [group]
+            return new_nodes

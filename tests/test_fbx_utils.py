@@ -1562,6 +1562,32 @@ class TestImportSceneKeepsAMergedImportsFiles(_TakeFilesCase):
         self.assertEqual(self._texture_paths(), [os.path.normcase(expected)])
         self.assertTrue(os.path.isfile(expected))
 
+    def test_ctrl_z_after_the_import_finds_nothing_to_unpick(self):
+        """Maya's FBX import clears the undo queue and cannot be undone, so the
+        repointing recorded after it was a Ctrl+Z that sent each texture back to
+        the deleted copy's folder."""
+        cube = self._textured_cube(self.TEXTURE)
+        src = os.path.join(self.folder, "src")
+        os.makedirs(src)
+        path = self._write(
+            "textured",
+            [cube],
+            self.EARLY_LATE,
+            folder=src,
+            FBXExportEmbeddedTextures=True,
+        )
+        cmds.file(new=True, force=True)
+        prior = cmds.undoInfo(q=True, state=True)
+        cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=prior)
+
+        FbxUtils.import_scene(path)
+        landed = self._texture_paths()
+
+        with self.assertRaises(RuntimeError):  # There are no more commands to undo.
+            cmds.undo()
+        self.assertEqual(self._texture_paths(), landed)
+
     def test_media_that_cannot_land_beside_the_source_goes_to_the_project(self):
         """A read-only delivery folder: the media went to a temp folder the
         sweep reclaims, and a saved scene's file nodes named it (TEMP-REF,

@@ -692,7 +692,10 @@ class FbxUtils(ptk.HelpMixin):
           different motion: a clip library's alternatives -- is parked WHOLE
           in Key Stash (:attr:`TAKE_STASH`) as a clip named after it:
           export-inert, previewable, retrievable onto the imported objects.
-          Parking is not undoable, as the import itself is not.
+
+        Not undoable, as Maya's own import is not: the import clears the undo
+        queue, so nothing after it is recorded either (the repointed media, the
+        parked takes). Recorded, each was a Ctrl+Z that unpicked the import.
 
         A file pythontk cannot read (ASCII) imports the take whose span covers
         every other take's (:meth:`_covering_take`), else its last take with a
@@ -768,8 +771,11 @@ class FbxUtils(ptk.HelpMixin):
                 cmds.namespace(add=namespace)
             restore_ns = cmds.namespaceInfo(currentNamespace=True, absoluteName=True)
             cmds.namespace(setNamespace=namespace)
+        from mayatk.core_utils._core_utils import CoreUtils
+
         try:
-            new_nodes, report = cls._import_takes(file_path, load, stash, log)
+            with CoreUtils.undo_disabled():
+                new_nodes, report = cls._import_takes(file_path, load, stash, log)
         finally:
             if restore_ns is not None:
                 cmds.namespace(setNamespace=restore_ns)
@@ -1129,11 +1135,10 @@ class FbxUtils(ptk.HelpMixin):
         curves are paired with the imported nodes (:meth:`_take_counterparts`)
         and stand in for the live ones while :attr:`TAKE_STASH`'s ``stash``
         copies them (copy-before-cut) -- the live curves are back right after.
-        Unrecorded, as the import is. A take that cannot be parked is named in
-        a warning; the import never fails for it.
+        Unrecorded, as the import is (:meth:`import_scene` runs it so). A take
+        that cannot be parked is named in a warning; the import never fails for
+        it.
         """
-        from mayatk.core_utils._core_utils import CoreUtils
-
         names = ", ".join(repr(t) for t in layout["stash"])
         active = cls.hook("take_stash")
         if active is None:
@@ -1142,17 +1147,16 @@ class FbxUtils(ptk.HelpMixin):
         store = active()
         index = {take["name"]: take["index"] for take in layout["takes"]}
         parked = []
-        with CoreUtils.undo_disabled():
-            for take in layout["stash"]:
-                try:
-                    if cls._park_take(store, file_path, take, index[take], nodes, log):
-                        parked.append(take)
-                except Exception as error:  # noqa: BLE001 - the import already landed
-                    log.warning(
-                        f"FBX take {take!r} could not be parked in Key Stash "
-                        f"({error}); it is not in the scene.",
-                        exc_info=True,
-                    )
+        for take in layout["stash"]:
+            try:
+                if cls._park_take(store, file_path, take, index[take], nodes, log):
+                    parked.append(take)
+            except Exception as error:  # noqa: BLE001 - the import already landed
+                log.warning(
+                    f"FBX take {take!r} could not be parked in Key Stash "
+                    f"({error}); it is not in the scene.",
+                    exc_info=True,
+                )
         return parked
 
     @classmethod

@@ -1174,6 +1174,22 @@ class TestProjectBakeStore(unittest.TestCase):
         )
         self.assertTrue(os.path.isfile(used), "a referenced bake stays")
 
+    def test_purge_stops_when_the_open_scenes_references_cannot_be_read(self):
+        """The open scene's references count as live (a scene not saved since
+        an import names its bake nowhere on disk); a failure reading them in a
+        running Maya stops the purge, as Blender's does, never purging as if
+        the scene read nothing."""
+        from unittest import mock
+
+        import maya.cmds as cmds
+
+        stub = _StubBake()
+        unread = stub.bake_scene(self.src, project=self.project)
+        with mock.patch.object(cmds, "file", side_effect=RuntimeError("no query")):
+            with self.assertRaises(RuntimeError):
+                BlenderSceneImport().purge_unused_bakes(self.project)
+        self.assertTrue(os.path.isfile(unread), "nothing was purged")
+
     def test_a_temp_bake_is_rehomed_into_the_project(self):
         """A scene saved before 2026-10-13 references a bake in temp; the panel
         moves it into the project slot with its source recorded inside."""
@@ -1297,10 +1313,8 @@ class TestProjectBakeStore(unittest.TestCase):
         self.assertIn("BAKE_INFO = {'k': 'v'}", script)
 
 
-class TestImportMovesTexturesOutOfTemp(MayaTkTestCase):
-    """A glTF's unpacked images and an FBX's extracted media sit in the temp
-    root, so the imported file nodes -- and a bake saved from them -- named
-    files the temp sweep reclaims (TEMP-REF, file-handling audit 2026-10-13)."""
+class _TempTextureCase(MayaTkTestCase):
+    """An image in the temp root, and a crate wearing it written to an FBX."""
 
     def setUp(self):
         super().setUp()
@@ -1312,19 +1326,9 @@ class TestImportMovesTexturesOutOfTemp(MayaTkTestCase):
         with open(self.png, "wb") as fh:
             fh.write(b"\x89PNG\r\n\x1a\n")
 
-    def test_a_temp_texture_is_copied_home_and_repointed(self):
-        node = cmds.shadingNode("file", asTexture=True)
-        cmds.setAttr(f"{node}.fileTextureName", self.png, type="string")
-        home = os.path.join(self.project, "sourceimages", "crate")
-
-        moved = BlenderSceneImport._rehome_temp_media([node], home)
-
-        self.assertEqual(moved, 1)
-        path = cmds.getAttr(f"{node}.fileTextureName")
-        self.assertTrue(ptk.FileUtils.is_under(path, home), path)
-        self.assertTrue(os.path.isfile(path))
-
-    def test_the_import_moves_what_it_brought_in(self):
+    def _crate_fbx(self) -> str:
+        """Write a cube whose lambert reads the temp image to an FBX in the temp
+        store, then start a new scene; return the FBX's path."""
         cube = cmds.polyCube(name="crate")[0]
         shader = cmds.shadingNode("lambert", asShader=True)
         tex = cmds.shadingNode("file", asTexture=True)
@@ -1339,16 +1343,124 @@ class TestImportMovesTexturesOutOfTemp(MayaTkTestCase):
         cmds.select(cube)
         cmds.file(fbx, exportSelected=True, type="FBX export", force=True)
         cmds.file(new=True, force=True)
-        home = os.path.join(self.project, "sourceimages", "crate")
+        return fbx
 
-        BlenderSceneImport().import_payload(fbx, media_home=home)
-
+    def assertTexturesUnder(self, home: str) -> None:
         paths = [
             cmds.getAttr(f"{n}.fileTextureName") for n in cmds.ls(type="file") or []
         ]
         self.assertTrue(paths, "the import brought no texture")
         for path in paths:
             self.assertTrue(ptk.FileUtils.is_under(path, home), path)
+
+
+class TestImportMovesTexturesOutOfTemp(_TempTextureCase):
+    """A glTF's unpacked images and an FBX's extracted media sit in the temp
+    root, so the imported file nodes -- and a bake saved from them -- named
+    files the temp sweep reclaims (TEMP-REF, file-handling audit 2026-10-13)."""
+
+    def test_a_temp_texture_is_copied_home_and_repointed(self):
+        node = cmds.shadingNode("file", asTexture=True)
+        cmds.setAttr(f"{node}.fileTextureName", self.png, type="string")
+        home = os.path.join(self.project, "sourceimages", "crate")
+
+        moved = BlenderSceneImport._rehome_temp_media([node], home)
+
+        self.assertEqual(moved, 1)
+        path = cmds.getAttr(f"{node}.fileTextureName")
+        self.assertTrue(ptk.FileUtils.is_under(path, home), path)
+        self.assertTrue(os.path.isfile(path))
+
+    def test_the_import_moves_what_it_brought_in(self):
+        fbx = self._crate_fbx()
+        home = os.path.join(self.project, "sourceimages", "crate")
+
+        BlenderSceneImport().import_payload(fbx, media_home=home)
+
+        self.assertTexturesUnder(home)
+
+
+class _PayloadAt(BlenderSceneImport):
+    """The conversion stubbed: every source converts to the payload *payload*."""
+
+    def __init__(self, payload: str, **kwargs):
+        super().__init__(**kwargs)
+        self.payload = payload
+
+    def _cached_conversion(self, src, **_):
+        return SimpleNamespace(path=self.payload, scratch=None, hit=True)
+
+
+class TestImportLandsWhole(_TempTextureCase):
+    """Maya's import clears the undo queue and cannot be undone (measured: the
+    FBX route's import and the USD route's alike), so the landing is one file
+    operation, as Maya's own import is: nothing it does is recorded for undo,
+    and once the payload lands, neither a stop nor a failing step leaves half
+    of it in the scene."""
+
+    def setUp(self):
+        super().setUp()
+        self.fbx = self._crate_fbx()
+        self.src = os.path.join(self.project, "crate.blend")  # the stub never reads it
+        self.home = BlenderSceneImport._media_home(self.src, self.project)
+        prior = cmds.undoInfo(q=True, state=True)
+        cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=prior)
+
+    def _pull(self, progress=None):
+        """``import_scene`` of the crate, its media sent to the test project."""
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        with mock.patch.object(
+            DataNodes, "scene_project_root", return_value=self.project
+        ):
+            return _PayloadAt(self.fbx).import_scene(self.src, progress=progress)
+
+    def test_ctrl_z_finds_nothing_to_unpick(self):
+        """Each edit the replay recorded after the import was a Ctrl+Z that
+        unpicked it: here, the texture pointed back into temp."""
+        self._pull()
+
+        with self.assertRaises(RuntimeError):  # There are no more commands to undo.
+            cmds.undo()
+        self.assertTexturesUnder(self.home)
+        self.assertTrue(cmds.undoInfo(q=True, state=True), "recording is back on")
+
+    def test_a_stop_once_the_payload_lands_finishes_the_landing(self):
+        """A stop honored after the FBX landed left it in the scene, its texture
+        in temp and no later step run: half an import, with no undo."""
+
+        def progress(current, total, message):
+            landing = (message or "").startswith("Maya: ")
+            return not landing or message == "Maya: Importing the FBX"
+
+        imported = self._pull(progress)
+
+        self.assertEqual(len(imported), 1)
+        self.assertTexturesUnder(self.home)
+
+    def test_a_stop_before_the_payload_lands_imports_nothing(self):
+        with self.assertRaises(ptk.OperationCancelled):
+            self._pull(lambda current, total, message: message != "Maya: Importing the FBX")
+        self.assertFalse(cmds.ls("crate*", type="transform"))
+
+    def test_a_step_failing_after_the_landing_is_reported_not_raised(self):
+        """The clock adoption and the FBX route's group restore raised after the
+        payload had landed: the panel reported a failed import the scene held."""
+        for name, label in (
+            ("_apply_scene_manifest", "Adopting the scene clock"),
+            ("_restore_empty_groups", "Restoring empty groups"),
+        ):
+            with self.subTest(step=name):
+                cmds.file(new=True, force=True)
+                with mock.patch.object(
+                    BlenderSceneImport, name, side_effect=RuntimeError("broken")
+                ), mock.patch.object(BlenderSceneImport, "_section_failed") as failed:
+                    imported = BlenderSceneImport().import_payload(
+                        self.fbx, adopt_scene=True
+                    )
+                self.assertEqual(len(imported), 1)
+                self.assertIn(label, [call.args[0] for call in failed.call_args_list])
 
 
 class TestSceneImportGltfSource(unittest.TestCase):

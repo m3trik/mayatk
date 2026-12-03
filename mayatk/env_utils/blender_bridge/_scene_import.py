@@ -1012,8 +1012,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 shader_type=shader_type,
                 adopt_scene=adopt_scene,
                 scene_data=scene_data,
-                step=lambda done, total, text: self._step(
-                    relay, 1, done, total, "Maya: " + text
+                step=lambda done, total, text: relay.report(
+                    1, done, total, "Maya: " + text
                 ),
                 media_home=self._media_home(src, project) if project else None,
             )
@@ -1051,6 +1051,15 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         the scene clock, the scene records and the rig the same way whichever way the
         scene comes in (the mirror of blendertk's ``MayaSceneImport.import_payload``).
 
+        The landing is one file operation, as Maya's own import is. Maya's import
+        clears the undo queue and cannot be undone (measured: the FBX route's
+        import and the USD route's ``file -import`` alike), so nothing the replay
+        does is recorded: an edit left on the queue was a Ctrl+Z that unpicked the
+        import (a texture pointed back into temp, an escaped name restored, a USD
+        import back in its isolation namespace). Nor is any of it left half done:
+        a stop is honored until the payload lands, and from then on each step that
+        fails is logged and skipped, so the scene holds the whole import or none.
+
         Parameters:
             payload_path: The intermediate; its sidecar sits beside it. A USD
                 without one is a hand-fed stage with nothing to replay (the
@@ -1062,7 +1071,10 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             adopt_scene: Adopt the source scene's time setup -- the caller's
                 decision (:meth:`import_scene`'s ``scene_settings`` policy;
                 always, for a fresh bake).
-            step: ``step(done, total, text)`` called between the phases.
+            step: ``step(done, total, text) -> bool`` called between the phases;
+                ``False`` asks to stop. Before the payload lands that raises
+                :class:`pythontk.OperationCancelled` with nothing imported; once it
+                has landed, the landing finishes and the request is logged.
             media_home: Where the textures the import would read from temp
                 (a glTF's unpacked images, an FBX's extracted ``.fbm``) are
                 copied, the new file nodes repointed there
@@ -1073,8 +1085,11 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             RuntimeError: The manifest is of a version this reader does not
                 read (``ptk.HandoffManifest.refused``, naming both numbers);
                 nothing was imported.
+            pythontk.OperationCancelled: *step* asked to stop before the payload
+                landed; nothing was imported.
         """
         import maya.cmds as cmds
+        from mayatk.core_utils._core_utils import CoreUtils
 
         manifest = ptk.HandoffManifest.read(payload_path)
         if manifest.refused:
@@ -1111,6 +1126,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             "Adopting the scene clock",
             lambda: self._apply_scene_manifest(manifest_path, maya_path),
             when=bool(adopt_scene),
+            best_effort=True,
         )
         # Before the records: a claim names the curves this replay creates (an
         # opacity fade is encoded as the gap between two ``.visibility`` keys).
@@ -1141,158 +1157,173 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         )
         total = 2 + len(plan)
 
+        stop_asked = False
+
         def report(done: int, text: str) -> None:
-            if step is not None:
-                step(done, total, text)
-
-        report(0, f"Importing the {via.upper()}")
-        ns = ""
-        try:
-            if via == "usd":
-                from mayatk.env_utils.usd import UsdUtils
-
-                # Isolation namespace: prim->node names stay exact for the
-                # replay below no matter what the open scene already contains
-                # (merged back to the root on success, clash renames and all).
-                ns, n = "_usd_pull", 1
-                while cmds.namespace(exists=ns):
-                    ns, n = f"_usd_pull{n}", n + 1
-                # mayaUsd's own shading names: the replay below keys each
-                # material on its shading GROUP (the Material prim's name).
-                new_nodes = UsdUtils.import_scene(
-                    maya_path,
-                    namespace=ns,
-                    material_names="shading_group",
-                    conform=False,  # the conversion wrote it in this scene's frame
+            nonlocal stop_asked
+            if step is None or step(done, total, text) is not False:
+                return
+            if not done:
+                raise ptk.OperationCancelled(f"Import stopped before: {text}")
+            if not stop_asked:
+                stop_asked = True
+                self.logger.warning(
+                    "Asked to stop after the payload landed; finishing the import "
+                    "(Maya cannot undo an import, so a stop would leave half of it)."
                 )
-                # Empties -> correct node types, the USD way round: every
-                # Empty arrives SHAPELESS (Xform prims), so the point markers
-                # get their locator shapes back from the manifest's ``empties``
-                # section / the children heuristic (see the method).
-                self._restore_usd_locators(new_nodes, manifest_path)
-            else:
-                new_nodes = self._import_fbx(maya_path, fbx_options)
-                # Empties -> correct node types (the importer makes every FBX
-                # null a locator; see the method). The manifest's ``empties``
-                # section, when the conversion wrote one, overrides the
-                # children-based heuristic.
-                self._restore_empty_groups(new_nodes, manifest_path)
-        except Exception:
-            # UsdUtils creates the isolation namespace BEFORE the file command,
-            # so a failed import (corrupt payload) would leak an empty namespace
-            # into the scene. Cleanup must never mask the real error.
-            try:
-                if ns and cmds.namespace(exists=ns):
-                    cmds.namespace(removeNamespace=ns, deleteNamespaceContent=True)
-            except Exception:  # noqa: BLE001
-                pass
-            raise
-        report(1, "Rebuilding instances and materials")
-        if via == "usd":
-            # Rebuild real Maya instances from Blender's linked duplicates.
-            # GUARANTEED-OR-FAIL: a partially-shared scene renders correctly and
-            # only betrays itself when an artist edits one "instance" and its
-            # siblings don't follow -- so a failed replay rolls the whole import
-            # back (the isolation namespace makes that atomic) and raises.
-            try:
-                if has_manifest:
-                    self._apply_instance_manifest(manifest_path, new_nodes)
-                merged = self._merge_import_namespace(ns, new_nodes, all_nodes=True)
-                imported = self._transforms(merged)
-            except Exception:
-                cmds.namespace(removeNamespace=ns, deleteNamespaceContent=True)
-                raise
-            # Before the materials, and before anything matches by name: the round
-            # trip nests an inert transform around an object every pass, without
-            # bound (see the method).
-            from mayatk.core_utils._core_utils import CoreUtils
 
-            imported_handles = CoreUtils.node_handles(imported)
-            merged_handles = CoreUtils.node_handles(merged)
-            self._best_effort(
-                "Collapsing nested transform levels",
-                lambda: self._collapse_usd_wrappers(imported),
-            )
-            # The collapse deletes levels and lifts what they held: captured
-            # before it, the list this returns (and every "Imported N object(s)"
-            # count built on it) named deleted nodes and stale paths.
-            imported = self._transforms(CoreUtils.resolve_handles(imported_handles))
-            merged = CoreUtils.resolve_handles(merged_handles)
-            # Materials: the native usdPreviewSurface networks are the baseline;
-            # the manifest (the FBX route's) rebuilds the textured ones as the
-            # requested SHADER_TYPE -- Blender's exporter writes only
-            # Principled-direct images, and the pipeline downstream reads the
-            # game shader's declared slots, not usdPreviewSurface. Non-fatal.
-            if has_manifest:
-                self._best_effort(
-                    "Texture-manifest rebuild (keeping the USD materials)",
-                    lambda: self._apply_texture_manifest(
-                        manifest_path, merged, shader_type=shader_type, carrier="usd"
-                    ),
-                )
-            # What the manifest did not rebuild (flat materials) still wears
-            # mayaUsd's usdPreviewSurface node, named after its Blender BSDF.
-            self._best_effort(
-                "usdPreviewSurface conversion",
-                lambda: self._convert_usd_preview_shaders(merged),
-            )
-        else:
-            if has_manifest:
-                # Before the materials: re-instancing routes shading through
-                # instObjGroups, and the replay re-asserts each member's own
-                # assignment once the group is rebuilt.
-                #
-                # Gated on the SECTION, not just the sidecar: the replay's first
-                # act is to refuse a sidecar whose `format` is not the spelling it
-                # reads, and every payload written before this route carried
-                # instances has no `format` at all -- so an ungated call would warn
-                # about a missing spelling on scenes that simply have nothing to
-                # replay. A payload that DOES carry the section and spells it
-                # wrongly still fails, which is the point of the gate there.
-                #
-                # Best-effort HERE, where the USD route rolls the import back and
-                # raises. That guarantee rests on the isolation namespace, which
-                # makes prim->node names exact AND the rollback atomic; this route
-                # has neither, so a member Maya renamed on clash (importing into a
-                # populated scene) would abort an import whose geometry already
-                # landed. Under-delivering is never silent: the replay logs what it
-                # rebuilt and what the carrier had already shared.
-                if manifest.carries(manifest.INSTANCES):
-                    self._best_effort(
-                        "Instance rebuild (keeping the carrier's own sharing)",
-                        lambda: self._apply_instance_manifest(manifest_path, new_nodes),
+        with CoreUtils.undo_disabled():
+            report(0, f"Importing the {via.upper()}")
+            ns = ""
+            try:
+                if via == "usd":
+                    from mayatk.env_utils.usd import UsdUtils
+
+                    # Isolation namespace: prim->node names stay exact for the
+                    # replay below no matter what the open scene already contains
+                    # (merged back to the root on success, clash renames and all).
+                    ns, n = "_usd_pull", 1
+                    while cmds.namespace(exists=ns):
+                        ns, n = f"_usd_pull{n}", n + 1
+                    # mayaUsd's own shading names: the replay below keys each
+                    # material on its shading GROUP (the Material prim's name).
+                    new_nodes = UsdUtils.import_scene(
+                        maya_path,
+                        namespace=ns,
+                        material_names="shading_group",
+                        conform=False,  # the conversion wrote it in this scene's frame
                     )
-                # Structurally non-fatal: a bad sidecar must never abort an
-                # import whose FBX already landed (materials just stay classic).
+                    # Empties -> correct node types, the USD way round: every
+                    # Empty arrives SHAPELESS (Xform prims), so the point markers
+                    # get their locator shapes back from the manifest's ``empties``
+                    # section / the children heuristic (see the method).
+                    self._restore_usd_locators(new_nodes, manifest_path)
+                else:
+                    new_nodes = self._import_fbx(maya_path, fbx_options)
+                    # Empties -> correct node types (the importer makes every FBX
+                    # null a locator; see the method). The manifest's ``empties``
+                    # section, when the conversion wrote one, overrides the
+                    # children-based heuristic. Fidelity, after the payload landed:
+                    # logged, never the import (this route has no namespace to roll
+                    # back).
+                    self._best_effort(
+                        "Restoring empty groups",
+                        lambda: self._restore_empty_groups(new_nodes, manifest_path),
+                    )
+            except Exception:
+                # UsdUtils creates the isolation namespace BEFORE the file command,
+                # so a failed import (corrupt payload) would leak an empty namespace
+                # into the scene. Cleanup must never mask the real error.
+                try:
+                    if ns and cmds.namespace(exists=ns):
+                        cmds.namespace(removeNamespace=ns, deleteNamespaceContent=True)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            report(1, "Rebuilding instances and materials")
+            if via == "usd":
+                # Rebuild real Maya instances from Blender's linked duplicates.
+                # GUARANTEED-OR-FAIL: a partially-shared scene renders correctly and
+                # only betrays itself when an artist edits one "instance" and its
+                # siblings don't follow -- so a failed replay rolls the whole import
+                # back (the isolation namespace makes that atomic) and raises.
+                try:
+                    if has_manifest:
+                        self._apply_instance_manifest(manifest_path, new_nodes)
+                    merged = self._merge_import_namespace(ns, new_nodes, all_nodes=True)
+                    imported = self._transforms(merged)
+                except Exception:
+                    cmds.namespace(removeNamespace=ns, deleteNamespaceContent=True)
+                    raise
+                # Before the materials, and before anything matches by name: the round
+                # trip nests an inert transform around an object every pass, without
+                # bound (see the method).
+                imported_handles = CoreUtils.node_handles(imported)
+                merged_handles = CoreUtils.node_handles(merged)
                 self._best_effort(
-                    "Texture-manifest rebuild (keeping the FBX materials)",
-                    lambda: self._apply_texture_manifest(
-                        manifest_path, new_nodes, shader_type=shader_type
-                    ),
+                    "Collapsing nested transform levels",
+                    lambda: self._collapse_usd_wrappers(imported),
                 )
-            imported = self._transforms(new_nodes)
-        plan.run(progress=lambda done, _total, text: report(2 + done, text))
-        # LAST, and deliberately: every replay above matches nodes by the
-        # importer's spelling (``_carrier_spelling`` / ``_matches_fbx_name``), so
-        # the names may only be repaired once none of them will look again. FBX
-        # only -- both residues are that importer's, and a USD prim name arrives
-        # already sanitized (running the repair there would rename on signatures
-        # the USD route never produces).
-        if via != "usd":
-            imported = (
+                # The collapse deletes levels and lifts what they held: captured
+                # before it, the list this returns (and every "Imported N object(s)"
+                # count built on it) named deleted nodes and stale paths.
+                imported = self._transforms(CoreUtils.resolve_handles(imported_handles))
+                merged = CoreUtils.resolve_handles(merged_handles)
+                # Materials: the native usdPreviewSurface networks are the baseline;
+                # the manifest (the FBX route's) rebuilds the textured ones as the
+                # requested SHADER_TYPE -- Blender's exporter writes only
+                # Principled-direct images, and the pipeline downstream reads the
+                # game shader's declared slots, not usdPreviewSurface. Non-fatal.
+                if has_manifest:
+                    self._best_effort(
+                        "Texture-manifest rebuild (keeping the USD materials)",
+                        lambda: self._apply_texture_manifest(
+                            manifest_path, merged, shader_type=shader_type, carrier="usd"
+                        ),
+                    )
+                # What the manifest did not rebuild (flat materials) still wears
+                # mayaUsd's usdPreviewSurface node, named after its Blender BSDF.
                 self._best_effort(
-                    "Import name/attribute cleanup",
-                    lambda: self._clean_import_residue(imported, new_nodes),
+                    "usdPreviewSurface conversion",
+                    lambda: self._convert_usd_preview_shaders(merged),
                 )
-                or imported
-            )
-        if media_home:
-            fresh = [n for n in cmds.ls(type="file") or [] if n not in files_before]
-            self._best_effort(
-                "Moving the textures out of temp",
-                lambda: self._rehome_temp_media(fresh, media_home),
-            )
-        return imported
+            else:
+                if has_manifest:
+                    # Before the materials: re-instancing routes shading through
+                    # instObjGroups, and the replay re-asserts each member's own
+                    # assignment once the group is rebuilt.
+                    #
+                    # Gated on the SECTION, not just the sidecar: the replay's first
+                    # act is to refuse a sidecar whose `format` is not the spelling it
+                    # reads, and every payload written before this route carried
+                    # instances has no `format` at all -- so an ungated call would warn
+                    # about a missing spelling on scenes that simply have nothing to
+                    # replay. A payload that DOES carry the section and spells it
+                    # wrongly still fails, which is the point of the gate there.
+                    #
+                    # Best-effort HERE, where the USD route rolls the import back and
+                    # raises. That guarantee rests on the isolation namespace, which
+                    # makes prim->node names exact AND the rollback atomic; this route
+                    # has neither, so a member Maya renamed on clash (importing into a
+                    # populated scene) would abort an import whose geometry already
+                    # landed. Under-delivering is never silent: the replay logs what it
+                    # rebuilt and what the carrier had already shared.
+                    if manifest.carries(manifest.INSTANCES):
+                        self._best_effort(
+                            "Instance rebuild (keeping the carrier's own sharing)",
+                            lambda: self._apply_instance_manifest(manifest_path, new_nodes),
+                        )
+                    # Structurally non-fatal: a bad sidecar must never abort an
+                    # import whose FBX already landed (materials just stay classic).
+                    self._best_effort(
+                        "Texture-manifest rebuild (keeping the FBX materials)",
+                        lambda: self._apply_texture_manifest(
+                            manifest_path, new_nodes, shader_type=shader_type
+                        ),
+                    )
+                imported = self._transforms(new_nodes)
+            plan.run(progress=lambda done, _total, text: report(2 + done, text))
+            # LAST, and deliberately: every replay above matches nodes by the
+            # importer's spelling (``_carrier_spelling`` / ``_matches_fbx_name``), so
+            # the names may only be repaired once none of them will look again. FBX
+            # only -- both residues are that importer's, and a USD prim name arrives
+            # already sanitized (running the repair there would rename on signatures
+            # the USD route never produces).
+            if via != "usd":
+                imported = (
+                    self._best_effort(
+                        "Import name/attribute cleanup",
+                        lambda: self._clean_import_residue(imported, new_nodes),
+                    )
+                    or imported
+                )
+            if media_home:
+                fresh = [n for n in cmds.ls(type="file") or [] if n not in files_before]
+                self._best_effort(
+                    "Moving the textures out of temp",
+                    lambda: self._rehome_temp_media(fresh, media_home),
+                )
+            return imported
 
     @staticmethod
     def _rehome_temp_media(file_nodes: List[str], media_home: str) -> int:
@@ -2433,7 +2464,11 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             import maya.cmds as cmds
 
             live = cmds.file(q=True, reference=True) or []
-        except Exception:  # noqa: BLE001 - no Maya (headless tooling)
+        except (ImportError, AttributeError):
+            # No Maya here (headless tooling), or mayapy before initialize: no
+            # open scene. Any other failure stops the purge: a scene not saved
+            # since an import names its bake nowhere on disk, so an unread one
+            # would purge a bake it still references.
             live = []
         return self._bakes().purge(
             root, self._SCENE_SCAN_EXTENSIONS, live=live, dry_run=dry_run
