@@ -3913,6 +3913,32 @@ class TestFailedBakeLeavesNoState(unittest.TestCase):
         self.assertEqual(cmds.currentTime(query=True), 4)
         self._assert_unbaked(grp, opm)
 
+    def test_a_refused_object_keeps_its_drive(self):
+        """A matrix-driven joint whose segmentScaleCompensate is locked is
+        refused only after its drive was cut and its offset reset: the refusal
+        took its record out of the session and left both, so neither the
+        rollback nor a restore could put the drive back."""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        self._rig()
+        cmds.select(clear=True)
+        jnt = cmds.joint(name="ssc_JNT")
+        cmds.connectAttr("opm_mm.matrixSum", f"{jnt}.offsetParentMatrix")
+        cmds.setAttr(f"{jnt}.segmentScaleCompensate", 1, lock=True)
+        cmds.currentTime(5)
+        offset = cmds.getAttr(f"{jnt}.offsetParentMatrix")
+
+        result = SmartBake(objects=[jnt], use_override_layer=False).execute()
+
+        self.assertIn(jnt, result.skipped)
+        self.assertEqual(
+            cmds.listConnections(
+                f"{jnt}.offsetParentMatrix", source=True, destination=False, plugs=True
+            ),
+            ["opm_mm.matrixSum"],
+        )
+        self.assertEqual(cmds.getAttr(f"{jnt}.offsetParentMatrix"), offset)
+
     def test_a_bake_that_keys_nothing_removes_its_own_layer(self):
         """Every bakeResults group fails (caught per group), so nothing is
         baked and no session is recorded -- the layer the failed calls wrote
@@ -4054,6 +4080,31 @@ class TestPerObjectBakeRanges(unittest.TestCase):
         self.assertEqual(result.object_time_ranges[cube_b], (100, 200))
         self.assertEqual(self._keys(cube_a), 11)
         self.assertEqual(self._keys(cube_b), 101)
+
+    def test_a_matrix_window_between_two_samples_is_keyed_at_its_ends(self):
+        """The matrix pass sampled every object on one grid laid from the
+        bake's start: a drive whose window fell between two samples got no
+        frame at all, so its offset was cut and nothing keyed, the motion
+        lost; a wider window lost its own ends."""
+
+        def offset_driven(name, start, end):
+            loc = self._keyed_locator(f"{name}_LOC", start, end, attr="translateY")
+            mm = cmds.createNode("multMatrix", name=f"{name}_mm")
+            cmds.connectAttr(f"{loc}.worldMatrix[0]", f"{mm}.matrixIn[0]")
+            grp = cmds.group(empty=True, name=f"{name}_GRP")
+            cmds.connectAttr(f"{mm}.matrixSum", f"{grp}.offsetParentMatrix")
+            return grp
+
+        offset_driven("wide", 1, 30)
+        narrow = offset_driven("narrow", 12, 14)
+
+        self._bake(["wide_GRP", narrow], sample_by=5)
+
+        times = cmds.keyframe(f"{narrow}.translateY", query=True, timeChange=True)
+        self.assertEqual((times or [None])[0], 12.0)
+        self.assertEqual((times or [None])[-1], 14.0)
+        cmds.currentTime(14)
+        self.assertAlmostEqual(cmds.getAttr(f"{narrow}.translateY"), 10.0, places=4)
 
     def test_constraint_chain_resolves_through_the_intermediate(self):
         """A target that is itself constrained reports no keys of its own.

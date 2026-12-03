@@ -2286,6 +2286,10 @@ class SmartBake(_SmartBakeInternal):
             obj: {} for obj, _, _, _ in targets
         }
         windows = {obj: window(obj) for obj, _, _, _ in targets}
+        # Each window's own ends join the one walk: a grid laid from the
+        # bake's start steps over them, so a window between two samples had no
+        # frame to key (the bake raised) and a wider one lost its ends.
+        frames = sorted(set(frames).union(*windows.values()))
         object_frames = {
             obj: [f for f in frames if low <= f <= high]
             for obj, (low, high) in windows.items()
@@ -2367,9 +2371,19 @@ class SmartBake(_SmartBakeInternal):
                 # object's turn (the sampling, the flatten's plan).
                 for curve in joined.pop("_to_stash", []):
                     joined["stashes"].append(BakeSessionStore.stash_curve(curve))
+            # What this object's turn cuts, newest last: a refusal below puts
+            # it back, since its record then leaves the session and neither
+            # the rollback nor a restore would.
+            undo: List[Callable[[], None]] = []
             try:
                 if source_plug is not None:
                     cmds.disconnectAttr(source_plug, plug)
+                    undo.append(
+                        lambda s=source_plug, p=plug: cmds.connectAttr(s, p, force=True)
+                    )
+                else:
+                    held = cmds.getAttr(plug)
+                    undo.append(lambda p=plug, m=held: cmds.setAttr(p, m, type="matrix"))
                 cmds.setAttr(plug, self.IDENTITY_MATRIX, type="matrix")
                 # The folded local is the COMPLETE transform: any channel a
                 # live network keeps driving would stay unfolded beside it.
@@ -2412,6 +2426,11 @@ class SmartBake(_SmartBakeInternal):
                             try:
                                 cmds.disconnectAttr(src, dst)
                                 cut_pairs.add((dst, src))
+                                undo.append(
+                                    lambda s=src, d=dst: cmds.connectAttr(
+                                        s, d, force=True
+                                    )
+                                )
                             except RuntimeError:
                                 pass  # locked/refused: setKeyframe will skip it
                 # segmentScaleCompensate is part of the drive being
@@ -2427,6 +2446,11 @@ class SmartBake(_SmartBakeInternal):
                     prior_ssc = cmds.getAttr(f"{obj}.segmentScaleCompensate")
                     if prior_ssc:
                         cmds.setAttr(f"{obj}.segmentScaleCompensate", False)
+                        undo.append(
+                            lambda o=obj, v=prior_ssc: cmds.setAttr(
+                                f"{o}.segmentScaleCompensate", v
+                            )
+                        )
                         record = pending.get(obj)
                         if record is not None:
                             record["ssc"] = int(prior_ssc)
@@ -2438,6 +2462,13 @@ class SmartBake(_SmartBakeInternal):
                             record["shear_was"] = list(prior_shear)
                 surviving.append((obj, plug, source_plug, channels))
             except RuntimeError as e:
+                for step in reversed(undo):
+                    try:
+                        step()
+                    except RuntimeError as error:
+                        cmds.warning(
+                            f"SmartBake: could not put back a cut on '{obj}': {error}"
+                        )
                 cmds.warning(f"SmartBake: could not neutralise '{plug}': {e}")
                 if joined is not None:  # the last joined, nothing since
                     del session["matrix"][-1]
