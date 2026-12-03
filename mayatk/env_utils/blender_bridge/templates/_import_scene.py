@@ -482,7 +482,10 @@ def collect_instance_groups(bpy):
 
     Recorded, never inferred: matching by geometry would also fuse
     coincidentally-identical meshes, making an edit to one silently change
-    another.
+    another. And recorded only where the mesh IS shared: the exporter writes an
+    object with an active modifier a mesh of its own, which the replay must not
+    fold into the others' (a linked duplicate carrying an Array would come back
+    as the plain mesh).
 
     Each group is SORTED. ``scene.objects`` iterates in insertion order, so the same
     scene converted twice recorded its members in different orders -- which made the
@@ -498,6 +501,8 @@ def collect_instance_groups(bpy):
     groups = {}
     for ob in bpy.context.scene.objects:
         if ob.type != "MESH" or ob.data is None:
+            continue
+        if any(mod.show_viewport or mod.show_render for mod in ob.modifiers):
             continue
         groups.setdefault(ob.data.name, []).append(ob.name)
     recorded = [names for names in groups.values() if len(names) > 1]

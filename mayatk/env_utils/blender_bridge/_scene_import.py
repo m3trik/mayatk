@@ -1237,8 +1237,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 # back (the isolation namespace makes that atomic) and raises.
                 # Gated on the section being THERE, as blendertk's twin gates it:
                 # an empty one is a producer that looked and found none (replayed,
-                # its spelling checked), while a sidecar without one -- the Blender
-                # send's -- has nothing to replay and no spelling to check.
+                # its spelling checked), while a sidecar without one -- a Blender
+                # send's with no linked duplicate in it -- has nothing to replay
+                # and no spelling to check.
                 try:
                     if manifest.INSTANCES in manifest:
                         self._apply_instance_manifest(manifest_path, new_nodes)
@@ -1306,7 +1307,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                         self._best_effort(
                             "Instance rebuild (keeping the carrier's own sharing)",
                             lambda: self._apply_instance_manifest(
-                                manifest_path, new_nodes, strict=False
+                                manifest_path, new_nodes, strict=False, carrier=via
                             ),
                         )
                     # Structurally non-fatal: a bad sidecar must never abort an
@@ -3035,7 +3036,11 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         return removed
 
     def _apply_instance_manifest(
-        self, manifest_path: str, new_nodes: List[str], strict: bool = True
+        self,
+        manifest_path: str,
+        new_nodes: List[str],
+        strict: bool = True,
+        carrier: str = "usd",
     ) -> int:
         """Rebuild real Maya instances from Blender's linked-duplicate groups.
 
@@ -3074,7 +3079,11 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         The v2 sidecar records SANITIZED prim names -- what Blender's exporter
         actually writes (probe-verified: ``Chair.001`` -> ``Chair_001``) -- and
         the matcher strips the import's isolation namespace, so names match 1:1
-        no matter what the open scene already contained.
+        no matter what the open scene already contained. A Blender send records
+        its members as Blender spells them, as every other section of its sidecar
+        does (``Box.001``, which an FBX lands as ``BoxFBXASC046001``): each member
+        is matched as *carrier*'s importer spells it (:meth:`_carrier_spelling`),
+        which leaves a sanitized name as it is.
 
         Shading is re-applied per transform afterwards: instancing routes
         assignments through ``instObjGroups``, and the surviving shape carries
@@ -3120,6 +3129,13 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         groups = data.get(ptk.HandoffManifest.INSTANCES) or []
         if not groups:
             return 0
+        # Each member as the importer spells it, and the sidecar's own spelling
+        # of it for what the replay reports.
+        spell = self._carrier_spelling(carrier)
+        recorded: Dict[str, str] = {}
+        for group in groups:
+            recorded.update((spell(n), n) for n in group)
+        groups = [[spell(n) for n in group] for group in groups]
 
         # Imported transforms by leaf name (isolation namespace stripped) --
         # sanitized prim names import 1:1, and Blender's global name uniqueness
@@ -3194,7 +3210,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             members = [member(n) for n in group]
             if None in members:  # off the strict route only: that one raised above
                 unresolved.append(
-                    ", ".join(n for n, node in zip(group, members) if node is None)
+                    ", ".join(
+                        recorded[n] for n, node in zip(group, members) if node is None
+                    )
                 )
                 continue
             # Whose shape the rest take. NOT the sidecar's first member: that is just

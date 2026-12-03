@@ -2169,6 +2169,41 @@ class TestFbxNameMatching(unittest.TestCase):
             with self.subTest(authored=authored):
                 self.assertEqual(maya_fold(authored), prim_fold(authored))
 
+    def test_a_duplicate_with_an_active_modifier_is_not_recorded_shared(self):
+        """Blender's exporters write an object with an active modifier a mesh of
+        its own, and the replay instances the master's shape under every member of
+        a set: a linked duplicate carrying an Array would come back as the plain
+        mesh. Both templates' collectors leave such an object out (measured on
+        Blender 5.1: each recorded it). Added: 2026-12-03"""
+        box = SimpleNamespace(name="BoxMesh")
+
+        def obj(name, *modifiers):
+            return SimpleNamespace(
+                name=name,
+                type="MESH",
+                data=box,
+                modifiers=[
+                    SimpleNamespace(show_viewport=v, show_render=r)
+                    for v, r in modifiers
+                ],
+            )
+
+        scene = SimpleNamespace(
+            objects=[
+                obj("Box"),
+                obj("Box.001", (False, False)),  # disabled: changes nothing
+                obj("Box.002", (True, True)),
+                obj("Box.003", (False, True)),  # what a render-mode export applies
+            ]
+        )
+        bpy = SimpleNamespace(context=SimpleNamespace(scene=scene))
+        for template in (si._IMPORT_TEMPLATE, si._IMPORT_TEMPLATE_USD):
+            with self.subTest(template=template.name):
+                collect = _template_function(
+                    template, "collect_instance_groups", deps=("_sanitize_prim_name",)
+                )
+                self.assertEqual(collect(bpy), [["Box", "Box_001"]])
+
     def test_the_rename_resolves_collisions_and_reports_what_it_did(self):
         """``sanitize_names`` returns ``{was: is}`` because that map is what the
         manifest's ``spell`` consults: a record that stored the ORIGINAL name has to
@@ -2540,6 +2575,35 @@ class TestInstanceReplayOnTheFbxRoute(MayaTkTestCase):
         self.assertEqual(
             len(cmds.listRelatives(lone, shapes=True) or []), 1, "left as it landed"
         )
+
+    def test_a_send_names_its_members_as_blender_spells_them(self):
+        """Blender's send records each member as Blender spells it, as every other
+        section of its sidecar does, and Maya's FBX importer lands ``Box.001`` as
+        ``BoxFBXASC046001``. The replay runs before the import's names are
+        repaired, so it matches each member as the carrier spells it, and names
+        a member it cannot find as the sidecar does. Added: 2026-12-03"""
+        master = cmds.polyCube(name="BoxFBXASC046001")[0]
+        stray = cmds.polyCube(name="BoxFBXASC046002")[0]
+        stray_shape = cmds.listRelatives(stray, shapes=True, fullPath=True)[0]
+        lone = cmds.polyCube(name="BoxFBXASC046003")[0]
+        path = self._manifest([["Box.001", "Box.002"], ["Box.003", "Gone.001"]])
+        engine = BlenderSceneImport()
+
+        with self.assertLogs(engine.logger, level=logging.WARNING) as caught:
+            rebuilt = engine._apply_instance_manifest(
+                path, [master, stray, lone], strict=False, carrier="fbx"
+            )
+
+        self.assertEqual(rebuilt, 1)
+        self.assertFalse(cmds.objExists(stray_shape), "its own shape is gone")
+        shared = [
+            cmds.ls(cmds.listRelatives(t, shapes=True, fullPath=True)[0], uuid=True)
+            for t in (master, stray)
+        ]
+        self.assertEqual(shared[0], shared[1])
+        self.assertEqual(len(caught.output), 1, caught.output)
+        self.assertIn("Gone.001", caught.output[0])
+        self.assertNotIn("FBXASC", caught.output[0])
 
     def test_a_member_that_already_shares_is_left_alone(self):
         master = cmds.polyCube(name="inst_master")[0]
