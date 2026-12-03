@@ -2581,6 +2581,30 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         for chain in chains if chains is not None else [controls]:
             _TubeRigInternal._chain_controller_tags([str(c) for c in chain])
         self._register_in_control_set(controls)
+        self._follow_controls_vis(controls)
+
+    def _follow_controls_vis(
+        self, controls: List[str], settings: Optional[str] = None
+    ) -> None:
+        """Wire each control's visibility to the *settings* control's
+        ``controlsVis`` (default: this rig's, once there is one): a control
+        built after it (the tweak layer) otherwise ignored the switch that
+        hides every control. The channel policy hides ``v`` but leaves it
+        connectable for this."""
+        settings = settings or f"{self.rig_name}_settings_CTRL"
+        if not cmds.objExists(settings) or not cmds.attributeQuery(
+            "controlsVis", node=settings, exists=True
+        ):
+            return
+        for ctrl in controls:
+            if CoreUtils.leaf_name(ctrl) == CoreUtils.leaf_name(settings):
+                continue
+            try:
+                cmds.connectAttr(
+                    f"{settings}.controlsVis", f"{ctrl}.visibility", force=True
+                )
+            except RuntimeError:
+                pass  # a visibility locked by hand keeps its own value
 
     @CoreUtils.undoable
     def create_settings_control(self, size: float = 1.0) -> str:
@@ -2664,22 +2688,13 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         )
         cmds.setAttr(f"{ctrl}.meshDisplay", channelBox=True)
 
-        # controlsVis drives every registered control's (hidden, unlocked)
-        # visibility — the policy hides ``v`` but deliberately leaves it
-        # connectable for exactly this.
+        # controlsVis drives every registered control's visibility: those
+        # built so far here, and each one built later as it is finalized.
         set_name = f"{self.rig_name}_controls_SET"
         members = (
             cmds.sets(set_name, query=True) or [] if cmds.objExists(set_name) else []
         )
-        for member in members:
-            if CoreUtils.leaf_name(member) == CoreUtils.leaf_name(ctrl):
-                continue
-            try:
-                cmds.connectAttr(
-                    f"{ctrl}.controlsVis", f"{member}.visibility", force=True
-                )
-            except RuntimeError:
-                pass
+        self._follow_controls_vis(members, settings=ctrl)
 
         # jointsVis: drive the joint roots (chains inherit visibility).
         joint_roots = []

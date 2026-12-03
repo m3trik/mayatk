@@ -3008,6 +3008,23 @@ class TestTweakLayer(unittest.TestCase):
         grp = cmds.ls(f"{rig.rig_name}_tweak_GRP", long=True)[0]
         self.assertEqual(cmds.getAttr(f"{grp}.visibility"), 0)
 
+    def test_controls_vis_hides_the_tweaks_too(self):
+        """``controlsVis`` hides every control: the tweaks, built after the
+        settings control, ignored it."""
+        _tube, rig = self._built("TwVis")
+        settings = f"{rig.rig_name}_settings_CTRL"
+        cmds.setAttr(f"{settings}.controlsVis", 0)
+        shown = [
+            _leaf(t)
+            for t in rig.bundle.tweak_controls
+            if cmds.getAttr(f"{t}.visibility")
+        ]
+        self.assertEqual(shown, [])
+        cmds.setAttr(f"{settings}.controlsVis", 1)
+        self.assertTrue(
+            all(cmds.getAttr(f"{t}.visibility") for t in rig.bundle.tweak_controls)
+        )
+
     def test_teardown_and_step_rerun_sweep_the_layer(self):
         tube, rig = self._built("TwSweep")
         self.assertTrue(cmds.ls(f"{rig.rig_name}_proxy_*"))
