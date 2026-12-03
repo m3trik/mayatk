@@ -1103,8 +1103,31 @@ class TestShadowRig(_ShadowCase):
         first, second = ptk.ExportContext(), ptk.ExportContext()
         self.assertIsNone(ShadowRig.export_record(first))
         self.assertIsNone(ShadowRig.export_record(second))
-        self.assertEqual(len([n for n in first.notes if "no horizon map" in n]), 1)
+        (left_out,) = [n for n in first.notes if "no horizon map" in n]
+        self.assertIn("none could be baked: its targets are gone", left_out)
         self.assertEqual([n for n in second.notes if "no horizon map" in n], [])
+
+    def test_a_plane_left_out_names_why_its_map_was_not_baked(self):
+        """Bug: an export dropped the error of a bake that left a plane with
+        no map, and the plane it left out was said to have lost its targets,
+        whatever had failed. The note carries the bake's own error.
+        Fixed: 2026-12-03"""
+        from unittest import mock
+
+        rig = self._make()
+        plane = rig.shadow_plane
+        if rig.horizon_path and os.path.exists(rig.horizon_path):
+            os.remove(rig.horizon_path)
+        cmds.setAttr(f"{plane}.{ShadowRig._HORIZON_TEX_ATTR}", "", type="string")
+        ctx = ptk.ExportContext()
+        with mock.patch.object(
+            ShadowRig, "bake_horizon", side_effect=OSError("the folder is read-only")
+        ):
+            self.assertIsNone(ShadowRig.export_record(ctx))
+        told = [n for n in ctx.notes if "Left out" in n]
+        self.assertEqual(len(told), 1, ctx.notes)
+        self.assertIn("the folder is read-only", told[0])
+        self.assertNotIn("targets are gone", told[0])
 
     def test_the_live_fade_is_the_shared_models(self):
         """The expression's fade (the viewport preview) equals
@@ -2179,6 +2202,43 @@ class TestIntensityAndGround(_ShadowCase):
                 cmds.getAttr(f"{rig.shadow_plane}.{attr}"), value, places=4,
                 msg=f"rebuild {attr}",
             )
+
+    def test_the_stale_check_after_a_unit_switch_measures_in_the_rigs_unit(self):
+        """Bug: Follow Source's check measured the source's distance and the
+        layout in the scene's unit against stamps in the rig's, so a unit
+        switch called every unmoved rig stale. Fixed: 2026-12-03"""
+        self.addCleanup(cmds.currentUnit, linear="cm")
+        cmds.currentUnit(linear="m")
+        self.assertFalse(
+            ShadowRig.silhouette_is_stale(
+                self.plane,
+                degrees=ShadowRig.AUTO_RECALCULATE_DEG,
+                distance=ShadowRig.AUTO_RECALCULATE_DISTANCE,
+            )
+        )
+
+    def test_a_set_source_after_a_unit_switch_keeps_the_rigs_unit(self):
+        """Set Source rebuilds the rig's expression, which stamps the unit it
+        is made in. Bug: it ran in the scene's unit, so a centimeter rig in a
+        scene switched to meters was stamped meters over its centimeter
+        stamps, and its plane read them a hundred times too large. The edit
+        now runs in the rig's unit, as a Recalculate's does.
+        Fixed: 2026-12-03"""
+        stamps = ("basePlaneSize", "groundHeight", "footprintRadius")
+        before = {a: self._get(a) for a in stamps if cmds.objExists(f"{self.plane}.{a}")}
+        self.assertTrue(before)
+        placed = cmds.getAttr(f"{self.plane}.scale")[0]
+        self.addCleanup(cmds.currentUnit, linear="cm")
+        cmds.currentUnit(linear="m")
+
+        self.rig.set_source(self.rig.light)  # the same source: nothing moves
+        self.assertEqual(ShadowRig.rig_unit(self.plane), "cm")
+        for attr, value in before.items():
+            self.assertAlmostEqual(self._get(attr), value, places=4, msg=attr)
+        cmds.currentUnit(linear="cm")
+        cmds.dgdirty(allPlugs=True)
+        for got, want in zip(cmds.getAttr(f"{self.plane}.scale")[0], placed):
+            self.assertAlmostEqual(got, want, places=4)
 
     def test_one_undo_step(self):
         cmds.setAttr(self._cut_fade(), 0.8)

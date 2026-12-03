@@ -1897,6 +1897,15 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             source = (cmds.ls(found, long=True) or [None])[0]
         return targets, source
 
+    @classmethod
+    def _unlinked_reason(cls, plane):
+        """Why :meth:`from_plane` finds no rig for *plane*: it was built before
+        the links were stamped, or what they link is gone."""
+        if not cmds.attributeQuery(cls._TARGETS_ATTR, node=plane, exists=True):
+            return "it was built before the target/source stamps"
+        targets, _source = cls._rig_links(plane)
+        return "its targets are gone" if not targets else "its source is gone"
+
     def _stamp_rig_links(self):
         """Link the plane to its targets and source by message — the handles
         :meth:`refresh_silhouette` and the stale-bearing check need after the
@@ -2055,11 +2064,16 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         Returns:
             The source transform now linked.
         """
+        # *position* is the caller's, in the working unit; the rig's own edit
+        # runs in its unit (:meth:`rig_unit`): the expression it rebuilds
+        # stamps the unit it is made in, over stamps in the rig's.
         self.light = self.ensure_source(source_name, position, targets=self.targets)
-        if self.shadow_plane and self.plane_is_baked(self.shadow_plane):
-            self._clear_baked_keys(self.shadow_plane)
-        self._stamp_rig_links()
-        self._relink_drivers(self.setup_expression)
+        unit = self.rig_unit(self.shadow_plane) if self.shadow_plane else None
+        with Units.working_as(linear=unit, angle=None):
+            if self.shadow_plane and self.plane_is_baked(self.shadow_plane):
+                self._clear_baked_keys(self.shadow_plane)
+            self._stamp_rig_links()
+            self._relink_drivers(self.setup_expression)
         self.refresh_silhouette([self.shadow_plane], size=size, refit=True)
         self._watch_nodes([self.light])
         return self.light
@@ -2136,8 +2150,8 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                 rig = cls.from_plane(plane)
                 if rig is None:
                     cls.logger.warning(
-                        f"{plane}: built before the target/source stamps; re-create "
-                        "the rig to restore its expression."
+                        f"{plane}: {cls._unlinked_reason(plane)}, so its expression "
+                        "is not restored."
                     )
                     continue
                 if not (rig.light and cmds.objExists(rig.light)):
@@ -2164,9 +2178,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         with Units.working_as(linear=cls.rig_unit(plane), angle=None):
             rig = cls.from_plane(plane)
             if rig is None:
-                cls.logger.warning(
-                    f"{plane}: built before the target/source stamps; cannot rebuild."
-                )
+                cls.logger.warning(f"{plane}: {cls._unlinked_reason(plane)}; cannot rebuild.")
                 return None
             if recursive is None:
                 recursive = True
@@ -2245,30 +2257,32 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         counts the same, the direction being measured in the contact's frame
         -- or, with *distance*, in or out by more than that fraction of the
         distance it was drawn at (a positional source only)? False when
-        unknowable (a rig built before the stamps, or a missing source)."""
-        rig = cls.from_plane(plane)
-        stamped = cls._stamped_bearing(plane)
-        if rig is None or stamped is None:
-            return False
-        if not (rig.light and cmds.objExists(rig.light)):
-            return False
-        if rig._layout_moved():
-            return True  # a member of a Combined rig carried on its own
-        s = np.array(stamped, dtype=float)
-        norm = float(np.linalg.norm(s))
-        if norm < 1e-6:
-            return True  # never rasterized against a source
-        current = np.array(rig._current_bearing(), dtype=float)
-        dot = float(np.clip(np.dot(current, s) / norm, -1.0, 1.0))
-        limit = cls._STALE_BEARING_DEG if degrees is None else float(degrees)
-        if math.degrees(math.acos(dot)) > limit:
-            return True
-        if distance is None:
-            return False
-        was = float(cls._plane_attr(plane, cls._DISTANCE_ATTR, 0.0) or 0.0)
-        if was <= 1e-9:
-            return False  # directional, or stamped before the distance was
-        return abs(rig._source_distance() - was) / was > float(distance)
+        unknowable (a rig built before the stamps, or a missing source).
+        Measured in the rig's unit (:meth:`rig_unit`), as its stamps are."""
+        with Units.working_as(linear=cls.rig_unit(plane), angle=None):
+            rig = cls.from_plane(plane)
+            stamped = cls._stamped_bearing(plane)
+            if rig is None or stamped is None:
+                return False
+            if not (rig.light and cmds.objExists(rig.light)):
+                return False
+            if rig._layout_moved():
+                return True  # a member of a Combined rig carried on its own
+            s = np.array(stamped, dtype=float)
+            norm = float(np.linalg.norm(s))
+            if norm < 1e-6:
+                return True  # never rasterized against a source
+            current = np.array(rig._current_bearing(), dtype=float)
+            dot = float(np.clip(np.dot(current, s) / norm, -1.0, 1.0))
+            limit = cls._STALE_BEARING_DEG if degrees is None else float(degrees)
+            if math.degrees(math.acos(dot)) > limit:
+                return True
+            if distance is None:
+                return False
+            was = float(cls._plane_attr(plane, cls._DISTANCE_ATTR, 0.0) or 0.0)
+            if was <= 1e-9:
+                return False  # directional, or stamped before the distance was
+            return abs(rig._source_distance() - was) / was > float(distance)
 
     # ------------------------------------------------------- follow source
     @classmethod
@@ -2445,8 +2459,8 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                 rig = cls.from_plane(plane)
                 if rig is None:
                     cls.logger.warning(
-                        f"{plane}: built before the target/source stamps; re-create "
-                        "the rig to recalculate its silhouette."
+                        f"{plane}: {cls._unlinked_reason(plane)}, so its silhouette "
+                        "is not recalculated."
                     )
                     continue
                 node = cls._plane_texture_node(plane)
@@ -2557,20 +2571,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         for plane in planes:
             record = cls.plane_record(plane)
             if "horizon" not in record:
-                cls._note_once(
-                    ctx,
-                    "left_out",
-                    plane,
-                    "Left out of the shadows record, with no horizon map: "
-                    f"{CoreUtils.leaf_name(plane)} "
-                    + (
-                        "(it is referenced, and none could be baked here). Bake "
-                        "its map in its source file."
-                        if cmds.referenceQuery(plane, isNodeReferenced=True)
-                        else "(its targets are gone, so none could be baked). "
-                        "Rebuild the rig, or Detach it into a plain plane."
-                    ),
-                )
+                cls._note_once(ctx, "left_out", plane, cls._left_out_note(plane))
                 continue
             records.append(record)
             if cls.silhouette_is_stale(plane):
@@ -2585,6 +2586,27 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             )
         return ptk.SceneRecords.SHADOWS.make(
             {"unit_scale": ctx.unit(cls.unit_scale), "planes": records}
+        )
+
+    @classmethod
+    def _left_out_note(cls, plane, cause=None):
+        """What an export says of *plane*, left out of the shadows record with
+        no horizon map: why none was baked (*cause*, the bake's own error)
+        and what to do."""
+        failed = f": {cause}" if cause else ""
+        if cmds.referenceQuery(plane, isNodeReferenced=True):
+            why = (
+                f"(it is referenced, and none could be baked here{failed}). Bake "
+                "its map in its source file."
+            )
+        else:
+            why = (
+                f"(none could be baked{failed}). Rebuild the rig, or Detach it "
+                "into a plain plane."
+            )
+        return (
+            "Left out of the shadows record, with no horizon map: "
+            f"{CoreUtils.leaf_name(plane)} {why}"
         )
 
     @classmethod
@@ -2995,7 +3017,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                 with Units.working_as(linear=cls.rig_unit(plane), angle=None):
                     rig = cls.from_plane(plane)
                     if rig is None:
-                        raise ValueError("its target/source stamps predate the rig links")
+                        raise ValueError(cls._unlinked_reason(plane))
                     rig.bake_horizon(
                         size=params.get("size"),
                         spans=params.get("spans"),
@@ -3014,6 +3036,10 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                     )
                 elif ctx is None:
                     cls.logger.warning(f"{leaf}: no horizon map baked: {error}")
+                else:
+                    # Said here, with its cause: the record leaves the plane
+                    # out, and its own note (once a session) could only guess.
+                    cls._note_once(ctx, "left_out", plane, cls._left_out_note(plane, error))
                 continue
             if not has_map or cls._plane_attr(plane, cls._HORIZON_HASH_ATTR, "") != before:
                 if cls._plane_attr(plane, cls._HORIZON_ATLAS_ATTR, ""):
