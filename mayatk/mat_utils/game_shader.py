@@ -2149,11 +2149,8 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
             cmds.connectAttr(
                 f"{texture_node}.outColor", f"{op_node}.emissionColor", force=True
             )
-            # OpenPBR emissionLuminance is in nits (cd/m^2); default 0 means no
-            # emission. 1000 nits is a reasonable starting point for a visibly
-            # glowing surface (typical emissive panel/screen). Tweak per scene.
-            if cmds.attributeQuery("emissionLuminance", node=op_node, exists=True):
-                cmds.setAttr(f"{op_node}.emissionLuminance", 1000.0)
+            # The luminance (nits) defaults to 0: no emission.
+            ShaderAttributeMap.open_emission_gate(str(op_node), "openPBRSurface")
 
         elif texture_type == "Ambient_Occlusion":
             # OpenPBR has no native AO input — multiply with base color

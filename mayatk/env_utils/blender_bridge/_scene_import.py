@@ -3583,7 +3583,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         *props* are a ``ptk.MaterialReading``'s, in the ``pbr`` family's
         vocabulary: each is set on the attribute of the built shader that
         holds it (:meth:`MatManifest.set_values`), after the maps and never on
-        a channel one of them drives (``ptk.MaterialReading.driven``). Values
+        an attribute one of them feeds. Values
         alone build a bare shader of the type asked for. An opacity under 1
         asks a StingrayPBS for its transparent graph, the one that holds an
         opacity; it makes no surface shader thin-walled, which is a cutout
@@ -3634,13 +3634,11 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         # surface shader the mode means a cutout (thin walls), which a number
         # is not.
         props = dict(props or {})
-        driven = ptk.MaterialReading.driven(maps, files)
-        see_through = (
-            "opacity" in props
-            and "opacity" not in driven
-            and ptk.MaterialFamilies.opacity_scalar(props["opacity"]) < 1.0
-        )
-        by_value = see_through and not opacity and kwargs["shader_type"] == "stingray"
+        see_through = "opacity" in props and ptk.MaterialFamilies.opacity_scalar(props["opacity"]) < 1.0
+        # ... and only where no map asked for one: a stated map above, or a
+        # file whose name does (the engine picks that graph itself).
+        named = kwargs.get("opacity") or kwargs.get("albedo_transparency")
+        by_value = see_through and not named and kwargs["shader_type"] == "stingray"
         if by_value:
             kwargs["opacity_mode"] = "transparent"
 
@@ -3724,9 +3722,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 )
 
         if props and shader:
-            # After the maps: a value is the shader's wherever none drives it.
+            # After the maps: a value is the shader's wherever none feeds it.
             try:
-                MatManifest.set_values(shader, props, driven=driven)
+                MatManifest.set_values(shader, props)
             except Exception as e:  # noqa: BLE001
                 _logger.warning(
                     f"{name}: setting the manifest's values failed ({e}); "

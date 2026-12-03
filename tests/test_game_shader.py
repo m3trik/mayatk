@@ -2269,6 +2269,21 @@ class GameShaderTest(unittest.TestCase):
                 self.assertEqual(cmds.nodeType(source), "multiplyDivide")
                 self.assertEqual(cmds.getAttr(f"{source}.input1")[0], (1.0, 1.0, 1.0))
 
+    def test_an_emissive_map_opens_an_open_pbr_luminance_once(self):
+        """An OpenPBR surface's luminance defaults to 0 (no emission): a wired
+        emissive map opens it at the number a hand-off states as a weight of 1
+        (``ShaderAttributeMap.open_emission_gate``), as the other shaders'
+        weights open, and a luminance already set is the artist's (it was
+        overwritten with 1000). Fixed: 2026-12-03."""
+        node = self.shader.setup_open_pbr_node("test_emissive_opbr", opacity=False)
+        self.shader.connect_open_pbr_nodes("model_Emissive.png", "Emissive", node)
+        self.assertTrue(cmds.listConnections(f"{node}.emissionColor", source=True, destination=False))
+        self.assertAlmostEqual(cmds.getAttr(f"{node}.emissionLuminance"), 1000.0, places=3)
+        kept = self.shader.setup_open_pbr_node("test_emissive_opbr_kept", opacity=False)
+        cmds.setAttr(f"{kept}.emissionLuminance", 250.0)
+        self.shader.connect_open_pbr_nodes("model_Emissive.png", "Emissive", kept)
+        self.assertAlmostEqual(cmds.getAttr(f"{kept}.emissionLuminance"), 250.0, places=3)
+
     def test_connect_standard_surface_msao(self):
         """Test connecting MSAO mask map to Standard Surface (Unity HDRP)."""
         std_node = self.shader.setup_standard_surface_node(

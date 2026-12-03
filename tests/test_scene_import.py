@@ -3955,20 +3955,17 @@ class TestRebuildMaterialRescue(MayaTkTestCase):
         rest = {name: number for name, number in self.PROPS.items() if name != "base_color"}
         self._assert_values(self._values(shader, self.PROPS), rest)
 
-    def test_a_value_of_a_channel_a_named_file_drives_is_not_set(self):
-        """A file placed by its name drives the channel the name says: the
-        value the source held under an unwired image is not the look."""
-        from mayatk.mat_utils._mat_utils import MatUtils
-
-        try:
-            fresh = MatUtils.create_stingray_shader("M_default")
-        except RuntimeError as error:
-            self.skipTest(f"StingrayPBS unavailable: {error}")
-        default = cmds.getAttr(f"{fresh}.roughness")
+    def test_a_value_is_set_beside_a_named_files_map_never_over_it(self):
+        """A file placed by its name feeds the attribute the name says: the
+        value the source held under an unwired image leaves it fed."""
         named = self._image("crate_Roughness.png")
-        shader = self._shader(si.BlenderSceneImport._rebuild_material([named], "M_named", [], props=self.PROPS))
-        self.assertAlmostEqual(cmds.getAttr(f"{shader}.roughness"), default, places=6)
-        self.assertAlmostEqual(cmds.getAttr(f"{shader}.metallic"), 0.35, places=6)
+        shader = self._shader(
+            si.BlenderSceneImport._rebuild_material(
+                [named], "M_named", [], shader_type="standard_surface", props=self.PROPS
+            )
+        )
+        self.assertTrue(cmds.listConnections(f"{shader}.specularRoughness", source=True, destination=False))
+        self.assertAlmostEqual(cmds.getAttr(f"{shader}.metalness"), 0.35, places=6)
 
     def test_nothing_to_place_and_no_value_builds_nothing(self):
         self.assertIsNone(si.BlenderSceneImport._rebuild_material([], "M_none", [], props={}))

@@ -1098,7 +1098,7 @@ class TestValues(MayaTkTestCase):
         self.assertNotIn("base_color", props)
         self.assertNotIn("roughness", props)
         self.assertIn("base_weight", props, "a weight stands beside its map")
-        set_ = MatManifest.set_values(mat, self.PROPS, driven=("baseColor", "roughness"))
+        set_ = MatManifest.set_values(mat, self.PROPS)
         self.assertNotIn("baseColor", set_)
         self.assertNotIn("specularRoughness", set_)
         self.assertEqual(cmds.listConnections(f"{mat}.baseColor", plugs=True), [f"{tex}.outColor"])

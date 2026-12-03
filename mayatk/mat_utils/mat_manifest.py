@@ -423,7 +423,7 @@ class MatManifest(ptk.HelpMixin):
     # ------------------------------------------------------------------
 
     @classmethod
-    def set_values(cls, mat, props: Optional[Mapping[str, Any]], driven=()) -> List[str]:
+    def set_values(cls, mat, props: Optional[Mapping[str, Any]]) -> List[str]:
         """Set *mat* to a reading's values: each on the attribute of its
         shader that holds it, by the row of :attr:`NODE_TABLE` :meth:`reading`
         reads it by (``ptk.MaterialWalk.inputs``), so a value set here reads
@@ -433,32 +433,29 @@ class MatManifest(ptk.HelpMixin):
             mat: A shader node.
             props: A ``ptk.MaterialReading``'s ``props``, in the ``pbr``
                 family's vocabulary.
-            driven: The channels a map of the reading drives: a value of one
-                is not set.
 
         A value the shader has no attribute for is not set (a StingrayPBS
         holds a color, metal, roughness and emission; its base weight goes
-        into the color). An attribute a node feeds is left as it is. A color
-        into a number is its mean, and a number into a color fills it.
+        into the color). An attribute a node feeds is left as it is: a map
+        wired first keeps its channel. A color into a number is its mean, and
+        a number into a color fills it.
 
         Returns:
             The attributes set.
         """
-        from mayatk.mat_utils.shader_converter import ShaderConverter
-
         mat = str(mat)
         try:
             node_type = cmds.nodeType(mat)
         except RuntimeError:
             return []
         done: List[str] = []
-        for attr, number in ptk.MaterialWalk.inputs(cls.NODE_TABLE.get(node_type), props, driven).items():
+        for attr, number in ptk.MaterialWalk.inputs(cls.NODE_TABLE.get(node_type), props).items():
             if not cmds.attributeQuery(attr, node=mat, exists=True):
                 continue
             plugs = [attr, *(cmds.attributeQuery(attr, node=mat, listChildren=True) or ())]
             if any(cmds.listConnections(f"{mat}.{plug}", source=True, destination=False) for plug in plugs):
                 continue
-            if ShaderConverter._set_constant(mat, attr, number):
+            if ShaderAttributeMap.set_constant(mat, attr, number):
                 done.append(attr)
         return done
 

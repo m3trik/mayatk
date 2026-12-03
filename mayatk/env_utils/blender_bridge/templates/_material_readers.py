@@ -337,9 +337,10 @@ def _material_reading(bpy, mat):
     return MaterialWalk.read(graph, name=mat.name)
 
 
-def _material_entry(bpy, mat, files, objects):
+def _material_entry(bpy, mat, files, objects, images=None):
     """*mat*'s manifest entry: its reading and what binds it
-    (``pythontk.MaterialReading.entry``).
+    (``pythontk.MaterialReading.entry``; *images*, its count of image nodes,
+    is that method's: images the entry states none of are said there).
 
     Each map is stated by the channel it drives and how it reaches it (the
     output read, an inversion), its file spelled as ``_material_files`` spells
@@ -368,6 +369,7 @@ def _material_entry(bpy, mat, files, objects):
         spell=lambda path: _maya_openable(_file_on_disk(path)),
         objects=objects,
         shader_type="principled_bsdf",
+        images=images,
     )
 
 
@@ -384,7 +386,7 @@ def collect_texture_manifest(bpy):
     and little else); one with no image and no value to state is skipped, and
     the carrier's material stands. A material whose images are all off disk
     has an entry with no file that says so in ``unread`` (a stated map's by
-    its channel, ``MaterialReading.entry``; the rest in one line here), so the
+    its channel, the rest in one line: ``MaterialReading.entry``), so the
     Maya side warns BY NAME.
     """
     entries = []
@@ -412,15 +414,9 @@ def collect_texture_manifest(bpy):
                     entry["objects"].append(obj.name)
                 continue
             files, image_nodes = _material_files(bpy, mat)
-            entry = _material_entry(bpy, mat, files, [obj.name])
+            entry = _material_entry(bpy, mat, files, [obj.name], images=image_nodes)
             if image_nodes == 0 and not entry.get("props"):
                 continue  # nothing to state: the carrier's material stands
-            if image_nodes and not (entry["maps"] or entry.get("files") or entry.get("unread")):
-                # Images, none on disk and none a map states: said, or its
-                # values would build the material with no word of them.
-                entry["unread"] = [
-                    "its {} image(s) are not there to open".format(image_nodes)
-                ]
             by_material[mat.name] = entry
             entries.append(entry)
             print(

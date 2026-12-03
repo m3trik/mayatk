@@ -520,8 +520,9 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
         return cls._open_weight(f"{shader}.{slot[0]}")
 
     @staticmethod
-    def _open_weight(plug: str) -> bool:
-        """Set an undriven weight *plug* sitting at 0 to 1.0; True when it did.
+    def _open_weight(plug: str, value: float = 1.0) -> bool:
+        """Set an undriven weight *plug* sitting at 0 to *value*; True when it
+        did.
 
         The one rule both gate openers share: a map on the weight or a value
         above 0 is the user's, never a default to overwrite.
@@ -535,7 +536,7 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
                 return False
             if cmds.getAttr(plug):
                 return False
-            cmds.setAttr(plug, 1.0)
+            cmds.setAttr(plug, value)
             return True
         except (RuntimeError, ValueError):
             return False
@@ -705,13 +706,14 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
     def open_emission_gate(cls, shader: str, shader_type: Optional[str] = None) -> bool:
         """Switch on the emission weight of a shader that was just given a map.
 
-        The emission twin of :meth:`open_lobe_gate`: a ``multiply`` weight in
+        The emission twin of :meth:`open_lobe_gate`: a weight in
         :attr:`EMISSION_WEIGHT_ATTRS` defaults to 0 (Stingray PBS's
-        ``emissive_intensity`` included), so a wired emissive map renders --
-        and exports -- as no emission. Opens it at 1.0 unless a map drives it
-        or it is already above 0 (an authored weight is the user's). A
-        ``gate`` weight is in physical units (OpenPBR nits) with no neutral
-        1.0, so it is the caller's to choose.
+        ``emissive_intensity`` and OpenPBR's luminance included), so a wired
+        emissive map renders -- and exports -- as no emission. Opens it at a
+        weight of 1 unless a map drives it or it is already above 0 (an
+        authored weight is the user's). A weight of 1 is the number 1.0 but
+        where the shader keeps another unit (:attr:`VALUE_SCALES`): OpenPBR's
+        luminance opens at the 1000 nits that state it.
 
         Parameters:
             shader (str): The live shader node.
@@ -726,10 +728,11 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
             shader_type = shader_type or cmds.nodeType(shader)
         except RuntimeError:
             return False
-        attr, mode = cls.EMISSION_WEIGHT_ATTRS.get(shader_type, (None, None))
-        if mode != "multiply":
+        attr, _ = cls.EMISSION_WEIGHT_ATTRS.get(shader_type, (None, None))
+        if not attr:
             return False
-        return cls._open_weight(f"{shader}.{attr}")
+        scale = cls.VALUE_SCALES.get(shader_type, {}).get("emission_weight", 1.0)
+        return cls._open_weight(f"{shader}.{attr}", 1.0 / scale)
 
     #: Shaders whose base colour is scaled by a SEPARATE weight --
     #: ``{node_type: attribute}``: the diffuse albedo is weight x colour.
@@ -910,6 +913,43 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
             if entry:
                 values = tuple(v / entry[1] for v in values)
         return values
+
+    @staticmethod
+    def set_constant(shader: str, attr: Optional[str], value: Any) -> bool:
+        """Set the literal *value* on *shader*'s *attr*, in the attribute's
+        own arity: a color into a number is its mean, and a number into a
+        color fills every component (Stingray's transparent ``opacity`` is a
+        number, standardSurface's a float3).
+
+        Parameters:
+            shader (str): The live shader node.
+            attr (str, optional): The attribute that holds the value
+                (:meth:`constant_attr` for a channel's, a
+                :meth:`value_attrs` name): a StingrayPBS uniform, never its
+                sampler.
+            value: A number, or a sequence of them.
+
+        Returns:
+            bool: True when it was set; False where there is no value, no
+                such attribute, or Maya refuses it (a locked or driven plug).
+        """
+        import maya.cmds as cmds
+
+        if value is None or not attr:
+            return False
+        if not cmds.attributeQuery(attr, node=shader, exists=True):
+            return False
+        values = tuple(value) if isinstance(value, (tuple, list)) else (value,)
+        try:
+            if cmds.getAttr(f"{shader}.{attr}", type=True) in ("float3", "double3"):
+                if len(values) != 3:
+                    values = (sum(values) / len(values),) * 3
+                cmds.setAttr(f"{shader}.{attr}", *values, type="double3")
+            else:
+                cmds.setAttr(f"{shader}.{attr}", sum(values) / len(values))
+            return True
+        except (RuntimeError, ValueError):
+            return False
 
     @classmethod
     def get_mapping(
