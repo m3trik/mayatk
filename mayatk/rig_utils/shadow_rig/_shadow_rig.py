@@ -2270,14 +2270,13 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                 return False
             if rig._layout_moved():
                 return True  # a member of a Combined rig carried on its own
-            s = np.array(stamped, dtype=float)
-            norm = float(np.linalg.norm(s))
-            if norm < 1e-6:
+            if float(np.linalg.norm(stamped)) < 1e-6:
                 return True  # never rasterized against a source
-            current = np.array(rig._current_bearing(), dtype=float)
-            dot = float(np.clip(np.dot(current, s) / norm, -1.0, 1.0))
+            turned = ptk.MathUtils.get_angle_from_two_vectors(
+                rig._current_bearing(), stamped
+            )
             limit = cls._STALE_BEARING_DEG if degrees is None else float(degrees)
-            if math.degrees(math.acos(dot)) > limit:
+            if math.degrees(turned) > limit:
                 return True
             if distance is None:
                 return False
@@ -2494,7 +2493,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                     bound = cls._write_atlas_tile(plane, "projected")
                 if cls._horizon_params(plane):
                     # Every rig's map depends on the geometry, not the source:
-                    # re-bake only when the target changed since the last bake.
+                    # re-bake only when what it is baked from changed since.
                     params = cls._horizon_params(plane)
                     rig.bake_horizon(
                         size=params.get("size"),
@@ -2878,21 +2877,6 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             folder, f"{self._name_base}_horizon.png", owners=[self.shadow_plane]
         )
 
-    @staticmethod
-    def _geometry_hash(meshes, salt):
-        """A digest of the meshes' points and triangles (millimetre-rounded)
-        and *salt* -- the map's size and spans -- so Recalculate re-bakes the
-        map when the target changed or the map was asked for at another
-        resolution."""
-        import hashlib
-
-        digest = hashlib.sha1()
-        digest.update(repr(salt).encode())
-        for pts, tris in meshes:
-            digest.update(np.round(np.asarray(pts, dtype=float), 3).tobytes())
-            digest.update(np.asarray(tris, dtype=np.int64).tobytes())
-        return digest.hexdigest()[:16]
-
     def bake_horizon(self, size=None, spans=None, path=None, *, only_if_changed=False):
         """Bake the target's height-field shadow map
         (``pythontk.ShadowHorizon``) in the contact locator's frame and write
@@ -2914,9 +2898,10 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             size, spans: Footprint pixels per side and solid spans per
                 column; ``ShadowHorizon``'s measured defaults when None.
             path: Write here instead of beside the silhouette.
-            only_if_changed: Skip the bake when the target's geometry hash
-                (and the map's size and spans) matches the stamped one
-                (Recalculate).
+            only_if_changed: Skip the bake when its key
+                (``ShadowHorizon.bake_key``: the target in the contact's
+                frame, the ground, the size and spans) matches the stamped
+                one (Recalculate).
 
         Returns:
             The PNG path.
@@ -2926,18 +2911,6 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         meshes = self._gather_world_meshes(self._recursive_flag())
         if not meshes:
             raise ValueError("No mesh geometry found on the target(s).")
-        size = int(size or ptk.ShadowHorizon.DEFAULT_SIZE)
-        spans = int(spans or ptk.ShadowHorizon.DEFAULT_SPANS)
-        digest = self._geometry_hash(meshes, f"{size}x{spans}")
-        plane = self.shadow_plane
-        current = self._plane_attr(plane, self._HORIZON_HASH_ATTR, "")
-        if (
-            only_if_changed
-            and current == digest
-            and self.horizon_path
-            and os.path.exists(self.horizon_path)
-        ):
-            return self.horizon_path
         inverse = np.linalg.inv(self._rigid_contact_frame())
         local = []
         for pts, tris in meshes:
@@ -2951,9 +2924,23 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             [contact[0], self.ground_height, contact[2]], "working", "internal"
         )
         ground_pt = np.array([*ground, 1.0]) @ inverse
-        hmap = ptk.ShadowHorizon.bake(
-            local, ground=float(ground_pt[1]), up=1, size=size, spans=spans
-        )
+        bake = {
+            "ground": float(ground_pt[1]),
+            "up": 1,
+            "size": int(size or ptk.ShadowHorizon.DEFAULT_SIZE),
+            "spans": int(spans or ptk.ShadowHorizon.DEFAULT_SPANS),
+        }
+        digest = ptk.ShadowHorizon.bake_key(local, **bake)
+        plane = self.shadow_plane
+        current = self._plane_attr(plane, self._HORIZON_HASH_ATTR, "")
+        if (
+            only_if_changed
+            and current == digest
+            and self.horizon_path
+            and os.path.exists(self.horizon_path)
+        ):
+            return self.horizon_path
+        hmap = ptk.ShadowHorizon.bake(local, **bake)
         # A re-bake writes over the rig's own map, wherever its name landed.
         own = self._plane_horizon_path(plane) if plane else None
         self.horizon_path = str(path or own or self.horizon_output_path())
@@ -2986,8 +2973,8 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
     @classmethod
     def bake_horizon_maps(cls, planes=None, *, missing_only=False, ctx=None):
         """Bake the horizon map of each of *planes* that has none -- and,
-        unless *missing_only*, re-bake one whose targets' geometry changed
-        since (the stamped hash: ``bake_horizon(only_if_changed=True)``),
+        unless *missing_only*, re-bake one whose inputs changed since (the
+        stamped ``ShadowHorizon.bake_key``: ``bake_horizon(only_if_changed=True)``),
         each in its rig's own unit. A packed plane's atlas tile is rewritten
         in place.
 

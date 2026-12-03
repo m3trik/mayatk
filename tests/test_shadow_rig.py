@@ -1513,6 +1513,25 @@ class TestShadowRig(_ShadowCase):
         self.assertEqual(os.path.getmtime(rig.horizon_path), after)
         self.assertAlmostEqual(self._record("Box_shadow")["max_stretch"], 3.0, places=6)
 
+    def test_the_map_is_rebaked_when_what_it_is_baked_from_changes(self):
+        """Bug: the map's stamped key was the target's world geometry, while
+        the bake reads the target in the contact's frame and from the ground.
+        A moved ground never re-baked the map (Recalculate and an export kept
+        one measured from the old floor), and a prop carried whole with its
+        contact re-baked an identical one. Added: 2026-12-03"""
+        rig = self._make(rig_type="horizon", horizon_size=32, horizon_spans=2)
+        self._textures.append(rig.horizon_path)
+        baked = os.path.getmtime(rig.horizon_path)
+        cmds.setAttr(f"{self.cube}.translate", 3.0, 0.0, -2.0, type="double3")
+        ShadowRig.refresh_silhouette([rig.shadow_plane])
+        carried = os.path.getmtime(rig.horizon_path)
+        ShadowRig.set_ground_height([rig.shadow_plane], -1.0)
+        ShadowRig.refresh_silhouette([rig.shadow_plane])
+        self.assertGreater(
+            os.path.getmtime(rig.horizon_path), carried, "the ground moved"
+        )
+        self.assertEqual(carried, baked, "carried whole with its contact")
+
     def test_rebuild_keeps_the_horizon_type(self):
         rig = self._make(rig_type="horizon", horizon_size=32, horizon_spans=2)
         self._textures.append(rig.horizon_path)

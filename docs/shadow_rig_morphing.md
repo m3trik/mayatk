@@ -276,7 +276,9 @@ a pop is acceptable. **C** is retired: dominated on every row.
   texture**: the same tight bearing-aligned quad the expression already
   places, the same contact and source links, keys, Bake, Restore, Delete,
   Apply Source and Rebuild. Recalculate re-rasters the silhouette (fallback
-  and preview) and re-bakes the map only when the geometry hash changed.
+  and preview) and re-bakes the map only when what it is baked from changed
+  (`ShadowHorizon.bake_key`: the targets in the contact's frame, the ground,
+  the size and spans), so a prop carried whole with its contact keeps it.
 - Preview, v1: the projected silhouette — exact at the current source
   position after Recalculate, which is what the artist keys anyway. v2: a
   live preview shader (Maya: an `.ogsfx` for VP2 Core Profile, a `.fx` for
@@ -540,8 +542,8 @@ version 2 record is refused: re-export.
 
 - **Every plane carries its horizon map** (`horizon`, required), whatever its
   rig type: both producers bake it at create, and the record's producer
-  bakes one a plane lacks (and, in an export, re-bakes one whose targets'
-  geometry hash changed); a plane that cannot be baked (its targets gone) is
+  bakes one a plane lacks (and, in an export, re-bakes one whose bake key
+  changed); a plane that cannot be baked (its targets gone) is
   left out with a warning. A reader without the silhouette marches the
   horizon.
 - **The silhouette is an extension** (`silhouette`, read by the GLB's readers
