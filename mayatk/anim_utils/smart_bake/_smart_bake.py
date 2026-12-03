@@ -139,7 +139,9 @@ class BakeResult:
     """Path to backup file saved (if backup_file was used)."""
 
     muted_drivers: List[str] = field(default_factory=list)
-    """Driver nodes that were muted (if mute_drivers=True)."""
+    """Driver nodes that were muted (if mute_drivers=True), and on the base
+    layer each expression the bake took every output of
+    (:meth:`SmartBake._hold_expressions`)."""
 
     kept_drivers: Dict[str, str] = field(default_factory=dict)
     """Drivers ``mute_drivers`` or ``delete_inputs`` left as they were,
@@ -1388,7 +1390,9 @@ class SmartBake(_SmartBakeInternal):
                 FBXExportBakeComplexAnimation=True. Base-layer mode
                 (use_override_layer=False) converts SDK curves in place and
                 disconnects drivers — recoverable only via the restore
-                manifest (restorable=True) or a backup.
+                manifest (restorable=True) or a backup. An expression it
+                takes every output of is kept, muted, where Maya's
+                ``bakeResults`` would delete it.
             mute_drivers: Mute (disable) driver nodes after baking instead of
                 deleting them. Useful with use_override_layer for better playback
                 performance while keeping drivers recoverable. Sets nodeState=2;
@@ -3126,6 +3130,102 @@ class SmartBake(_SmartBakeInternal):
         AnimUtils._mark_made_root(had_root)
         return layer
 
+    #: The node that holds expressions through a base-layer bake
+    #: (:meth:`_hold_expressions`).
+    _EXPRESSION_HOLDER: str = "smartBakeExpressionHold"
+
+    @classmethod
+    def _hold_expressions(cls, to_bake: Dict[str, BakeAnalysis]) -> Optional[str]:
+        """Hold each expression driving *to_bake* through a base-layer bake.
+
+        ``bakeResults`` deletes an expression whose every output it bakes
+        (measured, whatever ``disableImplicitControl`` says), and nothing
+        rebuilds it: a restorable bake lost it for good. One output it does
+        not bake keeps it, so each is given one more output, into a holder
+        node, until :meth:`_release_expressions`.
+
+        Returns:
+            The holder node, or ``None`` when no expression drives *to_bake*.
+        """
+        expressions = sorted(
+            {
+                node
+                for data in to_bake.values()
+                for node in data.source_nodes.get("expression", ())
+                if cmds.objExists(node) and cmds.nodeType(node) == "expression"
+            }
+        )
+        if not expressions:
+            return None
+        holder = cmds.createNode(
+            "network", name=cls._EXPRESSION_HOLDER, skipSelect=True
+        )
+        cmds.addAttr(holder, longName="hold", attributeType="double", multi=True)
+        for i, node in enumerate(expressions):
+            used = cmds.getAttr(f"{node}.output", multiIndices=True) or []
+            cmds.connectAttr(
+                f"{node}.output[{max(used) + 1 if used else 0}]",
+                f"{holder}.hold[{i}]",
+            )
+        return holder
+
+    @staticmethod
+    def _release_expressions(holder: Optional[str]) -> List[str]:
+        """End :meth:`_hold_expressions`: each hold is disconnected and its
+        output removed before the holder goes, since deleting the holder with a
+        hold in place deletes the expression too (measured).
+
+        Returns:
+            The expressions released.
+        """
+        if not holder or not cmds.objExists(holder):
+            return []
+        pairs = (
+            cmds.listConnections(
+                f"{holder}.hold",
+                source=True,
+                destination=False,
+                plugs=True,
+                connections=True,
+            )
+            or []
+        )
+        released: List[str] = []
+        for dst, src in zip(pairs[::2], pairs[1::2]):
+            cmds.disconnectAttr(src, dst)
+            cmds.removeMultiInstance(src, b=True)
+            released.append(src.partition(".")[0])
+        cmds.delete(holder)
+        return released
+
+    @staticmethod
+    def _mute_spent_expressions(
+        expressions: Iterable[str],
+    ) -> Tuple[List[Tuple[str, int]], Dict[str, str]]:
+        """Mute each of *expressions* the bake left driving nothing.
+
+        Running on, it would only cost time each frame or repeat its side
+        effects; muted, it is the driver a restore reconnects and unmutes.
+
+        Returns:
+            ``(muted, kept)``: ``(node, prior_nodeState)`` tuples for the
+            restore manifest, and ``{node: reason}`` for one left running.
+        """
+        muted: List[Tuple[str, int]] = []
+        kept: Dict[str, str] = {}
+        for node in expressions:
+            if not cmds.objExists(node) or cmds.listConnections(
+                f"{node}.output", source=False, destination=True
+            ):
+                continue  # gone, or still driving what this bake did not key
+            try:
+                prior = cmds.getAttr(f"{node}.nodeState")
+                cmds.setAttr(f"{node}.nodeState", 2)  # Blocking
+                muted.append((node, int(prior)))
+            except RuntimeError as error:  # a locked nodeState
+                kept[node] = f"could not mute it ({str(error).strip()})"
+        return muted, kept
+
     def _mute_driver_nodes(
         self,
         to_bake: Dict[str, BakeAnalysis],
@@ -3688,52 +3788,62 @@ class SmartBake(_SmartBakeInternal):
                 grouped_by_channels, solved
             )
 
-        batches = list(grouped_by_channels.items())
-        for k, ((channels, obj_range, simulate), objects) in enumerate(batches):
-            self._step(k, len(batches), f"Baking {len(objects)} object(s)")
-            try:
-                dest_layer = None
-                if self.use_override_layer and override_layer:
-                    dest_layer = override_layer
+        # bakeResults deletes an expression whose every output it bakes: on
+        # the base layer each is held through it (_hold_expressions).
+        holder = (
+            None
+            if self.use_override_layer
+            else self._hold_expressions(remaining_to_bake)
+        )
+        try:
+            batches = list(grouped_by_channels.items())
+            for k, ((channels, obj_range, simulate), objects) in enumerate(batches):
+                self._step(k, len(batches), f"Baking {len(objects)} object(s)")
+                try:
+                    dest_layer = None
+                    if self.use_override_layer and override_layer:
+                        dest_layer = override_layer
 
-                # Using the unified bake command
-                baked = AnimUtils.bake(
-                    objects,
-                    attributes=list(channels),
-                    time_range=obj_range,
-                    sample_by=self.sample_by,
-                    preserve_outside_keys=self.preserve_outside_keys,
-                    simulation=simulate,
-                    destination_layer=dest_layer,
-                    remove_baked_attr_from_layer=False,
-                    bake_on_override_layer=False,
-                    sparse_anim_curve_bake=False,
-                    minimize_rotation=True,
-                    # A chain stays live for every group that samples it, and
-                    # is handed to its keys once all are baked (it changes
-                    # nothing else: a wired plug's curve replaces its input
-                    # either way, measured).
-                    disable_implicit_control=not simulate,
-                    control_points=False,
-                    shape=False,
-                    # The analysis already found the driven channels.
-                    only_keyed=False,
-                )
+                    # Using the unified bake command
+                    baked = AnimUtils.bake(
+                        objects,
+                        attributes=list(channels),
+                        time_range=obj_range,
+                        sample_by=self.sample_by,
+                        preserve_outside_keys=self.preserve_outside_keys,
+                        simulation=simulate,
+                        destination_layer=dest_layer,
+                        remove_baked_attr_from_layer=False,
+                        bake_on_override_layer=False,
+                        sparse_anim_curve_bake=False,
+                        minimize_rotation=True,
+                        # A chain stays live for every group that samples it, and
+                        # is handed to its keys once all are baked (it changes
+                        # nothing else: a wired plug's curve replaces its input
+                        # either way, measured).
+                        disable_implicit_control=not simulate,
+                        control_points=False,
+                        shape=False,
+                        # The analysis already found the driven channels.
+                        only_keyed=False,
+                    )
 
-                if baked:
+                    if baked:
+                        for obj in objects:
+                            # Merge, don't assign: the inherited-visibility pass
+                            # may already have recorded ["v"] for this object.
+                            prior = result.baked.get(obj, [])
+                            result.baked[obj] = sorted(set(prior) | set(channels))
+                    else:
+                        for obj in objects:
+                            result.skip(obj, "bakeResults keyed nothing")
+
+                except Exception as e:
                     for obj in objects:
-                        # Merge, don't assign: the inherited-visibility pass
-                        # may already have recorded ["v"] for this object.
-                        prior = result.baked.get(obj, [])
-                        result.baked[obj] = sorted(set(prior) | set(channels))
-                else:
-                    for obj in objects:
-                        result.skip(obj, "bakeResults keyed nothing")
-
-            except Exception as e:
-                for obj in objects:
-                    result.skip(obj, f"bakeResults failed ({e})")
-                cmds.warning(f"SmartBake: Failed to batch bake {channels}: {e}")
+                        result.skip(obj, f"bakeResults failed ({e})")
+                    cmds.warning(f"SmartBake: Failed to batch bake {channels}: {e}")
+        finally:
+            held = self._release_expressions(holder)
 
         if sampled:
             # Reported from what the write KEYED, not from what was sampled: a
@@ -3831,6 +3941,20 @@ class SmartBake(_SmartBakeInternal):
                                 result.kept_drivers[node] = (
                                     f"could not delete it ({str(error).strip()})"
                                 )
+            elif not self.use_override_layer:
+                # Base layer, nothing muted or deleted: an expression the bake
+                # took every output of is kept (_hold_expressions), muted.
+                spent, kept = self._mute_spent_expressions(held)
+                result.muted_drivers = [node for node, _ in spent]
+                result.kept_drivers.update(kept)
+                if session is not None:
+                    session["muted_drivers"] = [
+                        {
+                            "ref": bake_session.BakeSessionStore.node_ref(node),
+                            "prior_state": prior,
+                        }
+                        for node, prior in spent
+                    ]
 
         # Optimize keys if requested -- on every curve this bake wrote, read
         # plug by plug from the channels it baked, never the whole object:

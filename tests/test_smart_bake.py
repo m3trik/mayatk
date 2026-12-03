@@ -1900,6 +1900,100 @@ class TestNondestructiveRestore(unittest.TestCase):
         cmds.currentTime(10)
         self.assertAlmostEqual(cmds.getAttr(f"{cube}.tx"), 5.0, places=3)
 
+    def _expression_scene(self):
+        """Two locators, each driven by an expression of its own: a linear
+        channel, and an angular one Maya feeds through a unitConversion."""
+        from maya import cmds
+
+        a = cmds.spaceLocator(name="expr_a_LOC")[0]
+        b = cmds.spaceLocator(name="expr_b_LOC")[0]
+        exprs = [
+            cmds.expression(name="a_EXPR", string=f"{a}.ty = frame * 0.5;", object=a),
+            cmds.expression(name="b_EXPR", string=f"{b}.ry = frame * 2;", object=b),
+        ]
+        return a, b, exprs
+
+    def _assert_the_expressions_drive(self, a, b):
+        from maya import cmds
+
+        for plug in (f"{a}.ty", f"{b}.ry"):
+            self.assertFalse(
+                cmds.listConnections(
+                    plug, source=True, destination=False, type="animCurve"
+                ),
+                f"a baked curve is left on {plug}",
+            )
+        cmds.currentTime(6)
+        self.assertAlmostEqual(cmds.getAttr(f"{a}.ty"), 3.0, places=3)
+        self.assertAlmostEqual(cmds.getAttr(f"{b}.ry"), 12.0, places=3)
+
+    def test_an_expression_the_bake_empties_is_kept_muted_and_restored(self):
+        """``bakeResults`` deletes an expression whose every output it bakes
+        (measured, whatever ``disableImplicitControl`` says), so a restorable
+        base-layer bake lost it for good: Restore reported success with the
+        expression gone. It is held through the bake now, then muted, and
+        Restore reconnects and unmutes it. Added: 2026-12-03"""
+        from maya import cmds
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        a, b, exprs = self._expression_scene()
+        result = SmartBake(objects=[a, b], use_override_layer=False).execute()
+
+        self.assertEqual([e for e in exprs if not cmds.objExists(e)], [])
+        self.assertEqual(sorted(result.muted_drivers), sorted(exprs))
+        for expr in exprs:
+            self.assertEqual(cmds.getAttr(f"{expr}.nodeState"), 2)
+            self.assertEqual(cmds.getAttr(f"{expr}.output", multiIndices=True), [0])
+        self.assertEqual(cmds.ls(f"{SmartBake._EXPRESSION_HOLDER}*"), [])
+
+        restore = SmartBake.restore()
+        self.assertTrue(restore.success)
+        self.assertEqual(restore.warnings, [])
+        for expr in exprs:
+            self.assertEqual(cmds.getAttr(f"{expr}.nodeState"), 0)
+        self._assert_the_expressions_drive(a, b)
+
+    def test_delete_inputs_lists_the_expressions_it_deletes(self):
+        """``bakeResults`` had already deleted each expression ``delete_inputs``
+        meant to, so ``result.deleted`` left them out. Added: 2026-12-03"""
+        from maya import cmds
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        a, b, exprs = self._expression_scene()
+        result = SmartBake(
+            objects=[a, b],
+            use_override_layer=False,
+            delete_inputs=True,
+            backup_file=False,
+        ).execute()
+
+        self.assertEqual([e for e in exprs if cmds.objExists(e)], [])
+        self.assertEqual(sorted(result.deleted), sorted(exprs))
+        self.assertEqual(cmds.ls(f"{SmartBake._EXPRESSION_HOLDER}*"), [])
+
+    def test_a_canceled_base_layer_bake_hands_its_expressions_back(self):
+        """A base-layer bake stopped after ``bakeResults`` ran is rolled back
+        from its manifest, which reconnects each expression: once there is
+        one left to reconnect. Added: 2026-12-03"""
+        from maya import cmds
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        a, b, exprs = self._expression_scene()
+
+        def stop_at_the_optimize(done, total, text):
+            return False if text.startswith("Optimizing") else None
+
+        with self.assertRaises(ptk.OperationCancelled):
+            SmartBake(
+                objects=[a, b], use_override_layer=False, optimize_keys="flat"
+            ).execute(progress_callback=stop_at_the_optimize)
+
+        self.assertEqual([e for e in exprs if not cmds.objExists(e)], [])
+        for expr in exprs:
+            self.assertEqual(cmds.getAttr(f"{expr}.nodeState"), 0)
+        self.assertEqual(cmds.ls(f"{SmartBake._EXPRESSION_HOLDER}*"), [])
+        self._assert_the_expressions_drive(a, b)
+
     # -- session semantics ---------------------------------------------------
 
     def test_lifo_restore_order(self):
