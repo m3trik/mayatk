@@ -2254,7 +2254,7 @@ class LightmapBaker(ptk.LoggingMixin):
                 ``(done, total, name) -> bool`` per-object callback (return
                 ``False`` to cancel) so a UI can drive a progress bar.
             stem: Output base-name resolver forwarded to :meth:`TextureBaker.bake`.
-                ``None`` defaults to :meth:`_texture_set_stem` (name the lightmap
+                ``None`` defaults to :meth:`_stem_of` (name the lightmap
                 after the object's material texture set, e.g.
                 ``Plants_Metal_Base_01_Lightmap``, not the long node name).
             shader: Optional bake-time shader override forwarded to
@@ -2619,7 +2619,8 @@ class LightmapBaker(ptk.LoggingMixin):
         return self._cached("texture_set", obj, self._texture_set)
 
     def _stem_of(self, obj: str) -> Optional[str]:
-        """:meth:`_texture_set_stem`, read once per bake -- the default map name."""
+        """The stem of :meth:`_texture_set`, read once per bake
+        (:meth:`_texture_set_of`) -- the default map name."""
         found = self._texture_set_of(obj)
         return found[0] if found else None
 
