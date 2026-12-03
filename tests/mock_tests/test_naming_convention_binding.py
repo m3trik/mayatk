@@ -113,7 +113,7 @@ class TestHostParity(unittest.TestCase):
             self.skipTest("blendertk not present beside mayatk")
         if os.path.join(MONO, "blendertk") not in sys.path:
             sys.path.insert(0, os.path.join(MONO, "blendertk"))
-        from blendertk.edit_utils.naming._naming import Naming as BNaming
+        from blendertk import Naming as BNaming
 
         return BNaming
 
