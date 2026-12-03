@@ -1194,8 +1194,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             )
 
         rig = cls.for_build(joints[0], rig_name=rig_name)
-        # Falloff weighting needs a bound mesh — fail up front with the fix.
-        bound = rig.skin_cluster or (
+        # Falloff weighting needs a bound mesh — fail up front with the fix. The
+        # handle can still name a skinCluster deleted since the build.
+        recorded = rig.skin_cluster
+        bound = (recorded if recorded and cmds.objExists(str(recorded)) else None) or (
             cmds.listConnections(f"{joints[0]}.worldMatrix[0]", type="skinCluster")
         )
         if not bound:

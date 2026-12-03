@@ -4518,6 +4518,22 @@ class TestPanelSelectionApi(unittest.TestCase):
         )
         self.assertTrue(all(joint for _, _, joint in results))
 
+    def test_constrain_ends_refuses_a_mesh_unbound_since_the_build(self):
+        """The handle keeps the name of a skinCluster deleted since: the up-front
+        check passed on it, and the anchor was constrained with no weighting."""
+        tube = _make_tube()
+        rig = TubeRig.for_build(tube, rig_name="StepUnbound")
+        rig.build(strategy="spline", num_joints=6, num_controls=3)
+        joints = [str(j) for j in rig.bundle.joints]
+        cmds.delete(str(rig.skin_cluster))
+        anchor = cmds.spaceLocator(name="unboundA")[0]
+        cmds.xform(anchor, ws=True, t=_ws(joints[0]))
+
+        cmds.select(joints[0], anchor)
+        with self.assertRaises(ValueError) as caught:
+            TubeRig.constrain_ends_from_selection()
+        self.assertIn("Bind Skin", str(caught.exception))
+
     def test_rebind_targets_need_a_rig_in_the_selection(self):
         cmds.select(clear=True)
         with self.assertRaises(ValueError):
