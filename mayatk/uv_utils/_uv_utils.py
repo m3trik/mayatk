@@ -2575,7 +2575,8 @@ class UvUtils(ptk.HelpMixin):
             invert_seam (bool): Land the lengthwise seam on the side facing
                 the viewer instead of away from it.
             unfold (bool): Unfold (flatten) the UVs after seaming (Unfold3D),
-                then pack the shells into the 0-1 square.
+                then pack the shells into the 0-1 square. A mesh the unfold or
+                the pack refuses keeps the UVs its seams left, with a warning.
             orient (bool): Orient each shell to its nearest U/V axis while
                 packing.
             map_size (int): Texture size the unfold optimizes spacing against.
@@ -2613,6 +2614,9 @@ class UvUtils(ptk.HelpMixin):
             # with "non-manifold UVs") then only skips itself -- a single batched
             # unfold would abort the whole selection on the first bad mesh.
             for m in seamed:
+                # The UVs the seam cut left, put back if this mesh's unfold
+                # fails: a raise after the seed is written is half an unwrap.
+                cut = cls.get_uv_coords(m)
                 try:
                     # Seed each cut shell with its developed shape so u3dUnfold
                     # neither collapses a zero-area shell nor folds a strip.
@@ -2635,7 +2639,11 @@ class UvUtils(ptk.HelpMixin):
                     cls._pack_shells(m, map_size=map_size, orient=orient)
                     cls._unflip_reversed_shells(m)
                 except Exception as error:  # plugin missing / non-unfoldable mesh
-                    cmds.warning(f"unwrap_cylinder: unfold skipped for {m} ({error}).")
+                    cls.set_uv_coords(m, cut)
+                    cmds.warning(
+                        f"unwrap_cylinder: unfold skipped for {m} ({error}); its "
+                        "UVs are as its seams left them."
+                    )
         return seamed
 
     @staticmethod

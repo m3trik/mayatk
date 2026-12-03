@@ -1885,6 +1885,31 @@ class TestUvCylinderUnwrap(MayaTkTestCase):
             self.assertEqual(degen, 0)
             self.assertTrue(inside)
 
+    def test_a_mesh_whose_unfold_fails_keeps_the_uvs_its_seams_left(self):
+        """A mesh whose unfold or pack raised was warned "unfold skipped" but
+        kept the seed and the unfold written before the raise: half an
+        unwrap, neither packed nor as its seams left it. Its UVs are put
+        back. Fixed: 2026-12-03"""
+        from unittest import mock
+
+        cmds.loadPlugin("Unfold3D", quiet=True)
+        if not cmds.pluginInfo("Unfold3D", query=True, loaded=True):
+            self.skipTest("Unfold3D plugin unavailable")
+        cut = cmds.polyCylinder(r=1, h=4, sx=12, name="unfold_cut")[0]
+        failed = cmds.polyCylinder(r=1, h=4, sx=12, name="unfold_failed")[0]
+        UvUtils.unwrap_cylinder(cut, unfold=False)
+        refused = RuntimeError("refused")
+        with mock.patch.object(UvUtils, "_pack_shells", side_effect=refused):
+            UvUtils.unwrap_cylinder(failed, unfold=True)
+
+        def layout(mesh):
+            return [
+                tuple(round(c, 5) for c in uv)
+                for uv in UvUtils.get_uv_coords(mesh).values()
+            ]
+
+        self.assertEqual(layout(failed), layout(cut))
+
 
 def _uv_shells(mesh):
     return cmds.polyEvaluate(mesh, uvShell=True)
