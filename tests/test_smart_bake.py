@@ -3896,6 +3896,23 @@ class TestFailedBakeLeavesNoState(unittest.TestCase):
         )
         self._assert_unbaked(grp)
 
+    def test_a_raise_in_the_matrix_pass_puts_the_frame_back(self):
+        """The matrix pass walks the timeline to sample its drives and put the
+        frame back only when it ended: a raise after the walk left the scene
+        on its last sampled frame, which no rollback holds."""
+        from unittest.mock import patch
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        grp, opm = self._rig()
+        cmds.currentTime(4)
+        with patch.object(
+            SmartBake, "_write_matrix_keys", side_effect=RuntimeError("injected")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                SmartBake(objects=[grp, opm], use_override_layer=True).execute()
+        self.assertEqual(cmds.currentTime(query=True), 4)
+        self._assert_unbaked(grp, opm)
+
     def test_a_bake_that_keys_nothing_removes_its_own_layer(self):
         """Every bakeResults group fails (caught per group), so nothing is
         baked and no session is recorded -- the layer the failed calls wrote

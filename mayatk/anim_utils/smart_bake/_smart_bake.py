@@ -2105,6 +2105,7 @@ class SmartBake(_SmartBakeInternal):
             writable.append(channel)
         return writable
 
+    @CoreUtils.preserved_frame()
     def _bake_matrix_drivers(
         self,
         objects: Dict[str, BakeAnalysis],
@@ -2143,6 +2144,9 @@ class SmartBake(_SmartBakeInternal):
         ships FROZEN motion whenever the matrix upstream does not translate
         to FBX -- BakeComplexAnimation then samples the plug once at the
         export-time frame (``TestFbxMatrixOpmExport`` pins this).
+
+        The frame it walks comes back when it returns or raises
+        (:meth:`CoreUtils.preserved_frame`).
 
         Parameters:
             objects: ``{object: BakeAnalysis}`` carrying a "matrix" drive.
@@ -2261,8 +2265,6 @@ class SmartBake(_SmartBakeInternal):
                     pending[obj]["offset"] = list(
                         cmds.getAttr(f"{obj}.offsetParentMatrix")
                     )
-
-        restore_time = cmds.currentTime(query=True)
 
         # Sample with the TIMELINE outermost: one scene evaluation per frame
         # for the whole set, not one per object per frame. Every currentTime
@@ -2514,7 +2516,6 @@ class SmartBake(_SmartBakeInternal):
                 "drift, and the drift compounds down a chain. First: "
                 f"{', '.join(sheared[:3])}"
             )
-        cmds.currentTime(restore_time)
         return flatten
 
     def _prepare_flatten(
@@ -2757,8 +2758,7 @@ class SmartBake(_SmartBakeInternal):
         first = min(low for low, _ in windows)
         last = max(high for _, high in windows)
         turn = 2.0 * math.pi
-        restore_time = cmds.currentTime(query=True)
-        try:
+        with CoreUtils.preserved_frame():
             for frame in range(first, last + 1):
                 cmds.currentTime(frame)
                 for (low, high), members in windows.items():
@@ -2770,8 +2770,6 @@ class SmartBake(_SmartBakeInternal):
                         if row[4] and values:
                             value += turn * round((values[-1] - value) / turn)
                         values.append(value)
-        finally:
-            cmds.currentTime(restore_time)
         return rows, dict(leftover), sampled
 
     def _write_layer_samples(self, rows: List[list], layer: str) -> Set[str]:
@@ -3979,7 +3977,6 @@ class SmartBake(_SmartBakeInternal):
                 )
         except BaseException:
             restore()
-            cmds.currentTime(frame)  # the pass puts it back only when it ends
             raise
         for node in list(result.baked):
             anchored = node in result.flattened

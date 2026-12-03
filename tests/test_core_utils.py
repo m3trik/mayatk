@@ -527,6 +527,42 @@ class TestCoreUtils(MayaTkTestCase):
                     pass
         self.assertIn("selection", " ".join(captured.output).lower())
 
+    def test_preserved_frame_puts_the_frame_back_raise_or_not(self):
+        """A block that walks the timeline, or raises part-way, or is a
+        decorated function called twice, leaves the user's frame. Added:
+        2026-12-03
+        """
+        cmds.currentTime(3)
+        with CoreUtils.preserved_frame() as frame:
+            cmds.currentTime(9)
+        self.assertEqual((frame, cmds.currentTime(query=True)), (3, 3))
+        with self.assertRaises(ValueError):
+            with CoreUtils.preserved_frame():
+                cmds.currentTime(12)
+                raise ValueError("mid-walk")
+        self.assertEqual(cmds.currentTime(query=True), 3)
+
+        @CoreUtils.preserved_frame()
+        def walk(to):
+            cmds.currentTime(to)
+
+        walk(5)
+        walk(7)
+        self.assertEqual(cmds.currentTime(query=True), 3)
+
+    def test_preserved_frame_sets_no_frame_it_never_left(self):
+        """Every ``currentTime`` is a whole-scene evaluation: a block that
+        stayed on the frame costs none. Added: 2026-12-03
+        """
+        cmds.currentTime(3)
+        real = cmds.currentTime
+        with patch(
+            "mayatk.core_utils._core_utils.cmds.currentTime", wraps=real
+        ) as spy:
+            with CoreUtils.preserved_frame():
+                pass
+        self.assertTrue(all(call.kwargs.get("query") for call in spy.call_args_list))
+
     def test_temp_option_vars_sets_then_restores_each_type(self):
         """Each var holds the block's value inside, the user's after -- with
         its own type. Added: 2026-09-26

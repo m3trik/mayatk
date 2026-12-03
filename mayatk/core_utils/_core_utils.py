@@ -544,6 +544,32 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
 
     @staticmethod
     @contextlib.contextmanager
+    def preserved_frame():
+        """Put the current frame back after a block that walks the timeline.
+
+        Sampling over frames moves the time slider, and a tool that leaves it
+        moved has changed the user's scene for nothing -- a block that raises
+        part-way too, so the frame comes back from ``finally``. It is set
+        again only when the block left it elsewhere: every ``currentTime`` is
+        a whole-scene evaluation. The restore is guarded -- logged, never
+        raised -- as :meth:`preserved_selection`'s is. Decorates a function
+        too (``@CoreUtils.preserved_frame()``).
+
+        Example:
+            >>> with CoreUtils.preserved_frame():
+            ...     for frame in frames:
+            ...         cmds.currentTime(frame)
+        """
+        frame = cmds.currentTime(query=True)
+        try:
+            yield frame
+        finally:
+            with CoreUtils.teardown_guard(logging.getLogger(__name__), "frame"):
+                if cmds.currentTime(query=True) != frame:
+                    cmds.currentTime(frame)
+
+    @staticmethod
+    @contextlib.contextmanager
     def temp_option_vars(values: Dict[str, Union[int, float, str]]):
         """Set Maya optionVars for a block, then put the user's values back.
 
