@@ -9,6 +9,9 @@ Tests for ShaderTemplates functionality including:
 - Texture map handling and resolution
 - Complex network round-trips
 - Attribute filtering and type conversion
+- The document a template is (``ptk.MaterialGraph``): a rich network saved,
+  rebuilt in a new scene and read back off the REBUILT nodes, and the older
+  form of a saved template still read
 """
 
 import logging
@@ -20,13 +23,11 @@ import shutil
 from base_test import MayaTkTestCase
 import maya.cmds as cmds
 
-from mayatk.mat_utils.shader_templates._shader_templates import (
-    GraphCollector,
-    GraphSaver,
-    GraphRestorer,
-    ShaderTemplates,
-)
-from mayatk.node_utils.attributes._attributes import Attributes
+import pythontk as ptk
+
+from mayatk.mat_utils.shader_templates._shader_templates import ShaderTemplates
+from mayatk.mat_utils.shader_templates.graph_collector import GraphCollector
+from mayatk.mat_utils.shader_templates.graph_restorer import GraphRestorer
 
 
 class TestTemplateStore(unittest.TestCase):
@@ -116,13 +117,9 @@ class TestShaderTemplatesApi(unittest.TestCase):
         with mock.patch(
             f"{self._MOD}.cmds.allNodeTypes", return_value=["lambert", "file"]
         ), mock.patch(f"{self._MOD}.Plugins.load") as load:
-            ShaderTemplates._load_plugins_for(
-                {"<shader>": {"type": "lambert"}, "<file>": {"type": "file"}}, logger
-            )
+            ShaderTemplates._load_plugins_for({"lambert", "file"}, logger)
             load.assert_not_called()
-            ShaderTemplates._load_plugins_for(
-                {"<shader>": {"type": "aiStandardSurface"}}, logger
-            )
+            ShaderTemplates._load_plugins_for({"aiStandardSurface"}, logger)
         self.assertEqual(
             [c.args[0] for c in load.call_args_list],
             list(ShaderTemplates.SHADER_PLUGINS),
@@ -135,7 +132,7 @@ class TestShaderTemplatesApi(unittest.TestCase):
             f"{self._MOD}.Plugins.load", side_effect=Plugins.LoadError("no mtoa")
         ) as load:
             ShaderTemplates._load_plugins_for(
-                {"<shader>": {"type": "aiStandardSurface"}},
+                {"aiStandardSurface"},
                 logging.getLogger("test_shader_templates_plugins"),
             )
         self.assertEqual(load.call_count, len(ShaderTemplates.SHADER_PLUGINS))
@@ -176,24 +173,20 @@ class TestShaderTemplates(MayaTkTestCase):
         self.nodes_to_delete.extend([shader, file_node])
 
         # Collect graph
-        collector = GraphCollector()
-        graph_info = collector.collect_graph([shader, file_node])
+        document = GraphCollector.collect([shader, file_node])
 
-        self.assertTrue(len(graph_info) >= 2)
-
-        # Check if connections are captured
-        connections_found = False
-        for node_data in graph_info.values():
-            for conn in node_data["connections"]:
-                if "outColor" in conn["source"] and "color" in conn["target"]:
-                    connections_found = True
-        self.assertTrue(
-            connections_found, f"Connections not found. Graph info: {graph_info}"
+        self.assertEqual(ptk.MaterialGraph.problems(document), [])
+        self.assertEqual(
+            {node["id"]: node["type"] for node in document["nodes"]},
+            {"test_lambert": "lambert", "test_file": "file"},
+        )
+        self.assertIn(
+            {"source": "test_file", "output": "outColor", "target": "test_lambert", "input": "color"},
+            document["links"],
         )
 
         # Save graph
-        saver = GraphSaver()
-        saver.save_graph([shader, file_node], self.template_path)
+        ShaderTemplates.save_template([shader, file_node], self.template_path)
         self.assertTrue(os.path.exists(self.template_path))
 
     def test_save_omits_map_type_texture_paths(self):
@@ -222,26 +215,20 @@ class TestShaderTemplates(MayaTkTestCase):
         )
         cmds.setAttr(f"{default_file}.fileTextureName", default_path, type="string")
 
-        graph = GraphCollector().collect_graph([map_file, default_file])
+        document = GraphCollector.collect([map_file, default_file])
+        images = dict(ptk.MaterialGraph.images(document))
 
-        map_slots = {
-            info["metadata"].get("map_type"): info["attributes"].get("fileTextureName")
-            for info in graph.values()
-            if info["type"] == "file" and info["metadata"].get("map_type")
-        }
-        self.assertIn("Base_Color", map_slots)
-        self.assertIsNone(
-            map_slots["Base_Color"],
+        self.assertEqual(images["rgs_map_file"].get("map_type"), "Base_Color")
+        self.assertNotIn(
+            "file",
+            images["rgs_map_file"],
             "map_type file node must not bake a fileTextureName into the template",
         )
-
-        kept = [
-            info["attributes"].get("fileTextureName")
-            for info in graph.values()
-            if info["type"] == "file" and not info["metadata"].get("map_type")
-        ]
-        self.assertIn(
-            default_path, kept, "file node with no map_type should retain its path"
+        self.assertNotIn("C:/some/machine", str(document))
+        self.assertEqual(
+            images["rgs_default_file"].get("file"),
+            default_path,
+            "file node with no map_type should retain its path",
         )
 
     def test_restore_drops_stale_map_path_when_no_texture(self):
@@ -329,19 +316,21 @@ class TestShaderTemplates(MayaTkTestCase):
         file_node = cmds.shadingNode("file", asTexture=True, name="original_file")
         cmds.connectAttr(f"{file_node}.outColor", f"{shader}.color")
 
-        saver = GraphSaver()
-        saver.save_graph([shader, file_node], self.template_path)
+        ShaderTemplates.save_template([shader, file_node], self.template_path)
 
         # Clear scene
         cmds.delete(shader, file_node)
         self.assertFalse(cmds.objExists("original_blinn"))
 
         # Restore graph
-        restorer = GraphRestorer(self.template_path, [], name="restored_shader")
-        restorer.restore_graph()
+        restored = ShaderTemplates.restore_template(
+            self.template_path, [], name="restored_shader"
+        )
 
         # Track restored nodes for cleanup
-        self.nodes_to_delete.extend(restorer.nodes.values())
+        self.nodes_to_delete.extend(restored.values())
+        self.assertEqual(restored["original_blinn"], "restored_shader")
+        self.assertEqual(restored["original_file"], "original_file", "a node keeps its name")
 
         # Verify nodes are created
         blinns = cmds.ls(type="blinn")
@@ -482,8 +471,7 @@ class TestShaderTemplates(MayaTkTestCase):
         cmds.connectAttr(f"{shader}.outColor", f"{sg}.surfaceShader")
         self.nodes_to_delete.extend([shader, sg])
 
-        saver = GraphSaver()
-        saver.save_graph(
+        ShaderTemplates.save_template(
             [shader, sg], self.template_path, exclude_types=["shadingEngine"]
         )
 
@@ -493,41 +481,25 @@ class TestShaderTemplates(MayaTkTestCase):
         with open(self.template_path, "r") as f:
             data = yaml.safe_load(f)
 
-        # Check that no shadingEngine is in the data
-        has_sg = False
-        for node_data in data.values():
-            if node_data["type"] == "shadingEngine":
-                has_sg = True
-                break
-        self.assertFalse(has_sg)
+        self.assertEqual([node["type"] for node in data["nodes"]], ["lambert"])
+        # The group it was on is said, so a rebuild gives the shader one.
+        self.assertEqual(data["nodes"][0]["settings"], {"shading_group": True})
 
-    def test_pymel_datatype_serialization(self):
-        """Verify if PyMEL datatypes are converted to basic types."""
+    def test_a_document_is_plain_data(self):
+        """A compound is stated by its components, each a plain number: the
+        file is written by ``yaml.safe_dump``, which takes nothing else."""
+        import json
+
         node = cmds.createNode("lambert")
         cmds.setAttr(f"{node}.color", 0.1, 0.2, 0.3, type="double3")
         self.nodes_to_delete.append(node)
 
-        # Get attributes
-        attrs = Attributes.get_attributes(
-            node, exc_defaults=False, scalarAndArray=False
-        )
-
-        # Test conversion
-        converted = GraphSaver._convert_to_basic_types(attrs)
-        color_converted = converted.get("color")
-
-        self.assertIsInstance(
-            color_converted, (list, tuple), "Color should be converted to list/tuple."
-        )
-        # cmds.getAttr returns double3 as [(r, g, b)]; the converter recurses
-        # and produces a nested list. Flatten one level if present.
-        if color_converted and isinstance(color_converted[0], (list, tuple)):
-            color_components = list(color_converted[0])
-        else:
-            color_components = list(color_converted)
-        # Each component must be a plain float (PyMEL datatypes would fail this).
-        for component in color_components:
-            self.assertIsInstance(component, float)
+        document = GraphCollector.collect([node])
+        values = document["nodes"][0]["values"]
+        for component, expected in (("colorR", 0.1), ("colorG", 0.2), ("colorB", 0.3)):
+            self.assertIsInstance(values[component], float)
+            self.assertAlmostEqual(values[component], expected, places=6)
+        self.assertEqual(json.loads(json.dumps(document)), document)
 
     def test_list_attr_keyable_behavior(self):
         """listAttr without the ``keyable`` filter still lists a non-keyable child
@@ -559,7 +531,7 @@ class TestShaderTemplates(MayaTkTestCase):
         """A caller-supplied logger (e.g. the panel's redirected LoggingMixin
         logger) must receive save/restore feedback.
 
-        Regression: GraphSaver printed and GraphRestorer logged to its own
+        Regression: the saver printed and the restorer logged to its own
         detached stdlib logger ('ShaderTemplateManager'), so texture-resolution
         and save messages never reached the panel's text-widget handler.
         """
@@ -928,3 +900,392 @@ class TestShaderTemplates(MayaTkTestCase):
         self.assertTrue(
             len(outputs) > 0, "StingrayPBS should be connected to a Shading Engine"
         )
+
+
+
+class TestOlderForm(unittest.TestCase):
+    """A template saved before the document had a version is published data:
+    ``GraphRestorer.upgrade`` states it as a document (no Maya needed), and the
+    shipped templates are that form. Added: 2026-12-02"""
+
+    OLDER = {
+        "{{NODE_lambert_1}}": {
+            "type": "lambert",
+            "attributes": {"diffuse": 0.5},
+            "connections": [],
+            "metadata": {"connected_to_shading_engine": True},
+        },
+        "{{NODE_file_1}}": {
+            "type": "file",
+            "attributes": {"alphaGain": 0.5, "fileTextureName": "C:/old/machine/Rock_Base_Color.png"},
+            "connections": [{"source": "{{NODE_file_1}}.outColor", "target": "{{NODE_lambert_1}}.color"}],
+            "metadata": {"connected_to_shading_engine": False, "map_type": "Base_Color"},
+        },
+        "{{NODE_file_2}}": {
+            "type": "file",
+            "attributes": {"fileTextureName": "C:/Program Files/Autodesk/Maya2025/presets/lut.png"},
+            "connections": [],
+            "metadata": {"connected_to_shading_engine": False, "map_type": None},
+        },
+    }
+
+    def test_it_is_a_sound_document(self):
+        document = GraphRestorer.upgrade(self.OLDER)
+        self.assertEqual(ptk.MaterialGraph.problems(document), [])
+        self.assertEqual((document["version"], document["app"]), (ptk.MaterialGraph.VERSION, "maya"))
+
+    def test_placeholders_stay_the_ids(self):
+        document = GraphRestorer.upgrade(self.OLDER)
+        self.assertEqual(
+            [node["id"] for node in document["nodes"]],
+            ["{{NODE_lambert_1}}", "{{NODE_file_1}}", "{{NODE_file_2}}"],
+        )
+        self.assertEqual(
+            document["links"],
+            [{"source": "{{NODE_file_1}}", "output": "outColor", "target": "{{NODE_lambert_1}}", "input": "color"}],
+        )
+
+    def test_attributes_are_values_and_the_group_a_setting(self):
+        by_id = {node["id"]: node for node in GraphRestorer.upgrade(self.OLDER)["nodes"]}
+        self.assertEqual(by_id["{{NODE_lambert_1}}"]["values"], {"diffuse": 0.5})
+        self.assertEqual(by_id["{{NODE_lambert_1}}"]["settings"], {"shading_group": True})
+        self.assertEqual(by_id["{{NODE_file_1}}"]["values"], {"alphaGain": 0.5})
+
+    def test_an_image_of_a_map_type_keeps_no_machine_path(self):
+        by_id = {node["id"]: node for node in GraphRestorer.upgrade(self.OLDER)["nodes"]}
+        self.assertEqual(by_id["{{NODE_file_1}}"]["image"], {"map_type": "Base_Color"})
+        self.assertEqual(
+            by_id["{{NODE_file_2}}"]["image"],
+            {"file": "C:/Program Files/Autodesk/Maya2025/presets/lut.png"},
+        )
+
+    def test_every_shipped_template_reads_as_a_sound_document(self):
+        for name in ShaderTemplates.SHIPPED_TEMPLATES:
+            with self.subTest(template=name):
+                document = ShaderTemplates.load_template(
+                    os.path.join(ShaderTemplates.BUILTIN_DIR, f"{name}.yaml")
+                )
+                self.assertEqual(ptk.MaterialGraph.problems(document), [])
+                self.assertTrue(any(node["type"] == "StingrayPBS" for node in document["nodes"]))
+                self.assertTrue(
+                    any((node.get("image") or {}).get("map_type") == "Base_Color" for node in document["nodes"])
+                )
+
+
+class TestGraphRoundTrip(MayaTkTestCase):
+    """A network of the nodes artists reach for, saved as a document, rebuilt
+    in a NEW scene, and read back off the rebuilt nodes: each thing a round
+    trip once lost is a check here (an image's color space, the attributes a
+    person added, a string, a second image of a map type), beside what was
+    always kept. Added: 2026-12-02"""
+
+    def setUp(self):
+        super().setUp()
+        self.store = ptk.TempArtifacts("mtk_shader_templates", policy="scoped")
+        self.addCleanup(self.store.cleanup)
+        self.folder = self.store.dir_path().replace("\\", "/")
+
+    def png(self, name, sub=""):
+        folder = f"{self.folder}/{sub}" if sub else self.folder
+        os.makedirs(folder, exist_ok=True)
+        path = f"{folder}/{name}"
+        with open(path, "wb") as handle:
+            handle.write(ptk.MaterialCorpus._png(bytes((200, 100, 50, 255)), 4))
+        return path
+
+    def file_node(self, name, image, space=None):
+        node = cmds.shadingNode("file", asTexture=True, isColorManaged=True, name=name)
+        place = cmds.shadingNode("place2dTexture", asUtility=True, name=f"{name}_place")
+        cmds.connectAttr(f"{place}.outUV", f"{node}.uvCoord")
+        cmds.connectAttr(f"{place}.outUvFilterSize", f"{node}.uvFilterSize")
+        cmds.setAttr(f"{node}.fileTextureName", self.png(image), type="string")
+        if space:
+            cmds.setAttr(f"{node}.ignoreColorSpaceFileRules", True)
+            cmds.setAttr(f"{node}.colorSpace", space, type="string")
+        return node, place
+
+    def audit(self):
+        """One of everything the audit measured, wired into one network."""
+        surface = cmds.shadingNode("standardSurface", asShader=True, name="audit_surface")
+        group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name="audit_surfaceSG")
+        cmds.connectAttr(f"{surface}.outColor", f"{group}.surfaceShader")
+        cmds.setAttr(f"{surface}.coat", 0.5)
+        cmds.addAttr(surface, longName="wearAmount", attributeType="double", minValue=0.0, maxValue=2.0,
+                     defaultValue=0.25, keyable=True)
+        cmds.setAttr(f"{surface}.wearAmount", 1.5)
+        cmds.addAttr(surface, longName="owner", dataType="string")
+        cmds.setAttr(f"{surface}.owner", "art", type="string")
+        cmds.addAttr(surface, longName="finish", attributeType="enum", enumName="matte:satin:gloss", keyable=True)
+        cmds.setAttr(f"{surface}.finish", 2)
+        cmds.addAttr(surface, longName="tintColor", attributeType="float3", usedAsColor=True)
+        for channel in "RGB":
+            cmds.addAttr(surface, longName=f"tintColor{channel}", attributeType="float", parent="tintColor")
+        cmds.setAttr(f"{surface}.tintColor", 0.1, 0.2, 0.3, type="float3")
+
+        albedo, albedo_place = self.file_node("albedo", "Rock_BaseColor.png")
+        cmds.setAttr(f"{albedo_place}.repeatU", 3)
+        cmds.setAttr(f"{albedo}.alphaGain", 0.5)
+        decal, _ = self.file_node("decal", "Decal_BaseColor.png")
+        normal, _ = self.file_node("normal", "Rock_Normal.png", "Raw")
+        self.png("Tile_Roughness.1002.png")
+        rough, _ = self.file_node("rough", "Tile_Roughness.1001.png", "Raw")
+        cmds.setAttr(f"{rough}.uvTilingMode", 3)
+
+        over = cmds.shadingNode("layeredTexture", asTexture=True, name="over")
+        cmds.connectAttr(f"{decal}.outColor", f"{over}.inputs[0].color")
+        cmds.connectAttr(f"{albedo}.outColor", f"{over}.inputs[1].color")
+        cmds.setAttr(f"{over}.inputs[0].blendMode", 6)
+        cmds.setAttr(f"{over}.inputs[0].alpha", 0.5)
+        cmds.connectAttr(f"{over}.outColor", f"{surface}.baseColor")
+
+        bump = cmds.shadingNode("bump2d", asUtility=True, name="bump")
+        cmds.setAttr(f"{bump}.bumpInterp", 1)
+        cmds.connectAttr(f"{normal}.outAlpha", f"{bump}.bumpValue")
+        cmds.connectAttr(f"{bump}.outNormal", f"{surface}.normalCamera")
+
+        ramp = cmds.shadingNode("ramp", asTexture=True, name="ramp")
+        cmds.setAttr(f"{ramp}.colorEntryList[0].color", 1, 0, 0, type="double3")
+        cmds.setAttr(f"{ramp}.colorEntryList[1].position", 0.4)
+        cmds.setAttr(f"{ramp}.colorEntryList[1].color", 1, 0.5, 0, type="double3")
+        cmds.setAttr(f"{ramp}.colorEntryList[2].position", 0.9)
+        cmds.setAttr(f"{ramp}.interpolation", 4)
+        cmds.connectAttr(f"{ramp}.outColor", f"{surface}.coatColor")
+
+        remap = cmds.shadingNode("remapValue", asUtility=True, name="remap")
+        cmds.setAttr(f"{remap}.value[2].value_Position", 0.5)
+        cmds.setAttr(f"{remap}.value[2].value_FloatValue", 0.8)
+        cmds.setAttr(f"{remap}.value[2].value_Interp", 3)
+        cmds.connectAttr(f"{rough}.outColorR", f"{remap}.inputValue")
+        cmds.connectAttr(f"{remap}.outValue", f"{surface}.specularRoughness")
+        return surface
+
+    def capture(self, files):
+        surface = self.audit()
+        network = GraphCollector.network([surface], ShaderTemplates.EXCLUDE_TYPES)
+        return GraphCollector.collect(network, files=files)
+
+    # ------------------------------------------------------------ the document
+    def test_the_capture_is_a_sound_document_of_plain_data(self):
+        import json
+
+        document = self.capture(files=False)
+        self.assertEqual(ptk.MaterialGraph.problems(document), [])
+        self.assertEqual((document["version"], document["app"]), (ptk.MaterialGraph.VERSION, "maya"))
+        self.assertEqual(document["name"], "audit_surface")
+        self.assertEqual(json.loads(json.dumps(document)), document)
+
+    def test_every_image_is_stated_and_a_template_names_no_file(self):
+        document = self.capture(files=False)
+        images = dict(ptk.MaterialGraph.images(document))
+        self.assertEqual(
+            {node: image.get("map_type") for node, image in images.items()},
+            {"albedo": "Base_Color", "decal": "Base_Color", "normal": "Normal", "rough": "Roughness"},
+        )
+        self.assertEqual(
+            {node: image.get("colorspace") for node, image in images.items()},
+            {"albedo": "sRGB", "decal": "sRGB", "normal": "Raw", "rough": "Raw"},
+        )
+        self.assertEqual(images["rough"].get("tiles"), [1001, 1002])
+        self.assertFalse(any("file" in image for image in images.values()))
+        self.assertNotIn(self.folder, str(document))
+
+    def test_a_value_another_node_drives_is_not_stated(self):
+        """``baseColor`` is fed by the layered texture: its components are the
+        connection's, not values a person set."""
+        document = self.capture(files=False)
+        surface = next(node for node in document["nodes"] if node["id"] == "audit_surface")
+        self.assertNotIn("baseColorR", surface["values"])
+        self.assertNotIn("normalCameraX", surface["values"])
+        self.assertEqual(surface["values"].get("coat"), 0.5)
+
+    def test_an_added_attribute_is_declared(self):
+        document = self.capture(files=False)
+        surface = next(node for node in document["nodes"] if node["id"] == "audit_surface")
+        declared = {entry["long_name"]: entry for entry in surface["settings"]["custom"]}
+        self.assertEqual(set(declared), {"wearAmount", "owner", "finish", "tintColor"})
+        self.assertEqual(
+            (declared["wearAmount"]["attribute_type"], declared["wearAmount"]["min_value"], declared["wearAmount"]["max_value"]),
+            ("double", 0.0, 2.0),
+        )
+        self.assertEqual(declared["finish"]["enum_names"], ["matte", "satin", "gloss"])
+        self.assertTrue(declared["tintColor"]["used_as_color"])
+        self.assertEqual(surface["values"].get("owner"), "art")
+
+    # ------------------------------------------------- built again, same files
+    def rebuilt(self):
+        kept = self.capture(files=True)
+        cmds.file(new=True, force=True)
+        made = GraphRestorer.restore(kept)
+        return kept, made
+
+    def test_the_rebuilt_network_captures_as_the_one_that_was_saved(self):
+        kept, made = self.rebuilt()
+        self.assertEqual(sorted(made), sorted(node["id"] for node in kept["nodes"]))
+        self.assertEqual(
+            {node_id: node for node_id, node in made.items() if node_id != node}, {}, "nodes keep their names"
+        )
+        again = GraphCollector.collect(list(made.values()), files=True)
+        self.assertEqual(ptk.MaterialGraph.diff(kept, again), [])
+
+    def test_an_images_color_space_is_kept(self):
+        """Maya's own rule reads every PNG as sRGB: a normal or packed map
+        rebuilt without its color space is read wrong."""
+        _, made = self.rebuilt()
+        self.assertEqual(cmds.getAttr(f"{made['normal']}.colorSpace"), "Raw")
+        self.assertEqual(cmds.getAttr(f"{made['rough']}.colorSpace"), "Raw")
+        self.assertEqual(cmds.getAttr(f"{made['albedo']}.colorSpace"), "sRGB")
+
+    def test_added_attributes_come_back_with_their_values(self):
+        _, made = self.rebuilt()
+        surface = made["audit_surface"]
+        added = [
+            attr
+            for attr in cmds.listAttr(surface, userDefined=True) or []
+            if not cmds.attributeQuery(attr, node=surface, listParent=True)
+        ]
+        self.assertEqual(sorted(added), ["finish", "owner", "tintColor", "wearAmount"])
+        self.assertAlmostEqual(cmds.getAttr(f"{surface}.wearAmount"), 1.5)
+        self.assertEqual(cmds.attributeQuery("wearAmount", node=surface, maximum=True), [2.0])
+        self.assertEqual(cmds.getAttr(f"{surface}.owner"), "art")
+        self.assertEqual(cmds.getAttr(f"{surface}.finish", asString=True), "gloss")
+        for got, expected in zip(cmds.getAttr(f"{surface}.tintColor")[0], (0.1, 0.2, 0.3)):
+            self.assertAlmostEqual(got, expected, places=6)
+
+    def test_values_entries_and_links_are_kept(self):
+        kept, made = self.rebuilt()
+        self.assertAlmostEqual(cmds.getAttr(f"{made['audit_surface']}.coat"), 0.5)
+        self.assertAlmostEqual(cmds.getAttr(f"{made['albedo_place']}.repeatU"), 3.0)
+        self.assertAlmostEqual(cmds.getAttr(f"{made['albedo']}.alphaGain"), 0.5)
+        self.assertEqual(cmds.getAttr(f"{made['ramp']}.colorEntryList", multiIndices=True), [0, 1, 2])
+        self.assertAlmostEqual(cmds.getAttr(f"{made['ramp']}.colorEntryList[1].position"), 0.4, places=6)
+        self.assertEqual(cmds.getAttr(f"{made['ramp']}.interpolation"), 4)
+        self.assertAlmostEqual(cmds.getAttr(f"{made['remap']}.value[2].value_FloatValue"), 0.8, places=6)
+        self.assertEqual(cmds.getAttr(f"{made['over']}.inputs[0].blendMode"), 6)
+        self.assertEqual(
+            cmds.listConnections(f"{made['audit_surface']}.baseColor", source=True, destination=False), [made["over"]]
+        )
+        self.assertEqual(
+            cmds.listConnections(f"{made['over']}.inputs[0].color", source=True, destination=False), [made["decal"]]
+        )
+        groups = cmds.listConnections(made["audit_surface"], type="shadingEngine") or []
+        self.assertEqual(len(set(groups)), 1, "the surface shader gets its shading group")
+        self.assertEqual(len(kept["links"]), 16)
+
+    def test_a_tiled_image_is_tiled_again(self):
+        _, made = self.rebuilt()
+        self.assertEqual(cmds.getAttr(f"{made['rough']}.uvTilingMode"), 3)
+        self.assertTrue(cmds.getAttr(f"{made['rough']}.fileTextureName").endswith("Tile_Roughness.1001.png"))
+
+    # ----------------------------------------------- built on a fresh texture set
+    def test_two_images_of_one_map_type_take_two_files(self):
+        """A base color and a decal are both a Base_Color: they once collapsed
+        to one file."""
+        document = self.capture(files=False)
+        cmds.file(new=True, force=True)
+        fresh = [
+            self.png("Hull_BaseColor.png", "fresh"),
+            self.png("Stripe_BaseColor.png", "fresh"),
+            self.png("Hull_Normal.png", "fresh"),
+            self.png("Hull_Roughness.png", "fresh"),
+        ]
+        made = GraphRestorer.restore(document, textures=fresh)
+        names = {
+            node_id: os.path.basename(cmds.getAttr(f"{made[node_id]}.fileTextureName") or "")
+            for node_id in ("decal", "albedo", "normal", "rough")
+        }
+        # Images take a type's files in document order: the decal is saved first.
+        self.assertEqual(
+            names,
+            {
+                "decal": "Hull_BaseColor.png",
+                "albedo": "Stripe_BaseColor.png",
+                "normal": "Hull_Normal.png",
+                "rough": "Hull_Roughness.png",
+            },
+        )
+        self.assertEqual(cmds.getAttr(f"{made['normal']}.colorSpace"), "Raw")
+        self.assertEqual(cmds.getAttr(f"{made['rough']}.uvTilingMode"), 0, "a lone fresh file is one image")
+        self.assertEqual(made["audit_surface"], "Hull", "the shader is named for the fresh set")
+
+    def test_a_fresh_tile_set_is_tiled(self):
+        document = self.capture(files=False)
+        cmds.file(new=True, force=True)
+        fresh = [self.png("Deck_Roughness.1001.png", "tiled"), self.png("Deck_Roughness.1002.png", "tiled")]
+        made = GraphRestorer.restore(document, textures=fresh)
+        self.assertEqual(cmds.getAttr(f"{made['rough']}.uvTilingMode"), 3)
+        self.assertTrue(cmds.getAttr(f"{made['rough']}.fileTextureName").endswith("Deck_Roughness.1001.png"))
+
+    # --------------------------------------------------------- the older form
+    def test_an_older_template_takes_its_map_types_color_space(self):
+        """The older form held no color space: an image bound to a fresh file
+        takes its map type's, never Maya's sRGB for every PNG."""
+        older = {
+            "{{NODE_lambert_1}}": {"type": "lambert", "attributes": {}, "connections": [],
+                                    "metadata": {"connected_to_shading_engine": True}},
+            "{{NODE_file_1}}": {"type": "file", "attributes": {},
+                                 "connections": [{"source": "{{NODE_file_1}}.outColor",
+                                                  "target": "{{NODE_lambert_1}}.color"}],
+                                 "metadata": {"connected_to_shading_engine": False, "map_type": "Base_Color"}},
+            "{{NODE_file_2}}": {"type": "file", "attributes": {}, "connections": [],
+                                 "metadata": {"connected_to_shading_engine": False, "map_type": "Normal"}},
+        }
+        fresh = [self.png("Hull_BaseColor.png", "older"), self.png("Hull_Normal.png", "older")]
+        made = GraphRestorer.restore(older, textures=fresh)
+        self.assertEqual(sorted(made), sorted(older), "placeholders stay the keys")
+        self.assertEqual(cmds.getAttr(f"{made['{{NODE_file_2}}']}.colorSpace"), "Raw")
+        self.assertEqual(cmds.getAttr(f"{made['{{NODE_file_1}}']}.colorSpace"), "sRGB")
+        self.assertEqual(
+            cmds.listConnections(f"{made['{{NODE_lambert_1}}']}.color", source=True, destination=False),
+            [made["{{NODE_file_1}}"]],
+        )
+
+    def test_every_shipped_template_builds_its_network_on_fresh_textures(self):
+        """Each shipped template, still on disk in the older form, builds
+        every node it names, and each image bound to a fresh file takes its
+        map type's color space (each came back sRGB before, a normal or a
+        packed map read as color)."""
+        maps = ("Base_Color", "Normal", "Metallic", "Roughness", "Ambient_Occlusion", "Emissive", "Opacity", "Height")
+        registry = ptk.MapRegistry()
+        for name in ShaderTemplates.SHIPPED_TEMPLATES:
+            with self.subTest(template=name):
+                cmds.file(new=True, force=True)
+                path = os.path.join(ShaderTemplates.BUILTIN_DIR, f"{name}.yaml")
+                document = ShaderTemplates.load_template(path)
+                sub = name.replace(" ", "_")
+                fresh = [self.png(f"Crate_{map_type}.png", sub) for map_type in maps]
+                made = ShaderTemplates.restore_template(path, texture_paths=fresh, name="Crate_MAT")
+                self.assertEqual(sorted(made), sorted(node["id"] for node in document["nodes"]))
+                spaces = set()
+                for node in document["nodes"]:
+                    built = made[node["id"]]
+                    self.assertEqual(cmds.nodeType(built), node["type"], node["id"])
+                    map_type = (node.get("image") or {}).get("map_type")
+                    if not map_type or f"/{sub}/" not in (cmds.getAttr(f"{built}.fileTextureName") or ""):
+                        continue
+                    wanted = "sRGB" if registry.get(map_type).color_space == "sRGB" else "Raw"
+                    self.assertEqual(cmds.getAttr(f"{built}.colorSpace"), wanted, f"{node['id']} ({map_type})")
+                    spaces.add(wanted)
+                self.assertEqual(spaces, {"sRGB", "Raw"}, "a color map and a data map were both bound")
+                shader = next(made[n["id"]] for n in document["nodes"] if n["type"] == "StingrayPBS")
+                self.assertTrue(cmds.listConnections(shader, type="shadingEngine"))
+
+    def test_a_document_of_another_version_is_refused(self):
+        document = dict(self.capture(files=False), version=ptk.MaterialGraph.VERSION + 1)
+        with self.assertRaises(ValueError):
+            GraphRestorer.restore(document)
+        path = os.path.join(self.folder, "later.yaml")
+        import yaml
+
+        with open(path, "w", encoding="utf-8") as handle:
+            yaml.safe_dump(document, handle)
+        records = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                records.append(record.getMessage())
+
+        logger = logging.getLogger("test_shader_templates_later")
+        logger.propagate = False
+        logger.addHandler(_Capture())
+        self.assertEqual(ShaderTemplates.restore_template(path, logger=logger), {})
+        self.assertTrue(any("version" in message for message in records), records)

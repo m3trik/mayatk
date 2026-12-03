@@ -277,6 +277,23 @@ MOVED_NAMES = {
     "UsdUtils.author_lod_variants": ("pythontk.UsdLayers.author_lod_variants", "0.37.0"),
     "UsdUtils.expand_lod_variants": ("pythontk.UsdLayers.expand_lod_variants", "0.37.0"),
     "UsdUtils.skinning_methods": ("pythontk.UsdLayers.skinning_methods", "0.37.0"),
+    # A shader template is a ``ptk.MaterialGraph`` document (2026-12-02): the
+    # collector and the restorer are classmethods over it, each in its own
+    # module, and the store reads and writes the file.
+    "GraphSaver": ("mayatk.ShaderTemplates.save_template", "0.37.0"),
+    "GraphCollector.collect_graph": (
+        "mayatk.mat_utils.shader_templates.graph_collector.GraphCollector.collect",
+        "0.37.0",
+    ),
+    "GraphRestorer.load_yaml": ("mayatk.ShaderTemplates.load_template", "0.37.0"),
+    "GraphRestorer.restore_graph": (
+        "mayatk.mat_utils.shader_templates.graph_restorer.GraphRestorer.restore",
+        "0.37.0",
+    ),
+    "GraphRestorer.restore_connections": (
+        "mayatk.mat_utils.shader_templates.graph_restorer.GraphRestorer.restore",
+        "0.37.0",
+    ),
     # The Scene Exporter's informational LOD listing retired with its row
     # (2026-11-10): every export reads the LOD groups, and the LODs row
     # decides what ships.
