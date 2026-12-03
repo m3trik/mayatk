@@ -10,7 +10,7 @@ if test_dir not in sys.path:
     sys.path.append(test_dir)
 
 try:
-    from PySide6.QtWidgets import QApplication
+    from qtpy.QtWidgets import QApplication
 
     # Initialize QApplication BEFORE importing mayatk to prevent "Cannot create a QWidget without QApplication"
     if not QApplication.instance():

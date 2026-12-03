@@ -21,18 +21,12 @@ from unittest.mock import patch
 
 # Initialize QApplication before importing mayatk to handle UI widgets created at module level
 try:
-    from PySide6.QtWidgets import QApplication
+    from qtpy.QtWidgets import QApplication
 
     if not QApplication.instance():
         app = QApplication([])
 except ImportError:
-    try:
-        from PySide2.QtWidgets import QApplication
-
-        if not QApplication.instance():
-            app = QApplication([])
-    except ImportError:
-        pass
+    pass
 
 import maya.cmds as cmds
 import mayatk as mtk

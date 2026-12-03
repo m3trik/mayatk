@@ -9,18 +9,12 @@ from unittest import mock
 # Try to initialize QApplication to avoid "Cannot create a QWidget without QApplication" error
 # which might be triggered by mayatk imports via userSetup
 try:
-    from PySide2.QtWidgets import QApplication
+    from qtpy.QtWidgets import QApplication
 
     if not QApplication.instance():
         app = QApplication([])
 except ImportError:
-    try:
-        from PySide6.QtWidgets import QApplication
-
-        if not QApplication.instance():
-            app = QApplication([])
-    except ImportError:
-        pass
+    pass
 
 import maya.cmds as cmds
 import pythontk as ptk

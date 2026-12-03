@@ -16,18 +16,12 @@ import unittest
 
 # Initialize QApplication before importing mayatk to handle UI widgets created at module level
 try:
-    from PySide6.QtWidgets import QApplication
+    from qtpy.QtWidgets import QApplication
 
     if not QApplication.instance():
         app = QApplication([])
 except ImportError:
-    try:
-        from PySide2.QtWidgets import QApplication
-
-        if not QApplication.instance():
-            app = QApplication([])
-    except ImportError:
-        pass
+    pass
 
 import mayatk as mtk
 from mayatk.anim_utils.stagger_keys import StaggerKeys
@@ -378,22 +372,6 @@ class TestStaggerSharedCurves(MayaTkTestCase):
 # Note: Tests for internal helper methods (_filter_curves_by_ignore, _group_by_overlap,
 # _get_active_animation_segments) are now in test_keyframe_grouper.py since that
 # functionality has been moved to the shared KeyframeGrouper class.
-
-
-if __name__ == "__main__":
-    try:
-        from PySide6.QtWidgets import QApplication
-
-        if not QApplication.instance():
-            app = QApplication([])
-    except ImportError:
-        try:
-            from PySide2.QtWidgets import QApplication
-
-            if not QApplication.instance():
-                app = QApplication([])
-        except ImportError:
-            pass
 
 
 class TestStaggerSortOrder(MayaTkTestCase):
