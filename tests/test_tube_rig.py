@@ -3471,6 +3471,66 @@ class TestSceneRecord(unittest.TestCase):
         )
         self.assertTrue(str(found.ik_handle or grp).startswith(grp))
 
+    def test_a_copy_finds_its_own_chain_by_its_record_name(self):
+        """Ctrl+D names the copy's group ``hose_GRP1``, and its members keep
+        the original's names (``hose_jnt_1``). Its name was the group's leaf
+        less four characters, ``hose_``, which found none of its joints and
+        not its IK handle."""
+        tube = _make_tube()
+        TubeRig(tube, rig_name="hose").build(strategy="spline", num_joints=6)
+        chain = len(TubeRig.from_scene("hose_GRP").joints)
+        copy_grp = cmds.ls(cmds.duplicate("hose_GRP")[0], long=True)[0]
+
+        found = TubeRig.from_scene(copy_grp)
+
+        self.assertEqual(found.rig_name, "hose")
+        self.assertEqual(len(found.joints or []), chain)
+        self.assertEqual(
+            [j for j in found.joints if not str(j).startswith(copy_grp + "|")], []
+        )
+        self.assertTrue(str(found.ik_handle).startswith(copy_grp + "|"))
+
+    def test_removing_a_copy_leaves_the_original_pinned_and_its_controls(self):
+        """A copy's record is the original's, ``mesh_pinned`` included: Remove
+        Rig on the copy unpinned the ORIGINAL's tube (its ``inheritsTransform``
+        back on, its ``offsetParentMatrix`` reset), so it took its parent's
+        motion twice. The copy's controls set lookup, by the name it shares
+        with the original, must not reach the original's set either."""
+        module = cmds.group(empty=True, name="module_GRP")
+        cmds.setAttr(f"{module}.translateY", 5)
+        cmds.setAttr(f"{module}.scale", 2, 2, 2, type="double3")
+        tube = cmds.ls(cmds.parent(_make_tube(), module)[0], long=True)[0]
+        TubeRig(tube, rig_name="hose").build(strategy="spline", num_joints=6)
+        self.assertFalse(
+            cmds.getAttr(f"{tube}.inheritsTransform"), "fixture: the build pins it"
+        )
+        copy_grp = cmds.duplicate("hose_GRP")[0]
+
+        TubeRig.from_scene(copy_grp).teardown()
+
+        self.assertFalse(cmds.getAttr(f"{tube}.inheritsTransform"))
+        self.assertTrue(cmds.objExists("hose_controls_SET"))
+        self.assertTrue(cmds.ls("hose_GRP"))
+
+    def test_renaming_a_copy_renames_it_and_keeps_it_off_the_original(self):
+        """A stamp writes the group's own ``group_uuid``, so renaming a copy
+        made its copied record read as its own, the ORIGINAL's tube with it:
+        ``from_scene`` on the renamed copy resolved the original's mesh, and
+        Remove Rig on it would unbind the original. Named ``hose_``, the
+        rename had renamed none of the copy's members."""
+        tube = _make_tube()
+        TubeRig(tube, rig_name="hose").build(strategy="spline", num_joints=6)
+        original_mesh = cmds.ls(tube, long=True)[0]
+        copy = TubeRig.from_scene(cmds.duplicate("hose_GRP")[0])
+
+        copy.rename("hose2")
+
+        again = TubeRig.from_scene(copy._group_path())
+        self.assertNotEqual(cmds.ls(again.mesh, long=True), [original_mesh])
+        self.assertTrue(cmds.ls("hose2_jnt_1"))
+        self.assertTrue(cmds.ls("hose_jnt_1"), "the original's chain kept its name")
+        self.assertTrue(cmds.objExists("hose_controls_SET"))
+
     def test_a_rig_still_resolves_to_its_own_mesh(self):
         """The identity check must not cost the normal path."""
         tube = _make_tube()

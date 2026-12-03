@@ -608,6 +608,30 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             return None
         return data if isinstance(data, dict) else None
 
+    #: The record's fields that name other nodes: on a copy, the original's.
+    _NODE_FIELDS = ("mesh_uuid", "mesh_pinned", "caller_children")
+
+    @classmethod
+    def _is_copy(cls, grp) -> bool:
+        """Whether *grp* is a copy ``cmds.duplicate`` made of a rig group: the
+        copy carries the record verbatim, so its ``group_uuid`` names another
+        group. A record with no ``group_uuid`` predates the stamp: its own."""
+        stamped = (cls.scene_data(grp) or {}).get("group_uuid")
+        return bool(stamped) and stamped != TubeRig._uuid(grp)
+
+    @classmethod
+    def _own_record(cls, grp) -> dict:
+        """*grp*'s record as its own: on a copy (:meth:`_is_copy`), without the
+        fields that name nodes (:attr:`_NODE_FIELDS`), which are the ORIGINAL's:
+        its tube, its pinned tube, its group's children. Trusted, Remove Rig on
+        a copy unbound or unpinned the original's tube, and a stamp on the copy
+        (a rename) made them read as the copy's own."""
+        data = cls.scene_data(grp) or {}
+        if cls._is_copy(grp):
+            for key in cls._NODE_FIELDS:
+                data.pop(key, None)
+        return data
+
     def _stamp(self, **fields) -> None:
         """Merge *fields* into the rig group's ``DATA_ATTR`` record.
 
@@ -618,7 +642,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         grp = str(self._rig_group) if self._rig_group else ""
         if not grp or not cmds.objExists(grp):
             return
-        data = self.scene_data(grp) or {}
+        data = self._own_record(grp)
         data.update(fields)
         data["name"] = self.rig_name
         # The group's OWN uuid, so a record can tell whether it is still on the
@@ -680,8 +704,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 stamped = (
                     cmds.ls(f"*.{cls.DATA_ATTR}", objectsOnly=True, long=True) or []
                 )
+                # Each group's own record: a copy's names the original's tube.
                 for grp in stamped:
-                    if (cls.scene_data(grp) or {}).get("mesh_uuid") == mesh_uuid:
+                    if cls._own_record(grp).get("mesh_uuid") == mesh_uuid:
                         return grp
         return None
 
@@ -728,19 +753,13 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         grp = cls._rig_group_of(node)
         if grp is None:
             return None
-        data = cls.scene_data(grp) or {}
+        # A copy's record names none of the original's nodes (_own_record).
+        # Its members keep the original's names, so the record's name still
+        # finds them, under this group only (own() below).
+        data = cls._own_record(grp)
         name = data.get("name") or CoreUtils.leaf_name(grp)[: -len("_GRP")]
-        # A record whose group_uuid is not THIS group arrived by cmds.duplicate,
-        # which copies the attribute verbatim. Its mesh_uuid still names the
-        # ORIGINAL's tube, so trusting it made Remove Rig / Rebind Skin on the
-        # copy act on the original. A record with NO group_uuid predates this
-        # stamp and stays trusted, so rigs already stamped keep resolving.
-        stamped = data.get("group_uuid")
-        is_copy = bool(stamped) and stamped != TubeRig._uuid(grp)
-        if is_copy:
-            name = CoreUtils.leaf_name(grp)[: -len("_GRP")]
         mesh = None
-        if not is_copy and data.get("mesh_uuid"):
+        if data.get("mesh_uuid"):
             mesh = (cmds.ls(data["mesh_uuid"], long=True) or [None])[0]
         if not mesh:
             mesh = cls._bound_mesh(grp)
@@ -1308,12 +1327,11 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
     def _rig_children(self, grp: str) -> List[str]:
         """The children of *grp*, a group the caller supplied, that are this
         rig's: all but the caller's own, the ones ``build`` found there. A
-        record without that list (one from before it, or one copied with its
-        group, as ``from_scene`` tells) cannot tell them apart: every child."""
+        record without that list (one from before it, or a copy's, which
+        :meth:`_own_record` leaves out) cannot tell them apart: every child."""
         children = cmds.listRelatives(grp, children=True, fullPath=True) or []
-        data = self.scene_data(grp) or {}
-        theirs = data.get("caller_children")
-        if theirs is None or data.get("group_uuid") != TubeRig._uuid(grp):
+        theirs = self._own_record(grp).get("caller_children")
+        if theirs is None:
             return children
         theirs = set(theirs)
         return [c for c in children if TubeRig._uuid(c) not in theirs]
@@ -1345,6 +1363,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         SHAPE, and only from that shape do the shading engine and its materials
         become reachable. Stopping at DAG keeps a same-stem shader out of the
         work set. Callers apply the name prefix as a FILTER, never as the search.
+
+        A copy (:meth:`_is_copy`) owns its group's subtree alone: Maya copies
+        no DG node with it, and the one its members reach is the original's
+        control set, which Maya puts the copy's controls in.
         """
         members = set()
         grp = self._group_path()
@@ -1353,6 +1375,8 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             members.update(
                 cmds.listRelatives(grp, allDescendents=True, fullPath=True) or []
             )
+            if self._is_copy(grp):
+                return [n for n in members if cmds.objExists(n)]
         mesh = self._live_mesh()
         if mesh:
             shape = NodeUtils.get_shape(mesh)
@@ -2877,7 +2901,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
     def _release_mesh_pin(self) -> None:
         """Undo ``_pin_mesh`` for the mesh this rig pinned (no-op otherwise)."""
-        key = (self.scene_data(self._group_path()) or {}).get("mesh_pinned")
+        key = self._own_record(self._group_path()).get("mesh_pinned")
         if not key:
             return
         for mesh in cmds.ls(key, long=True) or []:
@@ -2898,7 +2922,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         """
         world = om.MMatrix(cmds.xform(str(node), q=True, ws=True, m=True))
         mesh = str(mesh) if mesh and cmds.objExists(str(mesh)) else None
-        key = (self.scene_data(self._group_path()) or {}).get("mesh_pinned")
+        key = self._own_record(self._group_path()).get("mesh_pinned")
         if not (mesh and key and key == TubeRig._uuid(mesh)):
             return world
         parent = NodeUtils.get_parent(mesh, type=None, full_path=True)
