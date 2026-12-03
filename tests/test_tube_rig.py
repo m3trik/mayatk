@@ -1,5 +1,6 @@
 import math
 import unittest
+from unittest import mock
 
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
@@ -189,6 +190,74 @@ class TestTubeRigBuild(unittest.TestCase):
             skin[0], f"{tube}.vtx[{end_vtx}]", q=True, transform=str(anchor_joint)
         )
         self.assertGreater(w, 0.05, "no falloff weight applied at the tube end")
+
+
+class TestAFailedBuildLeavesNoHalfRig(unittest.TestCase):
+    """A build that cannot finish raises, and takes down what it made.
+
+    Bug: a ring of edges around the tube reads as one centerline point. Only
+    the anchor strategy refused it: the spline build raised an ``IndexError``
+    with two joints and the rig group left behind, and the FK build reported
+    success over two coincident joints. Any failure past the first step left
+    such a half rig, and a bind that failed was logged while the build reported
+    the rig made, its mesh unbound.
+    """
+
+    def setUp(self):
+        cmds.file(new=True, force=True)
+        self.tube = _make_tube()
+
+    @staticmethod
+    def _fail(*_args, **_kwargs):
+        raise RuntimeError("controls failed")
+
+    def _assert_no_rig(self, rig):
+        self.assertFalse(cmds.ls(type="joint"), "joints left behind")
+        self.assertFalse(cmds.objExists(f"{rig.rig_name}_GRP"), "rig group left behind")
+        self.assertFalse(
+            cmds.ls(cmds.listHistory(self.tube) or [], type="skinCluster"),
+            "the mesh is still bound",
+        )
+
+    def test_a_ring_of_edges_is_refused_by_every_strategy(self):
+        ring = [f"{self.tube}.e[{i}]" for i in range(60, 72)]  # one cross-section
+        for strategy in ("spline", "fk", "anchor"):
+            with self.subTest(strategy=strategy):
+                rig = TubeRig(self.tube, rig_name=f"Ring_{strategy}")
+                with self.assertRaises(ValueError):
+                    rig.build(strategy=strategy, edges=ring)
+                self._assert_no_rig(rig)
+
+    def test_a_build_that_fails_midway_takes_down_what_it_made(self):
+        rig = TubeRig(self.tube, rig_name="Midway")
+        with mock.patch.object(TubeRig, "create_spline_controls", self._fail):
+            with self.assertRaises(RuntimeError):
+                rig.build(strategy="spline", num_joints=6)
+        self._assert_no_rig(rig)
+
+    def test_a_failed_rebuild_is_one_undo_from_the_rig_it_replaced(self):
+        cmds.undoInfo(state=True, infinity=True)
+        rig = TubeRig(self.tube, rig_name="Again")
+        rig.build(strategy="spline", num_joints=6)
+        joints = sorted(cmds.ls(type="joint"))
+        with mock.patch.object(TubeRig, "create_spline_controls", self._fail):
+            with self.assertRaises(RuntimeError):
+                rig.build(strategy="spline", num_joints=6)
+        self._assert_no_rig(rig)
+        cmds.undo()
+        self.assertEqual(sorted(cmds.ls(type="joint")), joints)
+        self.assertTrue(cmds.ls(cmds.listHistory(self.tube) or [], type="skinCluster"))
+
+    def test_a_bind_that_fails_fails_the_build(self):
+        rig = TubeRig(self.tube, rig_name="Unbound")
+        boom = RuntimeError("no bind")
+        with mock.patch.object(SkinUtils, "bind_to_curve", side_effect=boom), mock.patch.object(
+            SkinUtils, "bind", side_effect=boom
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                rig.build(strategy="fk", num_joints=6)
+        self.assertIn("no bind", str(caught.exception))
+        self._assert_no_rig(rig)
 
 
 def _min_surface_distance(mesh, points):

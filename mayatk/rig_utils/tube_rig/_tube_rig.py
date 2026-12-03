@@ -981,13 +981,12 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             List[str]: The joints, root first.
 
         Raises:
-            ValueError: No centerline could be read from the mesh.
+            ValueError: No centerline could be read from the mesh
+                (:meth:`resolve_centerline`).
         """
         if strategy == "anchor":
             num_joints = 2
         centerline, num_joints = self.resolve_centerline(num_joints, edges=edges)
-        if not centerline or len(centerline) < 2:
-            raise ValueError("Failed to extract a valid centerline from the tube mesh.")
         if reverse:
             centerline = list(centerline)[::-1]
         joint_radius, _ = self.resolve_sizes(centerline, radius)
@@ -1624,6 +1623,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         collapses into a single entry on Maya's undo queue, so one Ctrl+Z
         reverts it whether it was run from the UI or from a script.
 
+        A build that cannot finish takes down what it made before its error
+        is raised, so no half rig is left behind; a rig it replaced is that
+        one Ctrl+Z away.
+
         Args:
             strategy (str): The rigging strategy to use — a key of
                 ``STRATEGIES`` ("spline", "anchor", "fk").
@@ -1632,6 +1635,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 operation, so this is what tells the user it is working rather
                 than hung. Wire a footer with ``sb.progress_adapter(update)``.
             **kwargs: Additional arguments for the build process.
+
+        Raises:
+            ValueError: No centerline could be read (:meth:`resolve_centerline`).
+            RuntimeError: A step failed, the bind among them (:meth:`skin_mesh`).
         """
         strategy_cls = self.STRATEGIES.get(strategy)
         if strategy_cls is None:
@@ -1651,7 +1658,19 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 self._report(f"Rebuilding {self.rig_name}: removing previous rig…")
                 self.teardown()
 
-            self.bundle = strat.build(self, **kwargs)
+            try:
+                self.bundle = strat.build(self, **kwargs)
+            except BaseException:
+                # What the strategy made goes; its own error is what the
+                # caller sees, so a failed cleanup is only logged.
+                try:
+                    self._teardown_scene()
+                except Exception as error:
+                    self.logger.warning(
+                        f"Could not remove the partial rig {self.rig_name}: {error}"
+                    )
+                self._teardown_reset()
+                raise
             # Scene record: the strategy and every plain-valued option, so a
             # later session can rebuild with the same settings (``edges`` is a
             # transient selection and is not recorded).
@@ -1715,8 +1734,8 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
     ) -> Tuple[List, int]:
         """Extract this rig's tube centerline.
 
-        Single source for the extraction parameters so the step-by-step UI
-        and the one-click strategies stay in lock-step.
+        Single source for the extraction parameters, and the guard, so the
+        step-by-step UI and the one-click strategies stay in lock-step.
 
         Parameters:
             num_joints: Requested joint count; ``-1`` = one per edge loop.
@@ -1724,14 +1743,28 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
         Returns:
             Tuple of (centerline_points, resolved_num_joints).
+
+        Raises:
+            ValueError: Fewer than two points were found: no chain runs
+                along one (a ring of edges around the tube reads as one).
         """
-        return TubePath.get_centerline(
+        points, count = TubePath.get_centerline(
             self.mesh,
             num_joints=num_joints,
             precision=50,
             edges=edges,
             rings=None if edges else self._cross_sections(),
         )
+        if len(points) < 2:
+            found = f"{len(points)} centerline point{'s' if len(points) != 1 else ''}"
+            raise ValueError(
+                f"The selected edges give {found}: select edges that run along "
+                "the tube (a ring of edges around it reads as one point)."
+                if edges
+                else f"Found {found} on '{CoreUtils.leaf_name(str(self.mesh))}': "
+                "select edges that run along the tube to give it its path."
+            )
+        return points, count
 
     def _cross_sections(self) -> List[List[int]]:
         """This rig's mesh cross-section rings, extracted once per topology.
@@ -1988,7 +2021,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         centerline: Optional[List] = None,
         skinning_method: str = "dqs",
         mesh: Optional[str] = None,
-    ) -> Optional[str]:
+    ) -> str:
         """Smooth-bind the mesh to *joints* and record the skinCluster
         (``constrain_end_with_falloff`` and re-builds depend on it).
 
@@ -2009,6 +2042,13 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         rides the mesh's parent, so the skin alone must carry the mesh —
         a mesh whose transform also inherits that motion is transformed
         twice. ``teardown`` restores inheritance.
+
+        Returns:
+            str: The skinCluster.
+
+        Raises:
+            RuntimeError: Neither bind could be made; the mesh is left unbound
+                and its pin released.
         """
         joints = [str(j) for j in joints]
         mesh = str(mesh) if mesh else str(self.mesh)
@@ -2090,9 +2130,11 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 name=name,
             )
         except Exception as e:
-            self.logger.warning(f"Failed to skin mesh: {e}")
             self._release_mesh_pin()
-            return None
+            raise RuntimeError(
+                f"Could not bind '{CoreUtils.leaf_name(mesh)}' to {len(joints)} "
+                f"joints: {e}"
+            ) from e
         self._set_mesh_display_locked(True)
         return self.skin_cluster
 
@@ -2141,7 +2183,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         Raises:
             ValueError: The rig has no resolvable mesh, or fewer than two
                 joints to bind to.
-            RuntimeError: The bind itself failed (see the Script Editor).
+            RuntimeError: The bind itself failed (:meth:`skin_mesh`).
         """
         if mesh is not None:
             candidate = str(mesh)
@@ -2192,10 +2234,6 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             centerline=centerline,
             skinning_method=skinning_method,
         )
-        if not skin_cluster:
-            raise RuntimeError(
-                f"Rebind failed for '{self.rig_name}' — see the Script Editor."
-            )
         # Upgrade a legacy rig on the way out: stamping the record now means
         # the NEXT time this tube's bind is destroyed it resolves back to its
         # rig on its own, so the explicit pairing is a one-time cost.
@@ -3847,7 +3885,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         build's bind step. Without an explicit *curve*/*centerline*, the
         centerline is re-extracted from the mesh (falling back to the joint
         positions); if the parametric solve fails, ``skin_mesh`` falls back
-        to a geodesic bind.
+        to a geodesic bind, and raises ``RuntimeError`` when that fails too.
         """
         self.logger.debug(f"Tube mesh: {obj} ({type(obj).__name__})")
         objs = list(dict.fromkeys(cmds.ls(obj, objectsOnly=True, flatten=True) or []))
@@ -3904,8 +3942,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         skin_cluster = self.skin_mesh(
             joints, curve=curve, centerline=centerline, mesh=transform
         )
-        if skin_cluster:
-            self.logger.debug(f"SkinCluster created: {skin_cluster}")
+        self.logger.debug(f"SkinCluster created: {skin_cluster}")
         return skin_cluster
 
     # ------------------------------------------------------------------
