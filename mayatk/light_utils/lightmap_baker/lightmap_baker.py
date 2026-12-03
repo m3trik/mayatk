@@ -742,6 +742,7 @@ class LightmapBaker(ptk.LoggingMixin):
     #: so TextureBaker would drop to convertSolidTx and then refuse the override.
     _NO_ARNOLD = "Arnold (mtoa) could not be loaded — lightmaps bake with Arnold only."
 
+    @CoreUtils.undoable(name="Bake Lightmaps")
     def bake(
         self,
         objects: Optional[List[str]] = None,
@@ -804,6 +805,14 @@ class LightmapBaker(ptk.LoggingMixin):
         file only the objects it rewrote read (:meth:`LightmapRecords.claims`),
         or writes the cells those objects own in an atlas they share -- and
         the only files it sets aside are ones no object reads any more.
+
+        One undo step (``CoreUtils.undoable``): one Undo takes back every
+        change it made to the scene -- the markers, the records, the lights
+        preflight upgraded. The files it wrote are not the scene's to undo: a
+        map waits in the session until the save, so one the scene no longer
+        reads goes nowhere (:meth:`LightmapRecords._commit_pending`), but a
+        map an unsaved bake had written there already keeps what this one
+        wrote over it.
 
         Parameters:
             objects: Mesh transforms, their shapes or components; ``None``
@@ -1097,6 +1106,7 @@ class LightmapBaker(ptk.LoggingMixin):
             unbaked = [n for n in unbaked if n in wanted]
         return sorted(unbaked)
 
+    @CoreUtils.undoable(name="Re-bake Changed Lightmaps")
     def rebake_changed(
         self,
         packing: Optional[str] = None,
@@ -1120,7 +1130,7 @@ class LightmapBaker(ptk.LoggingMixin):
         into a copy of its own (``forked``), the source's untouched. Each way
         of baking is one :meth:`bake` call, the reflection probe captured
         after the last. A lighting change stales everything lit by it, said
-        before anything renders.
+        before anything renders. One undo step, as :meth:`bake` is.
 
         Parameters:
             packing: ``"atlas"`` or ``"per_object"`` for every target;
@@ -1191,6 +1201,7 @@ class LightmapBaker(ptk.LoggingMixin):
                 output_dir,
             )
 
+    @CoreUtils.undoable(name="Re-bake Lightmaps")
     def rebake(
         self,
         objects: Optional[List[str]] = None,
@@ -1205,7 +1216,7 @@ class LightmapBaker(ptk.LoggingMixin):
         :meth:`rebake_changed` redoes what it can see: each packed, lit and
         placed as recorded (:meth:`_rebake`), an atlas member written back
         into its own cell where it fits. Objects with no lightmap yet are
-        left out: :meth:`bake` bakes them.
+        left out: :meth:`bake` bakes them. One undo step, as :meth:`bake` is.
 
         Parameters:
             objects: Default: the selection (:meth:`rebake_report`).
@@ -1964,25 +1975,33 @@ class LightmapBaker(ptk.LoggingMixin):
         an unlit scene, or a bright room from a broken unit upstream. Mirror of
         blendertk's, which reads through bpy where this reads through cv2.
 
-        An unreadable map is SKIPPED rather than raised on (and without cv2
-        nothing is readable): this runs after a finished bake and must never be
-        what loses it. Duplicates collapse, so an atlas 46 objects share is
-        read once.
+        An unreadable map is skipped rather than raised on (and without cv2
+        nothing is readable), named in one warning: this runs after a finished
+        bake and must never be what loses it. Duplicates collapse, so an atlas
+        46 objects share is read once.
         """
         levels: Dict[str, Tuple[float, float]] = {}
+        unread: List[str] = []
         for path in sorted(set(paths or ())):
             try:
                 img = TextureBaker._read_exr(path)
-                if img is None:
-                    continue
-                rgb = img[..., :3] if img.ndim == 3 else img
-                if rgb.size:
-                    levels[path] = (
-                        float(rgb.mean()),
-                        float((rgb >= cls.HALF_FLOAT_MAX).mean()),
-                    )
-            except Exception:
+            except Exception:  # held open, cut short: judged without it
+                img = None
+            if img is None:
+                unread.append(os.path.basename(path))
                 continue
+            rgb = img[..., :3] if img.ndim == 3 else img
+            if rgb.size:
+                levels[path] = (
+                    float(rgb.mean()),
+                    float((rgb >= cls.HALF_FLOAT_MAX).mean()),
+                )
+        if unread:
+            cls.logger.warning(
+                "The bake's level check could not read %s; %s.",
+                ptk.StrUtils.listed(unread),
+                "judged by the other maps" if levels else "no verdict",
+            )
         return levels
 
     @classmethod
@@ -2140,7 +2159,8 @@ class LightmapBaker(ptk.LoggingMixin):
         stem that names its map, the folder :attr:`beside_textures` puts it
         in, its atlas's name) and read its lightmap UV layout three times, two
         of them by switching the current UV set (the tile size plan, the
-        coverage mask, the crop). Neither changes during a bake -- nothing in
+        coverage mask, the crop), and its surface area as often (the plan, the
+        cell, the shape pack). None changes during a bake -- nothing in
         it edits a material, and the one UV edit, a fresh pack re-laying its
         layouts (:meth:`_fit_layouts`), drops their reads -- so each is read
         once. Re-entrant: an
@@ -2155,6 +2175,7 @@ class LightmapBaker(ptk.LoggingMixin):
             "uv_layout": {},
             "uv_stretch": {},
             "boundary": {},
+            "surface_area": {},
         }
         try:
             yield
@@ -2388,7 +2409,18 @@ class LightmapBaker(ptk.LoggingMixin):
                 done_before += len(members)
 
         if dilate and result:
-            for name, path in result.items():
+            # Each map finished -- denoised, its seams grown, the rest filled
+            # -- once every render is done: seconds a map at 2K (0.3 s at 512,
+            # 0.9 s at 1K, 5.3 s at 2K, measured), so each is reported, as a
+            # render is. Not stopped there: a render can already stand where
+            # the map its object reads stood (an unsaved bake's session copy),
+            # so a map rendered is a map finished; a cancel then stops only
+            # what would follow (the reflection probe).
+            for i, (name, path) in enumerate(list(result.items())):
+                if on_progress is not None:
+                    on_progress(
+                        i, len(result), f"{CoreUtils.leaf_name(name)} (finishing)"
+                    )
                 try:
                     self._dilate_lightmap(
                         path,
@@ -2576,8 +2608,8 @@ class LightmapBaker(ptk.LoggingMixin):
         cmds.setAttr(f"{mat}.diffuse", 1.0)
         return mat
 
-    @staticmethod
-    def _texture_set(obj: str) -> Optional[Tuple[str, str]]:
+    @classmethod
+    def _texture_set(cls, obj: str) -> Optional[Tuple[str, str]]:
         """``(stem, folder)`` of *obj*'s existing texture set, or ``None``.
 
         The stem (e.g. ``Plants_Metal_Base_01``) is what a baked lightmap is
@@ -2604,7 +2636,10 @@ class LightmapBaker(ptk.LoggingMixin):
             paths = MatUtils.get_texture_paths(
                 objects=[obj], absolute=True, exclude_bundled=True
             )
-        except Exception:
+        except Exception as error:
+            cls._went_without(
+                obj, "its texture paths", "its map is named for the object", error
+            )
             return None
         return ptk.MapFactory.dominant_texture_set(paths or [])
 
@@ -3866,7 +3901,10 @@ class LightmapBaker(ptk.LoggingMixin):
         try:
             uvs, points = UvUtils.get_uv_world_triangles(obj, resolved[1])
             scale = ptk.ImgUtils.uv_axis_scale(points, uvs)
-        except Exception:
+        except Exception as error:
+            cls._went_without(
+                obj, "its lightmap UV stretch", "its cell is shaped unstretched", error
+            )
             return 1.0
         return scale[0] / scale[1] if scale else 1.0
 
@@ -4814,8 +4852,19 @@ class LightmapBaker(ptk.LoggingMixin):
     #: all-or-nothing test it feeds.
     _COVERAGE_SUPERSAMPLE_MAX_SIZE: int = 2048
 
-    @staticmethod
-    def _lightmap_set(obj: str) -> Optional[Tuple[str, str]]:
+    @classmethod
+    def _went_without(cls, obj: str, what: str, cost: str, error: Exception) -> None:
+        """Say that a read of *obj* failed and what the bake does without it
+        (CODE_STANDARD §8). Each such read only shapes a bake -- a crop, a
+        cell's shape or weight, a stitch, a map's name -- so the bake goes
+        on, never silently. The reads a bake repeats are held for it
+        (:meth:`_cached_reads`): said once a read, not at each use."""
+        cls.logger.warning(
+            "%s: %s not read (%s); %s.", CoreUtils.leaf_name(obj), what, error, cost
+        )
+
+    @classmethod
+    def _lightmap_set(cls, obj: str) -> Optional[Tuple[str, str]]:
         """``(shape, uv_set)`` for *obj*'s lightmap layout, or ``None``.
 
         THE definition of "the set the bake rendered", shared by every reader
@@ -4824,7 +4873,8 @@ class LightmapBaker(ptk.LoggingMixin):
         so a crop and the mask applied to the image it crops can never
         disagree about which set they are describing. ``None`` on anything
         missing -- no shape, no lightmap set -- so callers degrade instead of
-        raising: a bake must never be lost to a diagnostic.
+        raising: a bake must never be lost to a diagnostic. A query that fails
+        is named (:meth:`_went_without`).
         """
         try:
             shape = NodeUtils.get_shape(obj)
@@ -4832,7 +4882,10 @@ class LightmapBaker(ptk.LoggingMixin):
                 return None
             uv_set = UvDiagnostics.find_lightmap_uv_set(shape)
             return (shape, uv_set) if uv_set else None
-        except Exception:
+        except Exception as error:
+            cls._went_without(
+                obj, "its lightmap UV set", "it is baked as one with none", error
+            )
             return None
 
     def _lightmap_uv_bbox(
@@ -4883,7 +4936,13 @@ class LightmapBaker(ptk.LoggingMixin):
         try:
             triangles = UvUtils.get_uv_triangles(shape, uv_set)
             return triangles if len(triangles) else None
-        except Exception:
+        except Exception as error:
+            cls._went_without(
+                obj,
+                "its lightmap UVs",
+                "it is packed uncropped and dilated by its alpha alone",
+                error,
+            )
             return None
 
     #: Seam matching (:meth:`_seam_pairs`): two open edges are one 3D edge
@@ -4967,7 +5026,10 @@ class LightmapBaker(ptk.LoggingMixin):
                         (*pa, *pb, us[ia], vs[ia], us[ib], vs[ib], *normal, *inward)
                     )
             return np.array(rows, dtype=np.float64) if rows else None
-        except Exception:
+        except Exception as error:
+            cls._went_without(
+                obj, "its open edges", "its seams are not stitched to its neighbors'", error
+            )
             return None
 
     def _seam_pairs(self, placed: List[Tuple[str, List[float]]], size: int, hold=()):
@@ -5021,14 +5083,24 @@ class LightmapBaker(ptk.LoggingMixin):
         out[:, [7, 9]] = edges[:, [7, 9]] * sy + oy
         return out
 
-    @staticmethod
-    def _surface_area(obj: str) -> float:
-        """World-space surface area of *obj* (atlas texel weight); 1.0 on failure."""
+    def _surface_area(self, obj: str) -> float:
+        """World-space surface area of *obj* (atlas texel weight), read once
+        per bake (:meth:`_cached_reads`): the plan, the cell and the pack each
+        ask."""
+        return self._cached("surface_area", obj, self._read_surface_area)
+
+    @classmethod
+    def _read_surface_area(cls, obj: str) -> float:
+        """:meth:`_surface_area`, uncached; 1.0 on failure, named
+        (:meth:`_went_without`)."""
         try:
             area = cmds.polyEvaluate(obj, worldArea=True)
             area = area[0] if isinstance(area, (list, tuple)) else area
             return float(area) if area and float(area) > 0 else 1.0
-        except Exception:
+        except Exception as error:
+            cls._went_without(
+                obj, "its surface area", "its atlas cell is weighted as one unit", error
+            )
             return 1.0
 
     @staticmethod
@@ -6117,9 +6189,8 @@ class LightmapBaker(ptk.LoggingMixin):
         Rasterizes *uv_triangles* at the map's own resolution and keeps only
         texels reported at complete coverage (:attr:`_COVERAGE_FULL`), then
         erodes the reconstruction filter's reach off that
-        (:attr:`_COVERAGE_ERODE`). ``None`` when the map is not square, which
-        is the one shape :meth:`pythontk.ImgUtils.rasterize_uv_triangles`
-        cannot describe (lightmaps are square by construction).
+        (:attr:`_COVERAGE_ERODE`), at the map's own shape: a Combine tile is
+        cut at its cell's, which need not be square.
 
         Both cuts are per-texel, so the fallbacks are per ISLAND: an island
         the erosion empties (thinner than the filter) keeps its fully covered
@@ -6135,11 +6206,9 @@ class LightmapBaker(ptk.LoggingMixin):
         import numpy as np
 
         h, w = size
-        if h != w:
-            return None
-        supersample = 4 if w <= cls._COVERAGE_SUPERSAMPLE_MAX_SIZE else 2
+        supersample = 4 if max(h, w) <= cls._COVERAGE_SUPERSAMPLE_MAX_SIZE else 2
         cover = ptk.ImgUtils.rasterize_uv_triangles(
-            uv_triangles, size=w, supersample=supersample
+            uv_triangles, size=(h, w), supersample=supersample
         )
         touched = cover > 0
         if not touched.any():
@@ -6224,15 +6293,27 @@ class LightmapBaker(ptk.LoggingMixin):
         owns, BEFORE the refill, so the gutters are grown from the denoised
         lighting rather than from the grain.
 
-        Returns False (a no-op) when the image has no alpha channel.
+        An image without alpha -- a tile Combine cut from a finished map,
+        whose alpha went when that map was written -- takes its UV coverage
+        as its alpha. Returns False (a no-op) when nothing says which texels
+        are the bake's: no alpha and no *uv_triangles*.
         """
         import numpy as np
 
         img = TextureBaker._read_exr(path)
         if img is None:
             raise RuntimeError(f"unreadable EXR: {path}")
-        if img.ndim != 3 or img.shape[2] < 4:
-            return False  # no coverage channel -> nothing safe to dilate from
+        if img.ndim != 3:
+            return False
+        covered = (
+            cls._coverage_mask(uv_triangles, img.shape[:2])
+            if uv_triangles is not None
+            else None
+        )
+        if img.shape[2] < 4:
+            if covered is None:
+                return False  # no coverage evidence -> nothing safe to dilate from
+            img = np.dstack([img[..., :3], covered.astype(np.float32)])
         if iterations is None:
             # A bounded gutter is enough for mip safety; a full flood (-1) is
             # opt-in. The ring is a width in TEXELS of the image in hand, so
@@ -6257,13 +6338,11 @@ class LightmapBaker(ptk.LoggingMixin):
         # The UV layout is the only evidence that separates the island from the
         # extension ring rendered past its border (see this method's docstring);
         # intersected here, before the radiance test calibrates on the survivors.
-        if uv_triangles is not None:
-            covered = cls._coverage_mask(uv_triangles, bgr.shape[:2])
-            # Only when something survives: a layout that does not intersect
-            # the alpha coverage at all is a mismatched set, not an empty bake,
-            # and an empty mask would refill the map from its own gutters.
-            if covered is not None and (mask & covered).any():
-                mask &= covered
+        # Only when something survives: a layout that does not intersect the
+        # alpha coverage at all is a mismatched set, not an empty bake, and an
+        # empty mask would refill the map from its own gutters.
+        if covered is not None and (mask & covered).any():
+            mask &= covered
         # The island itself, before any value verdict: what a tile's coverage
         # alpha carries (a dark shadow is still the island's own texels).
         island = mask.copy()

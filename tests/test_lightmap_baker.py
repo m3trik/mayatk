@@ -2564,7 +2564,7 @@ class TestPackAtlas(MayaTkTestCase):
     def test_surface_area_and_primary_material(self):
         sg, _ = self._make_sg("Area")
         a = self._cube_on_sg("areaCube", sg)
-        self.assertGreater(LightmapBaker._surface_area(a), 0.0)
+        self.assertGreater(LightmapBaker()._surface_area(a), 0.0)
         self.assertEqual(LightmapBaker._primary_material(a), sg)
 
     def test_atlas_leaves_lightmap_uvs_untouched(self):
@@ -5250,6 +5250,62 @@ class TestBakeWorkflow(MayaTkTestCase):
                 os.path.basename(result.maps[obj]),
             )
 
+    def test_a_bake_is_one_undo_step(self):
+        """One Undo takes a whole bake back -- its markers, its record, its
+        probe: one action, one undo step (CODE_STANDARD §15). It took back the
+        last of the many commands the bake ran. Added: 2026-12-03"""
+        was = cmds.undoInfo(query=True, state=True)
+        cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=was)
+        a, b = self._cube("wfUndoA"), self._cube("wfUndoB")
+        result = LightmapBaker(resolution=64, baker=_FakeBaker()).bake(
+            [a, b], packing="per_object", output_dir=self.tmp
+        )
+        self.assertEqual(set(result.maps), {a, b})
+        cmds.undo()
+        self.assertEqual(LightmapRecords.baked_objects(), [])
+        self.assertIsNone(LightmapRecords.probe())
+        self.assertTrue(cmds.objExists(a) and cmds.objExists(b), "made before it")
+
+    def test_each_map_is_reported_as_it_is_finished(self):
+        """The finish after the renders -- each map denoised, its gutter grown,
+        the rest filled: seconds a map at 2K -- ran unreported, the bar
+        standing at its last render. Added: 2026-12-03"""
+        a, b = self._cube("wfFinA"), self._cube("wfFinB")
+        said = []
+        LightmapBaker(resolution=64, baker=_FakeBaker(), reflection_probe=False).bake(
+            [a, b],
+            packing="per_object",
+            output_dir=self.tmp,
+            on_progress=lambda _done, _total, name: said.append(name) or True,
+        )
+        self.assertEqual(
+            sorted(n for n in said if n.endswith("(finishing)")),
+            ["wfFinA (finishing)", "wfFinB (finishing)"],
+            said,
+        )
+
+    def test_a_cancel_while_finishing_finishes_every_rendered_map(self):
+        """A map rendered is a map finished: its render may already stand
+        where the map its object reads stood (an unsaved bake's session copy),
+        so a cancel among the finishes stops only what follows them -- the
+        probe. Added: 2026-12-03"""
+        a, b = self._cube("wfCanA"), self._cube("wfCanB")
+        fake = _FakeBaker()
+        result = LightmapBaker(resolution=64, baker=fake).bake(
+            [a, b],
+            packing="per_object",
+            output_dir=self.tmp,
+            on_progress=lambda _done, _total, name: not name.endswith("(finishing)"),
+        )
+        self.assertTrue(result.cancelled)
+        self.assertEqual(set(result.maps), {a, b})
+        for obj, path in result.maps.items():
+            # The fixture covers the left half alone: finished, none is empty.
+            self.assertTrue((_read(path)[..., :3].max(axis=-1) > 0).all(), obj)
+        self.assertIsNone(result.probe)
+        self.assertIsNone(fake.called_panorama, "a render after the cancel")
+
     def test_packing_must_be_one_the_workflow_knows(self):
         with self.assertRaises(ValueError):
             LightmapBaker(baker=_FakeBaker()).bake([self._cube()], packing="udim")
@@ -7613,6 +7669,84 @@ class TestLightmapFolderHints(MayaTkTestCase):
         self.assertEqual(LightmapRecords._folder_hints(), {}, "the host's own record")
 
 
+class TestReadsTheBakeGoesOnWithout(MayaTkTestCase):
+    """A read a bake goes on without -- an object's lightmap set, its layout,
+    its stretch, its open edges, its area, its texture paths, a written map's
+    levels -- fell back in silence when it failed, so a bake that packed an
+    object uncropped, or judged its maps by fewer than it wrote, never said
+    why (CODE_STANDARD §8). Each names the object, the error and what the
+    bake does without it. Added: 2026-12-03"""
+
+    def setUp(self):
+        super().setUp()
+        self.cube = cmds.ls(cmds.polyCube(name="lb7Cube")[0], long=True)[0]
+        lightmap = UvDiagnostics.LIGHTMAP_UV_SET
+        cmds.polyUVSet(self.cube, create=True, uvSet=lightmap)
+        cmds.polyCopyUV(self.cube, uvSetNameInput="map1", uvSetName=lightmap)
+
+    def _failing(self, owner, attribute, read, *words):
+        """*read(self.cube)* with *owner.attribute* raising; asserts the
+        warning names the cube, the error and each of *words*."""
+        with mock.patch.object(
+            owner, attribute, side_effect=RuntimeError("probe")
+        ), self.assertLogs(LightmapBaker.logger, level="WARNING") as caught:
+            value = read(self.cube)
+        said = "\n".join(caught.output)
+        for word in ("lb7Cube", "probe") + words:
+            self.assertIn(word, said)
+        return value
+
+    def test_the_lightmap_set(self):
+        value = self._failing(
+            UvDiagnostics, "find_lightmap_uv_set", LightmapBaker._lightmap_set, "UV set"
+        )
+        self.assertIsNone(value)
+
+    def test_the_layout(self):
+        value = self._failing(
+            UvUtils,
+            "get_uv_triangles",
+            LightmapBaker._read_lightmap_uv_triangles,
+            "uncropped",
+        )
+        self.assertIsNone(value)
+
+    def test_the_stretch(self):
+        value = self._failing(
+            UvUtils,
+            "get_uv_world_triangles",
+            LightmapBaker._read_lightmap_stretch,
+            "unstretched",
+        )
+        self.assertEqual(value, 1.0)
+
+    def test_the_open_edges(self):
+        import maya.api.OpenMaya as om
+
+        value = self._failing(
+            om, "MFnMesh", LightmapBaker._read_boundary_edges, "stitched"
+        )
+        self.assertIsNone(value)
+
+    def test_the_area(self):
+        value = self._failing(
+            lmb_module.cmds, "polyEvaluate", LightmapBaker()._surface_area, "one unit"
+        )
+        self.assertEqual(value, 1.0)
+
+    def test_the_texture_paths(self):
+        value = self._failing(
+            MatUtils, "get_texture_paths", LightmapBaker._texture_set, "named for"
+        )
+        self.assertIsNone(value)
+
+    def test_a_map_the_level_check_cannot_read(self):
+        missing = os.path.join(tempfile.gettempdir(), "lb7_missing_Lightmap.exr")
+        with self.assertLogs(LightmapBaker.logger, level="WARNING") as caught:
+            self.assertEqual(LightmapBaker.map_levels([missing]), {})
+        self.assertIn("lb7_missing_Lightmap.exr", "\n".join(caught.output))
+
+
 class _ValueBaker(_FakeBaker):
     """A fake bake whose every map is ONE flat value, its island wholly covered.
 
@@ -7954,25 +8088,71 @@ class TestRebakeChanged(MayaTkTestCase):
 
         self.assertEqual(sorted(result.maps), sorted([a, b, c]))
 
-    @unittest.expectedFailure
-    def test_combine_dilates_each_tile_from_its_uv_coverage(self):
-        """Combine asks ``_dilate_lightmap`` to grow each tile's gutter from
-        its UV coverage and keep a 0/1 coverage alpha for the pack. The tile is
-        cut from its map as RGB, and ``_dilate_lightmap`` returns False before
-        it starts on an image without alpha, so no tile is dilated. Backlog
-        2026-12-03 "Combine never dilates a tile". Only the returns are
-        asserted: a combine that stopped asking would pass, unexpectedly."""
+    def test_a_rebake_changed_is_one_undo_step(self):
+        """Re-Bake Changed is one undo step, as a bake is: one Undo leaves the
+        record as the last bake left it, and the edit before it stands.
+        Added: 2026-12-03"""
+        was = cmds.undoInfo(query=True, state=True)
+        cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=was)
+        a, b, c = self._crates()
+        self._bake([a, b, c])
+        cmds.move(0, 0.5, 0, a, relative=True)
+        before = LightmapRecords.bake_state()
+        result = self._rebake()
+        self.assertEqual(sorted(result.maps), [a])
+        self.assertNotEqual(LightmapRecords.bake_state(), before)
+        cmds.undo()
+        self.assertEqual(LightmapRecords.bake_state(), before)
+        self.assertAlmostEqual(cmds.getAttr(f"{a}.translateY"), 0.5, places=6)
+
+    def test_a_rebake_is_one_undo_step(self):
+        """Re-Bake is one undo step, as a bake is. Added: 2026-12-03"""
+        was = cmds.undoInfo(query=True, state=True)
+        cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=was)
+        a, b, c = self._crates()
+        self._bake([a, b, c])
+        self._baker().rebake([b], output_dir=self.out, intensity=0.5)
+        self.assertEqual(LightmapRecords._marker_info(b)["intensity"], 0.5)
+        cmds.undo()
+        self.assertEqual(LightmapRecords._marker_info(b)["intensity"], 1.0)
+
+    def test_combine_grows_each_tile_from_its_own_island(self):
+        """Combine cuts each object's tile from its map as RGB and asks
+        ``_dilate_lightmap`` to grow its gutter from its UV coverage, keeping
+        a 0/1 coverage alpha for the pack; with no alpha the dilation returned
+        before it began, so each tile shipped whatever its old map held
+        around the island. The tile's coverage stands in for the alpha the
+        cut dropped. Planted outside each island, a value no bake wrote must
+        not reach the atlas. Backlog 2026-12-03 "Combine never dilates a
+        tile". Added: 2026-12-03"""
+        _cv, np = _cv2()
         self._split(True, legacy=True)
         real = LightmapBaker._dilate_lightmap.__func__
-        returned = []
+        returned, tiles = [], []
 
-        def spy(cls, *args, **kwargs):
-            returned.append(real(cls, *args, **kwargs))
+        def spy(cls, path, *args, **kwargs):
+            img = lmb_module.TextureBaker._read_exr(path)
+            layout = kwargs.get("uv_triangles")
+            covered = (
+                cls._coverage_mask(layout, img.shape[:2]) if layout is not None else None
+            )
+            if covered is not None:
+                planted = np.array(img[..., :3], np.float32)
+                planted[~covered] = 5.0
+                cls._write_lightmap_exr(path, planted)
+            returned.append(real(cls, path, *args, **kwargs))
+            tiles.append(lmb_module.TextureBaker._read_exr(path))
             return returned[-1]
 
         with mock.patch.object(LightmapBaker, "_dilate_lightmap", classmethod(spy)):
             self._baker().combine()
-        self.assertTrue(all(returned), returned)
+        self.assertTrue(returned and all(returned), returned)
+        for tile in tiles:
+            self.assertEqual(tile.shape[2], 4, "the coverage alpha the pack reads")
+            self.assertLess(float(tile[..., :3].max()), 5.0, "grown from the island")
+        self.assertLess(float(self._atlas().max()), 5.0)
 
     # -- saved with the scene ----------------------------------------------
     def _saved_room(self):
