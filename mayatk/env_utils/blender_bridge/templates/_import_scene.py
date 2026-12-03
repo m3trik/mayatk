@@ -16,9 +16,10 @@ and the packed game-engine maps (Metallic_Smoothness / MSAO / ORM) -- has no FBX
 slot, so every textured material's ORIGINAL image files are written to a
 ``.manifest.json`` sidecar; the Maya side rebuilds those materials natively through
 the ``GameShader`` engine (the same ``ptk.MapFactory`` classification the Blender
-side of the pair uses). Known limit: packed-into-the-.blend images with no on-disk
-file resolve to nothing here and surface as a NAMED warning per material on the
-Maya side (mirror of the file-less-entry rule), not as silently gray geometry.
+side of the pair uses). An image stored in the .blend with no on-disk file is
+written out to TEX_DIR first (``open_source``), so it crosses as a file like the
+rest; one that still resolves to nothing surfaces as a NAMED warning per material
+on the Maya side (mirror of the file-less-entry rule), not as silently gray geometry.
 
 A glTF source (.glb/.gltf) is opened by IMPORT into an emptied factory scene instead
 (``open_source``) and, since a container holds ALL its images packed, those images are
@@ -33,7 +34,6 @@ user-pickable send recipe; it belongs to the pull engine).
 # Dependency-free Blender Python at module scope: no mayatk/blendertk/pythontk imports
 # (only Blender's own bundled modules are guaranteed in the child process). blendertk
 # is imported OPTIONALLY, inside ``scene_data_sections``, and its absence is never fatal.
-import glob
 import json
 import os
 import re
@@ -228,14 +228,15 @@ def _classified_names(bpy):
     return names
 
 
-def _unpack_images(bpy):
+def _unpack_images(bpy, missing_only=False):
     """Write every PACKED image to TEX_DIR and repoint its datablock at the file.
 
     Load-bearing for a glTF source: the container holds its images, so without this
     every one of them resolves to no on-disk file -- the FBX route would write a
     file-less texture manifest (a NAMED warning and gray materials on the Maya side)
-    and the USD route's KEEP texture mode would reference nothing. A .blend needs
-    none of it; its images already point at files.
+    and the USD route's KEEP texture mode would reference nothing. A .blend's
+    images point at files already, all but one stored in it whose own file is not
+    on disk: *missing_only* writes those alone.
 
     Each file is named for the MAP TYPE its socket implies (see _map_suffix), not for
     the datablock -- the Maya-side rebuild classifies by filename, and "Image_0" is
@@ -257,6 +258,8 @@ def _unpack_images(bpy):
     taken, saved = set(), 0
     for image in bpy.data.images:
         if image.packed_file is None:
+            continue
+        if missing_only and _resolved_image_file(bpy, image):
             continue
         if image.file_format in _MAYA_UNREADABLE_FORMATS:
             # Re-encoded on save (measured on 5.1): a glTF's WebP map written as
@@ -341,6 +344,9 @@ def open_source(bpy):
     """
     if os.path.splitext(SRC_PATH)[1].lower() not in _GLTF_EXTENSIONS:
         bpy.ops.wm.open_mainfile(filepath=SRC_PATH, load_ui=False)
+        # An image stored in the .blend with no file on disk would cross as
+        # nothing: no reader of the manifest can open it.
+        _unpack_images(bpy, missing_only=True)
         return
     bpy.ops.wm.read_factory_settings(use_empty=True)
     _import_gltf(bpy)
@@ -348,269 +354,9 @@ def open_source(bpy):
     _unpack_images(bpy)
 
 
-# Tiled-image filename tokens -> the glob that finds their tiles on disk.
-# ``<UDIM>`` is Blender's standard (1001-style); ``<UVTILE>`` the u1_v1 style.
-_TILE_TOKENS = (("<UDIM>", "[0-9]" * 4), ("<UVTILE>", "u*_v*"))
-
-
-def _resolved_image_file(bpy, image):
-    """Absolute on-disk path of *image*, or None (packed-only / missing / generated).
-
-    UDIM/UVTILE sets resolve to their lowest-numbered existing tile: neither FBX
-    nor the manifest's per-file classification has a tiling concept, so one real
-    tile (logged as flattened) beats an unresolvable ``<UDIM>`` token that would
-    otherwise surface as a misleading "packed or needs relinking" warning.
-    """
-    if image is None:
-        return None
-    try:
-        path = bpy.path.abspath(image.filepath, library=image.library)
-    except Exception:
-        return None
-    if not path:
-        return None
-    path = os.path.abspath(path)
-    for token, pattern in _TILE_TOKENS:
-        if token in path:
-            # glob.escape the literal parts only -- the path itself may hold
-            # glob-special chars ([ ] * ?); the token survives escaping intact.
-            tiles = sorted(glob.glob(glob.escape(path).replace(token, pattern)))
-            if tiles:
-                print("tiled image flattened to its first tile: " + tiles[0])
-                return tiles[0]
-            return None
-    return path if os.path.isfile(path) else None
-
-
-def _maya_openable(path):
-    """*path* in a form Maya can open, or *path* itself.
-
-    Maya reads file paths through the SYSTEM ANSI code page: an image in a
-    project folder it cannot hold (Cyrillic on cp1252) became a file node
-    reading "proj ???/..." with outSize 0. pythontk's
-    ``AppLauncher.ansi_safe_path`` swaps such folders for their 8.3 names; where
-    pythontk is not importable the path passes unchanged.
-    """
-    if not path:
-        return path
-    _extend_sys_path()
-    try:
-        from pythontk.core_utils.app_launcher import AppLauncher
-    except Exception:  # noqa: BLE001 -- degrade, never fail the conversion
-        return path
-    return AppLauncher.ansi_safe_path(path)
-
-
-def _node_tree(mat):
-    """The node tree *mat* renders through, or None.
-
-    Dependency-free copy of blendertk's ``MatUtils.get_node_tree`` read (mayatk's
-    ``test_scene_import`` runs both over the same materials). ``use_nodes`` is
-    deprecated on Blender 5.x (pinned True; reading it warns) and gone in 6.0
-    (reading raises): where the RNA no longer declares it live the tree is always
-    used, and on 4.x a tree with nodes off renders nothing.
-    """
-    if mat is None:
-        return None
-    tree = getattr(mat, "node_tree", None)
-    rna = getattr(mat, "bl_rna", None)
-    prop = rna.properties.get("use_nodes") if rna is not None else None
-    if prop is None or getattr(prop, "is_deprecated", False):
-        return tree
-    return tree if tree is not None and mat.use_nodes else None
-
-
-def _material_files(bpy, mat):
-    """(files, image_node_count) -- every image-texture file feeding *mat*.
-
-    Free-form walk of the whole node tree (node groups included), matching the
-    Maya-side history walk: the manifest carries EVERYTHING; classification into
-    map types happens Maya-side via the shared filename taxonomy.
-    """
-    files = []
-    node_count = 0
-
-    def walk(tree, seen):
-        nonlocal node_count
-        if tree is None or tree in seen:
-            return
-        seen.add(tree)
-        for node in tree.nodes:
-            if node.bl_idname == "ShaderNodeTexImage":
-                if node.image is not None:
-                    node_count += 1
-                path = _maya_openable(_resolved_image_file(bpy, node.image))
-                if path and path not in files:
-                    files.append(path)
-            elif node.bl_idname == "ShaderNodeGroup":
-                walk(node.node_tree, seen)
-
-    walk(_node_tree(mat), set())
-    return files, node_count
-
-
-# Principled input -> the manifest's logical-channel vocabulary (resolved Maya-side
-# through ``ptk.MapRegistry.resolve_type_from_channel``). Copy of blendertk's
-# ``MayaBridge._PRINCIPLED_CHANNELS``; both socket spellings survive a Blender rename.
-# ``Normal`` is absent on purpose -- see ``_material_slots``.
-_PRINCIPLED_CHANNELS = {
-    "Base Color": "baseColor",
-    "Metallic": "metallic",
-    "Roughness": "roughness",
-    "Alpha": "opacity",
-    "Emission Color": "emission",
-    "Emission": "emission",
-    "Specular IOR Level": "specularWeight",
-    "Specular": "specularWeight",
-    "Specular Tint": "specular",
-    "Diffuse Roughness": "diffuseRoughness",
-    "Anisotropic": "anisotropy",
-    "Transmission Weight": "transmission",
-    "Subsurface Weight": "subsurface",
-    "Subsurface Scale": "subsurfaceRadius",
-    "Coat Weight": "coat",
-    "Coat Tint": "coatColor",
-    "Coat Roughness": "coatRoughness",
-    "Sheen Weight": "sheen",
-    "Sheen Tint": "sheenColor",
-    "Sheen Roughness": "sheenRoughness",
-}
-
-
-def _material_slots(bpy, mat):
-    """{logical channel: file} for images whose destination is UNAMBIGUOUS.
-
-    Dependency-free copy of blendertk's ``MayaBridge._material_slots`` (this script
-    cannot import blendertk; mayatk's ``test_scene_import`` runs both over the same
-    graphs). The Maya side places textures by FILENAME, and a file named after a
-    product ("crate.png") classifies to nothing -- this map, traced from the graph,
-    is what lets the rebuild wire it anyway. Each image OUTPUT SOCKET is followed
-    forward to a Principled input through the converter nodes (Normal Map, Bump,
-    Invert, Separate Color, AO multiply); only a socket reaching exactly one channel
-    counts, and only a channel exactly one image claims is kept -- a packed map's
-    identity lives in its filename. ``Normal`` counts only through a Normal Map
-    (normal) or a Bump (bump) node. Node groups are not traced.
-    """
-    tree = _node_tree(mat)
-    if tree is None:
-        return {}
-
-    outgoing = {}
-    by_socket = {}
-    for link in tree.links:
-        outgoing.setdefault(link.from_node.name, []).append(link)
-        by_socket.setdefault((link.from_node.name, link.from_socket.name), []).append(
-            link
-        )
-
-    def follow(links, via_bump, via_normal_map, seen):
-        found = set()
-        for link in links:
-            to_node = link.to_node
-            if to_node.bl_idname == "ShaderNodeBsdfPrincipled":
-                socket = link.to_socket.name
-                if socket == "Normal":
-                    if via_normal_map:
-                        found.add("normal")
-                    elif via_bump:
-                        found.add("bump")
-                else:
-                    channel = _PRINCIPLED_CHANNELS.get(socket)
-                    if channel:
-                        found.add(channel)
-                continue
-            if to_node.name in seen:
-                continue
-            found |= follow(
-                outgoing.get(to_node.name, []),
-                via_bump or to_node.bl_idname == "ShaderNodeBump",
-                via_normal_map or to_node.bl_idname == "ShaderNodeNormalMap",
-                seen | {to_node.name},
-            )
-        return found
-
-    candidates = {}
-    for node in tree.nodes:
-        if node.bl_idname != "ShaderNodeTexImage" or node.image is None:
-            continue
-        path = _resolved_image_file(bpy, node.image)
-        if not path:
-            continue
-        for socket in node.outputs:
-            links = by_socket.get((node.name, socket.name))
-            if not links:
-                continue
-            channels = follow(links, False, False, {node.name})
-            if len(channels) == 1:
-                candidates.setdefault(next(iter(channels)), []).append(path)
-
-    return {
-        channel: paths[0]
-        for channel, paths in candidates.items()
-        if len(set(paths)) == 1
-    }
-
-
-def collect_texture_manifest(bpy):
-    """Manifest entries for every textured material on an exportable object,
-    plus the full list of scene-material names (returned as a pair).
-
-    One entry per material (Blender shares material datablocks natively -- the
-    Maya-side memoization problem cannot arise here); ``objects`` merges every
-    user so the Maya side has an object-level fallback when the FBX importer
-    renames materials. Materials with no image nodes are skipped (their flat
-    colors ride the FBX fine); materials whose image nodes all failed to resolve
-    to disk files are written file-less so the Maya side warns BY NAME.
-    """
-    entries = []
-    by_material = {}
-    # EVERY material name on an exportable object, textured or not. The Maya
-    # side excludes these exact spellings from its rename-on-clash suffix
-    # match: an untextured "Mat2" alongside textured "Mat" must never be
-    # claimed as "Mat renamed to Mat2".
-    scene_materials = []
-    # The ACTIVE scene's objects only -- the FBX exporter exports exactly that
-    # set, and bpy.data.objects would drag in other scenes / unlinked objects,
-    # producing entries nothing Maya-side can ever match.
-    for obj in bpy.context.scene.objects:
-        if obj.type != "MESH":
-            continue
-        for slot in obj.material_slots:
-            mat = slot.material
-            if mat is None:
-                continue
-            if mat.name not in scene_materials:
-                scene_materials.append(mat.name)
-            if mat.name in by_material:
-                entry = by_material[mat.name]
-                if obj.name not in entry["objects"]:
-                    entry["objects"].append(obj.name)
-                continue
-            files, image_nodes = _material_files(bpy, mat)
-            if image_nodes == 0:
-                continue
-            entry = {
-                "name": mat.name,
-                "shader_type": "principled_bsdf",
-                "fbx_material": mat.name,
-                "objects": [obj.name],
-                "files": files,
-                # Rides ALONGSIDE files, as blendertk's send manifest does: the
-                # Maya-side rebuild classifies by filename first and rescues only
-                # the images that classify to nothing through these.
-                "slots": {
-                    channel: _maya_openable(path)
-                    for channel, path in _material_slots(bpy, mat).items()
-                },
-            }
-            by_material[mat.name] = entry
-            entries.append(entry)
-            print(
-                "manifest: {} ({} texture file(s) resolved of {} image node(s))".format(
-                    mat.name, len(files), image_nodes
-                )
-            )
-    return entries, scene_materials
+# The material readers both conversion scripts share: one text, placed here at
+# render (``BlenderSceneImport.render_script``; ``templates/_material_readers.py``).
+__MATERIAL_READERS__
 
 
 #: Everything Maya cannot hold in a node name. Blender allows ``.``, spaces and a

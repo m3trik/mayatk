@@ -65,6 +65,10 @@ _logger = logging.getLogger(__name__)
 
 _IMPORT_TEMPLATE = _TEMPLATE_DIR / "_import_scene.py"
 _IMPORT_TEMPLATE_USD = _TEMPLATE_DIR / "_import_scene_usd.py"
+#: The texts both conversion templates share, by the placeholder each is placed
+#: at when a script is rendered (``BlenderSceneImport.render_script``): one text
+#: in place of a copy per template.
+_SHARED_TEXTS = {"MATERIAL_READERS": _TEMPLATE_DIR / "_material_readers.py"}
 _BAKE_TEMPLATE = _TEMPLATE_DIR / "_bake_scene.py"
 #: What a bake makes of one source: BUMP it whenever the bake changes for the same
 #: input -- this engine's import_payload, the bake template, the FBX take engine
@@ -105,7 +109,8 @@ SUPPORTED_EXTENSIONS = (".blend",)
 # *scenes*" for get_importable_scenes (the Reference Manager's browse), and a glTF
 # is a delivery container, not a scene. A glTF's images are PACKED in the container,
 # so the conversion unpacks them to a source-keyed texture dir first (both routes
-# reference textures on disk -- see _texture_dir).
+# reference textures on disk -- see _texture_dir); a .blend's are unpacked there
+# too where one is stored in the file with no file of its own on disk.
 GLTF_EXTENSIONS = (".glb", ".gltf")
 
 # Everything convert() will open, whatever it is called with.
@@ -260,7 +265,8 @@ class _BlenderSceneImportInternal(object):
 
     @staticmethod
     def _texture_dir(src: str) -> str:
-        """Where a glTF source's PACKED images are unpacked to, for both routes.
+        """Where a source's PACKED images are unpacked to, for both routes: all
+        of a glTF's, and a .blend's that have no file of their own on disk.
 
         Keyed on the SOURCE's identity (path + mtime + size) rather than on the
         conversion's cache slot, for two reasons: the unpacked set is identical
@@ -495,6 +501,15 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
 
     # ------------------------------------------------------------------ conversion
     @staticmethod
+    def _shared_texts() -> Dict[str, str]:
+        """``{placeholder: text}`` for the texts both conversion templates share
+        (:data:`_SHARED_TEXTS`): what a template's text needs placed in it to be
+        the script it describes."""
+        return {
+            key: path.read_text(encoding="utf-8") for key, path in _SHARED_TEXTS.items()
+        }
+
+    @staticmethod
     def _template(via: str):
         """The conversion template for *via*; raises on an unknown route."""
         try:
@@ -517,8 +532,11 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
     ) -> str:
         """Render the Blender-side conversion script (exposed for tests/preview).
 
-        *texture_dir*: where the template unpacks a glTF source's packed images
-        (empty = no unpack, the .blend case). See :meth:`_texture_dir`.
+        The script is its route's template with the texts both routes share
+        placed in it (:meth:`_shared_texts`) and this run's values filled in.
+
+        *texture_dir*: where the template unpacks the source's packed images
+        (empty = no unpack). See :meth:`_texture_dir`.
 
         *rig_mode* (:data:`pythontk.RIG_MODES`): how the rig logic travels, on
         BOTH routes. Under ``rig`` this package's capability manifest rides into
@@ -538,6 +556,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
 
             capability = json.dumps(RigGraphBuilder.capability())
         context = {
+            # First: a shared text holds no placeholder of its own.
+            **self._shared_texts(),
             "SRC_PATH": str(src_path).replace("\\", "/"),
             "INCLUDE_ANIMATION": repr(bool(include_animation)),
             "TEX_DIR": str(texture_dir or "").replace("\\", "/"),
@@ -584,9 +604,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         minutes, and a fixed budget kills one that is still working (measured on the
         mirror pull); a caller with a UI stops the run through *on_output* instead.
 
-        *texture_dir*: destination for a glTF source's unpacked images; defaults to
-        the source-keyed dir :meth:`_texture_dir` allocates. Inert for a .blend,
-        whose images already reference files on disk.
+        *texture_dir*: destination for the source's unpacked images (a glTF's, and
+        a .blend's that are stored in it with no file on disk); defaults to the
+        source-keyed dir :meth:`_texture_dir` allocates.
         """
         src = os.path.abspath(os.path.expanduser(os.path.expandvars(str(src_path))))
         if not os.path.isfile(src):
@@ -595,7 +615,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             raise ValueError(
                 f"Unsupported scene format: {src} (expected {CONVERTIBLE_EXTENSIONS})"
             )
-        if self._is_gltf(src) and texture_dir is None:
+        if texture_dir is None:
             texture_dir = self._texture_dir(src)
         blender_exe = self.require_blender()
         self.logger.info(f"Converting {os.path.basename(src)} via {blender_exe} ...")
@@ -696,11 +716,12 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
     def _cache_key(cls, src: str, script_opts: Dict[str, Any], via: str = "usd") -> str:
         """Deterministic tag for the conversion cache: scene identity (path +
         mtime + size), the Blender-side options that shape the artifact, and
-        the conversion template's own identity (per *via*) -- a template fix
-        must invalidate stale cached payloads, or a retry after an upgrade
-        replays the old bug."""
+        the conversion template's own identity (per *via*, with the texts it
+        shares) -- a template fix must invalidate stale cached payloads, or a
+        retry after an upgrade replays the old bug."""
         return ptk.CachedArtifact.key(
-            sorted(script_opts.items()), files=[src, cls._template(via)]
+            sorted(script_opts.items()),
+            files=[src, cls._template(via), *_SHARED_TEXTS.values()],
         )
 
     def _cached_conversion(

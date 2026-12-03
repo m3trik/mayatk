@@ -28,6 +28,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import maya.cmds as cmds
 
@@ -42,6 +43,15 @@ from mayatk.env_utils.blender_bridge._scene_import import (
 from base_test import MayaTkTestCase
 
 
+def _template_text(path):
+    """A conversion template's text with the texts both templates share placed in
+    it (``BlenderSceneImport._shared_texts``): the script's source, its per-run
+    values aside. A template that shares none reads as it is."""
+    return ptk.StrUtils.replace_delimited(
+        Path(path).read_text(encoding="utf-8"), BlenderSceneImport._shared_texts()
+    )
+
+
 def _template_function(path, name, deps=()):
     """*name* lifted out of a conversion template and executed in isolation.
 
@@ -49,7 +59,7 @@ def _template_function(path, name, deps=()):
     imported at all; a drift guard over one of their definitions has to compile just
     that definition (plus the *deps* it closes over) into a namespace of its own.
     """
-    src = path.read_text(encoding="utf-8")
+    src = _template_text(path)
     wanted = set(deps) | {name}
     picked = [
         node
@@ -78,7 +88,7 @@ class TestSceneImportTemplate(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.txt = _IMPORT_TEMPLATE.read_text(encoding="utf-8")
+        cls.txt = _template_text(_IMPORT_TEMPLATE)
 
     def test_template_exists_and_is_hidden(self):
         self.assertTrue(_IMPORT_TEMPLATE.is_file())
@@ -329,9 +339,9 @@ class TestSceneImportRendering(unittest.TestCase):
         mat = SimpleNamespace(use_nodes=True, node_tree=tree)
         bpy = SimpleNamespace(path=SimpleNamespace(abspath=lambda p, library=None: p))
         wanted = {"_material_files", "_resolved_image_file", "_maya_openable"}
-        wanted |= {"_extend_sys_path", "_node_tree"}
+        wanted |= {"_extend_sys_path", "_node_tree", "_file_on_disk", "_image_path"}
         for template in (si._IMPORT_TEMPLATE, si._IMPORT_TEMPLATE_USD):
-            tree = ast.parse(template.read_text(encoding="utf-8"))
+            tree = ast.parse(_template_text(template))
             body = [
                 n
                 for n in tree.body
@@ -383,36 +393,39 @@ class TestPullManifestSlots(unittest.TestCase):
     carrier alike.
 
     The templates cannot import blendertk (the target's Blender may not have it),
-    so they carry a dependency-free copy of ``MayaBridge._material_slots``; the
-    drift guard below runs blendertk's own method -- lifted from its source by
-    AST -- and the copy over the same graphs. The node-tree gate rides along:
-    the method reaches the tree through ``cls._node_tree`` (blendertk's
-    ``MatUtils.get_node_tree``, lifted the same way), the copy through its
-    inlined ``_node_tree``, and the graphs include a 4.x material with nodes off
-    and a 6.0 one with no ``use_nodes`` at all.
+    so they LIST a material's nodes and links and hand the listing to the one walk
+    every reader shares (``ptk.MaterialWalk``, which blendertk's own reader runs):
+    one text for both templates (``templates/_material_readers.py``). Its copy of
+    Blender's node table is held to blendertk's by the corpus run over both
+    (``m3trik/tests/material_corpus``); here the listing is read over duck-typed
+    graphs, a 4.x material with nodes off and a 6.0 one with no ``use_nodes`` among
+    them.
     """
 
     TEMPLATES = (si._IMPORT_TEMPLATE, si._IMPORT_TEMPLATE_USD)
-    BTK_BRIDGE = (
-        Path(__file__).resolve().parents[2]
-        / "blendertk"
-        / "blendertk"
-        / "env_utils"
-        / "maya_bridge"
-        / "_maya_bridge.py"
-    )
 
     # -- a duck-typed Blender material graph ------------------------------------
     class _Socket:
-        def __init__(self, name):
-            self.name = name
+        def __init__(self, identifier, value=None):
+            self.identifier = self.name = identifier
+            self.is_linked = False
+            if value is not None:
+                self.default_value = value
 
     class _Node:
-        def __init__(self, name, bl_idname, outputs=(), image=None):
-            self.name = name
-            self.bl_idname = bl_idname
-            self.outputs = [TestPullManifestSlots._Socket(n) for n in outputs]
-            self.image = image
+        def __init__(self, name, bl_idname, image=None, settings=None, values=None):
+            self.name, self.bl_idname, self.image = name, bl_idname, image
+            self.inputs = [
+                TestPullManifestSlots._Socket(k, v) for k, v in (values or {}).items()
+            ]
+            self.bl_rna = SimpleNamespace(
+                properties=[
+                    SimpleNamespace(identifier=k, type="ENUM", is_enum_flag=False)
+                    for k in settings or {}
+                ]
+            )
+            for key, value in (settings or {}).items():
+                setattr(self, key, value)
 
     class _Link:
         def __init__(self, from_node, from_socket, to_node, to_socket):
@@ -425,66 +438,95 @@ class TestPullManifestSlots(unittest.TestCase):
         return self._Node(
             name,
             "ShaderNodeTexImage",
-            ("Color", "Alpha"),
             SimpleNamespace(filepath=path, library=None),
         )
 
     def _material(self, nodes, links):
         tree = type("Tree", (), {})()  # hashable, as a node tree is
         tree.nodes, tree.links = nodes, links
-        return SimpleNamespace(use_nodes=True, node_tree=tree)
+        return SimpleNamespace(use_nodes=True, node_tree=tree, name="Mat")
 
     def _graphs(self):
-        """Named cases, mirroring blendertk's own slot-trace checks."""
+        """``(graphs, paths, expected slots)``: named cases, mirroring
+        blendertk's own slot checks."""
         d = self.tmp
         paths = {n: os.path.join(d, n) for n in ("crate.png", "orm.png", "nrm.png")}
         for p in paths.values():
             with open(p, "w") as fh:
                 fh.write("x")
         L = self._Link
-        cases = {}
-        bsdf = self._Node("BSDF", "ShaderNodeBsdfPrincipled")
-        img = self._image("img", paths["crate.png"])
-        cases["direct base color"] = (
-            [img, bsdf],
-            [L(img, "Color", bsdf, "Base Color")],
-        )
-        bsdf = self._Node("BSDF", "ShaderNodeBsdfPrincipled")
-        img = self._image("img", paths["crate.png"])
+        cases, expected = {}, {}
+
+        def surface():
+            return self._Node("BSDF", "ShaderNodeBsdfPrincipled")
+
+        bsdf, img = surface(), self._image("img", paths["crate.png"])
+        cases["direct base color"] = ([img, bsdf], [L(img, "Color", bsdf, "Base Color")])
+        expected["direct base color"] = {"baseColor": paths["crate.png"]}
+
+        bsdf, img = surface(), self._image("img", paths["crate.png"])
         cases["color + alpha off one image"] = (
             [img, bsdf],
             [L(img, "Color", bsdf, "Base Color"), L(img, "Alpha", bsdf, "Alpha")],
         )
-        bsdf = self._Node("BSDF", "ShaderNodeBsdfPrincipled")
-        img = self._image("img", paths["nrm.png"])
+        expected["color + alpha off one image"] = {
+            "baseColor": paths["crate.png"],
+            "opacity": paths["crate.png"],
+        }
+
+        bsdf, img = surface(), self._image("img", paths["nrm.png"])
         nmap = self._Node("nmap", "ShaderNodeNormalMap")
         cases["normal map chain"] = (
             [img, nmap, bsdf],
             [L(img, "Color", nmap, "Color"), L(nmap, "Normal", bsdf, "Normal")],
         )
-        bsdf = self._Node("BSDF", "ShaderNodeBsdfPrincipled")
-        img = self._image("img", paths["orm.png"])
-        sep = self._Node("sep", "ShaderNodeSeparateColor")
+        expected["normal map chain"] = {"normal": paths["nrm.png"]}
+
+        # A packed map: the older entry states a channel only where the receiver
+        # reads the file the same way (a scalar from its FIRST component); one
+        # read from another component stays the file name's.
+        bsdf, img = surface(), self._image("img", paths["orm.png"])
+        sep = self._Node("sep", "ShaderNodeSeparateColor", settings={"mode": "RGB"})
         cases["packed map"] = (
             [img, sep, bsdf],
             [
                 L(img, "Color", sep, "Color"),
+                L(sep, "Red", bsdf, "Metallic"),
                 L(sep, "Green", bsdf, "Roughness"),
-                L(sep, "Blue", bsdf, "Metallic"),
             ],
         )
-        bsdf = self._Node("BSDF", "ShaderNodeBsdfPrincipled")
+        expected["packed map"] = {"metallic": paths["orm.png"]}
+
+        bsdf = surface()
         a = self._image("a", paths["crate.png"])
         b = self._image("b", paths["orm.png"])
-        mix = self._Node("mix", "ShaderNodeMix")
+        mix = self._Node("mix", "ShaderNodeMix", settings={"blend_type": "MULTIPLY"})
         cases["two images into one channel"] = (
             [a, b, mix, bsdf],
             [
-                L(a, "Color", mix, "A"),
-                L(b, "Color", mix, "B"),
-                L(mix, "Result", bsdf, "Base Color"),
+                L(a, "Color", mix, "A_Color"),
+                L(b, "Color", mix, "B_Color"),
+                L(mix, "Result_Color", bsdf, "Base Color"),
             ],
         )
+        expected["two images into one channel"] = {}
+
+        bsdf, img = surface(), self._image("img", paths["crate.png"])
+        tint = self._Node("tint", "ShaderNodeMix", settings={"blend_type": "MULTIPLY"})
+        cases["a map tinted by a constant"] = (
+            [img, tint, bsdf],
+            [L(img, "Color", tint, "A_Color"), L(tint, "Result_Color", bsdf, "Base Color")],
+        )
+        expected["a map tinted by a constant"] = {"baseColor": paths["crate.png"]}
+
+        bsdf, img = surface(), self._image("img", paths["crate.png"])
+        invert = self._Node("invert", "ShaderNodeInvert", values={"Fac": 1.0})
+        cases["an inverted map"] = (
+            [img, invert, bsdf],
+            [L(img, "Color", invert, "Color"), L(invert, "Color", bsdf, "Roughness")],
+        )
+        expected["an inverted map"] = {}
+
         graphs = {k: self._material(*v) for k, v in cases.items()}
         # The gate's builds. 4.x declares a live ``use_nodes``, and a tree with
         # nodes off renders nothing; 6.0 declares none, and the tree is the
@@ -495,11 +537,13 @@ class TestPullManifestSlots(unittest.TestCase):
             properties={"use_nodes": SimpleNamespace(is_deprecated=False)}
         )
         graphs["4.x: nodes off"] = off
+        expected["4.x: nodes off"] = {}
         gone = self._material(*cases["direct base color"])
         del gone.use_nodes
         gone.bl_rna = SimpleNamespace(properties={})
         graphs["6.0: no use_nodes"] = gone
-        return graphs, paths
+        expected["6.0: no use_nodes"] = {"baseColor": paths["crate.png"]}
+        return graphs, paths, expected
 
     def setUp(self):
         import tempfile
@@ -516,14 +560,19 @@ class TestPullManifestSlots(unittest.TestCase):
         import sys
 
         wanted = {
+            "_file_on_disk",
+            "_image_path",
             "_resolved_image_file",
             "_maya_openable",
             "_extend_sys_path",
             "_material_files",
+            "_material_document",
+            "_material_reading",
             "_material_slots",
             "_node_tree",
+            "collect_texture_manifest",
         }
-        tree = ast.parse(template.read_text(encoding="utf-8"))
+        tree = ast.parse(_template_text(template))
         body = [
             n
             for n in tree.body
@@ -532,7 +581,7 @@ class TestPullManifestSlots(unittest.TestCase):
                 isinstance(n, ast.Assign)
                 and any(
                     isinstance(t, ast.Name)
-                    and t.id in ("_TILE_TOKENS", "_PRINCIPLED_CHANNELS")
+                    and t.id in ("_TILE_TOKENS", "_NODE_TABLE", "_GROUP_DEPTH")
                     for t in n.targets
                 )
             )
@@ -541,97 +590,73 @@ class TestPullManifestSlots(unittest.TestCase):
         exec(compile(ast.Module(body, []), str(template), "exec"), ns)
         return ns
 
-    def _blendertk_gate(self):
-        """blendertk's ``MatUtils.get_node_tree`` (and the RNA probe it reads),
-        lifted from its source -- blendertk is not importable here."""
-        source = self.BTK_BRIDGE.parents[2] / "mat_utils" / "_mat_utils.py"
-        tree = ast.parse(source.read_text(encoding="utf-8"))
-        picked = {}
-        for cls_name, fn_name in (
-            ("_MatUtilsInternal", "_nodes_always_on"),
-            ("MatUtils", "get_node_tree"),
-        ):
-            cls_node = next(
-                n
-                for n in tree.body
-                if isinstance(n, ast.ClassDef) and n.name == cls_name
-            )
-            fn = next(
-                n
-                for n in cls_node.body
-                if isinstance(n, ast.FunctionDef) and n.name == fn_name
-            )
-            fn.decorator_list = []
-            picked[fn_name] = fn
-        ns = {}
-        exec(compile(ast.Module(list(picked.values()), []), str(source), "exec"), ns)
-        ns["_MatUtilsInternal"] = type(
-            "_MatUtilsInternal",
-            (),
-            {"_nodes_always_on": staticmethod(ns["_nodes_always_on"])},
-        )
-        return ns["get_node_tree"]
+    def test_both_templates_place_the_one_shared_text(self):
+        """One text, never a copy per template: each names where it goes, and the
+        script rendered from it defines each collector once."""
+        for template in self.TEMPLATES:
+            raw = template.read_text(encoding="utf-8")
+            names = [
+                n.name
+                for n in ast.parse(_template_text(template)).body
+                if isinstance(n, ast.FunctionDef)
+            ]
+            with self.subTest(template=template.name):
+                self.assertEqual(raw.count("__MATERIAL_READERS__"), 1)
+                self.assertNotIn("def _material_slots", raw)
+                for name in ("_material_files", "_material_slots", "collect_texture_manifest"):
+                    self.assertEqual(names.count(name), 1, name)
 
-    def _blendertk_slots(self):
-        """blendertk's ``MayaBridge._material_slots`` + its channel table, lifted
-        from its source (the method is exec'd against a stub ``cls`` whose
-        ``_node_tree`` is blendertk's own gate, lifted the same way)."""
-        if not self.BTK_BRIDGE.is_file():
-            self.skipTest("blendertk source not beside mayatk")
-        from typing import Dict, List
+    def test_the_shared_text_changes_the_conversions_cache_key(self):
+        """A fix to the shared readers must miss a payload cached before it."""
+        before = si.BlenderSceneImport._cache_key(__file__, {}, "fbx")
+        with tempfile.TemporaryDirectory() as folder:
+            other = Path(folder) / "_material_readers.py"
+            other.write_text("# another text\n", encoding="utf-8")
+            with mock.patch.dict(si._SHARED_TEXTS, {"MATERIAL_READERS": other}):
+                self.assertNotEqual(
+                    si.BlenderSceneImport._cache_key(__file__, {}, "fbx"), before
+                )
 
-        tree = ast.parse(self.BTK_BRIDGE.read_text(encoding="utf-8"))
-        cls_node = next(
-            n
-            for n in tree.body
-            if isinstance(n, ast.ClassDef) and n.name == "MayaBridge"
-        )
-        method = next(
-            n
-            for n in cls_node.body
-            if isinstance(n, ast.FunctionDef) and n.name == "_material_slots"
-        )
-        method.decorator_list = []
-        table = next(
-            n
-            for n in cls_node.body
-            if isinstance(n, ast.Assign)
-            and any(
-                isinstance(t, ast.Name) and t.id == "_PRINCIPLED_CHANNELS"
-                for t in n.targets
-            )
-        )
-        ns = {"Dict": Dict, "List": List}
-        exec(compile(ast.Module([table, method], []), str(self.BTK_BRIDGE), "exec"), ns)
-        stub = type(
-            "Stub",
-            (),
-            {
-                "_PRINCIPLED_CHANNELS": ns["_PRINCIPLED_CHANNELS"],
-                "_resolved_image_file": staticmethod(
-                    lambda image: image.filepath if image else None
-                ),
-                "_node_tree": staticmethod(self._blendertk_gate()),
-            },
-        )
-        channels = ns["_PRINCIPLED_CHANNELS"]
-        return (lambda mat: ns["_material_slots"](stub, mat)), channels
+    def test_the_node_table_names_only_the_walks_kinds(self):
+        ns = self._template_ns(self.TEMPLATES[0])
+        known = set(ptk.MaterialWalk.KINDS) | {
+            ptk.MaterialWalk.GROUP_INPUT,
+            ptk.MaterialWalk.GROUP_OUTPUT,
+        }
+        for node_type, entry in ns["_NODE_TABLE"].items():
+            kind = entry["kind"]
+            kinds = list(kind["kinds"].values()) if isinstance(kind, dict) else [kind]
+            with self.subTest(node_type=node_type):
+                self.assertLessEqual(set(kinds), known)
 
-    def test_the_copy_traces_what_blendertk_traces(self):
-        btk_slots, btk_channels = self._blendertk_slots()
-        graphs, _ = self._graphs()
+    def test_the_listing_reads_as_the_one_walk_reads_it(self):
+        graphs, _, expected = self._graphs()
         for template in self.TEMPLATES:
             ns = self._template_ns(template)
-            with self.subTest(template=template.name, part="channel table"):
-                self.assertEqual(ns["_PRINCIPLED_CHANNELS"], btk_channels)
             for name, mat in graphs.items():
                 with self.subTest(template=template.name, case=name):
-                    self.assertEqual(
-                        ns["_material_slots"](self.bpy, mat), btk_slots(mat)
-                    )
+                    self.assertEqual(ns["_material_slots"](self.bpy, mat), expected[name])
+
+    def test_a_reading_states_what_the_older_slots_cannot(self):
+        """The reading behind the slots keeps the component and the inversion."""
+        graphs, paths, _ = self._graphs()
+        ns = self._template_ns(self.TEMPLATES[0])
+        packed = ns["_material_reading"](self.bpy, graphs["packed map"])
+        self.assertEqual(
+            packed["maps"],
+            [
+                {"channel": "metallic", "file": paths["orm.png"], "output": "r"},
+                {"channel": "roughness", "file": paths["orm.png"], "output": "g"},
+            ],
+        )
+        inverted = ns["_material_reading"](self.bpy, graphs["an inverted map"])
+        self.assertEqual(
+            inverted["maps"],
+            [{"channel": "roughness", "file": paths["crate.png"], "scale": -1.0, "bias": 1.0}],
+        )
 
     def test_the_pull_manifest_carries_a_slot_for_a_token_less_texture(self):
-        graphs, paths = self._graphs()
+        graphs, paths, _ = self._graphs()
         mat = graphs["color + alpha off one image"]
         mat.name = "A5CrateMat"
         obj = SimpleNamespace(
@@ -645,14 +670,6 @@ class TestPullManifestSlots(unittest.TestCase):
         )
         for template in self.TEMPLATES:
             ns = self._template_ns(template)
-            tree = ast.parse(template.read_text(encoding="utf-8"))
-            collect = next(
-                n
-                for n in tree.body
-                if isinstance(n, ast.FunctionDef)
-                and n.name == "collect_texture_manifest"
-            )
-            exec(compile(ast.Module([collect], []), str(template), "exec"), ns)
             entries, _ = ns["collect_texture_manifest"](bpy)
             with self.subTest(template=template.name):
                 self.assertEqual(len(entries), 1)
@@ -1248,7 +1265,7 @@ class TestSceneImportGltfSource(unittest.TestCase):
                 # The default cube/camera/light must not ride along.
                 self.assertIn("read_factory_settings(use_empty=True)", txt)
                 # A container's images are packed by definition.
-                self.assertIn("def _unpack_images(bpy):", txt)
+                self.assertIn("def _unpack_images(bpy, missing_only=False):", txt)
                 # Files are named for the SOCKET they feed, not the datablock --
                 # a glTF's "Image_0" classifies as nothing on the Maya side.
                 self.assertIn("def _classified_names(bpy):", txt)
@@ -1272,7 +1289,7 @@ class TestSceneImportGltfSource(unittest.TestCase):
     @staticmethod
     def _template_source(template, name):
         """The source text of one top-level definition in *template*."""
-        src = template.read_text(encoding="utf-8")
+        src = _template_text(template)
         node = next(
             n
             for n in ast.parse(src).body
@@ -1418,12 +1435,46 @@ class TestSceneImportGltfSource(unittest.TestCase):
             self.assertIsNone(suffix_for({"Subsurface Weight"}))
             self.assertIsNone(suffix_for(set()))
 
-    def test_render_leaves_the_texture_dir_empty_for_a_blend(self):
-        # No unpack for a .blend -- its images already point at files on disk,
-        # and _unpack_images no-ops on an empty TEX_DIR.
+    def test_render_leaves_the_texture_dir_empty_when_given_none(self):
+        # Rendered with no texture dir, nothing is unpacked: _unpack_images
+        # no-ops on an empty TEX_DIR. (A conversion always gives one.)
         script = self.eng.render_script(r"C:\s.blend", "C:/tmp/o.fbx", via="fbx")
         self.assertIn('TEX_DIR = r""', script)
         compile(script, "_import_scene_rendered.py", "exec")
+
+    def test_a_blend_gets_a_texture_dir_too(self):
+        """REGRESSION (2026-12-02): an image stored in a .blend, its file not on
+        disk, crossed as nothing: the unpack ran for a glTF alone, and a .blend's
+        conversion was handed no folder to write into."""
+        with tempfile.TemporaryDirectory() as folder:
+            src = os.path.join(folder, "scene.blend")
+            with open(src, "w") as fh:
+                fh.write("x")
+            rendered = {}
+
+            def render(opened, out_path, **kwargs):
+                rendered.update(kwargs)
+                return "pass"
+
+            with mock.patch.object(self.eng, "require_blender", return_value="blender"), \
+                    mock.patch.object(self.eng, "render_script", side_effect=render), \
+                    mock.patch.object(
+                        self.eng,
+                        "_run_script",
+                        return_value=SimpleNamespace(duration=0.0, artifact=src),
+                    ):
+                self.eng.convert(src, os.path.join(folder, "out.fbx"), via="fbx")
+            self.assertEqual(rendered.get("texture_dir"), self.eng._texture_dir(src))
+
+    def test_a_blends_unpack_writes_only_what_has_no_file(self):
+        for template in (si._IMPORT_TEMPLATE, si._IMPORT_TEMPLATE_USD):
+            opened = self._template_source(template, "open_source")
+            unpack = self._template_source(template, "_unpack_images")
+            with self.subTest(template=template.name):
+                self.assertIn("_unpack_images(bpy, missing_only=True)", opened)
+                self.assertIn(
+                    "if missing_only and _resolved_image_file(bpy, image):", unpack
+                )
 
 
 class TestRigModeMayaSide(unittest.TestCase):
@@ -5146,7 +5197,6 @@ class TestUsdPullRouteContracts(unittest.TestCase):
         the SHADER_TYPE rebuild, not usdPreviewSurface -- so the FBX route's
         manifest rides the USD and the USD branch replays it (live-verified:
         ORM split + bump normal identical to the FBX leg)."""
-        import ast
         import inspect
 
         text = self.TEMPLATE.read_text(encoding="utf-8")
@@ -5154,15 +5204,10 @@ class TestUsdPullRouteContracts(unittest.TestCase):
             "materials, scene_materials = collect_texture_manifest(bpy)", text
         )
         self.assertIn('"materials": materials or []', text)
-        # the collectors are the FBX template's copies -- AST-identical
+        # the collectors are the FBX template's own: one text, placed in both
         fbx_text = (si._TEMPLATE_DIR / "_import_scene.py").read_text(encoding="utf-8")
-
-        def dump(src, name):
-            fn = self._template_function_node(src, name)
-            self.assertIsNotNone(fn, name)
-            fn.body = [n for n in fn.body if not isinstance(n, ast.Expr)]
-            return ast.dump(fn)
-
+        for raw in (text, fbx_text):
+            self.assertEqual(raw.count("__MATERIAL_READERS__"), 1)
         for name in (
             "_resolved_image_file",
             "_maya_openable",
@@ -5171,7 +5216,9 @@ class TestUsdPullRouteContracts(unittest.TestCase):
             "_node_tree",
             "collect_texture_manifest",
         ):
-            self.assertEqual(dump(text, name), dump(fbx_text, name), name)
+            self.assertIsNotNone(
+                self._template_function_node(_template_text(self.TEMPLATE), name), name
+            )
         src = inspect.getsource(BlenderSceneImport.import_payload)
         self.assertIn('carrier="usd"', src)
         self.assertIn("_convert_usd_preview_shaders(merged)", src)
