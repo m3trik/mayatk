@@ -4341,6 +4341,22 @@ class TestBakeLeavesOutWhatMoves(MayaTkTestCase):
         self.assertEqual(LightmapBaker.bake_targets([self.panel]), [])
         self.assertIn("moved by the animation", LightmapBaker._nothing_to_bake([], [], [self.panel]))
 
+    def test_a_refusal_names_every_reason_it_left_objects_out(self):
+        """Bug: what moves was left out of the sentence when anything else was
+        left out too, and the Exclude set alone was counted as "all N
+        objects". Fixed: 2026-12-03"""
+        said = LightmapBaker._nothing_to_bake
+        self.assertEqual(
+            said([], ["a", "b"], ["c"]),
+            "Nothing to bake: 2 in the Exclude set, 1 moved by the animation.",
+        )
+        self.assertEqual(
+            said(["h"], ["a"], ["c", "d"]),
+            "Nothing to bake: 1 in the Exclude set, 1 hidden or templated, "
+            "2 moved by the animation.",
+        )
+        self.assertEqual(said([], ["a", "b"]), "Nothing to bake: all 2 objects are in the Exclude set.")
+
     def test_a_moving_mesh_is_no_part_of_the_room_the_baseline_reads(self):
         from mayatk.mat_utils.bake_sets import LightmapExcludeSet
 

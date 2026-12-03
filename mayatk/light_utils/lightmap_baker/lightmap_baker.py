@@ -704,27 +704,34 @@ class LightmapBaker(ptk.LoggingMixin):
 
     @staticmethod
     def _nothing_to_bake(hidden: List[str], excluded: List[str], moving: List[str] = ()) -> str:
-        """Why a bake whose every mesh was left out refused, as a sentence."""
+        """Why a bake whose every mesh was left out refused, as a sentence:
+        each reason an object was left out for, with its count."""
 
         def are(count: int) -> str:
             return "the object is" if count == 1 else f"all {count} objects are"
 
-        if moving and not hidden and not excluded:
+        reasons = [
+            f"{len(objs)} {why}"
+            for objs, why in (
+                (excluded, "in the Exclude set"),
+                (hidden, "hidden or templated"),
+                (moving, "moved by the animation"),
+            )
+            if objs
+        ]
+        if len(reasons) > 1:
+            return f"Nothing to bake: {', '.join(reasons)}."
+        if moving:
             return (
                 f"Nothing to bake: {are(len(moving))} moved by the animation, and a map "
                 "baked in one pose is wrong in every other; the room's probe lights them."
             )
-        if not hidden:
-            return f"Nothing to bake: {are(len(excluded))} in the Exclude set."
-        if not excluded:
+        if hidden:
             return (
                 f"Nothing to bake: {are(len(hidden))} hidden or templated, and "
                 "Arnold renders neither. Show them to bake them."
             )
-        return (
-            f"Nothing to bake: {len(excluded)} in the Exclude set, "
-            f"{len(hidden)} hidden or templated."
-        )
+        return f"Nothing to bake: {are(len(excluded))} in the Exclude set."
 
     # ------------------------------------------------------------------
     # The workflow -- what the panel runs, and what a script should
