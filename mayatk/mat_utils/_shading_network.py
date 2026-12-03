@@ -84,13 +84,6 @@ class _ShadingNetworkInternal:
         return [material]
 
     @staticmethod
-    def _is_clash_variant(candidate: str, want: str) -> bool:
-        """True when *candidate* is *want* modulo Maya's clash-rename digit suffix."""
-        if candidate == want:
-            return True
-        return candidate.startswith(want) and candidate[len(want) :].isdigit()
-
-    @staticmethod
     def get_texture_file_node(material, attr_name, _depth=0):
         """Locate the file texture node feeding a material attribute."""
         if _depth > 10 or not material or not attr_name:
@@ -339,7 +332,7 @@ class _ShadingNetworkInternal:
         wanted = ""
         if short_sg.startswith(old):
             wanted = desired + short_sg[len(old) :]
-        elif cls._is_clash_variant(short_sg, f"{desired}SG"):
+        elif CoreUtils.is_clash_variant(short_sg, f"{desired}SG"):
             wanted = f"{desired}SG"
         if wanted and wanted != short_sg and not cmds.objExists(wanted):
             try:

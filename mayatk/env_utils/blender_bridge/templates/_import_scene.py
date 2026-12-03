@@ -462,6 +462,16 @@ def _sanitize_prim_name(name):
     return name
 
 
+def _has_active_modifier(ob):
+    """Whether *ob* carries an active modifier, which leaves it out of its
+    linked duplicates' instance set. One that reshapes it (an Array, a Mirror)
+    makes the exporter write it a mesh of its own; an Armature deforms it per
+    object, and one shared Maya shape carries one deformation under every
+    instance. A copy of blendertk's ``MayaBridge._has_active_modifier``, held
+    to it by a test."""
+    return any(mod.show_viewport or mod.show_render for mod in ob.modifiers)
+
+
 def collect_instance_groups(bpy):
     """Blender linked duplicates -> ``[[sanitized prim names sharing one mesh], ...]``.
 
@@ -482,10 +492,9 @@ def collect_instance_groups(bpy):
 
     Recorded, never inferred: matching by geometry would also fuse
     coincidentally-identical meshes, making an edit to one silently change
-    another. And recorded only where the mesh IS shared: the exporter writes an
-    object with an active modifier a mesh of its own, which the replay must not
-    fold into the others' (a linked duplicate carrying an Array would come back
-    as the plain mesh).
+    another. And recorded only where the mesh is shared as it is: an object
+    with an active modifier is left out (``_has_active_modifier``), since the
+    replay gives every member the master's one shape.
 
     Each group is SORTED. ``scene.objects`` iterates in insertion order, so the same
     scene converted twice recorded its members in different orders -- which made the
@@ -502,7 +511,7 @@ def collect_instance_groups(bpy):
     for ob in bpy.context.scene.objects:
         if ob.type != "MESH" or ob.data is None:
             continue
-        if any(mod.show_viewport or mod.show_render for mod in ob.modifiers):
+        if _has_active_modifier(ob):
             continue
         groups.setdefault(ob.data.name, []).append(ob.name)
     recorded = [names for names in groups.values() if len(names) > 1]

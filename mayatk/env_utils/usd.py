@@ -1706,7 +1706,9 @@ class UsdUtils(ptk.HelpMixin):
             if namespace:
                 if not cmds.namespace(exists=namespace):
                     cmds.namespace(add=namespace)
-                restore_ns = cmds.namespaceInfo(currentNamespace=True, absoluteName=True)
+                restore_ns = cmds.namespaceInfo(
+                    currentNamespace=True, absoluteName=True
+                )
                 cmds.namespace(setNamespace=namespace)
             try:
                 with cls._linear_key_defaults():

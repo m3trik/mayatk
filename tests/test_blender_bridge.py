@@ -4243,12 +4243,16 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
         carries no instance section, which the engine's USD route used to refuse
         the whole import for."""
         store, fbx, usd = self._send_payloads("mtk_send_template_landing")
+        saved = os.path.join(store.dir_path(), "sent.ma")
         rendered = dict(
             EXTRA_SYS_PATH=[],
             SHADER_TYPE="standard_surface",
             CLEAR_SCENE=False,
             FRAME_VIEW=False,
-            OUT_FILE=os.path.join(store.dir_path(), "sent.ma"),
+            OUT_FILE=saved,
+            # The file the user gets, which the save's media home is named after:
+            # left as its token, it resolved a workspace from the working folder.
+            ARTIFACT_FILE=saved,
         )
         for template in ("import.py", "_save_scene.py"):
             for payload, carrier, landed in (

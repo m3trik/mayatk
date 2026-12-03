@@ -299,11 +299,29 @@ class _BlenderSceneImportInternal(object):
         return _BlenderSceneImportInternal._fbx_safe_name
 
     @staticmethod
-    def _matches_fbx_name(candidate: str, want: str) -> bool:
-        """True when *candidate* is *want* modulo Maya's clash-rename digit suffix."""
-        if candidate == want:
-            return True
-        return candidate.startswith(want) and candidate[len(want) :].isdigit()
+    def _taken_before(nodes, node_type: Optional[str] = "transform") -> set:
+        """The leaf names (namespace aside) of the scene's nodes of *node_type*
+        (``None``: every node) that are not in *nodes*, what an import created:
+        the names its clash renames can stand for."""
+        import maya.cmds as cmds
+
+        made = set(cmds.ls(nodes, long=True) or [])
+        listed = cmds.ls(type=node_type, long=True) if node_type else cmds.ls(long=True)
+        return {
+            node.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
+            for node in listed or []
+            if node not in made
+        }
+
+    @staticmethod
+    def _landed_as(leaf: str, want: str, taken: set) -> bool:
+        """Whether the import's *leaf* is *want* as Maya renamed it on a clash
+        (``CoreUtils.is_clash_variant``). Only where a node from before the import
+        holds *want* (*taken*, :meth:`_taken_before`): Maya renames only then, so
+        a name the import lacks never claims another object's."""
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        return want in taken and CoreUtils.is_clash_variant(leaf, want)
 
     @staticmethod
     def _claim_material_name(sg: str, desired: str) -> str:
@@ -899,8 +917,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 uitk's ``progress_adapter`` gives a footer bar -- fed by
                 :class:`pythontk.ProgressRelay` over the Blender conversion and the
                 import; returning ``False`` stops the conversion (the child is
-                killed) or the import between steps, with
-                :class:`pythontk.OperationCancelled`.
+                killed) or the import before its payload lands, with
+                :class:`pythontk.OperationCancelled`; once it has landed, the
+                import finishes and the request is logged (:meth:`import_payload`).
             scene_data: Land the source scene's records -- its shots, its
                 emissive groups -- from the conversion's ``shots`` / ``records``
                 sections (:meth:`_apply_scene_data`; on by default, the
@@ -1091,8 +1110,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
 
         Raises:
             RuntimeError: The manifest is of a version this reader does not
-                read (``ptk.HandoffManifest.refused``, naming both numbers);
-                nothing was imported.
+                read (``ptk.HandoffManifest.refused``, naming both numbers), or
+                a USD's sidecar is unreadable; nothing was imported.
             pythontk.OperationCancelled: *step* asked to stop before the payload
                 landed; nothing was imported.
         """
@@ -1104,6 +1123,15 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             # A hand-off from a toolkit newer than this one: a setup to fix,
             # never a scene landed without what its manifest held.
             raise RuntimeError(manifest.refused)
+        if via == "usd" and manifest.unreadable:
+            # A USD flattens its instancing and the sidecar replays it: a damaged
+            # one is refused as import_scene refuses a missing one, never a
+            # scene landed flat.
+            raise RuntimeError(
+                f"Unreadable USD sidecar: {manifest.path}. Nothing was imported "
+                "(a flat import could silently lose instancing); clear the "
+                "conversion cache or re-pull via FBX."
+            )
         files_before = set(cmds.ls(type="file") or [])
         manifest_path = manifest.path
         # What Maya's importers (and pxr) are handed: Maya opens files through the
@@ -1271,7 +1299,10 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                     self._best_effort(
                         "Texture-manifest rebuild (keeping the USD materials)",
                         lambda: self._apply_texture_manifest(
-                            manifest_path, merged, shader_type=shader_type, carrier="usd"
+                            manifest_path,
+                            merged,
+                            shader_type=shader_type,
+                            carrier="usd",
                         ),
                     )
                 # What the manifest did not rebuild (flat materials) still wears
@@ -1321,7 +1352,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 imported = self._transforms(new_nodes)
             plan.run(progress=lambda done, _total, text: report(2 + done, text))
             # LAST, and deliberately: every replay above matches nodes by the
-            # importer's spelling (``_carrier_spelling`` / ``_matches_fbx_name``), so
+            # importer's spelling (``_carrier_spelling`` / ``_landed_as``), so
             # the names may only be repaired once none of them will look again. FBX
             # only -- both residues are that importer's, and a USD prim name arrives
             # already sanitized (running the repair there would rename on signatures
@@ -1690,12 +1721,12 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         carrier has a place for a shot or an emissive group's membership, so
         they cross as data. Names resolve against *nodes* only, through the
         importer's spelling for *carrier* (``FBXASC`` off an FBX, the sanitized
-        prim off a USD) and modulo Maya's clash-rename digit -- the texture
-        manifest's convention -- so a pre-existing node of the same name is
-        never claimed. Ledger claims land on the animCurves now driving those
-        nodes, and only where a key sits. A scene that already has shots or
-        groups keeps them and gains these beside them. Best-effort by
-        contract: a bad record never costs the import.
+        prim off a USD), or Maya's clash rename of it where a node from before
+        the import holds the name (``_landed_as``), so a pre-existing node of
+        the same name is never claimed. Ledger claims land on the animCurves
+        now driving those nodes, and only where a key sits. A scene that
+        already has shots or groups keeps them and gains these beside them.
+        Best-effort by contract: a bad record never costs the import.
 
         Parameters:
             manifest: The ``ptk.HandoffManifest``, or its payload / sidecar path.
@@ -1717,6 +1748,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             if short != leaf:
                 by_leaf.setdefault(short, []).append(node)
 
+        taken = self._taken_before(nodes)
+
         def resolve(want: str) -> Optional[str]:
             target = spell(want)
             hits = list(by_leaf.get(target) or [])
@@ -1724,7 +1757,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 hits = [
                     node
                     for leaf, nodes_ in by_leaf.items()
-                    if self._matches_fbx_name(leaf, target)
+                    if self._landed_as(leaf, target, taken)
                     for node in nodes_
                 ]
             hits = list(dict.fromkeys(hits))
@@ -2614,6 +2647,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         import maya.cmds as cmds
 
         rules = BlenderSceneImport._manifest_empty_rules(manifest_path)
+        taken = _BlenderSceneImportInternal._taken_before(new_nodes) if rules else set()
         stripped = 0
         for shape in cmds.ls(new_nodes, exactType="locator", long=True) or []:
             transform = (
@@ -2627,15 +2661,13 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             short = transform.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
             if short in rules:  # exact manifest name pins the decision
                 keep = rules[short]
-            else:  # tolerate Maya's rename-on-clash digit suffix
-                keep = next(
-                    (
-                        k
-                        for want, k in rules.items()
-                        if _BlenderSceneImportInternal._matches_fbx_name(short, want)
-                    ),
-                    None,
-                )
+            else:  # Maya's clash rename of a manifest name: one decision only
+                keeps = {
+                    k
+                    for want, k in rules.items()
+                    if _BlenderSceneImportInternal._landed_as(short, want, taken)
+                }
+                keep = keeps.pop() if len(keeps) == 1 else None
             if keep is None:
                 keep = not cmds.listRelatives(
                     transform, children=True, type="transform", fullPath=True
@@ -2668,6 +2700,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         import maya.cmds as cmds
 
         rules = BlenderSceneImport._manifest_empty_rules(manifest_path, carrier="usd")
+        taken = _BlenderSceneImportInternal._taken_before(new_nodes) if rules else set()
         created = 0
         # exactType: a joint IS a transform, and a shapeless leaf joint is a
         # skeleton tip, not a point marker.
@@ -2677,15 +2710,13 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             short = transform.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
             if short in rules:  # exact manifest name pins the decision
                 keep = rules[short]
-            else:  # tolerate Maya's rename-on-clash digit suffix
-                keep = next(
-                    (
-                        k
-                        for want, k in rules.items()
-                        if _BlenderSceneImportInternal._matches_fbx_name(short, want)
-                    ),
-                    None,
-                )
+            else:  # Maya's clash rename of a manifest name: one decision only
+                keeps = {
+                    k
+                    for want, k in rules.items()
+                    if _BlenderSceneImportInternal._landed_as(short, want, taken)
+                }
+                keep = keeps.pop() if len(keeps) == 1 else None
             if keep is None:
                 keep = not cmds.listRelatives(
                     transform, children=True, type="transform", fullPath=True
@@ -2745,6 +2776,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         if not isinstance(vis, dict) or not vis:
             return 0
         spell = _BlenderSceneImportInternal._carrier_spelling(carrier)
+        taken = _BlenderSceneImportInternal._taken_before(imported)
         by_short: Dict[str, List[str]] = {}
         for node in cmds.ls(imported, type="transform") or []:
             short = node.split("|")[-1].split(":")[-1]
@@ -2756,10 +2788,10 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             want = spell(str(name))
             nodes = by_short.get(want)
             if nodes is None:
-                # Maya's rename-on-clash digit -- an import into a populated
-                # scene, or the USD namespace merge -- as the scene-data replay
-                # already tolerates: a UNIQUE hit, never a guess.
-                hits = [k for k in by_short if self._matches_fbx_name(k, want)]
+                # Maya's clash rename -- an import into a populated scene, or
+                # the USD namespace merge -- as the scene-data replay tolerates
+                # it: a UNIQUE hit, never a guess.
+                hits = [k for k in by_short if self._landed_as(k, want, taken)]
                 if len(hits) != 1:
                     many = ptk.StrUtils.counted(len(hits), "imported object")
                     skipped.append(
@@ -3165,6 +3197,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                     + ", ".join(problems)
                 )
         exact = set(wanted)
+        taken = self._taken_before(new_nodes)
 
         def member(name: str) -> Optional[str]:
             """The transform *name* landed as: its own leaf, else Maya's clash
@@ -3179,7 +3212,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 for leaf in by_name
                 if leaf not in exact
                 and leaf not in ambiguous
-                and self._matches_fbx_name(leaf, name)
+                and self._landed_as(leaf, name, taken)
             ]
             return by_name[hits[0]] if len(hits) == 1 else None
 
@@ -3507,15 +3540,18 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             spell(n) for n in manifest.get("scene_materials", []) if isinstance(n, str)
         }
 
+        # A material's name clashes with any node's, not only a material's.
+        taken = _BlenderSceneImportInternal._taken_before(new_nodes, node_type=None)
+
         def target_sgs(want: str) -> Dict[str, List[str]]:
             """Shading groups for *want*: exact importer spelling first; else
-            tolerate Maya's rename-on-clash digit suffix (sibling-safe)."""
+            Maya's clash rename of it (sibling-safe)."""
             if want in sgs_by_material:
                 return {want: sgs_by_material[want]}
             return {
                 short: sgs
                 for short, sgs in sgs_by_material.items()
-                if _BlenderSceneImportInternal._matches_fbx_name(short, want)
+                if _BlenderSceneImportInternal._landed_as(short, want, taken)
                 and short not in wants
             }
 

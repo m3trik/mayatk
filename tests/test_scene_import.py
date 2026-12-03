@@ -1441,7 +1441,7 @@ class TestImportLandsWhole(_TempTextureCase):
 
     def test_a_stop_before_the_payload_lands_imports_nothing(self):
         with self.assertRaises(ptk.OperationCancelled):
-            self._pull(lambda current, total, message: message != "Maya: Importing the FBX")
+            self._pull(lambda _done, _total, text: text != "Maya: Importing the FBX")
         self.assertFalse(cmds.ls("crate*", type="transform"))
 
     def test_a_step_failing_after_the_landing_is_reported_not_raised(self):
@@ -2170,11 +2170,12 @@ class TestFbxNameMatching(unittest.TestCase):
                 self.assertEqual(maya_fold(authored), prim_fold(authored))
 
     def test_a_duplicate_with_an_active_modifier_is_not_recorded_shared(self):
-        """Blender's exporters write an object with an active modifier a mesh of
-        its own, and the replay instances the master's shape under every member of
-        a set: a linked duplicate carrying an Array would come back as the plain
-        mesh. Both templates' collectors leave such an object out (measured on
-        Blender 5.1: each recorded it). Added: 2026-12-03"""
+        """The replay instances the master's shape under every member of a set:
+        a linked duplicate carrying an Array, which Blender's exporters write a
+        mesh of its own, would come back as the plain mesh, and one an Armature
+        deforms would take the master's deformation. Both templates' collectors
+        leave such an object out (measured on Blender 5.1: each recorded it).
+        Added: 2026-12-03"""
         box = SimpleNamespace(name="BoxMesh")
 
         def obj(name, *modifiers):
@@ -2183,24 +2184,29 @@ class TestFbxNameMatching(unittest.TestCase):
                 type="MESH",
                 data=box,
                 modifiers=[
-                    SimpleNamespace(show_viewport=v, show_render=r)
-                    for v, r in modifiers
+                    SimpleNamespace(show_viewport=v, show_render=r, type=kind)
+                    for v, r, kind in modifiers
                 ],
             )
 
         scene = SimpleNamespace(
             objects=[
                 obj("Box"),
-                obj("Box.001", (False, False)),  # disabled: changes nothing
-                obj("Box.002", (True, True)),
-                obj("Box.003", (False, True)),  # what a render-mode export applies
+                obj("Box.001", (False, False, "ARRAY")),  # disabled: changes nothing
+                obj("Box.002", (True, True, "ARRAY")),
+                obj("Box.003", (False, True, "ARRAY")),  # a render-mode export's
+                # The exporter leaves an Armature's geometry shared, and the
+                # deformation it carries per object is what one Maya shape cannot.
+                obj("Box.004", (True, True, "ARMATURE")),
             ]
         )
         bpy = SimpleNamespace(context=SimpleNamespace(scene=scene))
         for template in (si._IMPORT_TEMPLATE, si._IMPORT_TEMPLATE_USD):
             with self.subTest(template=template.name):
                 collect = _template_function(
-                    template, "collect_instance_groups", deps=("_sanitize_prim_name",)
+                    template,
+                    "collect_instance_groups",
+                    deps=("_sanitize_prim_name", "_has_active_modifier"),
                 )
                 self.assertEqual(collect(bpy), [["Box", "Box_001"]])
 
@@ -2266,13 +2272,6 @@ class TestFbxNameMatching(unittest.TestCase):
         self.assertEqual(
             [o.name for o in objects], [f"obj_{i:03d}" for i in range(1, 9)]
         )
-
-    def test_matches_with_clash_suffix(self):
-        self.assertTrue(BlenderSceneImport._matches_fbx_name("M_test", "M_test"))
-        # Maya's rename-on-clash appends digits.
-        self.assertTrue(BlenderSceneImport._matches_fbx_name("M_test1", "M_test"))
-        self.assertFalse(BlenderSceneImport._matches_fbx_name("M_test_extra", "M_test"))
-        self.assertFalse(BlenderSceneImport._matches_fbx_name("Other", "M_test"))
 
 
 class TestReturnLegVisibility(MayaTkTestCase):
@@ -2470,8 +2469,11 @@ class TestReturnLegVisibility(MayaTkTestCase):
         clash-renamed objects answer to (a guess could key the wrong one), and an
         object whose visibility is locked -- where ``setKeyframe`` returns success
         and sets nothing (measured), so the replay counted it keyed. Each was
-        skipped without a word. Added: 2026-12-03"""
+        skipped without a word. The twins are clash renames only because a node
+        from before the import holds their name (Maya renames only then).
+        Added: 2026-12-03"""
         found = cmds.polyCube(name="vis_found")[0]
+        holder = cmds.polyCube(name="vis_twin")[0]
         twins = [cmds.polyCube(name=f"vis_twin{i}")[0] for i in (1, 2)]
         locked = cmds.polyCube(name="vis_locked")[0]
         cmds.setAttr(f"{locked}.visibility", lock=True)
@@ -2501,6 +2503,10 @@ class TestReturnLegVisibility(MayaTkTestCase):
         self.assertEqual(
             cmds.keyframe(f"{found}.visibility", query=True, timeChange=True), [1.0]
         )
+        for untouched in (holder, *twins):
+            self.assertIsNone(
+                cmds.keyframe(f"{untouched}.visibility", query=True, timeChange=True)
+            )
 
 
 class TestInstanceReplayOnTheFbxRoute(MayaTkTestCase):
@@ -2574,6 +2580,39 @@ class TestInstanceReplayOnTheFbxRoute(MayaTkTestCase):
         self.assertNotIn("clash_", caught.output[0])
         self.assertEqual(
             len(cmds.listRelatives(lone, shapes=True) or []), 1, "left as it landed"
+        )
+
+    def test_a_member_whose_name_ends_in_a_number_resolves_after_a_clash(self):
+        """A send into a scene that holds the last one's objects lands a member
+        whose name ends in a number clash-renamed, and Maya raises that number
+        rather than appending one (measured: ``Crate01`` lands as ``Crate02``),
+        so the member was not found and its set was skipped. A name the import
+        lacks still claims nothing: Maya renames only a name a node already
+        holds, and a later-numbered object of the import is another's.
+        Fixed: 2026-12-03"""
+        cmds.polyCube(name="Crate01")  # the last send's object holds the name
+        master = cmds.polyCube(name="Crate01")[0]
+        self.assertEqual(master, "Crate02")
+        member = cmds.polyCube(name="Crate01FBXASC046001")[0]
+        other = cmds.polyCube(name="BoxFBXASC046003")[0]  # Box.003, no member
+        path = self._manifest([["Crate01", "Crate01.001"], ["Box.002", "Lamp"]])
+        engine = BlenderSceneImport()
+
+        with self.assertLogs(engine.logger, level=logging.WARNING) as caught:
+            rebuilt = engine._apply_instance_manifest(
+                path, [master, member, other], strict=False, carrier="fbx"
+            )
+
+        self.assertEqual(rebuilt, 1)
+        shared = [
+            cmds.ls(cmds.listRelatives(t, shapes=True, fullPath=True)[0], uuid=True)
+            for t in (master, member)
+        ]
+        self.assertEqual(shared[0], shared[1], "the renamed member's set is shared")
+        self.assertEqual(len(caught.output), 1, caught.output)
+        self.assertIn("Box.002", caught.output[0])
+        self.assertEqual(
+            len(cmds.listRelatives(other, shapes=True) or []), 1, "left as it landed"
         )
 
     def test_a_send_names_its_members_as_blender_spells_them(self):
@@ -5921,6 +5960,12 @@ class TestUsdPullRouteContracts(unittest.TestCase):
     COPIES = (
         ("mark_orthographic", "env_utils/usd.py", "UsdUtils", "mark_orthographic"),
         (
+            "_has_active_modifier",
+            "env_utils/maya_bridge/_maya_bridge.py",
+            "MayaBridge",
+            "_has_active_modifier",
+        ),
+        (
             "collapse_static_xforms",
             "env_utils/usd.py",
             "UsdUtils",
@@ -6733,6 +6778,21 @@ class TestPayloadSectionPlan(MayaTkTestCase):
         self.assertTrue(
             any("Unreadable manifest" in m for m in caught.output), caught.output
         )
+
+    def test_an_unreadable_usd_sidecar_is_refused_before_the_scene_is_touched(self):
+        """A USD flattens its instancing and its sidecar replays it, so a damaged
+        sidecar is refused as a missing one is. Bug: it warned and landed the USD
+        flat. Fixed: 2026-12-03"""
+        usd = os.path.join(self.tmp, "payload.usd")
+        with open(usd, "wb") as fh:
+            fh.write(b"stub")
+        with open(ptk.HandoffManifest.path_for(usd), "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        before = set(cmds.ls())
+        with self.assertRaises(RuntimeError) as refused:
+            self.engine.import_payload(usd, via="usd")
+        self.assertIn("Unreadable USD sidecar", str(refused.exception))
+        self.assertEqual(set(cmds.ls()), before)
 
     def test_a_manifest_of_an_unknown_version_stops_the_import_before_the_scene_is_touched(self):
         """A hand-off written by a newer toolkit is a setup to fix, said with

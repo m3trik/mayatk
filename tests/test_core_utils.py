@@ -649,6 +649,30 @@ class TestCoreUtilsEdgeCases(MayaTkTestCase):
             pass  # Expected behavior
 
 
+class TestClashVariant(unittest.TestCase):
+    """``is_clash_variant`` models the name Maya gives a node whose name is taken,
+    as measured on Maya 2025's FBX import. Added: 2026-12-03"""
+
+    def test_a_trailing_number_is_raised(self):
+        self.assertTrue(CoreUtils.is_clash_variant("Crate02", "Crate01"))
+        self.assertTrue(
+            CoreUtils.is_clash_variant("BoxFBXASC046002", "BoxFBXASC046001")
+        )
+        self.assertTrue(CoreUtils.is_clash_variant("ChairFBXASC047", "ChairFBXASC046"))
+        self.assertTrue(CoreUtils.is_clash_variant("pCube10", "pCube1"))
+        self.assertFalse(CoreUtils.is_clash_variant("Crate01", "Crate02"))
+
+    def test_a_number_is_appended_where_there_is_none(self):
+        self.assertTrue(CoreUtils.is_clash_variant("M_test", "M_test"))
+        self.assertTrue(CoreUtils.is_clash_variant("M_test1", "M_test"))
+        self.assertTrue(CoreUtils.is_clash_variant("M_xSG1", "M_xSG"))
+
+    def test_any_other_spelling_is_not(self):
+        self.assertFalse(CoreUtils.is_clash_variant("M_test_extra", "M_test"))
+        self.assertFalse(CoreUtils.is_clash_variant("Other", "M_test"))
+        self.assertFalse(CoreUtils.is_clash_variant("Box\u00b2", "Box"))
+
+
 class TestBoundingBox(MayaTkTestCase):
     """The plain-data BoundingBox (backs clip fitting / frustum work)."""
 

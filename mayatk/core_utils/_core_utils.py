@@ -1142,6 +1142,26 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         """Leaf name with namespace preserved: ``"|grp|ns:obj"`` -> ``"ns:obj"``."""
         return str(node).split("|")[-1]
 
+    @staticmethod
+    def is_clash_variant(candidate: str, want: str) -> bool:
+        """Whether *candidate* is *want*, or the name Maya gives a node that
+        clashes with it: a trailing number raised (``Crate01`` -> ``Crate02``;
+        ``ChairFBXASC046`` -> ``ChairFBXASC047``, an escape code's digits too)
+        or, where *want* ends in none, a number appended (``Box`` -> ``Box1``).
+
+        Example:
+            >>> CoreUtils.is_clash_variant("Crate02", "Crate01")
+            True
+        """
+        if candidate == want:
+            return True
+        stem = want.rstrip("0123456789")
+        tail = candidate[len(stem) :]
+        if not (candidate.startswith(stem) and tail.isascii() and tail.isdigit()):
+            return False
+        number = want[len(stem) :]
+        return not number or int(tail) > int(number)
+
 
 # --------------------------------------------------------------------------------------------
 
