@@ -168,6 +168,33 @@ class TestLightmapUvs(MayaTkTestCase):
         )
         self.assertIs(next(iter(clean.values()))["bakeable"], True)
 
+    def test_a_mesh_skipped_mid_way_keeps_no_set_made_for_it(self):
+        """A projection Maya refuses skips the mesh, which is left as it was
+        found. Bug: the set made for it stayed, empty under the lightmap's
+        name, and the bake that followed resolved it as the mesh's lightmap
+        and baked into it. Fixed: 2026-12-03"""
+        from unittest import mock
+
+        cube = cmds.polyCube(name="lmCubeRefused")[0]
+        shape = self._shape(cube)
+        before = cmds.polyUVSet(shape, query=True, allUVSets=True)
+        with (
+            mock.patch.object(
+                cmds, "polyAutoProjection", side_effect=RuntimeError("refused")
+            ),
+            mock.patch.object(cmds, "warning") as warn,
+        ):
+            res = UvUtils.create_lightmap_uvs([cube], map_size=256)
+        said = " ".join(str(c.args[0]) for c in warn.call_args_list)
+        self.assertNotIn(shape, res)
+        self.assertIn("skipped", said)
+        self.assertEqual(cmds.polyUVSet(shape, query=True, allUVSets=True), before)
+        self.assertIsNone(UvDiagnostics.find_lightmap_uv_set(shape))
+        self.assertEqual(
+            (cmds.polyUVSet(shape, query=True, currentUVSet=True) or [None])[0],
+            "map1",
+        )
+
     def test_generated_lightmap_survives_cleanup(self):
         # Phase 0a + 1b integration: the tag makes cleanup protect it.
         cube = cmds.polyCube(name="lmCube3")[0]

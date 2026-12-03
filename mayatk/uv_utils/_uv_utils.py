@@ -3944,6 +3944,7 @@ class UvUtils(ptk.HelpMixin):
             # objects), and losing all of it to one bad mesh is the expensive
             # failure. Same contract as apply_uv_layout: rejections are per object.
             prev_current = None
+            pre = None  # the mesh's sets before one is made for it
             try:
                 prev_current = (
                     cmds.polyUVSet(shape, query=True, currentUVSet=True) or [None]
@@ -4108,15 +4109,24 @@ class UvUtils(ptk.HelpMixin):
                     om.MGlobal.displayInfo(f"[lightmap-uv] {shape}: {results[shape]}")
             except Exception as e:  # loud even when quiet -- a silent skip is worse
                 cmds.warning(f"[lightmap-uv] {shape}: skipped ({e}).")
-                # A half-processed mesh must not be left sitting on the lightmap
+                # A skipped mesh is left as it was found: not on the lightmap
                 # set -- whatever reads UVs next (export, texture work) reads the
-                # current one. Best effort: this mesh is already skipped, so a
-                # failed restore must not escalate into the batch's problem.
+                # current one -- and holding no set made for it, which, empty
+                # under the lightmap's name, is what the bake that follows
+                # resolves as the mesh's lightmap and bakes into. Best effort:
+                # this mesh is already skipped, so a failed cleanup must not
+                # escalate into the batch's problem.
                 try:
                     if prev_current:
                         cmds.polyUVSet(shape, currentUVSet=True, uvSet=prev_current)
-                except Exception:
-                    pass
+                    if pre is not None:
+                        sets = cmds.polyUVSet(shape, query=True, allUVSets=True) or []
+                        for made in (s for s in sets if s not in pre):
+                            cmds.polyUVSet(shape, delete=True, uvSet=made)
+                except Exception as err:  # noqa: BLE001
+                    cmds.warning(
+                        f"[lightmap-uv] {shape}: not left as it was found ({err})."
+                    )
         return results
 
     @staticmethod
