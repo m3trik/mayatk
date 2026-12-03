@@ -85,6 +85,32 @@ class _ShaderAttributeMapInternal(object):
             return MatUtils.connect_to_channels(src_plug, node, attr)
 
     @staticmethod
+    def _connect_tangent_normal(file_node: str, shader: str, attr: str) -> bool:
+        """Feed *file_node*, a tangent-space normal map, into ``shader.attr``
+        through a ``bump2d`` in tangent-space mode.
+
+        The one wiring every normal input on the surface shaders shares (the
+        base normal, the coat normal), whoever builds it: the ``GameShader``
+        network and a stated map (``MatManifest.wire``). The node's
+        ``outAlpha`` drives ``bumpValue``, as Maya's own setup has it: in this
+        mode the bump reads the image's color through that link.
+
+        Returns:
+            bool: False, with nothing left behind, where the input refused it.
+        """
+        import maya.cmds as cmds
+
+        bump = cmds.shadingNode("bump2d", asUtility=True)
+        try:
+            cmds.setAttr(f"{bump}.bumpInterp", 1)  # tangent-space normals
+            cmds.connectAttr(f"{file_node}.outAlpha", f"{bump}.bumpValue", force=True)
+            cmds.connectAttr(f"{bump}.outNormal", f"{shader}.{attr}", force=True)
+        except RuntimeError:
+            cmds.delete(bump)
+            return False
+        return True
+
+    @staticmethod
     def _apply_gain(file_node: str, gain: float) -> None:
         """Scale what *file_node* outputs by *gain* -- colour and alpha alike.
 

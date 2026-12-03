@@ -85,13 +85,7 @@ class _GameShaderInternal(object):
             colorSpace="Raw",
             name=ptk.format_path(texture, section="name"),
         )
-        bump_node = cmds.shadingNode("bump2d", asUtility=True)
-        cmds.setAttr(f"{bump_node}.bumpInterp", 1)  # Tangent space normals
-        # Use outAlpha (grayscale) instead of outColor for bump2d compatibility
-        cmds.connectAttr(
-            f"{texture_node}.outAlpha", f"{bump_node}.bumpValue", force=True
-        )
-        cmds.connectAttr(f"{bump_node}.outNormal", f"{shader}.{attr}", force=True)
+        ShaderAttributeMap._connect_tangent_normal(texture_node, str(shader), attr)
         return texture_node
 
     def _connect_lobe_map(self, texture: str, texture_type: str, shader) -> bool:

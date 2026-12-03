@@ -308,30 +308,38 @@ def _material_reading(bpy, mat):
     return MaterialWalk.read(graph, name=mat.name)
 
 
-def _material_slots(bpy, mat):
-    """{logical channel: file}: where the graph puts each image, as the older
-    manifest entry states it.
+def _material_entry(bpy, mat, files, objects):
+    """*mat*'s manifest entry: its reading and what binds it
+    (``pythontk.MaterialReading.entry``).
 
-    The Maya side places textures by FILENAME, and a file named after a product
-    ("crate.png") classifies to nothing -- these are what let the rebuild wire it
-    anyway. They are the material's reading in the terms this entry has
-    (``pythontk.MaterialReading.slots``): a map that drives its channel with the
-    whole image, a scalar read from its first component, or an opacity from its
-    alpha. A map read any other way (a packed map's other components, an
-    inversion) is left to its file's name. Each file is spelled as
-    ``_material_files`` spells it, and one not on disk is left out.
+    Each map is stated by the channel it drives and how it reaches it (the
+    output read, an inversion), its file spelled as ``_material_files`` spells
+    one (on disk, a tile set by its first tile, in a form Maya opens); a map
+    whose image is not on disk is left out, and said in ``unread``. ``files``
+    are the images no map states: the Maya side places each by its name.
+
+    Where the material cannot be read (pythontk is not importable) the entry is
+    its files alone, all placed by name.
     """
     reading = _material_reading(bpy, mat)
     if not reading:
-        return {}
+        return {
+            "name": mat.name,
+            "family": "pbr",
+            "maps": [],
+            "files": files,
+            "objects": objects,
+            "shader_type": "principled_bsdf",
+        }
     from pythontk import MaterialReading
 
-    found = {}
-    for channel, path in MaterialReading.slots(reading).items():
-        path = _file_on_disk(path)
-        if path:
-            found[channel] = path
-    return found
+    return MaterialReading.entry(
+        reading,
+        files=files,
+        spell=lambda path: _maya_openable(_file_on_disk(path)),
+        objects=objects,
+        shader_type="principled_bsdf",
+    )
 
 
 def collect_texture_manifest(bpy):
@@ -372,20 +380,7 @@ def collect_texture_manifest(bpy):
             files, image_nodes = _material_files(bpy, mat)
             if image_nodes == 0:
                 continue
-            entry = {
-                "name": mat.name,
-                "shader_type": "principled_bsdf",
-                "fbx_material": mat.name,
-                "objects": [obj.name],
-                "files": files,
-                # Rides ALONGSIDE files, as blendertk's send manifest does: the
-                # Maya-side rebuild classifies by filename first and rescues only
-                # the images that classify to nothing through these.
-                "slots": {
-                    channel: _maya_openable(path)
-                    for channel, path in _material_slots(bpy, mat).items()
-                },
-            }
+            entry = _material_entry(bpy, mat, files, [obj.name])
             by_material[mat.name] = entry
             entries.append(entry)
             print(

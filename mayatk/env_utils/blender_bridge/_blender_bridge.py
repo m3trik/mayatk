@@ -477,12 +477,14 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         group send must carry its descendant meshes' materials and its nested
         groups/locators.
 
-        Texture resolution reuses :meth:`MatManifest.build`, which states the
-        maps a shader's DECLARED slots are driven by (``MatManifest.reading``,
-        the one walk the delivery shares) instead of listing its history --
-        history drags a Stingray network's env/BRDF plumbing in alongside the
-        real maps. A material that resolves no textures is dropped: a flat
-        color rides the FBX fine and needs no rebuild.
+        A material's entry is its reading and what binds it
+        (``ptk.MaterialReading.entry`` over ``MatManifest.reading``, the one
+        walk the delivery shares): each map by the channel it drives and how
+        it reaches it, its file as its node holds it (:meth:`MatManifest.build`),
+        and, in ``files``, the network's other images, placed by name on the
+        far side (Maya's bundled lookups left out: a Stingray network's
+        env/BRDF plumbing is no map). A material with no image is dropped: a
+        flat color rides the FBX fine and needs no rebuild.
 
         *include_environment* adds ``world`` -- the scene's sky dome, lit as the
         bake's world (:meth:`_manifest_world`); only the bake asks for it.
@@ -509,6 +511,8 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         switched on (:meth:`_contributing_lights`): the bake's Include Hidden
         Lights.
         """
+        import maya.cmds as cmds
+
         from mayatk.mat_utils._mat_utils import MatUtils
         from mayatk.mat_utils.mat_manifest import MatManifest
         from mayatk.node_utils.data_nodes import DataNodes
@@ -562,9 +566,11 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
 
         scene_materials: List[str] = []
         objects_by_mat: Dict[str, List[str]] = {}
+        nodes_by_name: Dict[str, str] = {}
         for transform in transforms:
             for mat in MatUtils.get_mats([transform]) or []:
                 name = _leaf(mat)
+                nodes_by_name.setdefault(name, str(mat))
                 if name not in scene_materials:
                     scene_materials.append(name)
                 members = objects_by_mat.setdefault(name, [])
@@ -572,32 +578,29 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                     members.append(_leaf(transform))
 
         entries: List[Dict[str, Any]] = []
-        for mat_name, slots in slots_by_mat.items():
+        for mat_name in dict.fromkeys([*slots_by_mat, *nodes_by_name.values()]):
             name = _leaf(mat_name)
-            # dict.fromkeys de-dupes while preserving slot order (one file can
-            # feed several slots, e.g. a packed ORM).
-            files = [p for p in dict.fromkeys((slots or {}).values()) if p]
-            stated = ptk.MaterialReading.slots(MatManifest.reading(mat_name))
+            reading = MatManifest.reading(mat_name)
+            # Every image of the network, Maya's bundled lookups left out: one
+            # the reading could not place (two images mixed into a channel)
+            # still crosses, and is placed by its name.
+            files = MatUtils.get_texture_paths(
+                materials=[mat_name], absolute=True, exclude_bundled=True
+            )
+            if not reading["maps"] and not files:
+                continue  # flat values ride the carrier
+            # Each map by the file its node holds (a tile set by that tile), as
+            # the manifest names it; the reading keeps a tile set's pattern.
+            on_disk = slots_by_mat.get(mat_name) or {}
+            held = {m["file"]: on_disk.get(m["channel"]) for m in reading["maps"]}
             entries.append(
-                {
-                    "name": name,
-                    "shader_type": "maya",
-                    "fbx_material": name,
-                    "objects": objects_by_mat.get(name, []),
-                    "files": files,
-                    # The logical channel each file was read from, kept ALONGSIDE
-                    # (not instead of) the flat list. The Blender side classifies
-                    # by filename first -- only a filename reveals packing like
-                    # MSAO/ORM -- and consults this for files that classify to
-                    # nothing, e.g. a plain color map named after a product
-                    # ("Agilent_PNA.png"), which would otherwise be unrebuildable
-                    # even though Maya knew it was the baseColor. A slot says
-                    # which file, never how it is read, so only a map the
-                    # receiver wires right from it is stated
-                    # (``ptk.MaterialReading.slots``): a packed map's green or
-                    # an inverted map rides in ``files`` alone.
-                    "slots": {ch: p for ch, p in (slots or {}).items() if p and ch in stated},
-                }
+                ptk.MaterialReading.entry(
+                    dict(reading, name=name),
+                    files=files,
+                    spell=held.get,
+                    objects=objects_by_mat.get(name, []),
+                    shader_type=cmds.nodeType(mat_name),
+                )
             )
         self._dump_manifest(
             fbx_path,

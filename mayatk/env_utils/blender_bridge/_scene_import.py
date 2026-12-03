@@ -715,12 +715,16 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
     @classmethod
     def _cache_key(cls, src: str, script_opts: Dict[str, Any], via: str = "usd") -> str:
         """Deterministic tag for the conversion cache: scene identity (path +
-        mtime + size), the Blender-side options that shape the artifact, and
-        the conversion template's own identity (per *via*, with the texts it
+        mtime + size), the Blender-side options that shape the artifact, the
+        conversion template's own identity (per *via*, with the texts it
         shares) -- a template fix must invalidate stale cached payloads, or a
-        retry after an upgrade replays the old bug."""
+        retry after an upgrade replays the old bug -- and the manifest's
+        version: the walk the script's readers call is pythontk's, outside the
+        script's file, and the version is raised whenever what it writes
+        changes shape."""
         return ptk.CachedArtifact.key(
             sorted(script_opts.items()),
+            ptk.HandoffManifest.VERSION,
             files=[src, cls._template(via), *_SHARED_TEXTS.values()],
         )
 
@@ -1064,10 +1068,19 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 copied, the new file nodes repointed there
                 (:meth:`_rehome_temp_media`) -- a saved scene must not name a
                 file the temp sweep reclaims. ``None`` leaves them.
+
+        Raises:
+            RuntimeError: The manifest is of a version this reader does not
+                read (``ptk.HandoffManifest.refused``, naming both numbers);
+                nothing was imported.
         """
         import maya.cmds as cmds
 
         manifest = ptk.HandoffManifest.read(payload_path)
+        if manifest.refused:
+            # A hand-off from a toolkit newer than this one: a setup to fix,
+            # never a scene landed without what its manifest held.
+            raise RuntimeError(manifest.refused)
         files_before = set(cmds.ls(type="file") or [])
         manifest_path = manifest.path
         # What Maya's importers (and pxr) are handed: Maya opens files through the
@@ -3256,14 +3269,28 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         """Rebuild manifest materials natively from the conversion's sidecar.
 
         The FBX carries only the classic-model approximation (color / normal /
-        emissive); the manifest carries each textured material's ORIGINAL image
-        files, which the game-shader engine (:class:`GameShader`) wires into a
-        native network -- including the packed game-engine maps FBX has
-        no slot for (``Metallic_Smoothness``, ``MSAO``, ``ORM``), smoothness ->
-        roughness inversion and channel splits included. Classification is by
-        filename via the shared ``ptk.MapFactory`` SSoT, so conventionally named
-        sets round-trip; an entry whose files classify to nothing keeps its
-        FBX material (logged). Per-entry failures degrade, never abort the import.
+        emissive); the manifest carries each textured material as its source
+        read it (a ``ptk.MaterialReading`` and what binds it; the shape
+        hand-offs wrote before is read too, ``MaterialReading.from_entry``).
+        Each map goes one of two ways (``MaterialReading.placement``). On a
+        shader that takes a map through nodes (``MatManifest.builds``: the
+        surface shaders) it is built as stated, from its image where it lives
+        (``MatManifest.wire``: the component read, an inversion), whatever its
+        file is named: nothing is prepared, so a hop there and back names the
+        same images. Where the shader does not build it (a ShaderFX input
+        binds a prepared image; a surface shader has no occlusion input), a
+        file whose NAME says what the reading states of it goes to the
+        game-shader engine (:class:`GameShader`) by name, with all its
+        preparation -- the packed game-engine maps FBX has no slot for
+        (``Metallic_Smoothness``, ``MSAO``, ``ORM``), a normal map's
+        orientation, opacity into the color map's alpha; any other stated map
+        is still handed to ``wire``, which says why it cannot be built. The
+        entry's unstated ``files`` are classified by
+        name, as a folder of textures is. What cannot be placed is logged by
+        material: what the source's reader could not read, a file left
+        unwired, a map this shader has no input for. An entry that places
+        nothing keeps its FBX material (logged). Per-entry failures degrade,
+        never abort the import.
 
         *shader_type* selects which shader the rebuild targets
         (``standard_surface`` / ``open_pbr`` / ``stingray`` -- ``GameShader``'s
@@ -3280,21 +3307,24 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         set carried one leaf name twice, 2026-08-22), so the USD route never
         assigns by name.
         """
-        import json
-
         import maya.cmds as cmds
 
+        from mayatk.mat_utils.mat_manifest import MatManifest
+        from mayatk.mat_utils.shader_converter import ShaderConverter
+
+        # The node type the rebuild targets, for what it builds with nodes.
+        node_type = ShaderConverter.TARGETS.get(shader_type or "stingray", "")
         spell = _BlenderSceneImportInternal._carrier_spelling(carrier)
-        try:
-            with open(manifest_path, "r", encoding="utf-8") as fh:
-                manifest = json.load(fh)
-        except Exception as e:
+        loaded = ptk.FileUtils.read_json(manifest_path, default=None)
+        if not isinstance(loaded, dict):
             self.logger.warning(
-                f"Texture manifest unreadable ({e}); keeping FBX materials."
+                f"Texture manifest unreadable ({manifest_path}); keeping the "
+                "carrier's materials."
             )
             return
-        if not isinstance(manifest, dict):
-            self.logger.warning("Texture manifest malformed; keeping FBX materials.")
+        manifest = ptk.HandoffManifest(loaded)
+        if manifest.refused:
+            self.logger.warning(f"{manifest.refused} Keeping the carrier's materials.")
             return
 
         # Imported shading engines by the MATERIAL's short name -- the Maya
@@ -3323,13 +3353,22 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             short = node.split("|")[-1].split(":")[-1]
             by_short.setdefault(spell(short), []).append(node)
 
-        entries = manifest.get("materials", [])
+        # Each entry as a reading; one of the older shape remembers it was:
+        # its slot names a file and no more (``MatManifest.slot_maps``).
+        entries = [
+            (ptk.MaterialReading.from_entry(e), "maps" not in e)
+            for e in manifest.get(ptk.HandoffManifest.MATERIALS) or []
+            if isinstance(e, dict)
+        ]
+
+        def carried(entry) -> str:
+            """The material's name in the carrier: its own where no other is stated."""
+            return spell(entry.get("carrier_material") or entry.get("name") or "")
+
         # Every entry's exact FBX-spelled target. The clash-rename suffix match
         # below must never claim a name that is ANOTHER entry's exact target --
         # "M_test" (renamed by the importer) must not steal "M_test2"'s SGs.
-        wants = {
-            spell(e.get("fbx_material") or "") for e in entries if isinstance(e, dict)
-        }
+        wants = {carried(entry) for entry, _ in entries}
         # Nor a name that truly exists in the .blend at all: the importer only
         # renames on CLASH, so an exact .blend spelling seen among the imported
         # SGs is its own material -- an UNTEXTURED "Mat2" beside textured "Mat"
@@ -3352,8 +3391,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 and short not in wants
             }
 
-        for entry in entries:
-            name = entry.get("name", "?")
+        for entry, older in entries:
+            name = entry.get("name") or "?"
             # What the rebuilt network should END UP called: the source
             # material's own name, in the spelling _rebuild_material asks for.
             desired = (
@@ -3362,16 +3401,30 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 else ""
             )
             try:
-                listed = entry.get("files", [])
-                files = [f for f in listed if os.path.isfile(f)]
-                if not files:
+                for line in entry.get("unread") or ():
+                    self.logger.info(f"{name}: not read at its source: {line}")
+                placed = ptk.MaterialReading.placement(
+                    entry, built=lambda stated: MatManifest.builds(node_type, stated)
+                )
+                listed = list(placed["named"]) + [m["file"] for m in placed["stated"]]
+                missing = [f for f in listed if not os.path.isfile(f)]
+                files = [f for f in placed["named"] if os.path.isfile(f)]
+                maps = [m for m in placed["stated"] if os.path.isfile(m["file"])]
+                if older:
+                    maps = MatManifest.slot_maps({m["channel"]: m["file"] for m in maps})
+                for file in placed["left"]:
+                    self.logger.info(
+                        f"{name}: {file} is left unwired: it is named for a "
+                        "channel a stated map drives."
+                    )
+                if not files and not maps:
                     # Never silent: untextured materials with no explanation
                     # cost a debugging session (live production report on the
                     # mirror direction).
-                    if listed:
+                    if missing:
                         self.logger.warning(
                             f"{name}: manifest texture file(s) missing on disk, "
-                            f"e.g. {listed[0]} -- material stays untextured."
+                            f"e.g. {missing[0]} -- material stays untextured."
                         )
                     else:
                         self.logger.warning(
@@ -3380,23 +3433,26 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                             "or need relinking. Material stays untextured."
                         )
                     continue
-                new_sg = self._rebuild_material(
-                    files, name, entry.get("slots"), shader_type=shader_type
-                )
-                if new_sg is None:  # nothing classified -- keep the FBX material
+                if missing:
                     self.logger.warning(
-                        f"{name}: no texture classified by filename and no "
-                        "authoritative slot in the manifest; keeping the "
-                        "FBX-carried material."
+                        f"{name}: {len(missing)} manifest texture file(s) missing "
+                        f"on disk, e.g. {missing[0]} -- left out."
+                    )
+                new_sg = self._rebuild_material(files, name, maps, shader_type=shader_type)
+                if new_sg is None:  # nothing placed -- keep the FBX material
+                    self.logger.warning(
+                        f"{name}: no texture classified by filename and no map "
+                        "stated in the manifest; keeping the FBX-carried material."
                     )
                     continue
+                count = len(files) + len({m["file"] for m in maps})
 
                 # Primary: transfer members at the SHADING-GROUP level, keyed by
                 # the FBX-spelled material name (the importer may rename-on-clash
                 # with a digit suffix). Renderable sets are exclusive, so
                 # forceElement moves per-face assignments intact -- the Maya
                 # analogue of blendertk's slot-level swap.
-                want = spell(entry.get("fbx_material") or "")
+                want = carried(entry)
                 replaced, swapped = [], 0
                 if want:
                     for short, sgs in target_sgs(want).items():
@@ -3422,7 +3478,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                     self._purge_orphans(replaced)
                     self._claim_material_name(new_sg, desired)
                     self.logger.info(
-                        f"Rebuilt material {name} from {len(files)} "
+                        f"Rebuilt material {name} from {count} "
                         f"file(s) into {swapped} shading group(s)."
                     )
                     continue
@@ -3447,7 +3503,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 cmds.sets(targets, forceElement=new_sg)
                 self._claim_material_name(new_sg, desired)
                 self.logger.info(
-                    f"Rebuilt material {name} from {len(files)} file(s) "
+                    f"Rebuilt material {name} from {count} file(s) "
                     f"on {len(targets)} object(s) (object-level fallback)."
                 )
             except Exception as e:
@@ -3458,10 +3514,11 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
     def _rebuild_material(
         files: List[str],
         name: str,
-        slots: Optional[Dict[str, str]] = None,
+        maps: Optional[List[Dict[str, Any]]] = None,
         shader_type: str = "stingray",
     ) -> Optional[str]:
-        """Build a native shader network from *files*; return its shading group.
+        """Build a native shader network from *files* (placed by name) and
+        *maps* (built as stated); return its shading group.
 
         *shader_type* is ``GameShader``'s own vocabulary -- ``stingray``
         (default), ``open_pbr`` or ``standard_surface`` -- so the bridge exposes
@@ -3477,21 +3534,24 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         -- they gate each packed map as a desired OUTPUT in ``MapFactory``'s prep
         (MSAO's flag is ``mask_map`` per the registry SSoT).
 
-        *slots* is the manifest's ``{logical channel: file}``, used ONLY to rescue
-        images whose filename classifies to nothing -- a Blender texture named
-        after a product would otherwise leave the material untextured even though
-        the sending material knew which input it fed. Filename classification
-        stays authoritative (only a filename reveals packing), and the rescue is
-        applied through :meth:`MatManifest.restore`, which resolves each channel
-        to the shader's real attribute via the ``ShaderAttributeMap`` SSoT rather
-        than hand-wiring plugs here.
+        *maps* are the entry's maps built as stated (a
+        ``ptk.MaterialReading``'s: the image, its channel, the output read, an
+        inversion): those this shader takes through nodes, whatever their file
+        is named (``MatManifest.builds``), and those no file name places -- a
+        texture named after a product, a packed image read by component. Each
+        is built on the engine's shader with nodes (:meth:`MatManifest.wire`,
+        which resolves a channel to the shader's real attribute via the
+        ``ShaderAttributeMap`` SSoT), over whatever a named file put on that
+        channel: the reading is what the source held. One this shader cannot
+        take is logged, with the shader types that can.
 
-        One deliberate asymmetry: a classified map is staged through
-        ``MapFactory.prepare_maps`` and ends up workspace-relative
-        (``sourceimages/x.png``), while a rescued one keeps its ORIGINAL absolute
-        path. Staging is driven by map type, which is precisely what a rescued
-        file lacks -- so it is referenced where it lives rather than guessed into
-        a conversion. Both render identically.
+        One deliberate asymmetry: a file placed by name is staged through
+        ``MapFactory.prepare_maps``, which may write the image its shader needs
+        (a converted or unpacked map) and leaves it workspace-relative
+        (``sourceimages/x.png``), while a stated map keeps its ORIGINAL
+        absolute path: it is referenced where it lives, and no image is
+        written for it. So a hop onto a shader that builds its maps with nodes
+        names the files the source named.
         """
         import maya.cmds as cmds
 
@@ -3518,15 +3578,17 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         # An opacity only the MANIFEST knows about (a product-named cutout map,
         # which classifies to nothing) still has to be declared before the build:
         # StingrayPBS gets its `opacity` slot from the transparent ShaderFX graph,
-        # chosen at creation, so a rescue afterwards would find no slot at all and
-        # the cutout would arrive fully opaque. The MODE is what carries the
+        # chosen at creation, so a map built afterwards would find no slot at all
+        # and the cutout would arrive fully opaque. The MODE is what carries the
         # declaration -- `GameShader._wants_opacity` confirms a bare `opacity`
         # flag against the texture set (a workflow preset sets that flag as a
         # capability, not as an assertion), and this file is not in the set by
         # then: `MapFactory.prepare_maps` drops every file the filename taxonomy
         # cannot place. Naming the graph IS the assertion. "transparent" is
         # alpha-blend, what the boolean has always resolved to here.
-        if (slots or {}).get("opacity"):
+        maps = list(maps or ())
+        opacity = any(stated.get("channel") == "opacity" for stated in maps)
+        if opacity:
             kwargs["opacity"] = True
             kwargs["opacity_mode"] = "transparent"
 
@@ -3534,16 +3596,6 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         # names -- sanitize for the created network (matching elsewhere uses
         # the manifest strings, so this is cosmetic only).
         safe = _BlenderSceneImportInternal._maya_safe_name(name)
-
-        # Channels whose file the filename taxonomy cannot place. Only these are
-        # rescued, so a rescued slot can never displace a classified map.
-        rescue = {
-            channel: path
-            for channel, path in (slots or {}).items()
-            if path
-            and os.path.isfile(path)
-            and ptk.MapFactory.resolve_map_type(path) is None
-        }
 
         engine = GameShader(log_level="WARNING")
         try:
@@ -3561,30 +3613,32 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             )
             kwargs["shader_type"] = "standard_surface"
             node = engine.create_network(files, name=safe, **kwargs)
-        if not node and not rescue:
+        if not node and not maps:
             return None
 
         if not node:
-            # Nothing classified at all, but the manifest still knows where these
+            # No file was placed by name, but the manifest states where these
             # images belong -- stand up a bare surface of the REQUESTED type
             # (each setup_* builds its own shading group) rather than dropping
             # them. Falls back the same way the network build above does.
             builders = {
-                "open_pbr": engine.setup_open_pbr_node,
-                "stingray": engine.setup_stringray_node,
+                "open_pbr": lambda: engine.setup_open_pbr_node(safe, opacity),
+                "stingray": lambda: engine.setup_stringray_node(
+                    safe, opacity_mode="transparent" if opacity else None
+                ),
             }
             builder = builders.get(kwargs["shader_type"])
             node = None
             if builder is not None:
                 try:
-                    node = builder(safe, False)
+                    node = builder()
                 except RuntimeError as error:
                     _logger.warning(
                         f"{name}: bare '{kwargs['shader_type']}' unavailable "
                         f"({error}); falling back to standardSurface."
                     )
             if not node:
-                node = engine.setup_standard_surface_node(safe, False)
+                node = engine.setup_standard_surface_node(safe, opacity)
 
         node = str(node)
         shader = node
@@ -3594,53 +3648,26 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             )
             shader = sources[0] if sources else None
 
-        if rescue and shader:
+        if maps and shader:
             from mayatk.mat_utils.mat_manifest import MatManifest
-            from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
 
-            # MatManifest.restore connects with force=True, so a rescued channel
-            # would OVERWRITE one create_network already wired from a properly
-            # named file. Drop any channel whose attribute is already driven --
-            # the same "never displace a classified map" rule the Blender-side
-            # fallback enforces, made explicit on this side too.
-            #
-            # Also drops channels this shader has no input for. Blender can send
-            # ``bump``/``height`` (it distinguishes a Bump node from a Normal Map
-            # node); ``ShaderAttrs`` has no such field, and wiring a height map
-            # straight into ``normalCamera`` without a bump2d would be wrong, so
-            # those are left to the filename path rather than mis-wired.
-            # The MAYA node type ("standardSurface"), which is what ShaderAttrs
-            # is keyed by -- deliberately not reusing the ``shader_type``
-            # parameter name, which carries GameShader's vocabulary
-            # ("standard_surface") and would read as the same thing.
-            #
-            # The slot the node HAS (``resolve_live_slot``), as restore wires
-            # it: openPBR's normal is declared on the spec's ``geometryNormal``
-            # and Maya 2025's node exposes ``normalCamera`` -- gated on the
-            # declaration, the rescued normal was dropped.
-            node_type = cmds.nodeType(shader)
-            for channel in list(rescue):
-                mapped = ShaderAttributeMap.resolve_live_slot(
-                    shader, channel, node_type
-                )
-                if not mapped or cmds.listConnections(
-                    f"{shader}.{mapped[0]}", source=True, destination=False
-                ):
-                    rescue.pop(channel)
-
+            # ``wire`` owns what a stated map needs of this node: the slot it
+            # HAS (openPBR's normal is declared on the spec's ``geometryNormal``
+            # and Maya 2025's node exposes ``normalCamera``), a bump node for a
+            # height map, and a sentence for a channel it has no input for.
             try:
-                restored = MatManifest.restore(
-                    shader, {"materials": {name: rescue}}, source_mat_name=name
-                )
-                if restored:
+                refused = MatManifest.wire(shader, maps)
+                for why in refused:
+                    _logger.warning(f"{name}: {why}")
+                if len(refused) < len(maps):
                     _logger.info(
-                        f"{name}: {restored} unclassifiable texture(s) wired from "
-                        f"the manifest's shader slots ({', '.join(sorted(rescue))})."
+                        f"{name}: {len(maps) - len(refused)} map(s) built as the "
+                        "manifest states them."
                     )
             except Exception as e:  # noqa: BLE001
                 _logger.warning(
-                    f"{name}: slot-based texture rescue failed ({e}); the "
-                    "classified maps are unaffected."
+                    f"{name}: building the manifest's stated maps failed ({e}); "
+                    "the maps placed by name are unaffected."
                 )
 
         if cmds.nodeType(node) == "shadingEngine":

@@ -667,25 +667,26 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
         names = [e["name"] for e in data["materials"]]
         self.assertIn("mfx_mat", names)
         entry = next(e for e in data["materials"] if e["name"] == "mfx_mat")
-        # Schema the Blender-side applier consumes.
-        self.assertEqual(entry["fbx_material"], "mfx_mat")
+        # The entry the Blender side reads: the material's reading, bound to
+        # the objects that wear it (``ptk.MaterialReading.entry``).
+        self.assertEqual(data["version"], ptk.HandoffManifest.VERSION)
+        self.assertEqual(ptk.MaterialReading.check(entry), [])
+        self.assertEqual(entry["shader_type"], "standardSurface")
+        self.assertNotIn("carrier_material", entry, "the carrier names it as Maya does")
         self.assertIn("mfx_cube", entry["objects"])
-        self.assertTrue(
-            any(
-                os.path.normcase(self.tex) == os.path.normcase(f)
-                for f in entry["files"]
-            ),
-            entry["files"],
+        self.assertEqual([stated["channel"] for stated in entry["maps"]], ["baseColor"])
+        self.assertEqual(
+            os.path.normcase(os.path.normpath(entry["maps"][0]["file"])),
+            os.path.normcase(os.path.normpath(self.tex)),
         )
+        self.assertNotIn("files", entry, "a stated map's file is not listed twice")
         self.assertIn("mfx_mat", data["scene_materials"])
 
-    def test_manifest_keeps_the_authoritative_shader_slots(self):
-        """``slots`` rides ALONGSIDE ``files`` so unclassifiable maps stay rebuildable.
-
-        A texture named after a product (``Agilent_PNA.png``) carries no map-type
-        token, so the Blender side cannot classify it by filename -- but Maya knew
-        which shader input it came from. Dropping that on the floor is what left 6
-        of 9 production materials unshaded.
+    def test_manifest_states_each_map_by_the_channel_it_drives(self):
+        """A texture named after a product (``Agilent_PNA.png``) carries no
+        map-type token, so the Blender side cannot classify it by filename --
+        but Maya knew which shader input it came from. Dropping that on the
+        floor is what left 6 of 9 production materials unshaded.
         """
         import json
 
@@ -698,27 +699,46 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
                 e for e in json.load(fh)["materials"] if e["name"] == "mfx_mat"
             )
 
-        slots = entry.get("slots")
-        self.assertIsInstance(slots, dict, "manifest dropped the shader slots")
-        self.assertTrue(slots, "slots present but empty")
-        # Every slot path must also appear in files -- the two views agree.
-        for channel, path in slots.items():
-            self.assertIn(path, entry["files"], f"{channel} path missing from files")
-        # And each channel must be one the shared registry can resolve.
+        self.assertNotIn("slots", entry)
+        self.assertTrue(entry["maps"], "the manifest dropped the material's maps")
+        # Each channel must be one the shared registry can resolve.
+        for stated in entry["maps"]:
+            self.assertIsNotNone(
+                ptk.MapRegistry.resolve_type_from_channel(stated["channel"]),
+                f"channel resolves to no map type: {stated['channel']}",
+            )
 
-        self.assertTrue(
-            any(
-                ptk.MapRegistry.resolve_type_from_channel(c) is not None for c in slots
-            ),
-            f"no slot channel resolves to a map type: {sorted(slots)}",
+    def test_an_image_no_map_states_rides_in_files(self):
+        """Two images multiplied into one channel read as no map (``unread``
+        says why); both still cross, for the Blender side to place by name."""
+        import json
+
+        cube = self._textured_cube()
+        mix = cmds.shadingNode("multiplyDivide", asUtility=True)
+        cmds.connectAttr("mfx_file.outColor", f"{mix}.input1")
+        other = cmds.shadingNode("file", asTexture=True)
+        cmds.setAttr(
+            f"{other}.fileTextureName", os.path.join(self.tmp, "cube_AO.png"), type="string"
         )
+        cmds.connectAttr(f"{other}.outColor", f"{mix}.input2")
+        cmds.connectAttr(f"{mix}.output", "mfx_mat.baseColor", force=True)
 
-    def test_a_map_a_slot_cannot_state_rides_in_files_alone(self):
-        """``slots`` says which file drives a channel, never how it is read, so
-        the Blender side wires a slot's file whole. A packed map's green or an
-        inverted map stated there would be wired wrong: each still crosses in
-        ``files`` and is placed by its name. A scalar read from the red is the
-        plain map, and is stated."""
+        fbx = os.path.join(self.tmp, "loose.fbx")
+        BlenderBridge()._write_manifest([cube], fbx)
+        with open(fbx + ".manifest.json", encoding="utf-8") as fh:
+            entry = next(e for e in json.load(fh)["materials"] if e["name"] == "mfx_mat")
+
+        self.assertEqual(entry["maps"], [])
+        self.assertEqual(
+            sorted(os.path.basename(path) for path in entry["files"]),
+            ["cube_AO.png", "cube_BaseColor.png"],
+        )
+        self.assertTrue(any(line.startswith("baseColor") for line in entry["unread"]), entry)
+
+    def test_a_map_states_how_it_is_read(self):
+        """A packed map's green and an inverted map are stated as they are
+        read, so the Blender side builds each from its path; a scalar read
+        from the red is the plain map, stated whole. No file is listed twice."""
         import json
 
         cube = self._textured_cube()
@@ -740,13 +760,21 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
             entry = next(e for e in json.load(fh)["materials"] if e["name"] == "mfx_mat")
 
         self.assertEqual(
-            {channel: os.path.basename(path) for channel, path in entry["slots"].items()},
-            {"baseColor": "cube_BaseColor.png", "metallic": "thing_metal.png"},
+            {
+                stated["channel"]: (
+                    os.path.basename(stated["file"]),
+                    {key: value for key, value in stated.items() if key not in ("channel", "file")},
+                )
+                for stated in entry["maps"]
+            },
+            {
+                "baseColor": ("cube_BaseColor.png", {}),
+                "metallic": ("thing_metal.png", {}),
+                "roughness": ("thing_packed.png", {"output": "g"}),
+                "coatRoughness": ("thing_gloss.png", {"scale": -1.0, "bias": 1.0}),
+            },
         )
-        self.assertEqual(
-            sorted(os.path.basename(path) for path in entry["files"]),
-            ["cube_BaseColor.png", "thing_gloss.png", "thing_metal.png", "thing_packed.png"],
-        )
+        self.assertNotIn("files", entry)
 
     def test_untextured_material_writes_no_sidecar(self):
         """A flat color rides the FBX fine -- no sidecar, no spurious warning."""
@@ -793,7 +821,7 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
                     data = json.load(fh)
                 entry = data["materials"][0]
                 self.assertEqual(entry["name"], want_mat)
-                self.assertEqual(entry["fbx_material"], want_mat)
+                self.assertNotIn("carrier_material", entry)
                 self.assertEqual(entry["objects"], [want_obj])
                 self.assertIn(
                     BlenderBridge._manifest_spelling(carrier)(marker),
@@ -1199,8 +1227,8 @@ class TestStaticHandoffShipsNoAnimation(MayaTkTestCase):
 class TestBridgeRebuildDeclaredOpacity(MayaTkTestCase):
     """A manifest-declared opacity must reach the shader that has a slot for it.
 
-    ``slots["opacity"]`` names a file the filename taxonomy cannot place (a
-    product-named cutout), rescued through ``MatManifest.restore`` AFTER the
+    A stated opacity map names a file the filename taxonomy cannot place (a
+    product-named cutout), built through ``MatManifest.wire`` AFTER the
     network is built. StingrayPBS takes its slots from the ShaderFX graph
     loaded at creation, so the declaration has to reach that decision --
     ``MapFactory.prepare_maps`` drops the file itself before then, which is
@@ -1239,7 +1267,10 @@ class TestBridgeRebuildDeclaredOpacity(MayaTkTestCase):
         )
 
         sg = BlenderSceneImport._rebuild_material(
-            files, "bb_declared", {"opacity": mystery}, shader_type="stingray"
+            files,
+            "bb_declared",
+            [{"channel": "opacity", "file": mystery}],
+            shader_type="stingray",
         )
         shader = cmds.listConnections(f"{sg}.surfaceShader", source=True)[0]
 

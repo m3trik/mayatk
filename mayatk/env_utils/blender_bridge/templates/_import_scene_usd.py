@@ -1137,7 +1137,7 @@ def write_manifest(
 
     groups = collect_instance_groups(bpy)
     data = {
-        "version": 2,
+        "version": 3,
         "format": "names",
         "instances": groups,
         "empties": collect_empties(bpy),
