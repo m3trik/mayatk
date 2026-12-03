@@ -61,7 +61,52 @@ def _drop_fade_node(plane):
     assert ShadowRig._fade_node(plane) is None
 
 
-class TestShadowRig(MayaTkTestCase):
+_project = None  # (the project before, the module's store): setUpModule
+
+
+def setUpModule():
+    """A project of the module's own. A rig writes its maps into the scene's
+    texture folder, where a map another module's test left is another scene's
+    to it (``ShadowRig._free_path``): it would take a ``_<k>`` name."""
+    global _project
+    _project = (
+        cmds.workspace(query=True, rootDirectory=True),
+        ptk.TempArtifacts("mtk_shadow_rig", policy="scoped"),
+    )
+    folder = _project[1].dir_path(name="project")
+    ptk.Workspace.create(folder)
+    cmds.workspace(folder, openWorkspace=True)
+
+
+def tearDownModule():
+    previous, store = _project
+    if previous and os.path.isdir(previous):
+        cmds.workspace(previous, openWorkspace=True)
+    store.cleanup()
+
+
+class _ShadowCase(MayaTkTestCase):
+    """Removes the files a test writes into the scene's texture folder, so the
+    next test's rig never finds one there (another scene's map, to it)."""
+
+    def setUp(self):
+        super().setUp()
+        maps = ShadowRig.default_texture_dir()
+        kept = set(os.listdir(maps)) if os.path.isdir(maps) else set()
+        # Registered first, so it runs last: after the test's own cleanups.
+        self.addCleanup(self._sweep, maps, kept)
+
+    @staticmethod
+    def _sweep(maps, kept):
+        if os.path.isdir(maps):
+            for name in set(os.listdir(maps)) - kept:
+                try:
+                    os.remove(os.path.join(maps, name))
+                except OSError:
+                    pass  # a folder, or held open
+
+
+class TestShadowRig(_ShadowCase):
     """Tests for the ShadowRig projected-shadow rig."""
 
     def setUp(self):
@@ -1721,6 +1766,55 @@ class TestShadowRig(MayaTkTestCase):
         hz = self._record("Crate_shadow")["horizon"]
         self.assertGreater(hz["rect"][0], 0.9)
 
+    def test_a_map_of_the_name_no_plane_reads_is_another_scenes(self):
+        """Bug: a rig wrote its maps under fixed names into the project's texture folder, which the project's
+        scenes share: a second scene's Box rig wrote over the first's Box_shadow.png and its atlases, and an
+        unpack or a delete then removed the atlas the first scene samples. Fixed: 2026-12-02."""
+        folder = ShadowRig.default_texture_dir()
+        os.makedirs(folder, exist_ok=True)
+        theirs = [
+            os.path.join(folder, name).replace("\\", "/")
+            for name in ("Box_shadow.png", "Box_horizon.png", *ShadowRig.ATLAS_BASENAMES.values())
+        ]
+        for path in theirs:
+            with open(path, "wb") as fh:
+                fh.write(b"another scene's map")
+            self._textures.append(path)
+        rig = self._make(rig_type="horizon", horizon_size=32, horizon_spans=2)
+        plane = rig.shadow_plane
+        self._textures.append(rig.horizon_path)
+        self.assertEqual(os.path.basename(rig.texture_path), "Box_shadow_1.png")
+        self.assertEqual(os.path.basename(rig.horizon_path), "Box_horizon_1.png")
+        packed = ShadowRig.pack_atlas([plane])
+        self._textures.extend(packed.values())
+        self.assertEqual(
+            sorted(os.path.basename(p) for p in packed.values()),
+            ["shadow_atlas_horizon_1.png", "shadow_atlas_projected_1.png"],
+        )
+        self.assertEqual(ShadowRig.pack_atlas([plane]), packed, "a repack rewrites the scene's own atlases")
+        # Recalculate re-rasters, and re-bakes a changed target, over the rig's own maps.
+        cmds.setAttr(f"{self.cube}.scaleY", 1.5)
+        ShadowRig.refresh_silhouette([plane])
+        self.assertEqual(os.path.basename(ShadowRig._plane_texture_path(plane)), "Box_shadow_1.png")
+        self.assertEqual(os.path.basename(ShadowRig._plane_horizon_path(plane)), "Box_horizon_1.png")
+        ShadowRig.unpack_atlas([plane])
+        for path in packed.values():
+            self.assertFalse(os.path.exists(path), f"{path}: the scene's own atlas goes once nothing samples it")
+        ShadowRig.delete_rigs([plane], delete_textures=True)
+        self.assertFalse(os.path.exists(rig.texture_path), "delete_textures removes the rig's own maps")
+        for path in theirs:
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), b"another scene's map", path)
+
+    def test_delete_textures_spares_a_map_another_plane_reads(self):
+        """A duplicated rig reads its source's maps: deleting one with its textures left the other's
+        silhouette gone. Fixed: 2026-12-02."""
+        rig = self._make()
+        twin = cmds.duplicate(rig.shadow_plane, upstreamNodes=True)[0]
+        self.assertEqual(ShadowRig._plane_texture_path(twin), rig.texture_path)
+        ShadowRig.delete_rigs([rig.shadow_plane], delete_textures=True)
+        self.assertTrue(os.path.exists(rig.texture_path), "the twin still reads it")
+
     def test_known_producer_registration(self):
         """The shadow producer is wired into FbxUtils.PRODUCERS, so an export
         pipeline's publish refreshes the channel."""
@@ -1735,7 +1829,7 @@ class TestShadowRig(MayaTkTestCase):
         self.assertEqual(len(payload["planes"]), 1)
 
 
-class TestDetachPlanes(MayaTkTestCase):
+class TestDetachPlanes(_ShadowCase):
     """``ShadowRig.detach_planes``: a rig becomes a plain unlit textured plane.
 
     For a shadow whose links were broken on purpose (a static prop's, a
@@ -1857,7 +1951,7 @@ class TestDetachPlanes(MayaTkTestCase):
         self.assertEqual(ShadowRig.find_shadow_planes(), cmds.ls(self.plane))
 
 
-class TestUnlitMaterials(MayaTkTestCase):
+class TestUnlitMaterials(_ShadowCase):
     """What the materials record states unlit -- the GLB's
     ``KHR_materials_unlit`` (``MaterialRecords``).
 
@@ -1902,7 +1996,7 @@ class TestUnlitMaterials(MayaTkTestCase):
         self.assertEqual(modes.get(flat), "BLEND")
 
 
-class TestIntensityAndGround(MayaTkTestCase):
+class TestIntensityAndGround(_ShadowCase):
     """``ShadowRig.set_intensity`` / ``set_ground_height``: the overall darkness
     and the floor's height, on a plane whatever drives it.
 
@@ -2055,7 +2149,7 @@ class TestIntensityAndGround(MayaTkTestCase):
         self.assertAlmostEqual(self._get("shadowIntensity"), 1.0)
 
 
-class TestPanelReadings(MayaTkTestCase):
+class TestPanelReadings(_ShadowCase):
     """What tentacle's Shadow Rig panel reads through the engine (its panel
     half: tentacle's test_shadow_rig_panel.py): the casters in a selection, a
     source by name, the selection as sources, and the PNGs a discarded
@@ -2143,7 +2237,7 @@ class TestPanelReadings(MayaTkTestCase):
         self.assertTrue(os.path.exists(live))
 
 
-class TestTheFadeNeverShips(MayaTkTestCase):
+class TestTheFadeNeverShips(_ShadowCase):
     """A live shadow rig through the Scene Exporter: the plane's placement
     may ship keyed (its documented FBX export), its fade never -- every
     reader evaluates it from the record (shadows v3) -- with or without
@@ -2275,7 +2369,7 @@ class TestTheFadeNeverShips(MayaTkTestCase):
         self.assertGreater(max(fades) - min(fades), 1e-3, "the preview still fades")
 
 
-class TestAuthoredFadeKeys(MayaTkTestCase):
+class TestAuthoredFadeKeys(_ShadowCase):
     """Bug: an artist's keyed ``opacity`` or ``visibility`` on a shadow plane
     was taken for a bake's -- Unbake and Set Source deleted every curve on
     both (and showed the plane), every export deleted a baked plane's keyed

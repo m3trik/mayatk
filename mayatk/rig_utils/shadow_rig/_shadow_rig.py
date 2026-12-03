@@ -1181,8 +1181,9 @@ class ShadowRig(ptk.LoggingMixin):
         else:
             output_dir = self.default_texture_dir()
             os.makedirs(output_dir, exist_ok=True)
-            self.texture_path = os.path.join(
-                output_dir, f"{self._name_base}_shadow.png"
+            # Never over another scene's file of the name (_free_path).
+            self.texture_path = self._free_path(
+                output_dir, f"{self._name_base}_shadow.png", owners=[self.shadow_plane]
             )
 
         # Forward slashes: the form Maya writes back to a file node, so the
@@ -2836,12 +2837,15 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         return rigid
 
     def horizon_output_path(self):
-        """``<base>_horizon.png`` beside the silhouette."""
+        """``<base>_horizon.png`` beside the silhouette, or its first free
+        ``_<k>`` spelling (:meth:`_free_path`): never another scene's map."""
         if self.texture_path:
             folder = os.path.dirname(self.texture_path)
         else:
             folder = self.default_texture_dir()
-        return os.path.join(folder, f"{self._name_base}_horizon.png").replace("\\", "/")
+        return self._free_path(
+            folder, f"{self._name_base}_horizon.png", owners=[self.shadow_plane]
+        )
 
     @staticmethod
     def _geometry_hash(meshes, salt):
@@ -2919,7 +2923,9 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         hmap = ptk.ShadowHorizon.bake(
             local, ground=float(ground_pt[1]), up=1, size=size, spans=spans
         )
-        self.horizon_path = str(path) if path else self.horizon_output_path()
+        # A re-bake writes over the rig's own map, wherever its name landed.
+        own = self._plane_horizon_path(plane) if plane else None
+        self.horizon_path = str(path or own or self.horizon_output_path())
         self.horizon_path = self.horizon_path.replace("\\", "/")
         os.makedirs(os.path.dirname(self.horizon_path) or ".", exist_ok=True)
         Image.fromarray(hmap.to_rgba(), "RGBA").save(self.horizon_path)
@@ -3078,20 +3084,82 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             cls._stamp_rect(plane, cls._HORIZON_RECT_ATTRS, (1.0, 1.0, 0.0, 0.0))
 
     @classmethod
-    def _repack_atlased(cls):
+    def _repack_atlased(cls, previous):
         """Rewrite the atlases from the planes that are still packed — after a
-        rig is deleted or unpacked. Removes an atlas nothing samples."""
+        rig is deleted or unpacked — and remove each of *previous* (this
+        scene's atlases before the change, :meth:`_sampled_atlases`) that
+        nothing samples any more. Only ever this scene's own: a project's
+        scenes share its texture folder, and the fixed atlas name this once
+        removed was as likely another scene's."""
         atlased = cls._atlased_planes()
-        if atlased:
-            return cls.pack_atlas(atlased)
-        for kind in cls.RIG_TYPES:
-            path = cls._atlas_path(kind)
-            if os.path.exists(path):
+        out = cls.pack_atlas(atlased) if atlased else {}
+        for kind, path in previous.items():
+            if kind not in out and os.path.exists(path):
                 try:
                     os.remove(path)
                 except OSError:
                     pass
-        return {}
+        return out
+
+    @classmethod
+    def _sampled_atlases(cls):
+        """``{kind: path}`` -- the atlas of each kind this scene's planes
+        sample now (one per kind: :meth:`pack_atlas` packs them together)."""
+        out = {}
+        for plane in cls._atlased_planes():
+            for kind in cls.RIG_TYPES:
+                attr = (
+                    cls._ATLAS_TEX_ATTR if kind == "projected" else cls._HORIZON_ATLAS_ATTR
+                )
+                name = cls._plane_attr(plane, attr, "")
+                if name and kind not in out:
+                    tex = cls._plane_texture_path(plane)
+                    folder = os.path.dirname(tex) if tex else cls.default_texture_dir()
+                    out[kind] = os.path.join(folder, name).replace("\\", "/")
+        return out
+
+    @classmethod
+    def _free_path(cls, folder, file_name, owners=()):
+        """``<folder>/<file_name>``, or the first ``<stem>_<k>`` spelling a
+        new map may take: never a file another of this scene's planes reads,
+        nor one on disk that none of them reads. A project's scenes share its
+        texture folder, so such a file is another scene's for all this one
+        can tell: writing over it replaced that scene's shadow, and a cleanup
+        then deleted it. The lightmap baker's rule
+        (``ptk.FileDependencies.strangers``) with no writer record, so a file
+        this scene stopped reading is passed over too. Mirror of blendertk's.
+
+        Parameters:
+            folder: The folder the map goes in.
+            file_name: The name it takes when free (``Box_shadow.png``).
+            owners: The planes this write replaces the maps of: a name only
+                they read stays theirs to overwrite (Recalculate).
+        """
+
+        def key(plane):
+            return (cmds.ls(plane, long=True) or [plane])[0]
+
+        refs = []
+        for plane in cls.find_shadow_planes():
+            node = cls._plane_texture_node(plane)
+            bound = cmds.getAttr(f"{node}.fileTextureName") if node else None
+            for path in (bound, cls._plane_texture_path(plane), cls._plane_horizon_path(plane)):
+                if path:
+                    refs.append((key(plane), path))
+        refs.extend(("", path) for path in cls._sampled_atlases().values())
+        claims = ptk.FileDependencies.claims(refs)
+        stem, ext = os.path.splitext(file_name)
+        strangers = ptk.FileDependencies.strangers(
+            folder, stem, ext, claims, lambda _name: False
+        )
+        return ptk.FileUtils.unique_path(
+            folder,
+            stem,
+            ext,
+            claims=claims,
+            owners=[key(p) for p in owners if p],
+            avoid=strangers,
+        ).replace("\\", "/")
 
     @staticmethod
     def default_texture_dir() -> str:
@@ -3114,9 +3182,15 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         return folder.replace("\\", "/")
 
     @classmethod
-    def _atlas_path(cls, kind, folder=None):
-        folder = folder or cls.default_texture_dir()
-        return os.path.join(folder, cls.ATLAS_BASENAMES[kind]).replace("\\", "/")
+    def _atlas_path(cls, kind, folder=None, sampled=None):
+        """The *kind* atlas a pack writes: the one this scene's planes sample
+        (*sampled*: :meth:`_sampled_atlases`, read now when None), else the
+        first free spelling of :attr:`ATLAS_BASENAMES` in *folder*
+        (:meth:`_free_path`) -- never another scene's atlas."""
+        sampled = cls._sampled_atlases() if sampled is None else sampled
+        if sampled.get(kind):
+            return sampled[kind]
+        return cls._free_path(folder or cls.default_texture_dir(), cls.ATLAS_BASENAMES[kind])
 
     @classmethod
     def _set_plane_uvs(cls, plane, rect):
@@ -3179,6 +3253,9 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         wanted = set(cls.find_shadow_planes(planes) if planes or planes is None else [])
         wanted |= set(cls._atlased_planes())
         planes = sorted(wanted)
+        # Read before an orphan's stamps clear: this scene's atlases are the
+        # files a repack rewrites, or removes when nothing is left in one.
+        sampled = cls._sampled_atlases()
         out = {}
         for kind in cls.RIG_TYPES:
             members, orphans = [], []
@@ -3205,16 +3282,18 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                     "missing, so it was dropped from the atlas — Recalculate "
                     "Silhouette rewrites it, then Pack Atlas re-joins it."
                 )
-            atlas_path = cls._atlas_path(
-                kind, os.path.dirname(members[0][1]) if members else None
-            )
             if not members:
-                if os.path.exists(atlas_path):
+                # Only this scene's own atlas goes: a free name is one nothing
+                # on disk holds.
+                if sampled.get(kind) and os.path.exists(sampled[kind]):
                     try:
-                        os.remove(atlas_path)
+                        os.remove(sampled[kind])
                     except OSError:
                         pass
                 continue
+            atlas_path = cls._atlas_path(
+                kind, os.path.dirname(members[0][1]), sampled=sampled
+            )
             tiles = {
                 CoreUtils.leaf_name(p): np.asarray(Image.open(t).convert("RGBA"))
                 for p, t in members
@@ -3258,6 +3337,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         the file node back on the plane's own PNG, the rect stamps cleared.
         Returns the planes that were unpacked."""
         done = []
+        previous = cls._sampled_atlases()
         for plane in cls.find_shadow_planes(planes):
             touched = False
             for kind in cls.RIG_TYPES:
@@ -3268,7 +3348,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                 done.append(plane)
         if done:
             # The survivors' atlas is rewritten without the leavers.
-            cls._repack_atlased()
+            cls._repack_atlased(previous)
             cls.refresh_export_metadata()
         return done
 
@@ -3521,6 +3601,8 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         planes = cls.find_shadow_planes(planes)
         deleted = []
         repack = False
+        previous = cls._sampled_atlases()
+        maps = []  # the deleted rigs' own PNGs (delete_textures)
         for plane in planes:
             if cmds.referenceQuery(plane, isNodeReferenced=True):
                 # Referenced nodes can't be deleted from here — tear the rig
@@ -3548,15 +3630,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             doomed |= exprs | drivers
 
             if delete_textures:
-                for tex in (
-                    cls._plane_texture_path(plane),
-                    cls._plane_horizon_path(plane),
-                ):
-                    if tex and os.path.exists(tex):
-                        try:
-                            os.remove(tex)
-                        except OSError:
-                            pass  # locked/read-only — node teardown still proceeds
+                maps += [cls._plane_texture_path(plane), cls._plane_horizon_path(plane)]
             # An atlased rig leaves its tile behind; the survivors repack below.
             atlased = cls.plane_is_atlased(plane)
             # The enclosing group — only when named like ours and holding
@@ -3572,8 +3646,24 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                     cmds.delete(node)
             deleted.append(plane)
             repack = repack or atlased
+        if maps:
+            # A PNG a surviving plane still reads (a duplicated rig shares
+            # its maps) stays.
+            kept = {
+                os.path.normcase(os.path.abspath(p))
+                for plane in cls.find_shadow_planes()
+                for p in (cls._plane_texture_path(plane), cls._plane_horizon_path(plane))
+                if p
+            }
+            for tex in dict.fromkeys(p for p in maps if p):
+                if os.path.normcase(os.path.abspath(tex)) in kept or not os.path.exists(tex):
+                    continue
+                try:
+                    os.remove(tex)
+                except OSError:
+                    pass  # locked/read-only — node teardown still proceeds
         if repack:
-            cls._repack_atlased()
+            cls._repack_atlased(previous)
         if deleted:
             cls.refresh_export_metadata()
         return deleted

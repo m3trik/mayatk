@@ -436,19 +436,24 @@ class TestRecordUnits(MayaTkTestCase):
         cmds.setAttr(f"{area}.intensity", 3.0)
 
     def _shadows(self, units):
-        """A shadow rig on a box, lit from above and to the side."""
+        """A shadow rig on a box, lit from above and to the side. The last
+        build's maps go first: its scene is gone, and to this one they are
+        another scene's, which a rig never writes over
+        (``ShadowRig._free_path``) -- a ``_1`` name, a record unlike the last."""
         from mayatk.rig_utils.shadow_rig import ShadowRig
 
+        for path in getattr(self, "_shadow_maps", ()):
+            if os.path.exists(path):
+                os.remove(path)
         box = cmds.polyCube(name="Box", width=40, height=60, depth=30)[0]
         cmds.move(0, 30, 0, box)
         self._set_units(units)
         rig = ShadowRig.create(
             [box], light_pos=self._here((0.6, 2.0, 0.4)), texture_res=64
         )
-        if rig.texture_path:
-            self.addCleanup(
-                lambda p=rig.texture_path: os.path.exists(p) and os.remove(p)
-            )
+        self._shadow_maps = [p for p in (rig.texture_path, rig.horizon_path) if p]
+        for path in self._shadow_maps:
+            self.addCleanup(lambda p=path: os.path.exists(p) and os.remove(p))
 
     def _articulation(self, units):
         """The test arm, rigged: a turn and a slide limit typed in (the plan's
