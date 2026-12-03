@@ -492,7 +492,6 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             TubeRig._instances[self._mesh_uuid] = self
         self.joints = None
         self.ik_handle = None
-        self.pole_vector = None
         self.skin_cluster = None
         self.start_loc = None
         self.end_loc = None
@@ -1379,7 +1378,6 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         for attr in (
             "joints",
             "ik_handle",
-            "pole_vector",
             "skin_cluster",
             "start_loc",
             "end_loc",
@@ -1610,7 +1608,6 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         ``teardown``, split from the scene half only to keep either readable."""
         self.joints = None
         self.ik_handle = None
-        self.pole_vector = None
         self.skin_cluster = None
         self.start_loc = None
         self.end_loc = None
@@ -3853,24 +3850,6 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             parent=self.rig_group,
             **kwargs,
         )
-
-    @CoreUtils.undoable
-    def create_pole_vector(self, ik_handle, mid_joint: str, offset=(0, 5, 0)) -> str:
-        # Wrapper for RigUtils.create_pole_vector
-        # Note: RigUtils uses 'distance' float while old method used vector offset tuple?
-        # Old signature: offset=(0,5,0).
-        # RigUtils expects distance.
-        # We'll adapt.
-        dist = om.MVector(offset).length()
-        pv = RigUtils.create_pole_vector(
-            ik_handle=ik_handle,
-            mid_joint=mid_joint,
-            distance=dist,
-            name=f"{self.rig_name}_poleVector_LOC",
-            parent=self.rig_group,
-        )
-        self.pole_vector = pv
-        return pv
 
     # ------------------------------------------------------------------
 

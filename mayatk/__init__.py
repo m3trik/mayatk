@@ -877,6 +877,9 @@ MOVED_NAMES = {
     # Each effect is declared once, in pythontk's recipe (2026-11-28): the
     # channel it keys is ``EffectRecipe.channel_of``.
     "RenderEffects.EFFECT_CHANNELS": ("pythontk.EffectRecipe.channel_of", "0.36.0"),
+    # Removed with no caller left (2026-12-03): a wrapper that named and
+    # parented the locator ``RigUtils.create_pole_vector`` makes.
+    "TubeRig.create_pole_vector": ("mayatk.RigUtils.create_pole_vector", "0.37.0"),
 }
 
 bootstrap_package(

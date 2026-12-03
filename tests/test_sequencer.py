@@ -396,11 +396,11 @@ class TestSequencerMaya(unittest.TestCase):
 
     # -- error handling ----------------------------------------------------
 
-    def test_set_shot_duration_invalid_id(self):
-        """set_shot_duration raises ValueError for unknown shot_id."""
+    def test_resize_shot_invalid_id(self):
+        """resize_shot raises ValueError for unknown shot_id."""
         seq = ShotSequencer()
         with self.assertRaises(ValueError):
-            seq.set_shot_duration(99, 100)
+            seq.resize_shot(99, 0, 100)
 
     def test_set_shot_start_invalid_id(self):
         """set_shot_start raises ValueError for unknown shot_id."""
@@ -451,8 +451,8 @@ class TestSequencerMaya(unittest.TestCase):
         self.assertAlmostEqual(seq.shot_by_id(1).start, 130.0, places=1)
         self.assertAlmostEqual(seq.shot_by_id(1).end, 180.0, places=1)
 
-    def test_set_shot_duration_ripple(self):
-        """Changing shot 0's duration ripples shot 1's start/end."""
+    def test_resize_shot_tail_ripple(self):
+        """Retiming shot 0's tail longer ripples shot 1's start/end."""
         c1 = self._create_animated_cube("a", {0: 0, 50: 10})
         c2 = self._create_animated_cube("b", {100: 0, 150: 10})
         seq = ShotSequencer(
@@ -466,7 +466,7 @@ class TestSequencerMaya(unittest.TestCase):
 
         # Extend shot 0 by 20 frames
         shot0 = seq.shot_by_id(0)
-        seq.set_shot_duration(0, shot0.duration + 20)
+        seq.resize_shot(0, shot0.start, shot0.end + 20)
 
         # Shot 1 should have shifted by +20
         self.assertAlmostEqual(
@@ -665,8 +665,8 @@ class TestSequencerMaya(unittest.TestCase):
         ott = cmds.keyTangent(crv, q=True, time=(66, 66), outTangentType=True)
         self.assertEqual(ott[0], "step", "Seam on a pre-gap-fed curve still holds")
 
-    def test_set_shot_duration_enforces_gap_holds(self):
-        """set_shot_duration should automatically enforce gap holds.
+    def test_resize_shot_enforces_gap_holds(self):
+        """A tail retime should automatically enforce gap holds.
 
         Bug: Timeline-modifying operations did not enforce stepped tangents
         at gap boundaries, allowing animation bleed between shots.
@@ -682,7 +682,7 @@ class TestSequencerMaya(unittest.TestCase):
             ]
         )
         # Shrink shot 0, creating/modifying the gap
-        seq.set_shot_duration(0, 30)
+        seq.resize_shot(0, 0, 30)
 
         # Last key of c1 should now be at frame 30 (scaled from 50) and stepped
         curves = cmds.listConnections(str(c1), type="animCurve", s=True, d=False) or []
@@ -692,7 +692,7 @@ class TestSequencerMaya(unittest.TestCase):
             curves[0], q=True, time=(last_t, last_t), outTangentType=True
         )
         self.assertEqual(
-            ott[0], "step", "Gap hold should be enforced after set_shot_duration"
+            ott[0], "step", "Gap hold should be enforced after a tail retime"
         )
 
     # -- unified sequence model (Part 1) -----------------------------------
@@ -5145,12 +5145,6 @@ class TestARetimeCarriesTheSystemsClaims(unittest.TestCase):
         self.assertIn(70.0, self._steps(), "the retimed seam's hold is still claimed")
 
     @unittest.skipUnless(HAS_MAYA, "requires Maya")
-    def test_set_shot_duration_carries_them_too(self):
-        self.seq.set_shot_duration(0, 60)  # A [0, 50] -> [0, 60]
-        self.assertIn((60.0, 0, "end"), self._claims())
-        self.assertIn(60.0, self._steps())
-
-    @unittest.skipUnless(HAS_MAYA, "requires Maya")
     def test_a_sub_row_clip_resize_carries_them_too(self):
         SequencerHost.scale_attribute_keys(
             self.cube, "translateX", 0, 50, 0, 60, ledger=self.seq.ledger
@@ -5198,8 +5192,8 @@ class TestAShrinkingRetimeNeverScalesItsNeighbour(unittest.TestCase):
     span and pulls the shots beyond that edge in by the same amount -- which
     is only safe AFTER the scale.
 
-    Bug: ``resize_shot`` and ``set_shot_duration`` rippled first whatever the
-    direction -- the order a GROW needs (vacate the room, then scale into it).
+    Bug: ``resize_shot`` (and ``set_shot_duration``, since removed) rippled
+    first whatever the direction -- the order a GROW needs (vacate the room, then scale into it).
     On a shrink wider than the gap the ripple landed the neighbour's keys, and
     the pivot's own trailing-gap content, inside the span the pivot's content
     still occupied, and the scale then retimed them along with it: equal
@@ -5243,13 +5237,6 @@ class TestAShrinkingRetimeNeverScalesItsNeighbour(unittest.TestCase):
         self.assertEqual(self._bounds(), [(0, 25), (35, 75)])
         self.assertEqual(self._keys(self.a), [2.0, 10.0, 18.0, 24.0])
         self.assertEqual(self._keys(self.b), [37.0, 47.0, 65.0], "B moved rigidly")
-
-    @unittest.skipUnless(HAS_MAYA, "requires Maya")
-    def test_set_shot_duration_shrinks_the_same_way(self):
-        self.seq.set_shot_duration(0, 25)
-        self.assertEqual(self._bounds(), [(0, 25), (35, 75)])
-        self.assertEqual(self._keys(self.a), [2.0, 10.0, 18.0, 24.0])
-        self.assertEqual(self._keys(self.b), [37.0, 47.0, 65.0])
 
     @unittest.skipUnless(HAS_MAYA, "requires Maya")
     def test_a_head_shrink_wider_than_the_gap_moves_the_shot_before_rigidly(self):
@@ -6143,35 +6130,6 @@ class TestRenderEffectKeysAreShotContent(unittest.TestCase):
         self.assertFalse(
             any(marker in n for n in ShotSequencer._find_keyed_transforms(0, 120))
         )
-
-
-class TestExpandShot(unittest.TestCase):
-    """Test ShotSequencer.expand_shot() public method."""
-
-    def test_expand_increases_end(self):
-        seq = ShotSequencer(
-            [
-                ShotBlock(0, "S0", 0, 50, []),
-                ShotBlock(1, "S1", 60, 100, []),
-            ]
-        )
-        delta = seq.expand_shot(0, 70)
-        self.assertAlmostEqual(delta, 20)
-        self.assertAlmostEqual(seq.shot_by_id(0).end, 70)
-        # S1 should have rippled by +20
-        self.assertAlmostEqual(seq.shot_by_id(1).start, 80)
-        self.assertAlmostEqual(seq.shot_by_id(1).end, 120)
-
-    def test_expand_noop_when_smaller(self):
-        seq = ShotSequencer([ShotBlock(0, "S0", 0, 50)])
-        delta = seq.expand_shot(0, 30)
-        self.assertAlmostEqual(delta, 0)
-        self.assertAlmostEqual(seq.shot_by_id(0).end, 50)
-
-    def test_expand_invalid_id(self):
-        seq = ShotSequencer()
-        with self.assertRaises(ValueError):
-            seq.expand_shot(99, 100)
 
 
 class TestReconciliation(unittest.TestCase):
