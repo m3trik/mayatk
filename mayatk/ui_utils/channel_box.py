@@ -794,6 +794,8 @@ class ChannelBox:
     def get_context_menu_actions(cls):
         """Extract all QAction items from the channel box's context menus.
 
+        Maya builds these menus as they open, so each is filled first, as a
+        right-click would (``WidgetInspector.dump_actions(populate=True)``).
         Useful for discovering hidden/undocumented menu items.
 
         Returns:
@@ -803,7 +805,7 @@ class ChannelBox:
         widget = cls._widget()
         if widget is None:
             return []
-        return WidgetInspector.dump_actions(widget)
+        return WidgetInspector.dump_actions(widget, populate=True)
 
     # ------------------------------------------------------------------
     # Snapshot / diff
