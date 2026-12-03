@@ -138,6 +138,12 @@ class BakeResult:
     muted_drivers: List[str] = field(default_factory=list)
     """Driver nodes that were muted (if mute_drivers=True)."""
 
+    kept_drivers: Dict[str, str] = field(default_factory=dict)
+    """Drivers ``mute_drivers`` or ``delete_inputs`` left as they were,
+    ``{node: reason}``: one that also drives something this bake did not key
+    (muting or deleting it would freeze that), and a scene object the trace
+    reports as a driver (a keyed locator at the head of a utility chain)."""
+
     flattened: Dict[str, str] = field(default_factory=dict)
     """Nodes world-fitted under an ancestor instead of baked in place,
     ``{path before: path after}``: matrix drives whose folded local SHEARS,
@@ -206,7 +212,7 @@ class BakeResult:
         and why -- never what merely had nothing to bake: every already-keyed
         object is skipped too, and a count of those buried the refusals; the
         sheared chain nodes flattened; the override layer; the drivers muted or
-        deleted; the backup. The session is the caller's to word
+        deleted, and each one kept and why; the backup. The session is the caller's to word
         (:attr:`session_id`, :attr:`restorable`). Twin of blendertk's.
 
         Returns:
@@ -229,6 +235,9 @@ class BakeResult:
             lines.append(f"Muted {len(self.muted_drivers)} driver(s).")
         if self.deleted:
             lines.append(f"Deleted {len(self.deleted)} driver node(s).")
+        lines.extend(
+            f"Kept {node}: {reason}" for node, reason in self.kept_drivers.items()
+        )
         if self.backup_path:
             lines.append(f"Backup saved: {self.backup_path}")
         return lines
@@ -236,6 +245,93 @@ class BakeResult:
 
 class _SmartBakeInternal:
     """Internal helpers for SmartBake."""
+
+    #: The most nodes :meth:`_unkeyed_consumers` walks from one driver before
+    #: it stops trying to prove the driver is the bake's alone.
+    CONSUMER_WALK_LIMIT: int = 2000
+
+    @classmethod
+    def _keep_reason(cls, node: str, keyed: Set[str]) -> Optional[str]:
+        """Why muting or deleting the driver *node* would reach past the bake,
+        or None when it is the bake's alone to mute or delete.
+
+        A DAG node other than a constraint or an IK handle is a scene object
+        the trace reached through a passthrough (a keyed locator feeding a
+        multiplyDivide), never a driver node. Any other node is the bake's
+        when everything it drives is keyed (*keyed*: long names, see
+        :meth:`_unkeyed_consumers`).
+        """
+        if cmds.objectType(node, isAType="dagNode") and not any(
+            cmds.objectType(node, isAType=kind) for kind in ("constraint", "ikHandle")
+        ):
+            return "a scene object, not a driver node"
+        outside = cls._unkeyed_consumers(node, keyed)
+        if outside is None:
+            return (
+                f"it feeds more than {cls.CONSUMER_WALK_LIMIT} nodes, too many "
+                "to prove this bake keyed everything it drives"
+            )
+        if not outside:
+            return None
+        names = cmds.ls(outside) or outside
+        more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+        shown = ", ".join(names[:3])
+        return f"it also drives {shown}{more}, which this bake did not key"
+
+    @classmethod
+    def _unkeyed_consumers(cls, node: str, keyed: Set[str]) -> Optional[List[str]]:
+        """The DAG nodes *node* drives that are not in *keyed*.
+
+        Follows *node*'s outgoing wires through DG nodes and constraints until
+        each branch ends at a keyed node or at another DAG node; a message
+        link carries no value and is not followed. *keyed* holds long names
+        (a DG node, a blendShape, by its name).
+
+        Returns:
+            The unkeyed DAG nodes reached (long names), or None past
+            :attr:`CONSUMER_WALK_LIMIT` nodes.
+        """
+        seen = {node}
+        frontier = [node]
+        outside: List[str] = []
+        while frontier:
+            pairs = (
+                cmds.listConnections(
+                    frontier,
+                    source=False,
+                    destination=True,
+                    connections=True,
+                    plugs=True,
+                    skipConversionNodes=False,
+                    fullNodeName=True,
+                )
+                or []
+            )
+            reached = [
+                dst.split(".", 1)[0]
+                for src, dst in zip(pairs[0::2], pairs[1::2])
+                if src.rsplit(".", 1)[-1] != "message"
+            ]
+            reached = [n for n in dict.fromkeys(reached) if n not in seen]
+            if not reached:
+                break
+            seen.update(reached)
+            if len(seen) > cls.CONSUMER_WALK_LIMIT:
+                return None
+            # The objects a branch ends at: DAG nodes, but a constraint is
+            # walked through like the DG nodes.
+            ends = set(cmds.ls(reached, type="dagNode", long=True) or [])
+            if ends:
+                ends -= set(cmds.ls(list(ends), type="constraint", long=True) or [])
+            frontier = []
+            for n in reached:
+                if n in keyed:
+                    continue
+                if n in ends:
+                    outside.append(n)
+                else:
+                    frontier.append(n)
+        return outside
 
     @staticmethod
     def _long_names(names: List[str]) -> Dict[str, str]:
@@ -1174,6 +1270,10 @@ class SmartBake(_SmartBakeInternal):
                 drivers, so the session is marked non-restorable and a scene
                 backup is saved by default (see backup_file).
                 Ignored when use_override_layer=True (use mute_drivers instead).
+                A driver that also drives something this bake did not key,
+                and a scene object the trace reports as a driver (a keyed
+                locator feeding a utility node), stay: see
+                ``BakeResult.kept_drivers``.
             optimize_keys: Optimization level for the baked output, run
                 through ``AnimUtils.optimize_keys()``. A key of
                 ``AnimUtils.OPTIMIZE_LEVELS`` (``"static"``, ``"flat"``,
@@ -1230,7 +1330,8 @@ class SmartBake(_SmartBakeInternal):
             mute_drivers: Mute (disable) driver nodes after baking instead of
                 deleting them. Useful with use_override_layer for better playback
                 performance while keeping drivers recoverable. Sets nodeState=2;
-                prior states are recorded in the restore manifest.
+                prior states are recorded in the restore manifest. The drivers
+                ``delete_inputs`` keeps run on too.
             backup_file: Save scene backup before any destructive operations.
                 - None (default): auto — backup only when delete_inputs=True
                   in base-layer mode (the one non-restorable path).
@@ -2951,25 +3052,35 @@ class SmartBake(_SmartBakeInternal):
         return layer
 
     def _mute_driver_nodes(
-        self, to_bake: Dict[str, BakeAnalysis], live: Iterable[str] = ()
-    ) -> List[Tuple[str, int]]:
+        self,
+        to_bake: Dict[str, BakeAnalysis],
+        live: Iterable[str] = (),
+        keyed: Iterable[str] = (),
+    ) -> Tuple[List[Tuple[str, int]], Dict[str, str]]:
         """Mute driver nodes by setting nodeState=2 (Blocking).
 
         A blocked driver freezes everything it drives -- evaluated by stepping
         time, as playback and an export do, a skipped object held one value
         until restore (measured) -- so a *live* object's drivers keep running,
-        and so does any driver one shares with a baked object.
+        and so does any driver that also drives something this bake did not
+        key, or that is a scene object (:meth:`_keep_reason`).
 
         Parameters:
             to_bake: Dict of {object: BakeAnalysis} for objects being baked.
             live: Objects that still move by their drivers: the ones the bake
                 skipped or did not key.
+            keyed: The objects this bake keyed.
 
         Returns:
-            List of ``(node, prior_nodeState)`` tuples for the restore manifest.
+            ``(muted, kept)``: ``(node, prior_nodeState)`` tuples for the
+            restore manifest, and ``{node: reason}`` for each driver left
+            running.
         """
         live = set(live)
+        keyed = list(keyed)
+        keyed_long = set(self._long_names(keyed).values()) if keyed else set()
         muted: List[Tuple[str, int]] = []
+        kept: Dict[str, str] = {}
         # Seeded with every live object's driver nodes, so none is muted.
         seen: Set[str] = {
             node
@@ -2994,6 +3105,10 @@ class SmartBake(_SmartBakeInternal):
                     if node in seen or not cmds.objExists(node):
                         continue
                     seen.add(node)
+                    reason = self._keep_reason(node, keyed_long)
+                    if reason:
+                        kept[node] = reason
+                        continue
                     try:
                         if cmds.attributeQuery("nodeState", node=node, exists=True):
                             prior = cmds.getAttr(f"{node}.nodeState")
@@ -3001,7 +3116,7 @@ class SmartBake(_SmartBakeInternal):
                             muted.append((node, int(prior)))
                     except RuntimeError:
                         pass
-        return muted
+        return muted, kept
 
     #: The bake in progress, ``(result, session)``, from the moment its manifest
     #: exists until :meth:`bake` returns: what :meth:`_roll_back` reverses when a
@@ -3548,9 +3663,10 @@ class SmartBake(_SmartBakeInternal):
                 # Mute drivers (set nodeState=2) - keeps them recoverable. Only
                 # a keyed object's: a skipped one moves by its drivers alone.
                 skipped = set(result.skipped)
-                muted_with_states = self._mute_driver_nodes(
+                muted_with_states, result.kept_drivers = self._mute_driver_nodes(
                     to_bake,
                     live=[o for o in to_bake if o in skipped or o not in keyed],
+                    keyed=keyed,
                 )
                 result.muted_drivers = [node for node, _ in muted_with_states]
                 if session is not None:
@@ -3567,6 +3683,10 @@ class SmartBake(_SmartBakeInternal):
                 # in-place to time-based curves (animCurveT*), reusing the
                 # same node.  We must NOT delete nodes that are now the
                 # baked result.  Check the current nodeType before deleting.
+                # A driver that also drives what this bake did not key, or
+                # that is a scene object, stays (_keep_reason).
+                keyed_long = set(self._long_names(list(keyed)).values())
+                checked: Set[str] = set()
                 for obj, data in to_bake.items():
                     if obj not in keyed:
                         continue
@@ -3582,8 +3702,9 @@ class SmartBake(_SmartBakeInternal):
                         if source_type == "matrix":
                             continue
                         for node in nodes:
-                            if not cmds.objExists(node):
+                            if node in checked or not cmds.objExists(node):
                                 continue
+                            checked.add(node)
                             # Skip SDK curves that bakeResults converted
                             # in-place from animCurveU* to animCurveT*.
                             if source_type == "driven_key":
@@ -3592,6 +3713,10 @@ class SmartBake(_SmartBakeInternal):
                                     # bakeResults converted this SDK
                                     # curve — it's now the baked result.
                                     continue
+                            reason = self._keep_reason(node, keyed_long)
+                            if reason:
+                                result.kept_drivers[node] = reason
+                                continue
                             try:
                                 cmds.delete(node)
                                 result.deleted.append(node)

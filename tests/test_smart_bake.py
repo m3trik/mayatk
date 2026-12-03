@@ -1953,6 +1953,122 @@ class TestNondestructiveRestore(unittest.TestCase):
         self.assertEqual(SmartBake.list_sessions(), [])
 
 
+class TestDriversTheBakeDoesNotOwn(unittest.TestCase):
+    """``mute_drivers`` and ``delete_inputs`` act on a keyed object's drivers
+    only where nothing else needs them.
+
+    A DG driver can fan out: one expression writes two objects, one utility
+    node feeds both. Muting or deleting it for the object baked froze the one
+    the bake never touched. And the trace through a passthrough node reports
+    the scene object at its head (a keyed locator) as the driver: a mute froze
+    it, a delete removed it and every child under it (measured 2026-12-03).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from maya import standalone
+
+            try:
+                standalone.initialize(name="python")
+            except (RuntimeError, TypeError):
+                pass
+            cls.maya_available = True
+        except ImportError:
+            cls.maya_available = False
+
+    def setUp(self):
+        if not self.maya_available:
+            self.skipTest("Maya not available")
+        cmds.file(new=True, force=True)
+        cmds.playbackOptions(minTime=1, maxTime=10)
+
+    def tearDown(self):
+        if self.maya_available:
+            cmds.file(new=True, force=True)
+
+    FRAMES = (1, 4, 7, 10)
+
+    def _scene(self):
+        """``baked`` and ``other`` share an expression (tx) and a keyed
+        locator through a multiplyDivide (ty); a child hangs under the
+        locator; an orient constraint drives ``baked`` alone (its own driver:
+        an expression would not do, as a base-layer ``bakeResults`` deletes
+        an expression whose every output it replaced, measured)."""
+        baked = cmds.polyCube(name="baked")[0]
+        other = cmds.polyCube(name="other")[0]
+        loc = cmds.spaceLocator(name="driver_LOC")[0]
+        child = cmds.spaceLocator(name="child_LOC")[0]
+        cmds.parent(child, loc)
+        cmds.setKeyframe(loc, attribute="ty", time=1, value=0)
+        cmds.setKeyframe(loc, attribute="ty", time=10, value=9)
+        md = cmds.createNode("multiplyDivide", name="shared_MD")
+        cmds.connectAttr(f"{loc}.ty", f"{md}.input1X")
+        cmds.connectAttr(f"{md}.outputX", f"{baked}.ty")
+        cmds.connectAttr(f"{md}.outputX", f"{other}.ty")
+        shared = cmds.expression(
+            s=f"{baked}.tx = frame; {other}.tx = frame * 2;", name="shared_EXPR"
+        )
+        aim = cmds.spaceLocator(name="aim_LOC")[0]
+        cmds.setKeyframe(aim, attribute="ry", time=1, value=0)
+        cmds.setKeyframe(aim, attribute="ry", time=10, value=90)
+        own = cmds.orientConstraint(aim, baked)[0]
+        return baked, other, shared, own
+
+    def _motion(self, plugs):
+        """Each plug's value per frame, read by stepping time (as playback
+        and an export evaluate: ``getAttr -time`` evaluates a blocked
+        driver anyway)."""
+        values = []
+        for frame in self.FRAMES:
+            cmds.currentTime(frame)
+            values.append([round(cmds.getAttr(p), 4) for p in plugs])
+        return values
+
+    def test_mute_drivers_keeps_a_shared_driver_and_a_scene_object(self):
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        baked, other, shared, own = self._scene()
+        plugs = [f"{other}.tx", f"{other}.ty"]
+        driven = self._motion(plugs)
+
+        result = SmartBake(objects=[baked], mute_drivers=True).execute()
+        moved = self._motion(plugs)
+
+        self.assertIn(baked, result.baked, "fixture: the cube bakes")
+        self.assertEqual(moved, driven, "the unbaked cube froze")
+        self.assertEqual(cmds.getAttr(f"{shared}.nodeState"), 0)
+        self.assertEqual(cmds.getAttr("driver_LOC.nodeState"), 0)
+        self.assertEqual(result.muted_drivers, [own], "its own driver is muted")
+        self.assertEqual(sorted(result.kept_drivers), ["driver_LOC", shared])
+        report = "\n".join(result.describe())
+        self.assertIn(f"Kept {shared}: it also drives other", report)
+        self.assertIn("Kept driver_LOC: a scene object", report)
+
+    def test_delete_inputs_keeps_a_shared_driver_and_a_scene_object(self):
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        baked, other, shared, own = self._scene()
+        plugs = [f"{other}.tx", f"{other}.ty"]
+        driven = self._motion(plugs)
+
+        result = SmartBake(
+            objects=[baked],
+            delete_inputs=True,
+            use_override_layer=False,
+            backup_file=False,
+        ).execute()
+        moved = self._motion(plugs)
+
+        self.assertIn(baked, result.baked, "fixture: the cube bakes")
+        for node in ("driver_LOC", "child_LOC", shared):
+            self.assertTrue(cmds.objExists(node), f"{node} was deleted")
+        self.assertEqual(moved, driven, "the unbaked cube lost its drivers")
+        self.assertFalse(cmds.objExists(own), "its own driver is deleted")
+        self.assertEqual(result.deleted, [own])
+        self.assertEqual(sorted(result.kept_drivers), ["driver_LOC", shared])
+
+
 class TestInheritedVisibilityBake(unittest.TestCase):
     """Fade-safety and range correctness of the inherited-visibility bake.
 
