@@ -774,8 +774,8 @@ class ShadowRig(ptk.LoggingMixin):
         """Delete each of *paths* -- a shadow plane's own silhouette or
         horizon PNG -- that no shadow plane in the scene uses any more: what a
         discarded preview pass, or one a later pass renamed, leaves on disk.
-        A path a plane still uses, a missing one and a locked one are left.
-        Mirrored by blendertk's.
+        A path a plane still uses and a missing one are left, and so is a
+        locked one, named in a warning. Mirrored by blendertk's.
 
         A stored ``fileTextureName`` may be project-relative (a saved and
         reopened scene), so both sides are compared as Maya resolves them
@@ -795,18 +795,10 @@ class ShadowRig(ptk.LoggingMixin):
             for t in (cls._plane_texture_path(plane), cls._plane_horizon_path(plane))
             if t
         }
-        removed = []
-        for path in dict.fromkeys(p for p in paths or [] if p):
-            if key(path) in live:
-                continue
-            if not os.path.exists(path):
-                continue
-            try:
-                os.remove(path)
-            except OSError:
-                continue  # locked / read-only: the scene is right either way
-            removed.append(path)
-        return removed
+        return ptk.FileUtils.remove_files(
+            (p for p in paths or [] if p and key(p) not in live),
+            warn=cls.logger.warning,
+        )
 
     # --------------------------------------------------------------- plane
     def _ensure_plane_attr(self, ln, dv, min_val=None, max_val=None, keyable=True):
@@ -1838,13 +1830,23 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         return None
 
     @classmethod
+    def _plane_bound_path(cls, plane):
+        """The absolute path of the map the plane's file node names (a packed
+        plane's: the atlas), or None. A scene opened from a ``.ma`` hands back
+        a project-relative ``fileTextureName`` as stored (a live set
+        absolutizes it), and every reader opens, writes or deletes the file, so
+        it is resolved as Maya resolves it (:meth:`MatUtils.to_absolute`)."""
+        node = cls._plane_texture_node(plane)
+        raw = cmds.getAttr(f"{node}.fileTextureName") if node else None
+        return MatUtils.to_absolute(raw) if raw else None
+
+    @classmethod
     def _plane_texture_path(cls, plane):
         """Full path of the plane's OWN silhouette PNG (see
         :meth:`_plane_texture_node`). A packed plane's file node names the
         atlas; its tile stays beside it under the stamped ``silhouetteTexture``
         name, which is what Recalculate rewrites and the record carries."""
-        node = cls._plane_texture_node(plane)
-        bound = (cmds.getAttr(f"{node}.fileTextureName") if node else None) or None
+        bound = cls._plane_bound_path(plane)
         own = cls._plane_attr(plane, cls._SILHOUETTE_ATTR, "")
         if own and cls.plane_is_atlased(plane):
             folder = os.path.dirname(bound) if bound else cls.default_texture_dir()
@@ -3126,12 +3128,10 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         removed was as likely another scene's."""
         atlased = cls._atlased_planes()
         out = cls.pack_atlas(atlased) if atlased else {}
-        for kind, path in previous.items():
-            if kind not in out and os.path.exists(path):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+        ptk.FileUtils.remove_files(
+            (path for kind, path in previous.items() if kind not in out),
+            warn=cls.logger.warning,
+        )
         return out
 
     @classmethod
@@ -3174,8 +3174,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
 
         refs = []
         for plane in cls.find_shadow_planes():
-            node = cls._plane_texture_node(plane)
-            bound = cmds.getAttr(f"{node}.fileTextureName") if node else None
+            bound = cls._plane_bound_path(plane)
             for path in (bound, cls._plane_texture_path(plane), cls._plane_horizon_path(plane)):
                 if path:
                     refs.append((key(plane), path))
@@ -3318,11 +3317,9 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             if not members:
                 # Only this scene's own atlas goes: a free name is one nothing
                 # on disk holds.
-                if sampled.get(kind) and os.path.exists(sampled[kind]):
-                    try:
-                        os.remove(sampled[kind])
-                    except OSError:
-                        pass
+                ptk.FileUtils.remove_files(
+                    [sampled.get(kind)], warn=cls.logger.warning
+                )
                 continue
             atlas_path = cls._atlas_path(
                 kind, os.path.dirname(members[0][1]), sampled=sampled
@@ -3400,7 +3397,9 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
     @classmethod
     def _write_atlas_tile(cls, plane, kind):
         """Rewrite one packed tile in place from the plane's own PNG and
-        return the atlas path (no repack: the rect is the stamped one)."""
+        return the atlas path (no repack: the rect is the stamped one). With
+        the PNG or the atlas gone from disk it cannot, and says so: the plane
+        keeps showing the atlas as it was."""
         from PIL import Image
 
         if kind == "projected":
@@ -3415,10 +3414,16 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                 cls._HORIZON_PIXEL_ATTRS,
                 cls._plane_attr(plane, cls._HORIZON_ATLAS_ATTR, ""),
             )
-        if not (tex and atlas_name and os.path.exists(tex)):
+        if not (tex and atlas_name):
             return None
         atlas_path = os.path.join(os.path.dirname(tex), atlas_name).replace("\\", "/")
-        if not os.path.exists(atlas_path):
+        missing = [path for path in (tex, atlas_path) if not os.path.exists(path)]
+        if missing:
+            cls.logger.warning(
+                f"{CoreUtils.leaf_name(plane)}: its packed tile was not rewritten, "
+                f"{ptk.StrUtils.listed(missing)} missing; the plane shows the atlas "
+                "as it was. Pack Atlas rebuilds it."
+            )
             return None
         rect = tuple(int(cls._plane_attr(plane, a, 0) or 0) for a in attrs)
         atlas = np.asarray(Image.open(atlas_path).convert("RGBA")).copy()
@@ -3707,13 +3712,15 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                 for p in (cls._plane_texture_path(plane), cls._plane_horizon_path(plane))
                 if p
             }
-            for tex in dict.fromkeys(p for p in maps if p):
-                if os.path.normcase(os.path.abspath(tex)) in kept or not os.path.exists(tex):
-                    continue
-                try:
-                    os.remove(tex)
-                except OSError:
-                    pass  # locked/read-only — node teardown still proceeds
+            # One held open stays, named; the node teardown has happened.
+            ptk.FileUtils.remove_files(
+                (
+                    p
+                    for p in maps
+                    if p and os.path.normcase(os.path.abspath(p)) not in kept
+                ),
+                warn=cls.logger.warning,
+            )
         if repack:
             cls._repack_atlased(previous)
         if deleted:
@@ -4165,12 +4172,9 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                         cmds.delete(node)
                     except (RuntimeError, ValueError):
                         pass
-            for stale in (shadow.texture_path, shadow.horizon_path):
-                if stale and os.path.exists(stale):
-                    try:
-                        os.remove(stale)
-                    except OSError:
-                        pass
+            ptk.FileUtils.remove_files(
+                (shadow.texture_path, shadow.horizon_path), warn=cls.logger.warning
+            )
             raise
 
         # A rig built while a viewport is isolated must land visible: a

@@ -2359,6 +2359,85 @@ class TestPanelReadings(_ShadowCase):
             self.assertEqual(ShadowRig.delete_orphaned_textures([live]), [])
         self.assertTrue(os.path.exists(live))
 
+    def test_a_reopened_rule_relative_link_reads_absolute(self):
+        """A ``.ma`` can store the silhouette's path relative to the project's
+        sourceImages rule -- the form Normalize Paths wrote in late 2026-08 --
+        and Maya hands that one back as stored when the scene opens (a
+        root-relative one it expands; a live set absolutizes). Every reader of
+        the plane's map opens, writes or deletes the file, so the plane's path
+        is the one Maya resolves, never one the process's working folder would.
+        Added: 2026-12-03"""
+        import re
+
+        rig = ShadowRig.create([self.cube], light_pos=(5, 10, 5), texture_res=32)
+        self.addCleanup(ShadowRig.delete_rigs, None, True)
+        live = os.path.normcase(os.path.normpath(rig.texture_path))
+        root = cmds.workspace(query=True, rootDirectory=True)
+        rule = os.path.join(root, cmds.workspace(fileRuleEntry="sourceImages"))
+        try:
+            relative = os.path.relpath(rig.texture_path, rule).replace("\\", "/")
+        except ValueError:  # another drive: no relative form to store
+            self.skipTest("the texture folder is on another drive than the project")
+        plane = cmds.ls(rig.shadow_plane, long=True)[0]
+        node = ShadowRig._plane_texture_node(plane)
+        scene = os.path.join(root, "scenes", "relative_link.ma")
+        os.makedirs(os.path.dirname(scene), exist_ok=True)
+        self.addCleanup(lambda: os.path.exists(scene) and os.remove(scene))
+        cmds.file(rename=scene)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        # Maya writes the .ma in the system code page: latin-1 keeps every byte.
+        with open(scene, encoding="latin-1") as fh:
+            text = fh.read()
+        stored = [
+            m
+            for m in re.finditer(r'(setAttr "\.ftn" -type "string" ")([^"]+)"', text)
+            if os.path.normcase(os.path.normpath(m.group(2))) == live
+        ]
+        self.assertEqual(len(stored), 1, "the plane's file node stores its path once")
+        start, end = stored[0].span(2)
+        with open(scene, "w", encoding="latin-1", newline="") as fh:
+            fh.write(text[:start] + relative + text[end:])
+        cmds.file(scene, open=True, force=True)
+        self.assertEqual(
+            cmds.getAttr(f"{node}.fileTextureName"), relative, "Maya keeps the stored form"
+        )
+        got = ShadowRig._plane_texture_path(plane)
+        self.assertEqual(os.path.normcase(os.path.normpath(got)), live, got)
+
+    def test_a_rebake_whose_atlas_is_gone_says_so(self):
+        """A packed plane's re-bake rewrites its tile into the atlas; with the
+        atlas gone from disk it cannot, and the plane keeps showing the atlas
+        as it was -- said in a warning naming it, where it passed in silence.
+        Added: 2026-12-03"""
+        other = cmds.polyCube(name="Crate", width=1, height=1, depth=1)[0]
+        cmds.setAttr(f"{other}.translateX", 4.0)
+        rigs = ShadowRig.create_per_object(
+            [self.cube, other], ["shadow_source"], texture_res=32
+        )
+        self.addCleanup(ShadowRig.delete_rigs, None, True)
+        atlas = ShadowRig.pack_atlas([r.shadow_plane for r in rigs])["projected"]
+        box = rigs[0].shadow_plane
+        os.remove(atlas)
+        cmds.setAttr("shadow_source.translateX", -6.0)
+        with self.assertLogs(ShadowRig.logger, level="WARNING") as caught:
+            self.assertEqual(ShadowRig.refresh_silhouette([box]), [box])
+        self.assertIn(os.path.basename(atlas), " ".join(caught.output))
+
+    def test_a_map_the_delete_cannot_remove_is_named(self):
+        """Deleting a rig with its maps leaves one it cannot remove (held open
+        elsewhere, read-only) on disk, and says which, where it passed in
+        silence. Added: 2026-12-03"""
+        from unittest import mock
+
+        rig = ShadowRig.create([self.cube], light_pos=(5, 10, 5), texture_res=32)
+        self.addCleanup(ShadowRig.delete_rigs, None, True)
+        held = PermissionError(13, "in use")
+        with mock.patch("os.remove", side_effect=held):
+            with self.assertLogs(ShadowRig.logger, level="WARNING") as caught:
+                ShadowRig.delete_rigs([rig.shadow_plane], True)
+        self.assertTrue(os.path.exists(rig.texture_path))
+        self.assertIn(os.path.basename(rig.texture_path), " ".join(caught.output))
+
 
 class TestTheFadeNeverShips(_ShadowCase):
     """A live shadow rig through the Scene Exporter: the plane's placement
