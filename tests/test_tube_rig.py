@@ -245,6 +245,28 @@ class TestAFailedBuildLeavesNoHalfRig(unittest.TestCase):
                     rig.build(strategy=strategy, edges=ring)
                 self._assert_no_rig(rig)
 
+    def test_a_failed_build_keeps_what_was_there_before_it(self):
+        """A failed build took down every skinCluster on the mesh and every
+        child of a group the caller supplied, so a skin the mesh already had
+        and the caller's other nodes went with the half rig (measured). It
+        takes down only what it made. Fixed: 2026-12-03"""
+        cmds.select(clear=True)
+        root = cmds.joint(name="char_root_jnt", p=(-6, 0, 0))
+        tip = cmds.joint(name="char_tip_jnt", p=(6, 0, 0))
+        skin = cmds.skinCluster(
+            [root, tip], self.tube, name="char_skinCluster", toSelectedBones=True
+        )[0]
+        grp = cmds.group(empty=True, name="hoses_GRP")
+        cmds.parent(cmds.spaceLocator(name="other_LOC")[0], grp)
+        rig = TubeRig(self.tube, rig_name="Kept", rig_group=grp)
+        with mock.patch.object(TubeRig, "create_spline_controls", self._fail):
+            with self.assertRaises(RuntimeError):
+                rig.build(strategy="spline", num_joints=6)
+        self.assertTrue(cmds.objExists(skin), "the mesh's own skin went")
+        self.assertEqual(cmds.listRelatives(grp, children=True), ["other_LOC"])
+        self.assertEqual(sorted(cmds.ls(type="joint")), sorted([root, tip]))
+        self.assertIsNone(TubeRig.scene_data(grp))
+
     def test_a_build_that_fails_midway_takes_down_what_it_made(self):
         rig = TubeRig(self.tube, rig_name="Midway")
         with mock.patch.object(TubeRig, "create_spline_controls", self._fail):
@@ -1766,6 +1788,30 @@ class TestNameCollisionSafety(unittest.TestCase):
             cmds.ls(cmds.listHistory(sibling_tube) or [], type="skinCluster"),
             "sibling mesh lost its bind",
         )
+
+    def test_a_teardown_leaves_a_caller_group_its_own_children(self):
+        """A teardown emptied a group the caller supplied, so the caller's
+        other nodes in it went with the rig (measured). The build records the
+        children it found there, and a teardown leaves those, a rebuild's and
+        an end constraint's nodes going with the rest. Fixed: 2026-12-03"""
+        tube = _make_tube()
+        grp = cmds.group(empty=True, name="hoses_GRP")
+        cmds.parent(cmds.spaceLocator(name="other_LOC")[0], grp)
+        rig = TubeRig(tube, rig_name="Tenant", rig_group=grp)
+        rig.build(strategy="spline", num_joints=6)
+        rig.build(strategy="spline", num_joints=6)  # a rebuild: torn down first
+        anchor = cmds.spaceLocator(name="Tenant_anchor_LOC")[0]
+        cmds.xform(anchor, ws=True, t=(5.5, 0, 0))
+        rig.constrain_end_with_falloff(
+            rig.bundle.joints, anchor, falloff=3.0, joint_index=-1
+        )
+        self.assertIn("other_LOC", cmds.listRelatives(grp, children=True))
+
+        rig.teardown()
+
+        self.assertEqual(cmds.listRelatives(grp, children=True), ["other_LOC"])
+        self.assertFalse(cmds.ls(type="joint"), "a rig joint was left")
+        self.assertIsNone(TubeRig.scene_data(grp))
 
 
 class TestEndConstraints(unittest.TestCase):

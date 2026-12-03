@@ -15,7 +15,7 @@ import contextlib
 import json
 import math
 import re
-from typing import Callable, Dict, List, Tuple, Optional, Type, Union
+from typing import Callable, Dict, List, Tuple, Optional, Set, Type, Union
 
 try:
     import maya.cmds as cmds
@@ -219,6 +219,16 @@ class _TubeRigInternal(object):
         span_end = _TubeRigInternal._xform_t_ws(joints[-1])
         margin = (sum((span[i] - span_end[i]) ** 2 for i in range(3)) ** 0.5) * 0.01
         return opposite if there < here - margin else joint_index
+
+    @staticmethod
+    def _scene_uuids() -> Set[str]:
+        """Every node's UUID: what a failed build found in the scene. (With no
+        objects, ``cmds.ls(uuid=True)`` lists names, measured.)"""
+        found, nodes = set(), om.MItDependencyNodes()
+        while not nodes.isDone():
+            found.add(om.MFnDependencyNode(nodes.thisNode()).uuid().asString())
+            nodes.next()
+        return found
 
     @staticmethod
     def _long_path(node) -> Optional[str]:
@@ -1287,12 +1297,26 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
     def _owns_group(self, grp: str) -> bool:
         """True when *grp* was created by ``rig_group`` (so ``teardown`` may
-        delete the node); a caller-supplied group is emptied and kept instead.
-        Records older than the marker were always auto-named."""
+        delete the node); a caller-supplied group is kept instead, and only
+        the rig's children leave it (:meth:`_rig_children`). Records older
+        than the marker were always auto-named."""
         data = self.scene_data(grp) or {}
         return bool(
             data.get("owned_group", CoreUtils.leaf_name(grp) == f"{self.rig_name}_GRP")
         )
+
+    def _rig_children(self, grp: str) -> List[str]:
+        """The children of *grp*, a group the caller supplied, that are this
+        rig's: all but the caller's own, the ones ``build`` found there. A
+        record without that list (one from before it, or one copied with its
+        group, as ``from_scene`` tells) cannot tell them apart: every child."""
+        children = cmds.listRelatives(grp, children=True, fullPath=True) or []
+        data = self.scene_data(grp) or {}
+        theirs = data.get("caller_children")
+        if theirs is None or data.get("group_uuid") != TubeRig._uuid(grp):
+            return children
+        theirs = set(theirs)
+        return [c for c in children if TubeRig._uuid(c) not in theirs]
 
     def _group_path(self) -> Optional[str]:
         """Long path of the rig group if it EXISTS — never creates it (the
@@ -1582,13 +1606,25 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             self._teardown_scene()
             self._teardown_reset()
 
-    def _teardown_scene(self) -> None:
-        """Delete this rig's scene nodes — the destructive half of ``teardown``."""
+    def _teardown_scene(self, keep: Optional[Set[str]] = None) -> None:
+        """Delete this rig's scene nodes — the destructive half of ``teardown``.
+
+        Parameters:
+            keep: The UUIDs a failed ``build`` found in the scene before it
+                ran: none is its to delete, so a skin the mesh already had and
+                a caller's group, with its other children, stay.
+        """
+        keep = keep or set()
+
+        def made(nodes) -> List[str]:
+            return [n for n in nodes if TubeRig._uuid(n) not in keep]
+
         mesh = self._live_mesh()
         if mesh:
             shape = NodeUtils.get_shape(mesh)
             if shape:
-                for sc in cmds.ls(cmds.listHistory(shape) or [], type="skinCluster"):
+                skins = cmds.ls(cmds.listHistory(shape) or [], type="skinCluster")
+                for sc in made(skins):
                     cmds.delete(sc)
 
         grp_long = self._group_path()
@@ -1605,11 +1641,11 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         # stem, and a material named 'cable_rubber_MAT' beside a rig called
         # 'cable' is a DG node, so tearing the rig down deleted the shader.
         self._report(f"Removing rig {self.rig_name}: deleting utility nodes…")
-        mine = [
+        mine = made(
             n
             for n in self._owned_members(self.rig_name)
             if not cmds.ls(n, type="dagNode")
-        ]
+        )
         if mine:
             # One command for the whole set: Maya resolves the inter-node
             # dependencies itself (a dagPose going with its skinCluster, ...).
@@ -1617,14 +1653,13 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
         self._report(f"Removing rig {self.rig_name}: deleting joints and controls…")
         if grp_long and cmds.objExists(grp_long):
-            if self._owns_group(grp_long):
+            if self._owns_group(grp_long) and made([grp_long]):
                 cmds.delete(grp_long)
             else:
-                # A caller-supplied group is theirs: hand it back empty and
-                # without the record; the next build goes into it again.
-                children = (
-                    cmds.listRelatives(grp_long, children=True, fullPath=True) or []
-                )
+                # A caller-supplied group is theirs (as is one a failed build
+                # found): hand it back without the rig's children and record,
+                # its own children in place; the next build goes into it again.
+                children = made(self._rig_children(grp_long))
                 if children:
                     cmds.delete(children)
                 if cmds.attributeQuery(self.DATA_ATTR, node=grp_long, exists=True):
@@ -1662,8 +1697,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         reverts it whether it was run from the UI or from a script.
 
         A build that cannot finish takes down what it made before its error
-        is raised, so no half rig is left behind; a rig it replaced is that
-        one Ctrl+Z away.
+        is raised, so no half rig is left behind, and only that: a skin the
+        mesh already had, or a caller's group and its other children, stay.
+        A rig it replaced is that one Ctrl+Z away.
 
         Args:
             strategy (str): The rigging strategy to use — a key of
@@ -1691,13 +1727,15 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 self._report(f"Rebuilding {self.rig_name}: removing previous rig…")
                 self.teardown()
 
+            # What the scene holds now is not the strategy's to take down.
+            before = self._scene_uuids()
             try:
                 self.bundle = strat.build(self, **kwargs)
             except BaseException:
                 # What the strategy made goes; its own error is what the
                 # caller sees, so a failed cleanup is only logged.
                 try:
-                    self._teardown_scene()
+                    self._teardown_scene(keep=before)
                 except Exception as error:
                     self.logger.warning(
                         f"Could not remove the partial rig {self.rig_name}: {error}"
@@ -1715,6 +1753,16 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                     if isinstance(v, (bool, int, float, str))
                 },
             )
+            grp = self._group_path()
+            if grp and not self._owns_group(grp):
+                # A caller's group: its own children, there before the build,
+                # are what a teardown leaves (_rig_children).
+                children = cmds.listRelatives(grp, children=True, fullPath=True)
+                self._stamp(
+                    caller_children=[
+                        u for u in map(TubeRig._uuid, children or ()) if u in before
+                    ]
+                )
 
             # Populate legacy attributes for backward compatibility
             self.joints = self.bundle.joints
