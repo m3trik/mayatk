@@ -321,8 +321,11 @@ class MayaScenePersistence:
         # scene's carrier node.
         if ScriptJobManager.is_reading_file():
             return
+        # An empty store takes the new rate too, without a write
+        # (``ShotStore.rescale_to_fps``): left at the old one, the shots typed
+        # next were saved under it and every reopen stretched them.
         store = self.store_cls._active
-        if store is None or store.is_empty():
+        if store is None:
             return
         new_fps = _MayaShotsHostInternal._get_scene_fps()
         old_fps = store.scene_fps

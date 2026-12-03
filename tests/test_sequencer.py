@@ -1100,6 +1100,31 @@ class TestMayaScenePersistenceRoundTrip(unittest.TestCase):
             persistence._on_time_unit_changed()
         store.rescale_to_fps.assert_called_once_with(30.0)
 
+    def test_an_empty_store_takes_a_new_time_unit_and_writes_nothing(self):
+        """The hook skipped an empty store, which kept the rate it opened at:
+        the shots typed next were saved under it, and every reopen stretched
+        them by the change (0-120 typed at 30 fps reopened as 0-150).
+        Added: 2026-12-02
+        """
+        from mayatk.anim_utils.shots import _shots
+
+        cmds.currentUnit(time="film")
+        persistence = _shots.MayaScenePersistence()
+        self.addCleanup(persistence.remove_callbacks)
+        store_cls = persistence.store_cls
+        store_cls.clear_active()
+        self.addCleanup(store_cls.clear_active)
+        store_cls.set_persistence(persistence)
+        store = store_cls.active()
+        self.assertTrue(store.is_empty())
+        cmds.currentUnit(time="ntsc")
+        persistence._on_time_unit_changed()
+        self.assertEqual(store.scene_fps, 30.0)
+        self.assertIsNone(persistence.load())  # no shots: nothing is written
+        store.define_shot("Intro", 0, 120)
+        store.save()
+        self.assertEqual(persistence.load()["scene_fps"], 30.0)
+
     def test_load_migrates_legacy_shotstore_node(self):
         """A pre-consolidation ``shotStore`` node is folded into data_internal."""
         import json
