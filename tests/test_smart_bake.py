@@ -4269,6 +4269,55 @@ class TestFailedBakeLeavesNoState(unittest.TestCase):
         self.assertEqual(cmds.currentTime(query=True), 4)
         self._assert_unbaked(grp, opm)
 
+    def test_a_false_from_the_progress_callback_stops_the_bake_rolled_back(self):
+        """The callback hears each step of the bake, and its ``False`` (the
+        panel's progress bar, with Esc held on it) stops the bake there, mid
+        timeline walk: the scene is handed back as the bake found it, the
+        frame and the stashed curves included. Added: 2026-12-03"""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        grp, opm = self._rig()
+        authored = self._ty(grp, 10)
+        cmds.currentTime(4)
+        heard = []
+
+        def refuse_the_third(done, total, text):
+            heard.append(text)
+            return False if len(heard) == 3 else None
+
+        with self.assertRaises(ptk.OperationCancelled):
+            SmartBake(objects=[grp, opm], use_override_layer=True).execute(
+                progress_callback=refuse_the_third
+            )
+        self.assertEqual(len(heard), 3, heard)
+        self.assertEqual(cmds.currentTime(query=True), 4)
+        self.assertEqual(cmds.ls("*__smartBakeStash*"), [])
+        self._assert_unbaked(grp, opm, authored)
+
+    def test_esc_stops_the_bake_at_its_next_step_rolled_back(self):
+        """Esc cancels the scope a panel's slot arms (``@Cancelable``): the
+        bake took no notice until it ended. It stops at its next step now,
+        and the scene is handed back. Added: 2026-12-03"""
+        from unittest.mock import patch
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        grp, opm = self._rig()
+        authored = self._ty(grp, 10)
+        scope = ptk.CancelScope("bake")
+        matrix_pass = SmartBake._bake_matrix_drivers
+
+        def esc_then_the_matrix_pass(*args, **kwargs):
+            scope.cancel("esc")  # held as the matrix pass begins
+            return matrix_pass(*args, **kwargs)
+
+        with scope.activate(), patch.object(
+            SmartBake, "_bake_matrix_drivers", esc_then_the_matrix_pass
+        ):
+            with self.assertRaises(ptk.OperationCancelled):
+                SmartBake(objects=[grp, opm], use_override_layer=True).execute()
+        self.assertTrue(scope.consumed)
+        self._assert_unbaked(grp, opm, authored)
+
     def test_a_refused_object_keeps_its_drive(self):
         """A matrix-driven joint whose segmentScaleCompensate is locked is
         refused only after its drive was cut and its offset reset: the refusal

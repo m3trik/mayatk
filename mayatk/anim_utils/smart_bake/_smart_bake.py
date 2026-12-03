@@ -2428,7 +2428,8 @@ class SmartBake(_SmartBakeInternal):
             obj: [f for f in frames if low <= f <= high]
             for obj, (low, high) in windows.items()
         }
-        for frame in frames:
+        for i, frame in enumerate(frames):
+            self._step(i, len(frames), f"Sampling matrix drivers: frame {frame}")
             cmds.currentTime(frame)
             for obj, _, _, _ in targets:
                 low, high = windows[obj]
@@ -2635,7 +2636,8 @@ class SmartBake(_SmartBakeInternal):
             )
             for obj, _, _, _ in through_cmds
         }
-        for frame in frames if through_cmds else []:
+        for i, frame in enumerate(frames if through_cmds else []):
+            self._step(i, len(frames), f"Keying matrix drivers: frame {frame}")
             cmds.currentTime(frame)
             for obj, _, _, channels in through_cmds:
                 low, high = windows[obj]
@@ -2975,6 +2977,9 @@ class SmartBake(_SmartBakeInternal):
         turn = 2.0 * math.pi
         with CoreUtils.preserved_frame():
             for frame in range(first, last + 1):
+                self._step(
+                    frame - first, last - first + 1, f"Sampling channels: frame {frame}"
+                )
                 cmds.currentTime(frame)
                 for (low, high), members in windows.items():
                     if not low <= frame <= high:
@@ -3163,11 +3168,29 @@ class SmartBake(_SmartBakeInternal):
     #: phase raises.
     _in_flight: Optional[Tuple[BakeResult, Optional[dict]]] = None
 
+    #: The ``progress_callback`` :meth:`bake` was given, for :meth:`_step`.
+    _progress_callback: Optional[Callable[..., object]] = None
+
+    #: The most progress reports one pass makes: each pumps the panel's
+    #: events, so a pass of thousands of frames reports every
+    #: ``total // _PROGRESS_REPORTS``-th step and only checks the rest.
+    _PROGRESS_REPORTS: int = 100
+
+    def _step(self, done: int, total: int, text: str) -> None:
+        """A checkpoint of the bake (``ptk.CancelScope.report``): Esc, or a
+        ``False`` from the caller's ``progress_callback``, stops it here, and
+        :meth:`bake` rolls it back."""
+        if done % max(1, total // self._PROGRESS_REPORTS):
+            ptk.CancelScope.check()
+        else:
+            ptk.CancelScope.report(self._progress_callback, done, total, text)
+
     @CoreUtils.undoable
     def bake(
         self,
         analysis: Optional[Dict[str, BakeAnalysis]] = None,
         time_range: Optional[Tuple[int, int]] = None,
+        progress_callback: Optional[Callable[..., object]] = None,
     ) -> BakeResult:
         """Execute baking on analyzed objects.
 
@@ -3183,6 +3206,10 @@ class SmartBake(_SmartBakeInternal):
         Parameters:
             analysis: Pre-computed analysis. If None, runs analyze().
             time_range: Custom time range. If None, auto-detects from drivers.
+            progress_callback: Called ``(current, total, message)`` at each
+                step: a frame sampled or keyed, a group of channels baked, the
+                curves optimized. Its ``False`` cancels the bake there, as Esc
+                does in a panel's armed ``ptk.CancelScope``.
 
         Returns:
             BakeResult dataclass with baked, skipped, time_range, deleted,
@@ -3190,9 +3217,12 @@ class SmartBake(_SmartBakeInternal):
             muted_drivers.
 
         Raises:
+            ptk.OperationCancelled: The callback returned ``False``, or the
+                ambient scope was canceled; after the rollback.
             Whatever a phase raised, after the rollback.
         """
         self._in_flight = None
+        self._progress_callback = progress_callback
         try:
             return self._bake(analysis, time_range)
         except BaseException:
@@ -3201,6 +3231,7 @@ class SmartBake(_SmartBakeInternal):
             raise
         finally:
             self._in_flight = None
+            self._progress_callback = None
 
     @staticmethod
     def _roll_back(result: BakeResult, session: Optional[dict]) -> None:
@@ -3624,7 +3655,9 @@ class SmartBake(_SmartBakeInternal):
                 grouped_by_channels, solved
             )
 
-        for (channels, obj_range, simulate), objects in grouped_by_channels.items():
+        batches = list(grouped_by_channels.items())
+        for k, ((channels, obj_range, simulate), objects) in enumerate(batches):
+            self._step(k, len(batches), f"Baking {len(objects)} object(s)")
             try:
                 dest_layer = None
                 if self.use_override_layer and override_layer:
@@ -3776,6 +3809,10 @@ class SmartBake(_SmartBakeInternal):
             )
             baked_curves = sorted(set().union(*optimizing.values()))
             if baked_curves:
+                # The callback is not handed on: optimize_keys ignores its
+                # False, and a cancel the bar consumed there would be reported
+                # for a bake that went on to finish.
+                self._step(0, 1, f"Optimizing {len(baked_curves)} baked curve(s)")
                 AnimUtils.optimize_keys(
                     baked_curves,
                     recursive=False,
@@ -3851,14 +3888,19 @@ class SmartBake(_SmartBakeInternal):
             else:
                 result.skip(obj, "nothing to bake: no driven channel", declined=False)
 
-    def execute(self) -> BakeResult:
+    def execute(
+        self, progress_callback: Optional[Callable[..., object]] = None
+    ) -> BakeResult:
         """High-level entry point: analyze and bake in one call.
+
+        Parameters:
+            progress_callback: Hears the bake's steps (see :meth:`bake`).
 
         Returns:
             BakeResult dataclass with bake operation results.
         """
         analysis = self.analyze()
-        return self.bake(analysis)
+        return self.bake(analysis, progress_callback=progress_callback)
 
     # -------------------------------------------------------------------------
     # Restore
