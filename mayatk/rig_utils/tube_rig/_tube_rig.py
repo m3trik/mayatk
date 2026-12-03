@@ -544,7 +544,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         rig = cls._instances.get(uuid)
         if rig is None:
             return None
-        if not rig._live_mesh():  # the mesh is gone, so is the instance
+        # The mesh gone, or the rig this instance built (its build undone, the
+        # file reopened without it): a lookup answers from the scene record.
+        if not rig._live_mesh() or rig._rig_gone():
             cls._instances.pop(uuid, None)
             return None
         return rig
@@ -904,6 +906,25 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             "joints or controls."
         )
 
+    @classmethod
+    def _strategy(cls, name: str) -> Type[TubeStrategy]:
+        """The strategy class *name* registers (:attr:`STRATEGIES`): the check
+        every entry point makes before it makes anything, so a name no strategy
+        registers is refused, never built as a chain or as FK. Mirrored by
+        blendertk's.
+
+        Raises:
+            NotImplementedError: No strategy registers *name*; the message names
+                the ones that do.
+        """
+        strategy_cls = cls.STRATEGIES.get(name)
+        if strategy_cls is None:
+            raise NotImplementedError(
+                f"Strategy '{name}' not implemented. "
+                f"Available: {', '.join(sorted(cls.STRATEGIES))}."
+            )
+        return strategy_cls
+
     @staticmethod
     def _expand_joints(joints: List[str], strategy: str = "spline") -> List[str]:
         """A single joint expanded to its rig's joint set: its chain, or -- for
@@ -984,9 +1005,11 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             List[str]: The joints, root first.
 
         Raises:
+            NotImplementedError: No strategy registers *strategy*.
             ValueError: No centerline could be read from the mesh
                 (:meth:`resolve_centerline`).
         """
+        self._strategy(strategy)
         if strategy == "anchor":
             num_joints = 2
         centerline, num_joints = self.resolve_centerline(num_joints, edges=edges)
@@ -1030,9 +1053,17 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             names.
 
         Raises:
+            NotImplementedError: No strategy registers *strategy*, or it has no
+                step-by-step controls (one registered for the one-click build).
             ValueError: The selection holds no fitting chain, or the chain
                 already has controls (the message says what to do instead).
         """
+        cls._strategy(strategy)
+        if strategy not in ("spline", "anchor", "fk"):  # the branches below
+            raise NotImplementedError(
+                f"Strategy '{strategy}' has no step-by-step controls; build it "
+                "in one click (TubeRig.build)."
+            )
         joints = cls._selected_joints(strategy)
         if not joints:
             raise ValueError(
@@ -1078,7 +1109,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 joints, size=size, enable_stretch=enable_stretch
             )
             kind = "Anchor"
-        else:
+        else:  # "fk"
             controls = rig.create_fk_controls(
                 joints, size=size, num_controls=num_controls
             )
@@ -1105,7 +1136,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         Raises:
             ValueError: The selection is not ``[root joint] -> [tube mesh]``.
             RuntimeError: The bind itself failed.
+            NotImplementedError: No strategy registers *strategy*.
         """
+        cls._strategy(strategy)
         sel = cmds.ls(selection=True, flatten=True) or []
         if len(sel) < 2:
             raise ValueError(
@@ -1171,7 +1204,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         Raises:
             ValueError: The selection is not a root joint plus one or two
                 anchors at different ends, or the rig is not bound yet.
+            NotImplementedError: No strategy registers *strategy*.
         """
+        cls._strategy(strategy)
         sel = cmds.ls(selection=True, flatten=True) or []
         root = (cmds.ls(sel[:1], type="joint", flatten=True) or []) if sel else []
         anchors = [s for s in sel[1:] if not cmds.ls(s, type="joint")]
@@ -1642,14 +1677,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         Raises:
             ValueError: No centerline could be read (:meth:`resolve_centerline`).
             RuntimeError: A step failed, the bind among them (:meth:`skin_mesh`).
+            NotImplementedError: No strategy registers *strategy* (:meth:`_strategy`).
         """
-        strategy_cls = self.STRATEGIES.get(strategy)
-        if strategy_cls is None:
-            raise NotImplementedError(
-                f"Strategy '{strategy}' not implemented. "
-                f"Available: {', '.join(sorted(self.STRATEGIES))}."
-            )
-        strat = strategy_cls()
+        strat = self._strategy(strategy)()
 
         with self._reporting(progress):
             existing_grp = self._rig_group or f"{self.rig_name}_GRP"
@@ -2737,6 +2767,16 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         if first:
             _TubeRigInternal._chain_controller_tags([ctrl, first])
         return ctrl
+
+    def _rig_gone(self) -> bool:
+        """Whether every node this instance built is gone -- its joints and
+        its group: a build undone, a file reopened without it. One that has
+        built nothing yet has not gone. Its group is read as recorded, never
+        through :attr:`rig_group`, which makes one."""
+        built = [str(j) for j in (self.joints or []) if j]
+        if self._rig_group:
+            built.append(str(self._rig_group))
+        return bool(built) and not any(cmds.objExists(node) for node in built)
 
     def _live_mesh(self) -> Optional[str]:
         """``self.mesh`` as a path that exists NOW — refreshed by UUID when the

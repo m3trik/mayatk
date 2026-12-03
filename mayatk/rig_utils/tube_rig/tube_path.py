@@ -15,7 +15,7 @@ publishes ``TubePath`` too.
 
 from __future__ import annotations
 
-import math
+import contextlib
 from typing import List, Tuple, Optional
 
 try:
@@ -68,6 +68,33 @@ class _TubePathInternal(object):
         if len(shapes) > 1:
             cmds.warning(f"Multiple mesh shapes under '{s}'; using {shapes[0]}.")
         return shapes[0]
+
+    @staticmethod
+    def _radius_bound(shape) -> float:
+        """An upper bound on the tube's radius: half the smallest dimension of
+        *shape*'s world bounding box (about the tube's diameter)."""
+        bbox = cmds.exactWorldBoundingBox(shape)
+        dims = [abs(bbox[3] - bbox[0]), abs(bbox[4] - bbox[1]), abs(bbox[5] - bbox[2])]
+        return 0.5 * min((d for d in dims if d > 1e-6), default=1.0)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _wall_query(shape):
+        """``point -> (wall point, wall normal)`` on *shape*, world space, for
+        the block: the query ``ptk.Polyline``'s tube methods take, over one
+        ``closestPointOnMesh`` node (``Components.closest_point_probe``)."""
+        with Components.closest_point_probe(shape) as cpom:
+
+            def closest(point):
+                cmds.setAttr(
+                    f"{cpom}.inPosition", point[0], point[1], point[2], type="double3"
+                )
+                return (
+                    cmds.getAttr(f"{cpom}.position")[0],
+                    cmds.getAttr(f"{cpom}.normal")[0],
+                )
+
+            yield closest
 
 
 class TubePath(_TubePathInternal):
@@ -471,7 +498,7 @@ class TubePath(_TubePathInternal):
         # high-res loops produce virtually identical centres, which make
         # zero-length bone vectors downstream).
         if loop_centers:
-            loop_centers = TubePath._dedupe_consecutive(loop_centers)
+            loop_centers = ptk.Polyline.dedupe_consecutive(loop_centers)
 
         if len(loop_centers) >= 2:
             # Recover the dropped end bands from topology first; only fall
@@ -493,7 +520,7 @@ class TubePath(_TubePathInternal):
                 loop_centers = [start] + list(loop_centers)
             if end is not None:
                 loop_centers = list(loop_centers) + [end]
-            loop_centers = TubePath._dedupe_consecutive(loop_centers)
+            loop_centers = ptk.Polyline.dedupe_consecutive(loop_centers)
             if not reached:
                 loop_centers = TubePath._complete_cap_ends(mesh, loop_centers)
 
@@ -706,18 +733,6 @@ class TubePath(_TubePathInternal):
                 centers = list(centers) + [append]
             return centers
 
-    @staticmethod
-    def _dedupe_consecutive(points: List, min_dist: float = 0.001) -> List:
-        """Drop consecutive points closer than ``min_dist`` to their predecessor."""
-        if not points:
-            return []
-        result = [points[0]]
-        for p in points[1:]:
-            prev = result[-1]
-            if math.dist((prev[0], prev[1], prev[2]), (p[0], p[1], p[2])) > min_dist:
-                result.append(p)
-        return result
-
     # ------------------------------------------------------------------
     # Measurement: tube radius (drives proportional rig sizing)
     # ------------------------------------------------------------------
@@ -731,7 +746,8 @@ class TubePath(_TubePathInternal):
         dimension ≈ the tube-radius upper bound) of either end are excluded —
         their nearest surface is the cap plane, which reads near zero and
         poisons the estimate. Tubes too short to have interior points fall
-        back to the single arc-midpoint sample.
+        back to the single arc-midpoint sample. ``ptk.Polyline.tube_radius``,
+        blendertk's twin's too.
 
         Returns:
             The estimated radius, or None when no mesh/centerline is usable.
@@ -739,49 +755,10 @@ class TubePath(_TubePathInternal):
         shape = TubePath._resolve_mesh_shape(mesh)
         if not shape or not centerline or len(centerline) < 2:
             return None
-
-        pts = [om.MPoint(float(p[0]), float(p[1]), float(p[2])) for p in centerline]
-        arc = [0.0]
-        for a, b in zip(pts, pts[1:]):
-            arc.append(arc[-1] + om.MVector(b - a).length())
-        total = arc[-1]
-        if total < 1e-6:
-            return None
-
-        bbox = cmds.exactWorldBoundingBox(shape)
-        dims = [abs(bbox[3] - bbox[0]), abs(bbox[4] - bbox[1]), abs(bbox[5] - bbox[2])]
-        probe = 0.5 * min((d for d in dims if d > 1e-6), default=1.0)
-
-        interior = [p for p, d in zip(pts, arc) if d >= probe and (total - d) >= probe]
-        if not interior:
-            # Tube shorter than ~2 radii: interpolate the arc midpoint.
-            half = total / 2
-            i = next(i for i in range(1, len(arc)) if arc[i] >= half)
-            t = (half - arc[i - 1]) / max(arc[i] - arc[i - 1], 1e-9)
-            a, b = pts[i - 1], pts[i]
-            interior = [
-                om.MPoint(
-                    a.x + (b.x - a.x) * t,
-                    a.y + (b.y - a.y) * t,
-                    a.z + (b.z - a.z) * t,
-                )
-            ]
-
-        stride = max(1, len(interior) // 15)
-        samples = interior[::stride]
-
-        with Components.closest_point_probe(shape) as cpom:
-            dists = []
-            for p in samples:
-                cmds.setAttr(f"{cpom}.inPosition", p.x, p.y, p.z, type="double3")
-                hit = cmds.getAttr(f"{cpom}.position")[0]
-                d = om.MVector(hit[0] - p.x, hit[1] - p.y, hit[2] - p.z).length()
-                if d > 1e-6:
-                    dists.append(d)
-            if not dists:
-                return None
-            dists.sort()
-            return dists[len(dists) // 2]
+        with TubePath._wall_query(shape) as closest:
+            return ptk.Polyline.tube_radius(
+                centerline, closest, TubePath._radius_bound(shape)
+            )
 
     # ------------------------------------------------------------------
     # Algorithm: User-selected edges (manual override)
@@ -797,7 +774,10 @@ class TubePath(_TubePathInternal):
         pushed onto the central axis via opposing-surface-hit refinement
         (see ``_refine_centers``). Works for a longitudinal edge path and
         for cross-section rings alike; near-coincident results (e.g. all
-        edges of one ring) collapse to a single centre.
+        edges of one ring) collapse to a single centre. The path is walked
+        from an end, the one nearer the edge the selection lists first
+        (``ptk.Polyline.order_points``' *from_end*), so a selection begun
+        mid-tube comes back in order.
 
         Returns:
             Ordered ``[x, y, z]`` centerline points.
@@ -826,8 +806,8 @@ class TubePath(_TubePathInternal):
             )
 
         centers = TubePath._refine_centers(mesh_shape, seeds)
-        centers = ptk.Polyline.order_points(centers)
-        centers = TubePath._dedupe_consecutive(centers)
+        centers = ptk.Polyline.order_points(centers, from_end=True)
+        centers = ptk.Polyline.dedupe_consecutive(centers)
         return [[p[0], p[1], p[2]] for p in centers]
 
     # ------------------------------------------------------------------
@@ -896,82 +876,14 @@ class TubePath(_TubePathInternal):
         mesh_shape, seeds: List[om.MPoint], iterations: int = 3
     ) -> List[om.MPoint]:
         """Refine interior estimates onto the tube axis by averaging opposing
-        ``closestPointOnMesh`` hits. Shared by the surface-normal sampler and
-        the edge-selection path."""
-        with Components.closest_point_probe(mesh_shape) as cpom:
-            # Upper bound for the tube radius: half the smallest bounding-box
-            # dimension (≈ the tube diameter). Used to step surface-coincident
-            # seeds into the interior.
-            bbox = cmds.exactWorldBoundingBox(mesh_shape)
-            dims = [
-                abs(bbox[3] - bbox[0]),
-                abs(bbox[4] - bbox[1]),
-                abs(bbox[5] - bbox[2]),
-            ]
-            probe = 0.5 * min((d for d in dims if d > 1e-6), default=1.0)
-
-            centers = list(seeds)
-            for _ in range(iterations):
-                refined = []
-                for center in centers:
-                    cmds.setAttr(
-                        f"{cpom}.inPosition",
-                        center.x,
-                        center.y,
-                        center.z,
-                        type="double3",
-                    )
-                    pos_arr = cmds.getAttr(f"{cpom}.position")[0]
-                    surface_pt = om.MPoint(pos_arr[0], pos_arr[1], pos_arr[2])
-
-                    # Direction from current estimate to nearest surface
-                    to_surface = om.MVector(surface_pt - center)
-                    radius_est = to_surface.length()
-                    if radius_est < 1e-6:
-                        # Seed sits ON the surface (e.g. an edge midpoint) —
-                        # the closest point is itself. Step inward along the
-                        # surface normal so opposing-hit averaging can engage.
-                        n = cmds.getAttr(f"{cpom}.normal")[0]
-                        n_v = om.MVector(n[0], n[1], n[2])
-                        if n_v.length() < 1e-6:
-                            refined.append(center)
-                            continue
-                        n_v = n_v.normal()
-                        step = probe * 0.5
-                        refined.append(
-                            om.MPoint(
-                                center.x - n_v.x * step,
-                                center.y - n_v.y * step,
-                                center.z - n_v.z * step,
-                            )
-                        )
-                        continue
-
-                    direction = to_surface.normal()
-
-                    # Query from the opposite side — overshoot past the far wall
-                    opposite_query = center - direction * (radius_est * 3)
-                    cmds.setAttr(
-                        f"{cpom}.inPosition",
-                        opposite_query.x,
-                        opposite_query.y,
-                        opposite_query.z,
-                        type="double3",
-                    )
-                    pos_arr2 = cmds.getAttr(f"{cpom}.position")[0]
-                    surface_pt2 = om.MPoint(pos_arr2[0], pos_arr2[1], pos_arr2[2])
-
-                    # Midpoint of opposing surface hits ≈ true center (component-wise).
-                    refined.append(
-                        om.MPoint(
-                            (surface_pt.x + surface_pt2.x) / 2,
-                            (surface_pt.y + surface_pt2.y) / 2,
-                            (surface_pt.z + surface_pt2.z) / 2,
-                        )
-                    )
-
-                centers = refined
-            return centers
+        ``closestPointOnMesh`` hits (``ptk.Polyline.center_in_tube``, blendertk's
+        twin's too). Shared by the surface-normal sampler and the
+        edge-selection path."""
+        with TubePath._wall_query(mesh_shape) as closest:
+            centers = ptk.Polyline.center_in_tube(
+                seeds, closest, TubePath._radius_bound(mesh_shape), iterations
+            )
+        return [om.MPoint(c[0], c[1], c[2]) for c in centers]
 
     # ------------------------------------------------------------------
     # Algorithm: Bounding-box slicing (approximate, works on any mesh)

@@ -161,6 +161,23 @@ class TestTubeRigBuild(unittest.TestCase):
         self.assertIs(TubeRig.for_node(rig.bundle.controls[0]), rig)
         self.assertIs(TubeRig.for_node(tube), rig)
 
+    def test_an_undone_build_leaves_no_rig_behind(self):
+        """The session's registry kept the instance an undone build had made,
+        so the tube still read as rigged: Remove Rig, Rename Rig and Rebind
+        Skin acted on a rig no longer in the scene. Added: 2026-12-03"""
+        was = cmds.undoInfo(query=True, state=True)
+        cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=was)
+        tube = _make_tube()
+        rig = TubeRig.for_build(tube)
+        rig.build(strategy="fk")
+        self.assertIs(TubeRig.for_node(tube), rig)
+        cmds.undo()
+        self.assertIsNone(TubeRig.for_node(tube))
+        cmds.select(tube)
+        self.assertEqual(TubeRig.selected_rigs(), [])
+        self.assertIsNot(TubeRig.for_build(tube), rig)
+
     def test_constrain_end_with_falloff_weights(self):
         """Regression: strategies never recorded the mesh skinCluster, so
         anchor falloff weighting silently no-oped."""
@@ -537,6 +554,17 @@ class TestGetCenterlineUsingEdges(unittest.TestCase):
         self.assertGreaterEqual(len(pts), 5)
         max_r = max(math.hypot(p[1], p[2]) for p in pts)
         self.assertLess(max_r, 0.2, f"points off-axis by {max_r:.3f} (radius=1)")
+
+    def test_a_path_begun_mid_tube_comes_back_in_order(self):
+        """The path was walked from the first edge listed: begun mid-tube, it
+        ran to one end and jumped back, and the chain folded over itself.
+        Added: 2026-12-03"""
+        ring = cmds.polySelect(self.tube, q=True, edgeRing=0) or []
+        half = len(ring) // 2
+        edges = [f"{self.tube}.e[{i}]" for i in ring[half:] + ring[:half]]
+        xs = [p[0] for p in TubePath.get_centerline_using_edges(edges)]
+        self.assertGreaterEqual(len(xs), 5)
+        self.assertIn(xs, (sorted(xs), sorted(xs, reverse=True)), xs)
 
 
 class TestTubeRigCleanExport(unittest.TestCase):
@@ -4492,6 +4520,50 @@ class TestPanelSelectionApi(unittest.TestCase):
         mesh, count, skin = TubeRig.bind_from_selection()
         self.assertEqual(count, len(joints))
         self.assertTrue(cmds.objExists(skin))
+
+    def test_a_strategy_no_one_registered_is_refused_at_every_step(self):
+        """A step given a name no strategy registers refuses it before it makes
+        anything, as build does: Create Controls built FK for any such name,
+        and Create Joints and Bind Skin a chain. Added: 2026-12-03"""
+        tube = _make_tube()
+        rig = TubeRig.for_build(tube, rig_name="StepTypo")
+        joints = rig.create_joints("fk", num_joints=6)
+        anchor = cmds.spaceLocator(name="typoAnchor")[0]
+        steps = (
+            ("create_joints", [tube], lambda: rig.create_joints("splin")),
+            (
+                "create_controls_from_selection",
+                [joints[0]],
+                lambda: TubeRig.create_controls_from_selection("splin"),
+            ),
+            (
+                "bind_from_selection",
+                [joints[0], tube],
+                lambda: TubeRig.bind_from_selection("splin"),
+            ),
+            (
+                "constrain_ends_from_selection",
+                [joints[0], anchor],
+                lambda: TubeRig.constrain_ends_from_selection("splin"),
+            ),
+        )
+        for step, selection, call in steps:
+            with self.subTest(step):
+                cmds.select(selection)
+                before = set(cmds.ls(long=True))
+                with self.assertRaises(NotImplementedError) as caught:
+                    call()
+                self.assertIn("Available: anchor, fk, spline", str(caught.exception))
+                self.assertEqual(set(cmds.ls(long=True)), before)
+
+        # A strategy registered for the one-click build alone has no Step 2.
+        cmds.select(joints[0])
+        before = set(cmds.ls(long=True))
+        with mock.patch.dict(TubeRig.STRATEGIES, {"custom": TubeRig.STRATEGIES["fk"]}):
+            with self.assertRaises(NotImplementedError) as caught:
+                TubeRig.create_controls_from_selection("custom")
+        self.assertIn("no step-by-step controls", str(caught.exception))
+        self.assertEqual(set(cmds.ls(long=True)), before)
 
     def test_constrain_ends_takes_one_anchor_per_end(self):
         tube = _make_tube()
