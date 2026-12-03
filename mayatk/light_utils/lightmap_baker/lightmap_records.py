@@ -938,7 +938,7 @@ class LightmapRecords(ptk.LoggingMixin):
         and the manifest back. When no marker is left, the reflection probe's
         record and the bake baseline (:meth:`bake_state`) go too; a partial
         revert leaves the baseline, which then reads the objects it took out
-        as gone from the room (an unbaked mesh moves), so their neighbours
+        as gone from the room (an unbaked mesh moves), so their neighbors
         read as changed.
 
         Returns the long names of the nodes cleared.
@@ -1009,7 +1009,7 @@ class LightmapRecords(ptk.LoggingMixin):
         ``{"map", "position", "box", "unit_scale"}``: the HDR's file name, the
         point it was captured from and the box its reflections project onto
         (``[[min], [max]]``, or ``None`` for an open scene), in scene units
-        with ``unit_scale`` metres per unit beside them -- what
+        with ``unit_scale`` meters per unit beside them -- what
         :meth:`commit_probe` recorded, the unit read at the moment the
         position was. The manifest publishes it in the file's unit
         (:meth:`_in_working_unit`).
@@ -1733,7 +1733,7 @@ class LightmapRecords(ptk.LoggingMixin):
         marker enumeration's order (:meth:`_marker_records`, sorted by path);
         *objects* scopes it like that enumeration (``None`` = the scene).
         *unit_scale* labels its lengths, which stay in the working unit (the
-        writer's metres per unit, ``ExportContext.unit``); ``None`` labels
+        writer's meters per unit, ``ExportContext.unit``); ``None`` labels
         them with the working unit's own.
         Its shape -- one ``unit_scale`` for every length, the version stamped
         -- is the record's model's (``ptk.LightmapRecord.payload``), which
@@ -1912,7 +1912,7 @@ class LightmapRecords(ptk.LoggingMixin):
     # A committed lightmap is a texture dependency of the scene that lives
     # outside every file node: the marker records a basename plus the folder
     # the bake was COMMITTED from, and that folder is history, not a contract
-    # (a reorganised project, a scene migrated to another module, another
+    # (a reorganized project, a scene migrated to another module, another
     # machine). The texture tools -- the Texture Path Editor, the exporter's
     # path check, the GLB converter, the WebXR preview -- each answered "where
     # are my maps?" for file nodes only, so a migration that copied every

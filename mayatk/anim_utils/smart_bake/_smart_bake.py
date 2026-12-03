@@ -465,7 +465,7 @@ class _SmartBakeInternal:
         -minimizeRotation``), ``"linear"`` (a doubleLinear) or ``"scalar"``
         (a plain double/float). Everything else -- bool, enum, int, time,
         compound, array, a locked plug, or a child whose COMPOUND parent is the
-        connected one -- keeps the ``bakeResults`` path, whose behaviour on
+        connected one -- keeps the ``bakeResults`` path, whose behavior on
         those was never measured against this one.
         """
         import maya.api.OpenMaya as om2
@@ -547,7 +547,7 @@ class _SmartBakeInternal:
         the sampled matrix and that partial one. The node's ``matrix`` plug
         must then reproduce the sample exactly, every frame, or nothing is
         written and the caller takes the cmds path (a locked plug refuses
-        the set the same way; shear is not modelled, so a sheared sample
+        the set the same way; shear is not modeled, so a sheared sample
         fails the check by construction). Keys land through one
         ``MFnAnimCurve.addKeys`` per channel: no ``currentTime``, ``xform``
         or ``setKeyframe`` in the loop -- measured 11-14x the cmds pair,
@@ -1193,7 +1193,7 @@ class _TimeDependency:
         return found
 
     def object_state(self, obj: str, data: "BakeAnalysis") -> Tuple[str, List[float]]:
-        """Everything one analysed object's baked channels depend on."""
+        """Everything one analyzed object's baked channels depend on."""
         parts = [
             self.driver(source_type, node)
             for source_type, nodes in data.source_nodes.items()
@@ -1224,7 +1224,7 @@ class SmartBake(_SmartBakeInternal):
 
     # Attributes considered for baking (override in subclass to extend).
     # Extends the shared per-axis constant with compound names so that
-    # compound plugs like ".translate" are also recognised.
+    # compound plugs like ".translate" are also recognized.
     TRANSFORM_ATTRS: Set[str] = set(STANDARD_TRANSFORM_ATTRS) | {
         "translate",
         "rotate",
@@ -1257,7 +1257,7 @@ class SmartBake(_SmartBakeInternal):
     #: exact, while every dropped shear compounds down a chain.
     SHEAR_TOLERANCE: float = 1e-4
 
-    #: Neutralises a baked-away ``offsetParentMatrix``.
+    #: Neutralizes a baked-away ``offsetParentMatrix``.
     IDENTITY_MATRIX: List[float] = [
         1.0,
         0.0,
@@ -1561,7 +1561,7 @@ class SmartBake(_SmartBakeInternal):
 
         Parameters:
             objects: The list of export objects (typically mesh transforms).
-            existing_results: Already-analysed results from ``_analyze_object``.
+            existing_results: Already-analyzed results from ``_analyze_object``.
 
         Returns:
             Dict of *new* ``BakeAnalysis`` entries for objects that need
@@ -1809,11 +1809,11 @@ class SmartBake(_SmartBakeInternal):
                 # carries a key it is a CONSTANT, and baking it writes a flat value
                 # across the whole range onto controls that never export.
                 #
-                # Deliberately narrow: it does NOT generalise to constraints. A
+                # Deliberately narrow: it does NOT generalize to constraints. A
                 # constraint whose targets own no curves can still move, because
                 # the targets are driven by animated PARENTS -- measured on a
                 # production scene, 217 constraint drivers reported no animation
-                # while the rig they drive travelled tens of units. "Driver owns no
+                # while the rig they drive traveled tens of units. "Driver owns no
                 # animCurve" is not a proxy for "produces no motion" anywhere but
                 # this direct-connect case.
                 if (
@@ -2465,9 +2465,9 @@ class SmartBake(_SmartBakeInternal):
         # Relative to a shear-free ancestor every orthogonal world is exact
         # TRS, so those drives are world-fitted there instead. The fit is
         # SAMPLED here, from the untouched scene, before anything below
-        # neutralises a drive; the nodes MOVE only once every other pass is
+        # neutralizes a drive; the nodes MOVE only once every other pass is
         # done (``bake`` -> ``_apply_flatten``), so each pass works on the
-        # hierarchy it analysed. What has no exact fit falls through to the
+        # hierarchy it analyzed. What has no exact fit falls through to the
         # in-place bake and its warning.
         if fold and sheared:
             # A write's fold never moves a node: a sheared local has no t/r/s
@@ -2488,7 +2488,7 @@ class SmartBake(_SmartBakeInternal):
             targets = [e for e in targets if e[0] not in flatten["objects"]]
             sheared = [obj for obj in sheared if obj not in flatten["objects"]]
 
-        # Neutralise every drive before writing any keys -- a half-disconnected
+        # Neutralize every drive before writing any keys -- a half-disconnected
         # set would sample-and-write against a moving target.
         surviving: List[Tuple[str, str, str, List[str]]] = []
         for obj, plug, source_plug, channels in targets:
@@ -2568,7 +2568,7 @@ class SmartBake(_SmartBakeInternal):
                             except RuntimeError:
                                 pass  # locked/refused: setKeyframe will skip it
                 # segmentScaleCompensate is part of the drive being
-                # neutralised: with SSC live, xform(matrix=) folds the
+                # neutralized: with SSC live, xform(matrix=) folds the
                 # inverseScale compensation into the SHEAR channel -- which
                 # is never keyed, so the last-written value sticks and
                 # shears the local at every other frame (0.10-0.35 residue
@@ -2759,7 +2759,7 @@ class SmartBake(_SmartBakeInternal):
         session: Optional[dict],
     ) -> Dict[str, str]:
         """Move and key the nodes :meth:`_prepare_flatten` sampled, LAST: every
-        other pass has run on the hierarchy it analysed.
+        other pass has run on the hierarchy it analyzed.
 
         The records join the session, so :meth:`restore` (Unbake) and
         :meth:`session` put the hierarchy, drives and values back. The moved
@@ -3209,7 +3209,7 @@ class SmartBake(_SmartBakeInternal):
         Every phase records its change before making it, so the session holds
         whatever ran, and :meth:`BakeSessionStore.restore_session` reverses it
         under whatever working unit is live (it re-pins the recorded conversion
-        factors -- the exporter's metres made a bare layer delete a cf=100).
+        factors -- the exporter's meters made a bare layer delete a cf=100).
         Without a restorable session only the override layer is removed.
 
         Never raises: the caller re-raises the bake's own error, which a
@@ -3386,7 +3386,7 @@ class SmartBake(_SmartBakeInternal):
         # identity -- it would write nine channels of zeros and the motion
         # would vanish the moment the matrix network was disconnected. Only an
         # explicit effective-local-matrix sample can bake these, and that
-        # requires neutralising offsetParentMatrix (see _bake_matrix_drivers).
+        # requires neutralizing offsetParentMatrix (see _bake_matrix_drivers).
         matrix_objects: Dict[str, BakeAnalysis] = {}
         for obj in list(remaining_to_bake):
             data = remaining_to_bake[obj]
@@ -3473,7 +3473,7 @@ class SmartBake(_SmartBakeInternal):
         #
         # Baked DIRECTLY (base level) in BOTH modes. An animation layer
         # blends keyable scalars -- Maya has no matrix blend node -- so a
-        # layer can never neutralise a matrix plug. And leaving the network
+        # layer can never neutralize a matrix plug. And leaving the network
         # live for FBX does NOT work: FBXExportBakeComplexAnimation samples
         # the t/r/s plugs per frame but evaluates a CONNECTED
         # offsetParentMatrix only when its whole upstream translates to FBX.
@@ -3570,7 +3570,7 @@ class SmartBake(_SmartBakeInternal):
         # blend node, so there is nothing to reconnect — but DELETING that layer
         # makes Maya rebuild the direct link itself and re-derive any implicit
         # unitConversion from the working unit in force at that moment. The
-        # exporter's is metres while the scene authored them in centimetres, so
+        # exporter's is meters while the scene authored them in centimeters, so
         # record each plug's factor for restore_session to re-pin (this is what
         # scaled the wire-loom auto-bend channels by 100).
         if session is not None and session["restorable"] and self.use_override_layer:
@@ -3785,7 +3785,7 @@ class SmartBake(_SmartBakeInternal):
             result.optimized = list(optimizing)
 
         # The flatten moves its nodes LAST, once every pass above has run on
-        # the hierarchy it analysed (see _prepare_flatten); the result's
+        # the hierarchy it analyzed (see _prepare_flatten); the result's
         # per-object paths follow the moves.
         moved = self._apply_flatten(
             flatten, result, session if session and session["restorable"] else None
@@ -3812,7 +3812,7 @@ class SmartBake(_SmartBakeInternal):
             # A bake that keyed nothing leaves no layer: the calls that failed
             # may have wired plugs into it, and a caller holding only its name
             # could delete it only under its own working unit -- the exporter's
-            # metres rebuilt the auto-bend link at cf=100. The recorded factors
+            # meters rebuilt the auto-bend link at cf=100. The recorded factors
             # are re-pinned here instead.
             bake_session.BakeSessionStore.remove_override_layer(
                 session or {}, layer=override_layer
@@ -3831,7 +3831,7 @@ class SmartBake(_SmartBakeInternal):
     def _account_for_unbaked(
         result: BakeResult, analysis: Dict[str, BakeAnalysis]
     ) -> None:
-        """Skip, with a reason, every analysed object no phase baked or skipped.
+        """Skip, with a reason, every analyzed object no phase baked or skipped.
 
         ``analysis`` also carries objects that need NO bake (their channels are
         keyed or undriven); when anything else did bake they used to leave in

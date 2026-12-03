@@ -737,7 +737,7 @@ class TestRingCyclicOrder(unittest.TestCase):
         self.assertEqual(TubePath.order_cycle([(0, 1), (1, 2)]), [])
 
     def test_rejects_two_disjoint_cycles(self):
-        """Both cycles pass the every-vertex-has-two-neighbours test; only a
+        """Both cycles pass the every-vertex-has-two-neighbors test; only a
         full traversal proves the edges form ONE ring."""
         edges = [(0, 1), (1, 2), (2, 0), (5, 6), (6, 7), (7, 5)]
         self.assertEqual(TubePath.order_cycle(edges), [])
@@ -752,7 +752,7 @@ class TestEdgeLoopOrientation(unittest.TestCase):
     near one bend on a user-modeled pipe. ``get_edge_loop_centers`` seeded
     from ``all_edges[0]`` assuming it was circumferential; on meshes where
     e[0] is longitudinal the loop/ring traversal transposes and every
-    "cross-section centre" is a longitudinal-strip centroid — a small ring
+    "cross-section center" is a longitudinal-strip centroid — a small ring
     of points around the mesh centroid instead of a path down the tube."""
 
     def setUp(self):
@@ -790,7 +790,7 @@ class TestEdgeLoopOrientation(unittest.TestCase):
     def test_open_angled_tube_ends_stay_on_axis(self):
         """Regression (2026-07-09, live report): on an OPEN tube whose ends
         are cut at an angle, ``_complete_cap_ends`` appended a RIM vertex as
-        the "end centre" (there is no cap for the past-the-end seed to hit,
+        the "end center" (there is no cap for the past-the-end seed to hit,
         and an angled rim projects beyond the end ring's centroid plane) —
         hooking the end joints off-axis toward an opening vertex."""
         tube = _make_tube_longitudinal_first_edge(
@@ -1075,8 +1075,8 @@ def _make_coil(
 ):
     """A helix whose coils pass closer together than its rings are spaced.
 
-    That inequality is the whole point: a nearest-neighbour walk over the
-    ring centres hops to the neighbouring coil instead of the next ring.
+    That inequality is the whole point: a nearest-neighbor walk over the
+    ring centers hops to the neighboring coil instead of the next ring.
     """
     total_ang = turns * 2 * math.pi
 
@@ -1299,8 +1299,8 @@ class TestCoiledTubeCenterline(unittest.TestCase):
     """A tube that passes near itself must still order end-to-end.
 
     Regression: the centerline was re-ordered geometrically with a greedy
-    nearest-neighbour walk. Where a coil's gap is smaller than its ring
-    spacing (a coarsely tessellated hose), that walk hops to the neighbouring
+    nearest-neighbor walk. Where a coil's gap is smaller than its ring
+    spacing (a coarsely tessellated hose), that walk hops to the neighboring
     pass, so the path's "end" lands mid-tube — and the rig builds its END
     control there.
     """
@@ -1345,7 +1345,7 @@ def _make_plug(name="plug", body_first=True, body_y=8.5):
     first in id order rigged a 1-unit chain on the body instead of the cable.
 
     Returns:
-        (mesh, cable_bottom, cable_top): the cable's end centres.
+        (mesh, cable_bottom, cable_top): the cable's end centers.
     """
     # sy=4: three INTERIOR rings (a capped cylinder's rim loops degenerate),
     # so the body yields a valid 3-ring walk of its own, as production's did.
@@ -1399,7 +1399,7 @@ class TestMultiShellCenterline(unittest.TestCase):
         rig.build(strategy="fk", num_controls=3)
         tip_ctrl = rig.bundle.controls[-1]
         rest = _all_vertex_positions(mesh)
-        # The body's every vertex is on its r=0.5 wall (n-gon caps, no centre).
+        # The body's every vertex is on its r=0.5 wall (n-gon caps, no center).
         body = [i for i, p in enumerate(rest) if math.hypot(p[0], p[2]) > 0.35]
         self.assertEqual(len(body), 30)
         tail_rest = om.MVector(*_ws(rig.bundle.joints[-1]))
@@ -1471,10 +1471,10 @@ class TestMultiShellCenterline(unittest.TestCase):
         self.assertGreater(bend, 0.05, "the jacket rode the bend as a rigid stick")
 
     def test_a_flat_fan_cap_adds_no_end_point(self):
-        """A triangle-fan cap's centre vertex lies IN its rim ring's plane.
+        """A triangle-fan cap's center vertex lies IN its rim ring's plane.
 
         Regression (production plugs): the rim was a closed ring, the fan's
-        centre 0.0014 off its centroid -- past the 0.001 dedupe -- so the
+        center 0.0014 off its centroid -- past the 0.001 dedupe -- so the
         path began with a near-zero segment. The parametric skin then found
         the joint stations out of order and fell back to a geodesic bind,
         where bending the TIP control moved every vertex, root end included.
@@ -1483,7 +1483,7 @@ class TestMultiShellCenterline(unittest.TestCase):
         cmds.makeIdentity(tube, apply=True, t=1, r=1, s=1, n=0, pn=1)
         fn = TubePath._mesh_fn(TubePath._resolve_mesh_shape(tube))
         points = fn.getPoints(om.MSpace.kWorld)
-        # The two fan centres are the vertices ON the axis; nudge them just
+        # The two fan centers are the vertices ON the axis; nudge them just
         # past the dedupe distance, as production's were.
         for i, p in enumerate(points):
             if abs(p.x) < 1e-6 and abs(p.z) < 1e-6:
@@ -2340,7 +2340,7 @@ class TestCorrugatedDuct(unittest.TestCase):
     The trap: 73 rings of alternating radius with only 12 joints, so no
     joint sits where a rib does. Weights that leak between neighboring
     rings would shear ribs into cones — per-ring integrity vs rest is the
-    metric that sees it (centerline curvature cannot: rib centres stay
+    metric that sees it (centerline curvature cannot: rib centers stay
     on-axis no matter how mangled the ribs are).
     """
 

@@ -127,7 +127,7 @@ class _TubeRigInternal(object):
         Y is tried first and ties keep it, so every rig whose run is not
         vertical anywhere keeps the vector it already had and rebuilds
         identically -- this removes the degeneracy without touching the twist
-        behaviour of any rig that was working.
+        behavior of any rig that was working.
 
         Parameters:
             points: World positions along the run, in order (the controls, or
@@ -1307,10 +1307,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
         # Seed from the rig's DAG members, then close over DG nodes only.
         #
-        # A neighbour is always RECORDED, but only a prefixed one is EXPANDED. The
+        # A neighbor is always RECORDED, but only a prefixed one is EXPANDED. The
         # rig names everything it creates after itself -- the premise the old name
         # sweep rested on -- so its whole DG network is prefixed and this reaches
-        # all of it, while an unprefixed neighbour is a dead end rather than a
+        # all of it, while an unprefixed neighbor is a dead end rather than a
         # doorway. Without that bound the walk is only INCIDENTALLY bounded:
         # measured clean today (an animCurveTL has no explicit time input, so time1
         # is never reached), but a driven key or an expression bridges to shared
@@ -1775,7 +1775,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         Three build steps read the rings — centerline, end frames, skin
         stations — and each re-ran the ``polySelect`` loop walk, the one
         extraction cost that scales with mesh density. Keyed on the shape
-        and its vertex/edge/face counts so a re-modelled tube re-extracts.
+        and its vertex/edge/face counts so a re-modeled tube re-extracts.
         Empty without a resolvable mesh (a rig built from a bare joint).
         """
         shape = TubePath._resolve_mesh_shape(self.mesh)
@@ -2087,7 +2087,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 if rings:
                     # A combined mesh's other COMPACT shells (a plug's
                     # connector and body) bind as rigid groups, one station
-                    # each; compact = within one bone length of their centre,
+                    # each; compact = within one bone length of their center,
                     # so a jacket running the tube's length still bends.
                     points = [
                         om.MVector(*_TubeRigInternal._xform_t_ws(j)) for j in joints
@@ -2254,7 +2254,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         curve_name = f"{self.rig_name}_ik_curve"
         # ``centerline`` may contain ``om.MPoint`` instances; cmds.curve
         # wants flat (x, y, z) tuples. Edit points (not CVs) — the curve must
-        # pass through the centerline or spline IK drags joints off-centre.
+        # pass through the centerline or spline IK drags joints off-center.
         points = [(float(p[0]), float(p[1]), float(p[2])) for p in centerline]
         curve = cmds.curve(ep=points, d=degree, name=curve_name)
         # Under the rig group for tidiness only. ``relative`` keeps the
@@ -2862,7 +2862,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
         A ``<rig>_<role>_space_GRP`` inserts directly above the control's
         offset group — BELOW any follow or auto-bend groups, so those keep
-        composing in local mode and are exactly cancelled in world/custom
+        composing in local mode and are exactly canceled in world/custom
         mode (a world-pinned mid control stops following the ends, which is
         what pinning means). Local mode is a bit-exact no-op: the switch
         passes identity until a non-local space is selected
@@ -3099,7 +3099,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         # Fit each control to the gap between the joints it sits BETWEEN --
         # the span stride, not the joint stride, now that one control can
         # cover several joints. A control wider than that gap swallows its
-        # neighbour and the chain reads as one solid blob with nothing
+        # neighbor and the chain reads as one solid blob with nothing
         # individually pickable (reported as "this rig has no controls").
         anchors = [joints[s[0]] for s in spans]
         stride = [

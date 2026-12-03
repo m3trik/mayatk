@@ -672,7 +672,7 @@ class TestApplyUvLayout(MayaTkTestCase):
     def test_survives_live_construction_history(self):
         """The write must reach the SCENE on a mesh that still has history.
 
-        Production geometry arrives with a live chain (creator + modelling ops), and
+        Production geometry arrives with a live chain (creator + modeling ops), and
         a mesh shape driven through ``inMesh`` rebuilds its output from that chain on
         every evaluation -- so a UV write made straight into the shape's mesh data is
         discarded the moment the DG ticks. Measured in mayapy 2025: 24 UVs readable
@@ -681,7 +681,7 @@ class TestApplyUvLayout(MayaTkTestCase):
         the Blender round trip, with a marker and an EXR committed against it.
 
         And the history itself must survive: deleting it to make the write stick would
-        take the artist's modelling stack with it.
+        take the artist's modeling stack with it.
         """
         cube = cmds.polyCube(name="layoutHistory")[0]
         cmds.polyExtrudeFacet(f"{cube}.f[0]", localTranslateZ=0.3)
@@ -2254,7 +2254,7 @@ class TestCylinderSeamRules(MayaTkTestCase):
 
     def test_hard_ring_inside_a_wall_splits_it(self):
         """An authored hard ring between two wall bands is a seam (the
-        modeller's intent) even though the bend is far below ``angle``,
+        modeler's intent) even though the bend is far below ``angle``,
         splitting the strip in two. A coplanar hard ring carries no crease and
         would be ignored, so the upper band is a slight taper (~6 degrees)."""
         cyl = _turned_profile("hard_ring", 1, 2, [(-0.2, 2)])  # cyl | slight cone

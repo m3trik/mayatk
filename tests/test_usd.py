@@ -1127,7 +1127,7 @@ class TestForeignLayerImport(_AuthoredLayers):
     states between its samples, and each material under its own name."""
 
     def test_a_stage_lands_at_the_size_it_states_by_default(self):
-        """mayaUsd converts no unit: a metre stage read as Maya's centimetres
+        """mayaUsd converts no unit: a meter stage read as Maya's centimeters
         landed 100x small (measured 2026-12-02: a CAD master's screw at 0.005
         for 0.5 cm). ``import_scene`` conforms by default."""
         from pxr import Gf, UsdGeom

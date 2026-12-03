@@ -336,7 +336,7 @@ class TestDilateLightmap(MayaTkTestCase):
         # THE production artifact (shipped ROOM_ENV room, profiled from the
         # delivered glb + its source EXR): RTT with -extend_edges RENDERS a
         # ring past the island border at full alpha, and on a wall panel that
-        # ring is coplanar with the neighbouring panel, so its rays hit that
+        # ring is coplanar with the neighboring panel, so its rays hit that
         # panel and it bakes dark. Island border texels measured 0.015x-1.09x
         # their interior, which the atlas resample turned into a dashed
         # outline around every panel in the headset. Alpha cannot see it
@@ -595,7 +595,7 @@ class TestLightmapBakerArnold(MayaTkTestCase):
         return mat
 
     def test_white_card_irradiance_is_albedo_normalized(self):
-        # PIXEL-VALUE regression (the grey-card bug): a plane under a
+        # PIXEL-VALUE regression (the gray-card bug): a plane under a
         # perpendicular intensity-1 directional light must bake to ~1/pi
         # (Arnold stores radiance = albedo * E / pi; the card normalizes
         # albedo to 1) REGARDLESS of the source material's albedo. The
@@ -852,7 +852,7 @@ class TestSeparated(MayaTkTestCase):
         # -shader override, a concave object bounced light onto itself as if
         # it were white) -- the scene's assignments are NEVER touched and the
         # card is deleted afterward. Kd must
-        # be pinned to 1.0 (lambert defaults to 0.8 = a grey card = maps ~20%
+        # be pinned to 1.0 (lambert defaults to 0.8 = a gray card = maps ~20%
         # dark, measured 0.8006).
         cube, shape, known_sg = self._cube_with_known_material("sepCube")
         long = cmds.ls(cube, long=True)[0]
@@ -1846,7 +1846,7 @@ class TestPackAtlas(MayaTkTestCase):
         """A tile of *field* (a function of world x) as _dilate_lightmap hands one on.
 
         The coverage erode drops the outermost ring and the refill copies its
-        neighbour into it; *noise* is iid relative sampling noise per texel.
+        neighbor into it; *noise* is iid relative sampling noise per texel.
         """
         cv2, np = _cv2()
         u0, _v = self._uv_at(obj, x0 + 1e-3, 0.0)
@@ -1899,7 +1899,7 @@ class TestPackAtlas(MayaTkTestCase):
         """Two panels that share a 3D edge show ONE light level along it.
 
         The production room (PLAYGROUND, 2026-10-02) read as a patchwork: under a
-        smooth light field each wall panel met its neighbour with a step (median
+        smooth light field each wall panel met its neighbor with a step (median
         5.4%, p90 12%). The pack put it there, independent of the bake: the
         cell's border ring, partly covered after the shrink, was refilled from
         the ring INSIDE it, the tile was resized edge to edge while its rect is
@@ -2332,9 +2332,9 @@ class TestPackAtlas(MayaTkTestCase):
         # A crop-composed rect legally extends past its own cell (that is the
         # fold), so the invariant is not "inside the rect" but that no two
         # objects' SAMPLED regions overlap: the island's uv bbox must not
-        # reach into a neighbour's texels. Cropping inward (to fully-covered
+        # reach into a neighbor's texels. Cropping inward (to fully-covered
         # texels) breaks this -- the island then overhangs the crop by a
-        # sub-texel sliver and samples the neighbouring gutter -- which is
+        # sub-texel sliver and samples the neighboring gutter -- which is
         # why the crop takes the texels the island TOUCHES.
         sg, _ = self._make_sg("Inside")
         a = self._cube_on_sg("insideA", sg, "Inside_Base_BaseColor.png")
@@ -4164,11 +4164,11 @@ class TestLightmapPresets(unittest.TestCase):
             self.assertIn(tier, names)
 
     def test_every_tier_bakes_the_bounces_the_blender_twin_does(self):
-        """Both engines count bounces alike -- a grey calibration room baked by
+        """Both engines count bounces alike -- a gray calibration room baked by
         Arnold and by Cycles agreed with each other and the analytic value to
         2%, at 0 and at 2 bounces (2026-10-01) -- so the tiers carry ONE depth
         each, and a room bakes to the same level on either side. Four is the
-        default: 95% of a grey room's converged light, against 81% at the old 2.
+        default: 95% of a gray room's converged light, against 81% at the old 2.
         Added: 2026-10-01
         """
         depths = {
@@ -5642,7 +5642,7 @@ class TestReflectionProbe(MayaTkTestCase):
 
     def _room(self):
         """A 10 x 4 x 10 m room (cm) on the floor, a table in it and an
-        unbaked prop on the table, off-centre: ``(room, table, prop)``."""
+        unbaked prop on the table, off-center: ``(room, table, prop)``."""
         room = cmds.polyCube(name="pbRoom", width=1000, height=400, depth=1000)[0]
         cmds.move(0, 200, 0, room)
         table = cmds.polyCube(name="pbTable", width=240, height=90, depth=100)[0]
@@ -6059,7 +6059,7 @@ class TestProbePlacement(MayaTkTestCase):
     and put the probe where it could not see the room anywhere else (measured
     2026-10-04, these scenes run through both rules): inside the car standing at the
     bake's middle (a black probe), inside a column at a room's middle, five
-    metres up in a hall, a courtyard's walls read as infinitely far for its
+    meters up in a hall, a courtyard's walls read as infinitely far for its
     open sky, a probe's ceiling taken from a shelf 30 cm over it. Each test is
     one of those scenes. ``ProbePlacement`` is the geometry -- ray casts
     against the scene, no Arnold. Added: 2026-10-04

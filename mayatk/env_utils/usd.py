@@ -1407,17 +1407,17 @@ class UsdUtils(ptk.HelpMixin):
         linear unit and up axis, or ``None`` when it already matches.
 
         mayaUsd 0.30 converts neither when it reads a layer -- its importer has
-        no unit or up-axis option (checked 2026-09-23) -- so a metre / Z-up
+        no unit or up-axis option (checked 2026-09-23) -- so a meter / Z-up
         layer, which is Blender's default USD export, lands 100x small and
         lying on its side, through Maya's own File > Create Reference too.
-        *scale* is the stage's metres-per-unit over Maya's INTERNAL unit, the
-        centimetre, whatever unit the scene works in: the reader writes every
+        *scale* is the stage's meters-per-unit over Maya's INTERNAL unit, the
+        centimeter, whatever unit the scene works in: the reader writes every
         distance in it ("All distance values will be imported in Maya's
         internal distance unit" -- mayaUsd 0.30), so a Maya-authored layer
-        needs nothing in a metre scene either, and a metre layer needs 100x in
+        needs nothing in a meter scene either, and a meter layer needs 100x in
         every scene. *rotate_x* turns the stage's up axis onto the scene's (-90
         for a Z-up stage in a Y-up scene, +90 the other way). An unauthored
-        value reads as USD's own fallback (centimetres, Y-up), i.e. as a
+        value reads as USD's own fallback (centimeters, Y-up), i.e. as a
         Maya-authored layer.
 
         Parameters:
@@ -1434,7 +1434,7 @@ class UsdUtils(ptk.HelpMixin):
             return None
         stage_mpu = UsdGeom.GetStageMetersPerUnit(stage) or 0.01
         # mayaUsd writes every distance it reads in Maya's INTERNAL unit, the
-        # centimetre, whatever unit the scene works in.
+        # centimeter, whatever unit the scene works in.
         scale = stage_mpu / Units.INTERNAL_M
         stage_up = str(UsdGeom.GetStageUpAxis(stage)).upper()
         scene_up = str(cmds.upAxis(query=True, axis=True)).upper()
@@ -1653,7 +1653,7 @@ class UsdUtils(ptk.HelpMixin):
                 stage in another unit or up axis into this scene's
                 (:meth:`stage_conform`, :meth:`conform_roots`); default on, so
                 a stage lands at the size and orientation it states (mayaUsd
-                converts neither). A stage in Maya's own frame (centimetres,
+                converts neither). A stage in Maya's own frame (centimeters,
                 +Y up) needs none and gets no group. Off only for a layer
                 written for this scene in another frame on purpose.
             material_names: What carries an imported material's name --

@@ -1334,7 +1334,7 @@ class TestLayerBakeCorrectness(unittest.TestCase):
     def test_one_pass_layer_bake_matches_bakeresults_key_for_key(self):
         """The om2 one-pass layer bake must write what ``bakeResults`` writes.
 
-        Pinned on the two behaviours it reproduces rather than inherits: a
+        Pinned on the two behaviors it reproduces rather than inherits: a
         rotation whose driver winds past 360 degrees is unwrapped exactly as
         ``-minimizeRotation`` does, and an IK-solved joint rotation -- a plug
         with no incoming connection, which ``bakeResults`` keys only in a
@@ -2589,7 +2589,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
         """Base-layer bake must make a matrix-driven joint self-contained.
 
         The bake has to sample the *effective* local matrix
-        (offsetParentMatrix o TRS) and neutralise offsetParentMatrix.
+        (offsetParentMatrix o TRS) and neutralize offsetParentMatrix.
         Simply keying t/r/s writes zeros -- the local TRS really is
         identity -- and the motion is lost the moment the matrix network
         is disconnected.
@@ -2678,7 +2678,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
         """Layer mode must bake matrix drives DIRECTLY, not leave them live.
 
         An animation layer blends keyable scalars -- Maya has no matrix blend
-        node -- so a layer can never neutralise ``offsetParentMatrix``. The
+        node -- so a layer can never neutralize ``offsetParentMatrix``. The
         old behavior left the network connected for FBX to resolve, but
         FBXExportBakeComplexAnimation freezes a connected offsetParentMatrix
         whose upstream does not translate to FBX (see TestFbxMatrixOpmExport)
@@ -3576,7 +3576,7 @@ class TestTimeRangeFromAnimatedAncestor(unittest.TestCase):
     visibly detached from the plug.  The locator's OWN keys ended at frame
     1279, but its animated parent carried it to 1482 -- and the range came
     only from the target's own curves, so the bake stopped at 1279 and the
-    loom held still while the plug travelled another ~16 units.
+    loom held still while the plug traveled another ~16 units.
     """
 
     @classmethod
@@ -3678,7 +3678,7 @@ class TestTimeRangeFromNetworkDriver(unittest.TestCase):
 
 
 class TestUnclassifiedNetworkDriver(unittest.TestCase):
-    """A value-carrying network that ends in an unrecognised node type.
+    """A value-carrying network that ends in an unrecognized node type.
 
     Regression: wire-loom squash/stretch drove ``.scaleX`` through
     ``blendColors -> multiplyDivide -> curveInfo -> nurbsCurve``.
@@ -3849,7 +3849,7 @@ class TestRestoreUnderChangedWorkingUnit(unittest.TestCase):
     task is staged and defers its revert to the END of the run, so every
     restore in between lands under the EXPORT's unit rather than the scene's.
     Putting a rig's ``multiplyDivide.outputX -> transform.translateY`` link
-    back under metres therefore inserts a cf=100 node where the scene had a
+    back under meters therefore inserts a cf=100 node where the scene had a
     direct connection, multiplying that channel by 100 for good.
 
     That is not hypothetical: it is how all seven PROPS wire-loom auto-bend
@@ -3968,7 +3968,7 @@ class TestRestoreUnderChangedWorkingUnit(unittest.TestCase):
         original wiring stays live under the layer's blend node, so nothing
         appears to need restoring. Deleting the layer makes MAYA re-establish
         the direct link, and it sizes any implicit unitConversion from the
-        working unit in force at that moment. The exporter's is metres, so a
+        working unit in force at that moment. The exporter's is meters, so a
         rig's ``multiplyDivide.outputX -> translateY`` comes back x100 with no
         repaired code path anywhere near it.
 
@@ -4077,10 +4077,10 @@ class TestFailedBakeLeavesNoState(unittest.TestCase):
     that raised after the override layer existed left the layer, the cut
     offsetParentMatrix drive and its baked t/r/s curves in the scene with no
     session to reverse them -- and the layer write had already inserted a
-    cf=100 unitConversion under the exporter's metres, latent until the orphan
+    cf=100 unitConversion under the exporter's meters, latent until the orphan
     layer was deleted (auto-bend ty 400.0 for an authored 4.0; measured
     2026-09-27). A bake that keyed nothing handed its layer to the caller,
-    whose bare delete under metres made the same x100 at once.
+    whose bare delete under meters made the same x100 at once.
 
     Faults are injected by WRAPPING the real phase (it runs, then raises), so
     the scene holds everything that phase wrote.
@@ -4177,7 +4177,7 @@ class TestFailedBakeLeavesNoState(unittest.TestCase):
 
     def test_a_bake_that_raises_after_its_layer_rolls_back(self):
         """Every phase has run (the flatten is last); the rollback reverses it
-        under the exporter's metres and the error still reaches the caller."""
+        under the exporter's meters and the error still reaches the caller."""
         from unittest.mock import patch
         from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
 
@@ -4229,7 +4229,7 @@ class TestFailedBakeLeavesNoState(unittest.TestCase):
 
     def test_a_raise_before_the_matrix_cut_leaves_no_stash(self):
         """The matrix pass stashed each object's t/r/s curves up front, but the
-        session only learnt of a stash once its object's drive was cut: a raise
+        session only learned of a stash once its object's drive was cut: a raise
         in between (the sampling, the flatten's plan) left a locked, registered
         ``__smartBakeStash`` node the rollback could not see."""
         from unittest.mock import patch
@@ -5443,7 +5443,7 @@ class TestFoldOffsets(unittest.TestCase):
         self.assertEqual(self._state([cube]), state)
 
     def test_a_fold_that_raises_hands_the_scene_back(self):
-        """Mid-fold -- offsets neutralised, curves stashed -- a raise is
+        """Mid-fold -- offsets neutralized, curves stashed -- a raise is
         reversed before it propagates."""
         from unittest.mock import patch
 

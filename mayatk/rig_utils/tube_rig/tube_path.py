@@ -175,7 +175,7 @@ class TubePath(_TubePathInternal):
         ``edge_pairs`` is handed back rather than re-derived by the caller:
         ``order_cycle`` needs exactly this connectivity, and re-querying it
         would double the ``getEdgeVertices`` calls this method exists to
-        minimise.
+        minimize.
         """
         unique_edges = tuple(sorted(set(loop_edges)))
         vertex_ids = set()
@@ -201,7 +201,7 @@ class TubePath(_TubePathInternal):
 
         Pure over an edge list (``[(v0, v1), ...]``) so the traversal is
         testable without a mesh. Returns ``[]`` unless the edges form one
-        simple closed cycle (every vertex exactly two neighbours).
+        simple closed cycle (every vertex exactly two neighbors).
         """
         adjacency = {}
         for v0, v1 in edge_pairs:
@@ -460,10 +460,10 @@ class TubePath(_TubePathInternal):
         # The edge-RING walk already visits cross-sections in connectivity
         # order along the tube, so the centres arrive ordered — do NOT
         # re-derive that order geometrically. ``Polyline.order_points`` is a
-        # greedy nearest-neighbour walk, which is correct only while the next
+        # greedy nearest-neighbor walk, which is correct only while the next
         # ring is the nearest point: on a tube that passes near itself with
         # rings spaced wider than that gap (a coarsely tessellated coil, a
-        # tight U), it hops to the neighbouring pass instead and scrambles
+        # tight U), it hops to the neighboring pass instead and scrambles
         # the path. Measured on an 11-ring coil: raw order 0 inversions,
         # after order_points 7 — and the "end" of the scrambled path sits
         # mid-tube, which is how an end CONTROL ends up built in the middle
@@ -504,7 +504,7 @@ class TubePath(_TubePathInternal):
         """*cap* when it stands beyond *end_ring* along the tube, else None.
 
         "Beyond" means past the ring's plane by a tenth of the ring's radius,
-        measured along the direction from *inner_ring* (its neighbour) out
+        measured along the direction from *inner_ring* (its neighbor) out
         through *end_ring*.
         """
         if cap is None:
@@ -583,7 +583,7 @@ class TubePath(_TubePathInternal):
         if n_first is None or n_last is None:
             return None, None
         # Newell's sign follows winding order, which carries no relation to
-        # the tube's direction — orient each end against its NEIGHBOURING
+        # the tube's direction — orient each end against its NEIGHBORING
         # ring (into the tube at the first, out of it at the last). The
         # end-to-end chord can't decide it: on a U-bend both ends open the
         # same way and the chord runs sideways to both.
@@ -616,19 +616,19 @@ class TubePath(_TubePathInternal):
         That matters because the geometric alternative (probe past the end,
         take the closest surface point) asks "what is nearest?" — the same
         question that scrambles a coiled tube's ordering. On a tube that
-        passes near itself the probe lands on the neighbouring pass and the
+        passes near itself the probe lands on the neighboring pass and the
         recovered "end" is somewhere else entirely.
 
         Returns:
             (start_centre, end_centre); either is None when that end has no
-            recoverable neighbours (an open rim, already-complete walk).
+            recoverable neighbors (an open rim, already-complete walk).
         """
         if not rings:
             return None, None
         in_a_ring = {v for ring in rings for v in ring}
         first, last = set(rings[0]), set(rings[-1]) if len(rings) > 1 else set()
 
-        # One pass over the edges builds both ends' neighbour sets; MFnMesh
+        # One pass over the edges builds both ends' neighbor sets; MFnMesh
         # exposes edge -> vertices but not the reverse, and a per-vertex
         # iterator would walk the mesh twice for the same answer.
         found = {0: set(), 1: set()}

@@ -1511,7 +1511,7 @@ class UvUtils(ptk.HelpMixin):
     def _seam_cut_one(cls, mesh, history=True, sew=True, **seam_options):
         """Cut the auto seams on one mesh.
 
-        Returns the analysed seamer (truthy; it carries the decomposition the
+        Returns the analyzed seamer (truthy; it carries the decomposition the
         unfold seed reuses), or ``None`` when there was nothing to cut. With
         ``sew`` (default) any pre-existing UV cuts are sewn shut first, so the
         result's shells come only from this operation's seams rather than

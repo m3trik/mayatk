@@ -354,7 +354,7 @@ class LightmapBaker(ptk.LoggingMixin):
         # knob of the same name runs Blender's own denoiser over its bakes.
         self.denoise = bool(denoise)
         # Bake the scene's environment (HDRI skydome) along with its lights.
-        # ON is the scene as authored -- the historical behaviour. OFF mutes
+        # ON is the scene as authored -- the historical behavior. OFF mutes
         # the domes for the duration (see :meth:`_muted_environment`): an HDRI
         # is often a backdrop / look-dev convenience rather than the room's
         # real lighting, and baking it in is a flat ambient lift that cannot
@@ -969,12 +969,12 @@ class LightmapBaker(ptk.LoggingMixin):
         The scene (:meth:`LightmapRecords.scene_state`) read against what each
         map was baked against (:meth:`LightmapRecords.bake_state`) by
         ``ptk.BakeBaseline.assess``, the stale rule both DCCs share. Stale: an
-        object whose own state changed (moved, deformed, remodelled, its
+        object whose own state changed (moved, deformed, remodeled, its
         lightmap UVs re-laid, its material regrouped, shown or hidden), whose
         map is missing, or whose lighting changed (:meth:`_lighting_state`:
         the lights its bake rendered with, the environment when it was
         included, and every setting that changes the light) -- and every
-        static object a change reaches, a neighbour. Each map's lighting is
+        static object a change reaches, a neighbor. Each map's lighting is
         read again by the rule it was baked by (:meth:`_lit_as`: its switches
         and, Scope-lit, its lights by name) whatever this baker's switches
         say, so a light renamed, deleted, changed, or added where the rule
@@ -996,7 +996,7 @@ class LightmapBaker(ptk.LoggingMixin):
                 either way. A lighting recorded before rules were is read by
                 this baker's switches over them (every baked object for
                 ``None``), and reads as changed once.
-            reach: A multiplier on how far a change reaches its neighbours
+            reach: A multiplier on how far a change reaches its neighbors
                 (``ptk.BakeBaseline.STALE_REACH``); 0 names none. ``None``: 1.
             output_dir: The folder the re-bake would write to, as
                 :meth:`rebake_changed` is handed it; ``None``: the bake's
@@ -1609,7 +1609,7 @@ class LightmapBaker(ptk.LoggingMixin):
         """``(transform, state)`` of one light for :meth:`_lighting_state`.
 
         The state: the transform's world matrix, every keyable scalar of the
-        shape (intensity, colour, exposure, normalize, every Arnold dial),
+        shape (intensity, color, exposure, normalize, every Arnold dial),
         the files upstream of it (an HDRI), and *lit*.
         """
         parents = cmds.listRelatives(shape, parent=True, fullPath=True) or [shape]
@@ -2567,7 +2567,7 @@ class LightmapBaker(ptk.LoggingMixin):
         """A true-white Lambert (Kd = 1) for the ``-shader`` override bake.
 
         Maya lambert's ``.diffuse`` (Kd) defaults to 0.8: left alone, the
-        "white" card is an 80% grey card and every lighting-only map bakes
+        "white" card is an 80% gray card and every lighting-only map bakes
         ~20% dark (measured 0.8006). Never assigned to anything -- it rides
         the bake as a per-shape render override; the caller deletes it after.
         """
@@ -3524,7 +3524,7 @@ class LightmapBaker(ptk.LoggingMixin):
         atlas (``ptk.ImgUtils.pack_atlas_rects``): every object a cell of its
         layout box's shape ON THE SURFACE, at one texel density for the whole
         group -- the largest at which the group fits -- each cell a whole number of texels
-        at least :meth:`_atlas_gutter` from every neighbour and from the atlas
+        at least :meth:`_atlas_gutter` from every neighbor and from the atlas
         edge, its padded slot on whole :attr:`_ATLAS_BLOCK` blocks. A solo group
         keeps the identity rect: it is already its own atlas. Instanced
         transforms are FIRST-CLASS: every copy shares one shape / UV set but
@@ -3543,7 +3543,7 @@ class LightmapBaker(ptk.LoggingMixin):
         replaced a squarified treemap, which tiled the whole square by bending
         each cell away from its content's shape (two texel densities per
         object) and inset its gutter only as far as a cell could afford: at a
-        low resolution small cells met their neighbours with none, and a cell
+        low resolution small cells met their neighbors with none, and a cell
         under a texel was never placed while its object still sampled there.
         A group too big to fit even at :attr:`_ATLAS_MIN_TEXELS` per cell falls
         back to that tiled layout, warned, rather than losing the bake.
@@ -3613,7 +3613,7 @@ class LightmapBaker(ptk.LoggingMixin):
         return plan
 
     #: Smallest atlas cell, in texels per axis: under this an object's
-    #: lighting is a single colour, and the published rect needs two texels
+    #: lighting is a single color, and the published rect needs two texels
     #: per axis to aim at border-texel centers.
     _ATLAS_MIN_TEXELS: int = 4
 
@@ -4784,7 +4784,7 @@ class LightmapBaker(ptk.LoggingMixin):
     #: A partially covered texel is part island, part edge EXTENSION, and the
     #: extension is not this object's lighting: Arnold renders it physically,
     #: and a point just past a wall panel's edge is coplanar with the
-    #: neighbouring panel, so its rays hit that panel and it bakes dark. At
+    #: neighboring panel, so its rays hit that panel and it bakes dark. At
     #: 40% island / 60% extension the texel lands at ~0.4x its true value.
     _COVERAGE_FULL: int = 255
 
@@ -4894,7 +4894,7 @@ class LightmapBaker(ptk.LoggingMixin):
     #: production room) does not. Their faces must also face the same way
     #: within :attr:`_SEAM_COPLANAR` (a wall meeting a floor shares an edge
     #: but not its light) and lie on OPPOSITE sides of the edge (a decal along
-    #: a panel's border is not its neighbour).
+    #: a panel's border is not its neighbor).
     _SEAM_TOLERANCE: float = 1e-4
     _SEAM_COPLANAR: float = 0.99
 
@@ -6202,7 +6202,7 @@ class LightmapBaker(ptk.LoggingMixin):
           the edge extension rather than leaving it uncovered, so alpha cannot
           separate an island's own texels from the ring baked past its border.
           That ring is not this object's lighting -- a point just past a wall
-          panel's edge is coplanar with the neighbouring panel, so its rays hit
+          panel's edge is coplanar with the neighboring panel, so its rays hit
           that panel and it bakes dark. Profiled on a shipped room, island
           border texels ran from 0.015x to 1.09x their interior, and the
           atlas resample folded that into a dashed outline around every panel.

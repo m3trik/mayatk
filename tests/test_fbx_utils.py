@@ -118,7 +118,7 @@ class TestRecordUnits(MayaTkTestCase):
     unit the scene's tools ran in; a record in glTF's frame (articulation v2)
     ships metres.
 
-    A value read in one unit and labelled with another shipped a metre
+    A value read in one unit and labeled with another shipped a meter
     export's lights 100x too far (2026-10-17). Each measured producer's
     fixture builds one physical scene, runs its tool under (cm, deg) and under
     (m, rad), and produces the record under both: each record's
@@ -429,7 +429,7 @@ class TestRecordUnits(MayaTkTestCase):
         cmds.setAttr(f"{spot}.intensity", 2.0)
         shape = cmds.listRelatives(spot, shapes=True, fullPath=True)[0]
         if cmds.attributeQuery("aiRadius", node=shape, exists=True):
-            cmds.setAttr(f"{shape}.aiRadius", 5.0)  # a plain float: centimetres
+            cmds.setAttr(f"{shape}.aiRadius", 5.0)  # a plain float: centimeters
         area = cmds.shadingNode("areaLight", asLight=True)
         cmds.xform(area, worldSpace=True, translation=self._here((0.1, 1.2, 2.5)))
         cmds.xform(area, scale=(125, 8, 1))
@@ -457,7 +457,7 @@ class TestRecordUnits(MayaTkTestCase):
 
     def _articulation(self, units):
         """The test arm, rigged: a turn and a slide limit typed in (the plan's
-        degrees and centimetres, as the panel passes them), then each taken
+        degrees and centimeters, as the panel passes them), then each taken
         from a pose the user made in the scene's own units."""
         from test_articulated_rig import build_arm
         from mayatk.core_utils.units import Units
