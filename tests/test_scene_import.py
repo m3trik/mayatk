@@ -5056,6 +5056,30 @@ class TestUsdInstanceReplayStrict(MayaTkTestCase):
         cmds.mayaUSDExport(file=usd_path, **self.USD_KW)
         cmds.file(new=True, force=True)
 
+    def test_a_sidecar_without_the_section_lands_the_import(self):
+        """Gated on the section being THERE, as blendertk's twin gates it: a sidecar
+        without one -- the Blender send's, which carries its materials, Empties and
+        scene records -- has no instances to replay, where the spelling gate used
+        to refuse it and take the whole import back out. An empty section is a
+        producer that looked and found none: still replayed, its spelling still
+        checked (below)."""
+        store = ptk.TempArtifacts("mtk_usd_no_instances", policy="scoped")
+        self.addCleanup(store.cleanup)
+        usd_path = os.path.join(store.dir_path(), "sent.usda")
+        self._export_chairs(usd_path, names=("Sent_001",))
+        manifest = ptk.HandoffManifest
+        manifest.build(
+            **{
+                manifest.VERSION_KEY: manifest.VERSION,
+                manifest.MATERIALS: [],
+                manifest.EMPTIES: [],
+            }
+        ).write(usd_path)
+
+        imported = BlenderSceneImport().import_payload(usd_path, via="usd")
+
+        self.assertEqual([n.rsplit("|", 1)[-1] for n in imported], ["Sent_001"])
+
     # ---- the replay itself -------------------------------------------------
     def test_replay_rebuilds_shared_shapes_and_per_instance_shading(self):
         for name in ("Chair_001", "Chair_002", "Chair_003"):
@@ -6131,40 +6155,6 @@ class TestUsdPullRouteContracts(unittest.TestCase):
             self.assertIsNotNone(loop, path)
             loops.append(ast.dump(loop))
         self.assertEqual(len(set(loops)), 1, "locator fallback loops drifted apart")
-
-    def test_empty_group_fallback_loops_are_one_copy_across_the_send_templates(self):
-        """The FBX twin: both Maya-side send templates delegate the empty-group
-        repair to :meth:`BlenderSceneImport._restore_empty_groups` and fall back
-        to the children heuristic -- one loop, token-identical in both. The
-        interactive template used to carry a hand-kept copy of the whole repair,
-        manifest rules included, whose rename-on-clash match had already
-        diverged from the engine's (2026-09-19). Executed against the engine by
-        ``test_blender_bridge.TestPullTemplateCopiesMatchTheirSource``."""
-        import ast
-
-        templates = (
-            si._TEMPLATE_DIR.parents[4]
-            / "blendertk"
-            / "blendertk"
-            / "env_utils"
-            / "maya_bridge"
-            / "templates"
-        )
-        loops = []
-        for name in ("import.py", "_save_scene.py"):
-            path = templates / name
-            if not path.is_file():
-                self.skipTest(f"sibling checkout missing: {path}")
-            fn = self._template_function_node(
-                path.read_text(encoding="utf-8"), "restore_empty_groups"
-            )
-            self.assertIsNotNone(fn, path)
-            source = ast.unparse(fn)
-            self.assertIn("_restore_empty_groups(", source, f"{name}: no engine path")
-            loop = next((n for n in fn.body if isinstance(n, ast.For)), None)
-            self.assertIsNotNone(loop, path)
-            loops.append(ast.dump(loop))
-        self.assertEqual(len(set(loops)), 1, "empty-group fallback loops drifted apart")
 
 
 class TestRestoreUsdLocators(MayaTkTestCase):

@@ -1227,8 +1227,12 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 # only betrays itself when an artist edits one "instance" and its
                 # siblings don't follow -- so a failed replay rolls the whole import
                 # back (the isolation namespace makes that atomic) and raises.
+                # Gated on the section being THERE, as blendertk's twin gates it:
+                # an empty one is a producer that looked and found none (replayed,
+                # its spelling checked), while a sidecar without one -- the Blender
+                # send's -- has nothing to replay and no spelling to check.
                 try:
-                    if has_manifest:
+                    if manifest.INSTANCES in manifest:
                         self._apply_instance_manifest(manifest_path, new_nodes)
                     merged = self._merge_import_namespace(ns, new_nodes, all_nodes=True)
                     imported = self._transforms(merged)
@@ -2550,9 +2554,6 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         ("grp2") another Empty's rule ("grp") -- the same sibling guard the
         materials applier's ``wants`` set enforces. Missing/old manifests
         return empty -- pure heuristic, the pre-manifest behavior.
-
-        Kept in step by hand with the dependency-free copies in blendertk's
-        ``maya_bridge/templates/import.py`` / ``_save_scene.py``.
         """
         import json
 

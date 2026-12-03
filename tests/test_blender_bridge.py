@@ -4139,16 +4139,23 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
         super().tearDown()  # restores the session-global FBX export hook
 
     def _template_function(self, filename, name):
-        """The named top-level function of a blendertk template, compiled on its own.
+        """The named top-level function of a blendertk template, compiled on its own
+        (:meth:`_template_namespace`)."""
+        return self._template_namespace(filename, name)[name]
+
+    def _template_namespace(self, filename, *names):
+        """The named top-level functions of a blendertk template (every one when none
+        is named), compiled together; returns their namespace.
 
         Text-level, because the module must NOT be imported: that is the contract
         under test, and a template is not even importable until it is rendered
         (``INCLUDE_ANIMATION = __INCLUDE_ANIMATION__`` is a bare name, not a value).
 
-        The function's module-level dependencies come along -- the plain imports and
+        The functions' module-level dependencies come along -- the plain imports and
         every LITERAL top-level assignment (``_UNKEYED_DRIVERS`` and the like), which
         is what these functions actually close over. Unrendered placeholders are not
-        literals, so they are skipped rather than crashing the prelude.
+        literals, so they are skipped rather than crashing the prelude; code that
+        reads one runs once the caller has set it in the namespace.
         """
         import ast
 
@@ -4156,15 +4163,13 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
         if not path.is_file():
             self.skipTest(f"sibling blendertk checkout missing: {path}")
         module = ast.parse(path.read_text(encoding="utf-8"))
-        fn = next(
-            (
-                n
-                for n in module.body
-                if isinstance(n, ast.FunctionDef) and n.name == name
-            ),
-            None,
-        )
-        self.assertIsNotNone(fn, f"{filename} lost {name}()")
+        fns = [
+            n
+            for n in module.body
+            if isinstance(n, ast.FunctionDef) and (not names or n.name in names)
+        ]
+        for name in names:
+            self.assertIn(name, [fn.name for fn in fns], f"{filename} lost {name}()")
         prelude = []
         for node in module.body:
             if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -4177,21 +4182,136 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
                 prelude.append(node)
         namespace = {}
         exec(
-            compile(
-                ast.Module(body=prelude + [fn], type_ignores=[]), str(path), "exec"
-            ),
+            compile(ast.Module(body=prelude + fns, type_ignores=[]), str(path), "exec"),
             namespace,
         )
-        return namespace[name]
+        return namespace
+
+    def _run_send_template(self, filename, **rendered):
+        """Run blendertk send template *filename*'s ``main()`` in this Maya, the
+        values *rendered* standing in for its placeholders. Every function is
+        compiled (:meth:`_template_namespace`), not the module run: the module's
+        last lines are the child's exit. ``maya.standalone.initialize`` is a no-op
+        here, where the session is already up."""
+        namespace = self._template_namespace(filename)
+        namespace.update(rendered)
+        with mock.patch("maya.standalone.initialize", lambda **_kwargs: None):
+            namespace["main"]()
+
+    def _send_payloads(self, name):
+        """``(store, fbx, usd)``: a temp store *name*, an FBX holding
+        ``CubeFBXASC046001`` -- Maya's importer spells Blender's ``Cube.001`` so,
+        and written that way the payload lands the residue a Blender export
+        leaves -- and a USD holding ``Sent``, beside the send's sidecar as
+        ``MayaBridge._write_manifest`` builds it. The scene is new after."""
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        store = ptk.TempArtifacts(name, policy="scoped")
+        self.addCleanup(store.cleanup)
+        fbx = os.path.join(store.dir_path(), "sent.fbx")
+        usd = os.path.join(store.dir_path(), "sent.usda")
+        cube = cmds.polyCube(name="CubeFBXASC046001", constructionHistory=False)[0]
+        FbxUtils.load_plugin()
+        cmds.select(cube)
+        cmds.file(fbx, exportSelected=True, type="FBX export", force=True)
+        cmds.file(new=True, force=True)
+        cmds.polyCube(name="Sent", constructionHistory=False)
+        if not cmds.pluginInfo("mayaUsdPlugin", query=True, loaded=True):
+            cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+        cmds.mayaUSDExport(file=usd, mergeTransformAndShape=True, shadingMode="none")
+        cmds.file(new=True, force=True)
+        manifest = ptk.HandoffManifest
+        manifest.build(
+            **{
+                manifest.VERSION_KEY: manifest.VERSION,
+                manifest.MATERIALS: [],
+                manifest.SCENE_MATERIALS: [],
+                manifest.EMPTIES: [],
+            }
+        ).write(usd)
+        return store, fbx, usd
+
+    def test_the_send_templates_land_through_the_one_consumer(self):
+        """blendertk's SEND templates -- ``import.py`` for the interactive send,
+        ``_save_scene.py`` for save_as -- hand the payload to
+        :meth:`BlenderSceneImport.import_payload`, the consumer the pull lands
+        through, so a send gets every repair a pull gets. The visible one: a
+        Blender duplicate's dot, which Maya's FBX importer escapes. Sent, a
+        ``Cube.001`` landed as ``CubeFBXASC046001`` -- the templates called four
+        of the engine's steps, and the residue cleanup was not one of them --
+        where a pull lands ``Cube_001``. Over USD the send lands too: its sidecar
+        carries no instance section, which the engine's USD route used to refuse
+        the whole import for."""
+        store, fbx, usd = self._send_payloads("mtk_send_template_landing")
+        rendered = dict(
+            EXTRA_SYS_PATH=[],
+            SHADER_TYPE="standard_surface",
+            CLEAR_SCENE=False,
+            FRAME_VIEW=False,
+            OUT_FILE=os.path.join(store.dir_path(), "sent.ma"),
+        )
+        for template in ("import.py", "_save_scene.py"):
+            for payload, carrier, landed in (
+                (fbx, "fbx", "Cube_001"),
+                (usd, "usd", "Sent"),
+            ):
+                with self.subTest(template=template, carrier=carrier):
+                    cmds.file(new=True, force=True)
+                    self._run_send_template(
+                        template, FBX_PATH=payload, CARRIER=carrier, **rendered
+                    )
+                    self.assertEqual(cmds.ls(landed, type="transform"), [landed])
+                    self.assertEqual(cmds.ls("*FBXASC*"), [])
+
+    def test_the_send_templates_land_bare_without_mayatk(self):
+        """Without mayatk in the receiving Maya, both send templates import the
+        payload bare -- the Empties repaired by the children heuristic, the
+        sidecar's materials and records not landed, the importer's escapes left
+        as they are -- and return the transforms, as the engine does."""
+        import maya.mel as mel
+
+        _store, fbx, usd = self._send_payloads("mtk_send_template_bare")
+        engine = "mayatk.env_utils.blender_bridge._scene_import"
+        loaded = sys.modules.get(engine)
+        for template in ("import.py", "_save_scene.py"):
+            namespace = self._template_namespace(template)
+            for payload, carrier, landed in (
+                (fbx, "fbx", "CubeFBXASC046001"),
+                (usd, "usd", "Sent"),
+            ):
+                with self.subTest(template=template, carrier=carrier):
+                    cmds.file(new=True, force=True)
+                    namespace.update(
+                        FBX_PATH=payload,
+                        CARRIER=carrier,
+                        EXTRA_SYS_PATH=[],
+                        SHADER_TYPE="standard_surface",
+                    )
+                    # None in sys.modules: the import raises ImportError, as on a
+                    # Maya with no mayatk. Only this entry is put back --
+                    # ``mock.patch.dict`` would also drop every module imported
+                    # meanwhile.
+                    sys.modules[engine] = None
+                    try:
+                        imported = namespace["import_payload"](cmds, mel)
+                    finally:
+                        if loaded is None:
+                            del sys.modules[engine]
+                        else:
+                            sys.modules[engine] = loaded
+                    self.assertEqual(
+                        [n.rsplit("|", 1)[-1] for n in imported], [landed]
+                    )
 
     def test_the_send_templates_heuristic_matches_the_engine_on_unmarked_empties(self):
-        """blendertk's SEND templates (they run in Maya too) repair Empties through
-        :meth:`BlenderSceneImport._restore_empty_groups` and fall back to the
+        """blendertk's SEND templates (they run in Maya too) land through
+        :meth:`BlenderSceneImport.import_payload`, which repairs Empties with
+        :meth:`BlenderSceneImport._restore_empty_groups`, and fall back to the
         children heuristic when mayatk is missing. For an Empty no manifest marks,
         the fallback must decide exactly what the engine decides: a parent Empty
         loses its locator shape, a childless one keeps it, and a transform with a
-        second shape is not an Empty at all. The two templates' loops are pinned
-        token-identical by ``test_scene_import``; this runs one of them."""
+        second shape is not an Empty at all. The two templates' copies are held
+        token-identical by blendertk's ``test_maya_bridge``; this runs one."""
         from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
 
         fallback = self._template_function("_save_scene.py", "restore_empty_groups")
@@ -4224,7 +4344,7 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
                 for shape in cmds.ls(type="locator", long=True)
             )
 
-        fallback(cmds, None, scene())  # engine=None: the dependency-free branch
+        fallback(cmds, scene())  # the dependency-free branch
         by_template = with_locators()
         BlenderSceneImport._restore_empty_groups(scene())  # no manifest: heuristic
         by_engine = with_locators()
