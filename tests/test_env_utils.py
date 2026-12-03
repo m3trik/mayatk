@@ -363,6 +363,22 @@ class TestSceneSettings(MayaTkTestCase):
         self.assertEqual(EnvUtils.apply_scene_settings({}), [])
         self.assertEqual(EnvUtils.apply_scene_settings({"fps": 0}), [])
 
+    def test_an_animation_range_alone_sets_the_playback_range_too(self):
+        """A record naming only the animation range -- a USD stage's authored
+        time-code range -- set ast/aet and left min/max where the unit change
+        had remapped them: a 30 fps stage starting at 1 landed with playback
+        starting at frame 1.25. A record naming one range now sets the other
+        to it, both ways. Fixed: 2026-12-03"""
+        cmds.currentUnit(time="film")
+        cmds.playbackOptions(ast=1, aet=60)
+        cmds.playbackOptions(min=1, max=60)
+        EnvUtils.apply_scene_settings({"fps": 30.0, "anim_start": 1, "anim_end": 60})
+        ranges = [
+            cmds.playbackOptions(q=True, **{key: True})
+            for key in ("ast", "aet", "min", "max")
+        ]
+        self.assertEqual(ranges, [1.0, 60.0, 1.0, 60.0])
+
     def test_scene_has_content(self):
         self.assertFalse(EnvUtils.scene_has_content())  # startup cameras only
         cmds.group(empty=True, name="content_grp")

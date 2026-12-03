@@ -830,7 +830,10 @@ class EnvUtils(ptk.HelpMixin):
         (FBX, mayaUsd) has already placed keys seconds-correct in the unit the scene
         had, so a key at 0.333 s must read frame 10 at ntsc, not stay at film's 8 —
         measured. Ranges are applied after the unit, outer-first (ast/aet, then
-        min/max), so Maya's clamping never trims the inner range.
+        min/max), so Maya's clamping never trims the inner range, and a record
+        naming one range sets the other to it: the importer's range, remapped
+        by the unit change, would otherwise stay (a 30 fps USD stage from frame
+        1 kept a playback start of 1.25).
         """
         import logging
 
@@ -856,6 +859,7 @@ class EnvUtils(ptk.HelpMixin):
 
         playback = _frames("frame_start", "frame_end")
         anim = _frames("anim_start", "anim_end") or playback
+        playback = playback or anim
         if anim:
             cmds.playbackOptions(animationStartTime=anim[0], animationEndTime=anim[1])
             applied += ["anim_start", "anim_end"]
