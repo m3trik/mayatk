@@ -3185,7 +3185,7 @@ class SmartBake(_SmartBakeInternal):
         else:
             ptk.CancelScope.report(self._progress_callback, done, total, text)
 
-    @CoreUtils.undoable
+    @CoreUtils.undoable(suspend_refresh=True)
     def bake(
         self,
         analysis: Optional[Dict[str, BakeAnalysis]] = None,
@@ -3202,6 +3202,9 @@ class SmartBake(_SmartBakeInternal):
         or ``delete_inputs`` nothing is recorded to reverse, so only the
         override layer goes (a saved backup is the way back). A bake that keys
         nothing removes its own override layer.
+
+        The viewport holds still while it runs (``suspend_refresh``): each of
+        its frame changes would otherwise redraw an interactive Maya.
 
         Parameters:
             analysis: Pre-computed analysis. If None, runs analyze().

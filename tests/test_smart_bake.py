@@ -4318,6 +4318,38 @@ class TestFailedBakeLeavesNoState(unittest.TestCase):
         self.assertTrue(scope.consumed)
         self._assert_unbaked(grp, opm, authored)
 
+    def test_the_bake_holds_the_viewport_still(self):
+        """Each of a bake's frame changes could redraw an interactive Maya's
+        viewport: the whole bake runs with refresh suspended (its optimize
+        step alone held it before), and the panel's progress bar shows it
+        working. Added: 2026-12-03"""
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        grp, opm = self._rig()
+        depth, held = [0], []
+        body = SmartBake._bake
+
+        @contextmanager
+        def suspended():
+            depth[0] += 1
+            try:
+                yield
+            finally:
+                depth[0] -= 1
+
+        def watched(baker, *args, **kwargs):
+            held.append(depth[0])
+            return body(baker, *args, **kwargs)
+
+        with patch.object(CoreUtils, "suspended_refresh", suspended), patch.object(
+            SmartBake, "_bake", watched
+        ):
+            SmartBake(objects=[grp, opm], use_override_layer=True).execute()
+        self.assertEqual(held, [1], "the bake ran with the viewport live")
+
     def test_a_refused_object_keeps_its_drive(self):
         """A matrix-driven joint whose segmentScaleCompensate is locked is
         refused only after its drive was cut and its offset reset: the refusal
