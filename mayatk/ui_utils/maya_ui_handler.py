@@ -198,7 +198,7 @@ class MayaUiHandler(UiHandler):
         return super().instance(switchboard=switchboard, **kwargs)
 
     def can_resolve(self, name: str) -> bool:
-        """Recognise the native Maya menus this handler builds on demand.
+        """Recognize the native Maya menus this handler builds on demand.
 
         Without this, a nav button whose ``target`` is a native menu (``"key"``)
         — built lazily from ``MENU_MAPPING``, not a ``.ui`` file — reads as

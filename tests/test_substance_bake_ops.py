@@ -286,12 +286,12 @@ class TestLightingLayerIntensity(unittest.TestCase):
         self.assertEqual(layer.active_channels, {"BaseColor"}, "Base Color alone: no other channel is touched")
         self.assertEqual(calls["source"], [("AO", "BaseColor", "res:TS.AO")])
         self.assertEqual(calls["blend"], [("AO", "Multiply", "BaseColor")])
-        # Read as data: an occlusion of 0.5 halves the colour (read as an sRGB
+        # Read as data: an occlusion of 0.5 halves the color (read as an sRGB
         # picture it would darken it to about a fifth).
         self.assertEqual(calls["space"], [("AO", "Raw")])
 
     def test_the_curvature_layer_overlays_its_map_read_as_a_picture(self):
-        """Above the AO layer; its mid grey must stay the value that changes
+        """Above the AO layer; its mid gray must stay the value that changes
         nothing, which is the picture reading Painter gives it (measured: read
         as data, the overlay brightened every flat face)."""
         from substance_rpc.ops import bake_ops as bake_utils

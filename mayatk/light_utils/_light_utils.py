@@ -22,7 +22,7 @@ class _LightUtilsInternal:
 
     @staticmethod
     def _scene_center():
-        """World bbox centre of the scene's renderable meshes, or the origin.
+        """World bbox center of the scene's renderable meshes, or the origin.
 
         The reference an ``auto`` aim points at, so a ceiling plate faces down
         and a wall plate faces inward with no per-object setup.
@@ -35,7 +35,7 @@ class _LightUtilsInternal:
         per shape NODE, so in a room assembled from instanced modules -- the
         normal way a ceiling grid or a corridor is built -- every instance past
         the first is invisible here and the reference collapses onto the
-        original. Measured on a six-module instanced corridor: the centre came
+        original. Measured on a six-module instanced corridor: the center came
         back at x=-2.5 instead of x=998, which is enough to aim a wall plate
         out of the room rather than into it.
         """
@@ -55,7 +55,7 @@ class _LightUtilsInternal:
         housing plus lens, and sizing an emitter to the housing makes a light
         wider than the thing that glows.
 
-        Two normalisations, both load-bearing:
+        Two normalizations, both load-bearing:
 
         * The node half is always resolved to its **shape**. A viewport face
           selection is rooted at the transform (``pCube1.f[1]``) while an
@@ -118,7 +118,7 @@ class _LightUtilsInternal:
         because a merged environment mesh is the normal case and a single
         bounding volume over four separate troffers is one enormous light
         spanning the whole ceiling. ``"object"`` keeps the historical
-        one-light-per-shape behaviour; ``"face"`` gives every face its own.
+        one-light-per-shape behavior; ``"face"`` gives every face its own.
         """
         faces = [m for m in members if "." in m]
         if not faces or cluster == "object":
@@ -154,7 +154,7 @@ class _LightUtilsInternal:
         """Area-agnostic average of the members' world face normals, or ``None``.
 
         The emission direction a *selection* actually has. Averaged rather than
-        taken from one face so a slightly domed or bevelled lens still yields
+        taken from one face so a slightly domed or beveled lens still yields
         the direction it faces overall; ``None`` for a whole-object member,
         which has no single normal and falls back to the bounding-box solve.
         """
@@ -416,9 +416,9 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
         ``ptk.SceneRecords.LIGHTMAPS``' ``lights``: the working unit -- the one
         an export writes the file in, since the Scene Exporter switches to
         its target (``set_linear_unit``) before the records are produced --
-        with ``unit_scale`` (metres per unit) beside it, each value converted
+        with ``unit_scale`` (meters per unit) beside it, each value converted
         by the kind of query that read it (``mtk.Units``). Measured before:
-        a metre export labelled every centimetre position metres.
+        a meter export labeled every centimeter position meters.
 
         * **Which.** Spot, point, Maya area and quad ``aiAreaLight`` shapes that
           contribute (:meth:`light_contributes`), or that *lit* names, with a
@@ -426,14 +426,14 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
           readers take Y-up (the probe's rule).
         * **Power.** Arnold's point and spot lights fall off quadratically
           whatever ``decayRate`` says, so ``intensity`` x 2^``aiExposure`` is
-          the irradiance at one centimetre, shipped as the irradiance at one
-          unit of the record (divided by that unit's centimetres, squared); a
+          the irradiance at one centimeter, shipped as the irradiance at one
+          unit of the record (divided by that unit's centimeters, squared); a
           rect's is its radiance -- divided by its
-          area in centimetres when normalized, Arnold's own number, which no
+          area in centimeters when normalized, Arnold's own number, which no
           length unit changes -- derived from Arnold's definition, not yet
           measured. Times ``aiSpecular``, the light's own share of the
           highlights.
-        * **Colour.** The light's colour (times its colour temperature's tint
+        * **Color.** The light's colour (times its colour temperature's tint
           at unit luminance), from the rendering space to linear Rec.709.
 
         Parameters:
@@ -540,7 +540,7 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
                 light["angle"] = angle
                 light["penumbra"] = min(abs(penumbra) / angle, 1.0) if angle else 0.0
             if kind in ("spot", "point"):
-                # A plain float Arnold reads in scene units: centimetres.
+                # A plain float Arnold reads in scene units: centimeters.
                 light["radius"] = Units.convert(
                     cls._light_value(shape, ("aiRadius",), 0.0), "internal", "working"
                 )
@@ -600,7 +600,7 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
         and facing of the real thing, so a light can be derived from it rather
         than hand-placed. What this deliberately does NOT do is derive that light
         at render or bake time: it authors an ordinary Maya light, once, which the
-        artist then owns -- re-aimable, re-coloured, keyable, and carried by every
+        artist then owns -- re-aimable, re-colored, keyable, and carried by every
         exporter and bridge through the same path as any other light. A bake
         parameter standing in for a fixture can do none of that, and forces the
         baker to know what a fixture is.
@@ -613,7 +613,7 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
         fixture: a ceiling grid built by instancing one module gets a light per
         module, named after the instance rather than after the shared shape.
 
-        Colour is **property-driven**: an assigned material with a constant
+        Color is **property-driven**: an assigned material with a constant
         emission colour supplies it, so the fixture's own look-dev decides the
         light's hue with nothing to keep in sync by hand. *kelvin* / *color* are
         the fallback for geometry that carries no emission, and *color* overrides.
@@ -638,11 +638,11 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
                 "created lights, baked, got darkness" was the default
                 experience. Requires mtoa loaded at creation time (warned
                 otherwise).
-            kelvin: Colour temperature used when the source material carries no
+            kelvin: Color temperature used when the source material carries no
                 constant emission. Office troffers are 3500-4100K.
             color: Explicit linear RGB. Overrides both *kelvin* and the material.
             offset: Scene units of clearance between the plate and its light.
-            toward: World point the plates should face. ``None`` -> the centre of
+            toward: World point the plates should face. ``None`` -> the center of
                 the scene's geometry, which is what makes a ceiling plate aim
                 down and a wall plate aim inward without per-object setup.
             prefix: Name prefix; default names after the source shape.

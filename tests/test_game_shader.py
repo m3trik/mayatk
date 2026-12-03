@@ -280,13 +280,13 @@ class GameShaderLogicTest(QuickTestCase):
         return next((p for p in result if "MetallicSmoothness" in p), "")
 
     def test_output_extension_jpg(self):
-        """Combined map honours the JPG output extension."""
+        """Combined map honors the JPG output extension."""
         combined = self._combine_with_extension("jpg")
         self.assertTrue(combined.endswith(".jpg"), f"got {combined!r}")
         self.assertTrue(os.path.isfile(combined))
 
     def test_output_extension_tga(self):
-        """Combined map honours the TGA output extension."""
+        """Combined map honors the TGA output extension."""
         combined = self._combine_with_extension("tga")
         self.assertTrue(combined.endswith(".tga"), f"got {combined!r}")
         self.assertTrue(os.path.isfile(combined))
@@ -394,7 +394,7 @@ class GameShaderLogicTest(QuickTestCase):
         """Regression: the AO map reported "shader has no matching slot".
 
         The 'PBR Metallic/Roughness' preset declares opacity=True as a
-        capability. Nothing in this set carries an alpha, so honouring it
+        capability. Nothing in this set carries an alpha, so honoring it
         bought an opacity slot nothing could drive and spent the AO slot.
         """
         self._opaque_set()
@@ -2982,7 +2982,7 @@ class GameShaderTest(unittest.TestCase):
                 self.assertEqual(self._upstream_type(shader, attr), expected)
         for weight in ("coat", "sheen", "subsurface"):
             self.assertEqual(cmds.getAttr(f"{shader}.{weight}"), 1.0, weight)
-        # Standard Surface's film is nanometres with no weight: left unwired.
+        # Standard Surface's film is nanometers with no weight: left unwired.
         self.assertFalse(self._slot_sources(shader, "thinFilmThickness"))
 
     def test_a_set_named_for_a_lobe_wires_base_maps(self):

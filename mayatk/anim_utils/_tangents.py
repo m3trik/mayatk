@@ -172,7 +172,7 @@ class _TangentInternal:
     # ``inTangentType="step"`` outright and accepts ``inTangentType="stepnext"``
     # while ignoring it — a segment's shape is governed entirely by the OUT
     # tangent of the key that PRECEDES it.  Mirroring in time therefore has to
-    # migrate a step flag to the neighbouring key (and swap its sense), not
+    # migrate a step flag to the neighboring key (and swap its sense), not
     # swap it onto the in side like an ordinary tangent handle.
     _STEP_TANGENT_TYPES: Tuple[str, str] = ("step", "stepnext")
 

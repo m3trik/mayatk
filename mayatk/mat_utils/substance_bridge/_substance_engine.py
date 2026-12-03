@@ -1234,7 +1234,7 @@ class SubstanceEngine(ptk.HandoffBridge):
         map-type token, never after it: Painter classifies a map by the LAST
         token of the filename, so ``body_Normal.png`` + ``_hero`` has to
         become ``body_hero_Normal.png`` -- ``body_Normal_hero.png`` is a map
-        Painter cannot recognise, which is the opposite of what staging is
+        Painter cannot recognize, which is the opposite of what staging is
         for. (This is also why the shared
         :meth:`pythontk.MapFactory.resolve_texture_filename`, whose own
         convention puts the user suffix after the map type, isn't reused

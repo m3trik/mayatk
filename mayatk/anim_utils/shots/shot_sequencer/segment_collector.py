@@ -127,7 +127,7 @@ class SegmentCollector:
 
     @staticmethod
     def abbreviate_attrs(attrs) -> str:
-        """Compact, sorted summary of attribute names for a clip's centre
+        """Compact, sorted summary of attribute names for a clip's center
         label (``translateX`` -> ``tx``): :meth:`Attributes.abbreviate_attrs`,
         its short-name overrides included.  blendertk's twin abbreviates its
         Maya-style channel labels the same way.

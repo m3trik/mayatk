@@ -148,7 +148,7 @@ class TestLightsFromGeometry(MayaTkTestCase):
         self.assertAlmostEqual(y, 390.0 - 5.0 - 1.0, places=3)
 
     def test_a_coplanar_ceiling_grid_all_aims_down(self):
-        """Their own centre lies in their plane, so the sign there is noise."""
+        """Their own center lies in their plane, so the sign there is noise."""
         self._floor()
         plates = [
             self._troffer("t0", x=-200, y=390.0000),
@@ -221,7 +221,7 @@ class TestLightsFromGeometry(MayaTkTestCase):
         cmds.sets(plate, edit=True, forceElement=sg)
         cmds.setAttr(f"{mat}.emissionColor", 1.0, 0.5, 0.25, type="double3")
         # standardSurface gates emission behind a separate weight that defaults
-        # to 0 -- colour without it is a material that renders black.
+        # to 0 -- color without it is a material that renders black.
         cmds.setAttr(f"{mat}.emission", 1.0)
 
         transform = mtk.LightUtils.lights_from_geometry([plate], kelvin=6500)[0]
@@ -433,7 +433,7 @@ class TestInstancedFixtures(MayaTkTestCase):
     """Instanced modules — how a ceiling grid or a corridor is actually built.
 
     Every instance of a shape is its own fixture, and none of the three things
-    a light is derived from (which paths exist, where the room's centre is,
+    a light is derived from (which paths exist, where the room's center is,
     what to call the result) can be answered from the shape node alone.
     """
 
@@ -494,7 +494,7 @@ class TestInstancedFixtures(MayaTkTestCase):
     def test_the_aim_reference_counts_every_instance(self):
         """``ls`` reports one path per shape NODE, so instances vanish from it.
 
-        A corridor of instanced modules then has its centre collapsed onto the
+        A corridor of instanced modules then has its center collapsed onto the
         original, and the wall plates near that end aim OUT of the room.
         """
         modules = [self._module("module")]
@@ -514,7 +514,7 @@ class TestInstancedFixtures(MayaTkTestCase):
             plates.extend([c for c in children if c.endswith("_plate")])
         self.assertEqual(len(plates), 4)
 
-        # The corridor runs x = -200 .. 1405, so its centre is at x ~ 602: the
+        # The corridor runs x = -200 .. 1405, so its center is at x ~ 602: the
         # first module's plate (x = 200) sits BELOW it and must face +X.
         first = min(plates, key=lambda p: cmds.exactWorldBoundingBox(p)[0])
         created = mtk.LightUtils.lights_from_geometry([first])
@@ -726,7 +726,7 @@ class TestSpecularLights(MayaTkTestCase):
         self.assertAlmostEqual(light["intensity"], 3.0, places=5)
 
     def _shipped(self, unit):
-        """The lights in metres, as a GLB carries them, read under *unit*."""
+        """The lights in meters, as a GLB carries them, read under *unit*."""
         import pythontk as ptk
 
         cmds.currentUnit(linear=unit)
@@ -738,7 +738,7 @@ class TestSpecularLights(MayaTkTestCase):
     def test_the_lights_ship_the_same_whatever_the_working_unit(self):
         # An export switches Maya's working unit (the Scene Exporter's
         # set_linear_unit) before the manifest is produced. Measured on a
-        # production export in metres: centimetre positions labelled metres,
+        # production export in meters: centimeter positions labeled meters,
         # every light 100x too far and the tray rims' highlights gone.
         _arnold_loadable()
         spot = self._light(

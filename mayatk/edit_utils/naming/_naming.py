@@ -57,7 +57,7 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
 
     #: The convention entries this host has no type for, ``{convention key:
     #: why}``: :meth:`suffix_by_type` never applies them, and the Naming panel
-    #: greys their rows. Every entry names a Maya node type, so none here
+    #: grays their rows. Every entry names a Maya node type, so none here
     #: (blendertk's lists its gaps).
     UNSUPPORTED_TYPES: Dict[str, str] = {}
 

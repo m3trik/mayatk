@@ -44,7 +44,7 @@ _SCRIPTS_APP = "marmoset"
 # install-dir fallback (Toolbag's installer doesn't register the exe under ``App
 # Paths`` on every version; newest ``Marmoset\<version>`` folder wins) AND the
 # user-facing "couldn't find it" sentence -- so launch, the availability gate that
-# greys the panel's launch button, and the message explaining why all read one
+# grays the panel's launch button, and the message explaining why all read one
 # declaration instead of three copies that drift.
 APP = ptk.AppSpec(
     name="Marmoset Toolbag",
@@ -268,7 +268,7 @@ class MarmosetEngine(ptk.Deliverer, ptk.LoggingMixin):
 
         Raises:
             pythontk.OperationCancelled: A hidden roundtrip's ambient
-                :class:`pythontk.CancelScope` was cancelled (Esc held under a
+                :class:`pythontk.CancelScope` was canceled (Esc held under a
                 panel's Send): Toolbag was ended and nothing is collected.
         """
         template_path = MarmosetEngine.template_path(template)
@@ -457,7 +457,7 @@ class MarmosetEngine(ptk.Deliverer, ptk.LoggingMixin):
         ever having heard of it. Deliberately NOT a warning naming the
         conflicting toggles: a panel send reports every parameter it holds,
         visible or not, so that would fire on almost every ordinary bake --
-        the map rows are already greyed on screen, which says the same thing
+        the map rows are already grayed on screen, which says the same thing
         without crying wolf on the primary path.
         """
         manifest: Dict[str, Any] = {}
@@ -615,7 +615,7 @@ class MarmosetEngine(ptk.Deliverer, ptk.LoggingMixin):
             return None
 
         # Replay Toolbag's stdout through the same classifier the send_to
-        # tail uses, so roundtrip diagnostics show up colour-coded in the
+        # tail uses, so roundtrip diagnostics show up color-coded in the
         # caller's logger instead of being dropped on the floor.
         stdout = getattr(result, "stdout", "") or ""
         if stdout:

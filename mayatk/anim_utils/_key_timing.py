@@ -621,7 +621,7 @@ class _KeyTimingInternal:
         use_selected = bool(selected_key_times)
 
         # Grouped per curve because tangent mirroring is order-dependent:
-        # stepped segments have to migrate to the neighbouring key.
+        # stepped segments have to migrate to the neighboring key.
         times_by_curve: Dict[str, Set[float]] = {}
 
         for obj in objects:
@@ -669,7 +669,7 @@ class _KeyTimingInternal:
         keyframe_data: List[Tuple[str, float, float, float, Dict[str, Any]]] = []
         for node, curve_times in times_by_curve.items():
             ordered = sorted(curve_times)
-            # Neighbours are taken within the inverted set: with a partial
+            # Neighbors are taken within the inverted set: with a partial
             # graph-editor selection the unselected keys stay put, so the
             # selection is the only run the mirror can be defined over.
             tangents = cls._mirror_tangent_data(
@@ -901,7 +901,7 @@ class _KeyTimingInternal:
                         # Angles first, types LAST (the public pair's order).
                         # Types first and angles second forced every moved key
                         # to ``fixed`` -- an angle write implies it -- and so
-                        # fossilised the animator's adaptive tangents a little
+                        # fossilized the animator's adaptive tangents a little
                         # more on every retime.
                         cls.set_tangent_info(curve, candidate_time, tangent_data)
                     except RuntimeError:
@@ -1098,7 +1098,7 @@ class _KeyTimingInternal:
 
         Each range moves RIGIDLY, the tangent halves on its boundary keys
         included (:meth:`_layout_boundaries`): a derived half (auto, spline,
-        clamped...) takes its slope from neighbours the layout replaces, so
+        clamped...) takes its slope from neighbors the layout replaces, so
         one the layout re-derives is frozen back at its old angle (broken
         where its two halves now differ).  Where two ranges meet on one frame
         that key stands for both: in-half from the range arriving, value and
@@ -1132,14 +1132,14 @@ class _KeyTimingInternal:
         it stays put); destinations within *eps* are ONE key, the
         latest-placed source's (:meth:`_lift_and_land`; a stationary key is
         replaced by anything landing on it).  A final key's in-half keeps the
-        source whose ORIGINAL left neighbour is still its left neighbour --
+        source whose ORIGINAL left neighbor is still its left neighbor --
         the span between them is one the layout carried whole -- and its
         out-half likewise on the right; a side facing a junction the layout
         made is left to re-derive.  The value is the out-half's source's (the
         later range's start), else the in-half's.  Listed: every merged key,
-        every key with a new neighbour, and every key beside a merged one
+        every key with a new neighbor, and every key beside a merged one
         (whose value may now be the other side's, which re-derives both of
-        its neighbour's halves).
+        its neighbor's halves).
 
         Parameters:
             times: The curve's key times before the layout.
@@ -1182,7 +1182,7 @@ class _KeyTimingInternal:
                 left_kept = s - 1 in prev if s else not prev
                 right_kept = s + 1 in nxt if s < last else not nxt
                 if left_kept and right_kept:
-                    # Both neighbours its own and neither a merged key (whose
+                    # Both neighbors its own and neither a merged key (whose
                     # value may be the other side's): nothing re-derives.
                     continue
             # Latest-placed first: the key that stays, then the ones it replaced.
@@ -1222,7 +1222,7 @@ class _KeyTimingInternal:
     def _restore_boundary_halves(cls, crv: str, boundaries, tol: float = 1e-3):
         """Give each key :meth:`_boundary_halves` read its value back, then
         every half the layout made play differently.  Values first: a value
-        re-derives its neighbours' derived halves, never a fixed one."""
+        re-derives its neighbors' derived halves, never a fixed one."""
         if not boundaries:
             return
         weighted = bool(
@@ -1296,7 +1296,7 @@ class _KeyTimingInternal:
                 cls._shift_curves([crv], offset, time_range, on_replace, on_move)
             return
 
-        pad = 1e-6  # the keys' own times: no neighbour lies this close
+        pad = 1e-6  # the keys' own times: no neighbor lies this close
         gap = 1.0
         top = max([max(times)] + [last + offset for offset, _r, _f, last in plans])
         free = top + gap

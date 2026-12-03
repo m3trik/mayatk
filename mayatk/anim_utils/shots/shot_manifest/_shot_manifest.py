@@ -388,7 +388,7 @@ class ShotManifest(_EngineShotManifest, _ShotManifestInternal):
 
     def _placement_scene(self, frame: Optional[float]) -> "ptk.PlacementScene":
         """The scene at *frame*, in Maya's internal unit -- the rays' (``MFnMesh``:
-        centimetres, whatever the scene's unit): its up axis, its floor (the lowest
+        centimeters, whatever the scene's unit): its up axis, its floor (the lowest
         point of everything it shows: a part's own group may start above it) and
         rays through every mesh it shows then (``ptk.SpotPlacement``: a picture
         stands where its part is seen, never behind what hides it)."""
@@ -477,7 +477,7 @@ class ShotManifest(_EngineShotManifest, _ShotManifestInternal):
     @staticmethod
     def _internal_matrix(plan: "ptk.HelperPlan") -> List[float]:
         """*plan*'s world matrix as ``xform -matrix`` reads one: its position in
-        Maya's internal centimetres, whatever the scene's unit."""
+        Maya's internal centimeters, whatever the scene's unit."""
         from mayatk.core_utils.units import Units
 
         k = Units.metres_per("working") / Units.INTERNAL_M

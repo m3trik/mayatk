@@ -430,7 +430,7 @@ class SceneExporter(ptk.SceneExporterBase):
         *tasks* is EXACT: only the entries it names run, and an absent task or
         check is off -- there are no implicit defaults. The panel sends every
         row (tentacle's ``SceneExporterSlots`` reads them), so a headless caller that wants
-        the panel's behaviour passes every row it wants on. The one exception
+        the panel's behavior passes every row it wants on. The one exception
         is the take split (``apply_declared_takes``), which has one form and
         no row: every FBX run splits the scene into the takes its shots hold
         (``ptk.ExportRun.from_tasks`` arms it).
@@ -1035,7 +1035,7 @@ class SceneExporter(ptk.SceneExporterBase):
         scene = basename or "untitled"
         return ptk.StrUtils.name_pattern_context(
             # DEPRECATED alias (``ExportProfile.NAME_KEY_ALIASES``), still
-            # honoured -- no removal release is set yet -- and deliberately
+            # honored -- no removal release is set yet -- and deliberately
             # absent from NAME_TOKENS: a saved pattern spelling the name {name}
             # keeps resolving instead of baking a literal "{name}" into a
             # filename.
@@ -1270,7 +1270,7 @@ class SceneExporter(ptk.SceneExporterBase):
         deliverables, so the GLB-shaped flags reshape the accompanying FBX too
         -- it embeds its media and drops its cameras. That trade is inherent to
         the mode rather than introduced here (embedding was already forced on
-        it by the GLB needing pixels), and it is resolved in the GLB's favour
+        it by the GLB needing pixels), and it is resolved in the GLB's favor
         deliberately: a GLB must not depend on which formats happen to ship
         beside it. An FBX that needs its cameras is the ``fbx`` format, or a
         preset, either of which leaves these untouched.
@@ -1525,7 +1525,7 @@ class SceneExporter(ptk.SceneExporterBase):
         # ~18-entry dump as 18 blank-line-separated sections. One grouped
         # record instead — the same shape the Material Updater's "Run
         # Settings" block uses. Errors stay individual records: they're the
-        # actionable lines and must not inherit the group's muted colour.
+        # actionable lines and must not inherit the group's muted color.
         lines = []
         for setting in settings:
             try:

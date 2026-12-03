@@ -748,7 +748,7 @@ class TestMarmosetBridgeExport(MayaTkTestCase):
 
         # Bind a real file node with a path to baseColor.
         tex_path = (Path(self.out_dir) / "test_diffuse.png").as_posix()
-        Path(tex_path).write_bytes(b"")  # empty stub is fine for path serialisation
+        Path(tex_path).write_bytes(b"")  # empty stub is fine for path serialization
         file_node = cmds.shadingNode("file", asTexture=True, name="file_M_Test_BC")
         cmds.setAttr(f"{file_node}.fileTextureName", tex_path, type="string")
         cmds.connectAttr(f"{file_node}.outColor", f"{shader}.baseColor", force=True)
@@ -833,7 +833,7 @@ class TestBakeClassification(MayaTkTestCase):
         self.assertEqual(pairs, {"pairs3_a": "source"})
 
     def test_the_suffix_fallback_and_bake_source_rows_are_registered(self):
-        """The rows tentacle's Marmoset Bridge greys while a Bake Source set
+        """The rows tentacle's Marmoset Bridge grays while a Bake Source set
         exists (its ``SUFFIX_FALLBACK_KEYS``), and the Bake Source row whose
         three buttons its bridge base answers by name. ``set_param_enabled``
         ignores an unknown key, so a row renamed here would silently stay live

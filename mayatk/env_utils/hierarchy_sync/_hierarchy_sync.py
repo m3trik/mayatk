@@ -30,7 +30,7 @@ from mayatk.node_utils._node_utils import NodeUtils
 # Node name utilities (module-level functions, no class wrapper needed)
 # ---------------------------------------------------------------------------
 
-# Centralised in CamUtils — keep a module alias for backward compatibility.
+# Centralized in CamUtils — keep a module alias for backward compatibility.
 MAYA_DEFAULT_CAMERAS = CamUtils.DEFAULT_CAMERAS
 
 
@@ -1052,7 +1052,7 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
 
     # -- stub protection -----------------------------------------------
 
-    #: Outliner colour for stub transforms (muted teal, consistent
+    #: Outliner color for stub transforms (muted teal, consistent
     #: with the "informational" palette used in diff formatting).
     STUB_OUTLINER_COLOR = (0.42, 0.55, 0.62)
 
@@ -1071,13 +1071,13 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
 
     @staticmethod
     def _finalize_stub_node(node) -> None:
-        """Tag, colour, and lock a newly created stub transform.
+        """Tag, color, and lock a newly created stub transform.
 
         Applies:
         * A boolean ``hierarchyManagerStub`` attribute (for programmatic
           discovery via ``*.hierarchyManagerStub``).
         * A ``notes`` attribute with a human-readable explanation.
-        * A teal outliner colour so stubs are visually distinct.
+        * A teal outliner color so stubs are visually distinct.
         * A node lock so Maya's *Optimize Scene Size* cannot delete them.
         """
         name = str(node)
@@ -1092,7 +1092,7 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
                 cmds.addAttr(name, ln="notes", dt="string")
             cmds.setAttr(f"{name}.notes", HierarchySync.STUB_NOTE, type="string")
 
-            # Colour -------------------------------------------------------
+            # Color -------------------------------------------------------
             ColorUtils.set_color_attribute(
                 node,
                 HierarchySync.STUB_OUTLINER_COLOR,

@@ -170,7 +170,7 @@ class _PivotInternal:
                         # `xform -ra` compensates rotate to hold the world
                         # orientation, so handing it the net local rotation
                         # zeroes rotate exactly.  (Writing the INVERSE here,
-                        # after zeroing rotate, is what cancelled the whole
+                        # after zeroing rotate, is what canceled the whole
                         # transfer out to identity — the operation did nothing.)
                         # rotateAxis is always XYZ, whatever the rotate order.
                         _, euler_deg, _ = Matrices.decompose(
@@ -366,7 +366,7 @@ class _PivotInternal:
         (materials, construction history, object sets) are dropped so ``xform``
         never sees a node it would reject with "No valid objects supplied". Unlike
         ``NodeUtils.get_transform_node`` this does NOT walk connections — a selected
-        material won't drag in every mesh that uses it — which is the behaviour the
+        material won't drag in every mesh that uses it — which is the behavior the
         pivot ops require.
         """
         objects = CoreUtils.as_strings(objects)
@@ -425,7 +425,7 @@ class _PivotInternal:
         names) — the callers only feed them to ``exactWorldBoundingBox``, which
         handles ranges, so a dense selection costs one entry rather than
         thousands. An empty dict means *objects* held no components at all,
-        which is the signal to fall back to whole-object behaviour.
+        which is the signal to fall back to whole-object behavior.
         """
         objects = CoreUtils.as_strings(objects)
         if not objects:  # an empty list would make the filtered call selection-wide

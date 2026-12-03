@@ -8,7 +8,7 @@ Three surfaces under test:
 2. The plugin's op registry + HTTP handler (run a real server on a
    localhost port, hit it with the real client -- catches integration
    bugs that a pure mock wouldn't).
-3. The ``MarmosetConnection`` client behaviour on connection failure.
+3. The ``MarmosetConnection`` client behavior on connection failure.
 
 The plugin's auto-start is disabled per-test by setting
 ``MARMOSET_RPC_AUTOSTART=0`` before import, so tests can drive
@@ -335,7 +335,7 @@ class TestServerClientIntegration(unittest.TestCase):
         self.assertIn("Liveness", d["doc"])
 
     def test_describe_all_via_dedicated_endpoint(self):
-        """describe('') returns the full op catalogue."""
+        """describe('') returns the full op catalog."""
         listing = self.conn.describe("")
         self.assertIsInstance(listing, list)
         names = {d["name"] for d in listing}
@@ -370,7 +370,7 @@ class TestRunBatch(unittest.TestCase):
         self.assertIn("system.ping", results[1].value)
 
     def test_run_batch_records_failures_without_aborting(self):
-        """Default behaviour: every call runs, failures captured in
+        """Default behavior: every call runs, failures captured in
         Result.error rather than raising."""
         results = BatchJob.run_batch(
             [
@@ -615,7 +615,7 @@ class TestInstaller(unittest.TestCase):
 
 
 # ======================================================================
-# Main-thread marshalling
+# Main-thread marshaling
 # ======================================================================
 class TestMainThreadMarshalling(unittest.TestCase):
     """Two execution modes the marshaller must support correctly:
@@ -662,7 +662,7 @@ class TestMainThreadMarshalling(unittest.TestCase):
         (``main_thread=False``: ``system.ping``) is answered without it, so a
         busy host still answers.
 
-        Asserted behaviourally, not by reading the dispatch source: a call that
+        Asserted behaviorally, not by reading the dispatch source: a call that
         reached the op without passing through the marshaller would silently
         bypass the main-thread guarantee on a real Toolbag install, and only an
         actual round trip proves it did not.
@@ -696,7 +696,7 @@ class TestConnectShutdown(unittest.TestCase):
     """connect() must:
       * Reuse an existing reachable plugin (no launch).
       * Launch Toolbag if not reachable, then wait for its record (its PID).
-      * Honour force_new=True by launching even if reachable.
+      * Honor force_new=True by launching even if reachable.
       * Time out cleanly if Toolbag dies before the plugin starts.
 
     shutdown() must only act on the process we launched -- the safety

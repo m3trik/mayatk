@@ -117,7 +117,7 @@ class TestMacroEditorWindow(unittest.TestCase):
         self.assertEqual(combo, Macros.editor_categories())
 
         # Every discoverable macro renders (in show-all) or in its group;
-        # honour whatever view the persisted pref selected, then force
+        # honor whatever view the persisted pref selected, then force
         # show-all for the full count.
         ed._set_show_all(True)
         labels = self._rows(ed)

@@ -138,7 +138,7 @@ class MockOperation:
 
 
 class TestPreview(MayaTkTestCase):
-    """Lifecycle + rollback behaviour of the Preview orchestrator."""
+    """Lifecycle + rollback behavior of the Preview orchestrator."""
 
     def setUp(self):
         super().setUp()
@@ -1261,7 +1261,7 @@ class TestPreviewPrepareOperation(MayaTkTestCase):
 
     def test_instanced_mirror_round_trips_through_preview(self):
         """The regression this hook exists for: previewing a mirror on an
-        instanced object and cancelling must leave BOTH objects intact.
+        instanced object and canceling must leave BOTH objects intact.
         Pre-hook this emptied them — rollback deleted the forked shape and the
         transforms survived shapeless.
         """

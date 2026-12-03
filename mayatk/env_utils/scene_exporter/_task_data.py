@@ -503,7 +503,7 @@ class _TaskDataMixin:
         Read from a standing cache when one exists; otherwise ONE
         ``keyframeCount`` query (``AnimUtils.has_keyframes``). It used to
         populate the whole key-time list to answer, which after a bake meant
-        marshalling millions of dense keys -- the framerate check alone
+        marshaling millions of dense keys -- the framerate check alone
         cost 12 s of a production export for a yes/no (2026-09-13).
         """
         if self._key_range is not None:

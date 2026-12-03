@@ -97,7 +97,7 @@ class _GameShaderInternal(object):
         so openPBRSurface and standardSurface share one path and a lobe the
         shader lacks (Standard Surface's thin film) is a reported miss. A lobe
         PARAMETER map opens its lobe's weight (``open_lobe_gate``): every lobe
-        defaults to off, so the coat colour of an untouched coat renders
+        defaults to off, so the coat color of an untouched coat renders
         nothing.
 
         Parameters:
@@ -179,7 +179,7 @@ class _GameShaderInternal(object):
         # owns it, so the manifest-replay route derives the same pair). The
         # value matters: `TEX_mask_map`'s companion is the `use_opacity_map`
         # SELECTOR, read at 0 -- "enabling" it to 1 points the graph at the
-        # colour map's alpha instead and the cutout is connected but inert.
+        # color map's alpha instead and the cutout is connected but inert.
         self._set_flag(node, *ShaderAttributeMap.map_toggle_state(attr))
         return True
 
@@ -188,15 +188,15 @@ class _GameShaderInternal(object):
     # shaders document the same contract:
     #
     # * `Standard_Masked.sfx`: `TEX_mask_map`, read on its RED channel when the
-    #   `use_opacity_map` selector is 0 (1 selects the colour map's alpha), cut
+    #   `use_opacity_map` selector is 0 (1 selects the color map's alpha), cut
     #   at `mask_threshold`. Bound only through the COMPOUND plug: a per-child
     #   bind (`TEX_mask_mapX/Y/Z`) is an UNBOUND sampler, reads 0, and discards
     #   every fragment. Cutout runs in the opaque queue with depth writes, so a
     #   solid body sharing the material stays correct.
     # * `Standard_Transparent.sfx`: nothing. Its `opacity` is a scalar UNIFORM
     #   (a texture there is one flat value), and `use_opacity_map` selects
-    #   between the colour map's alpha (1) and that uniform (0). The only
-    #   per-pixel route is the colour map's alpha -- `_pack_opacity_into_color_map`
+    #   between the color map's alpha (1) and that uniform (0). The only
+    #   per-pixel route is the color map's alpha -- `_pack_opacity_into_color_map`
     #   moves a standalone map there before the build. And alpha BLENDING puts
     #   every mesh on the material through VP2's transparent queue (no depth
     #   write, per-object sorting), so a solid body wearing it shows its own
@@ -336,18 +336,18 @@ class _GameShaderInternal(object):
         return self._missing_slot(sr_node, texture_type, "TEX_mask_map")
 
     def _select_color_map_alpha(self, sr_node, texture: str) -> bool:
-        """Point the transparent graph's opacity at the colour map's alpha.
+        """Point the transparent graph's opacity at the color map's alpha.
 
         `use_opacity_map` is a SOURCE SELECTOR on `Standard_Transparent.sfx`,
         not an enable — see :attr:`OPACITY_SLOTS`. Raising it when the wired
-        colour map has no alpha band selects a branch that samples nothing, so
+        color map has no alpha band selects a branch that samples nothing, so
         the flag is only set when there is an alpha there to read; otherwise it
         is cleared so the graph falls back to its (opaque) scalar rather than
         rendering off an undefined channel.
 
         Parameters:
             sr_node: StingrayPBS node.
-            texture (str): Path of the colour map wired into `TEX_color_map`.
+            texture (str): Path of the color map wired into `TEX_color_map`.
 
         Returns:
             bool: True if the alpha branch was selected.
@@ -362,7 +362,7 @@ class _GameShaderInternal(object):
         if mode == "masked":
             # No alpha to select. A separate mask map sets the selector to 0
             # as it binds (`_wire`), whichever order the maps arrive in; with
-            # none bound, 1 reads this alpha-less colour map as fully opaque,
+            # none bound, 1 reads this alpha-less color map as fully opaque,
             # where 0 would read an UNBOUND sampler and discard every fragment.
             if not cmds.listConnections(
                 f"{sr_node}.TEX_mask_map", source=True, destination=False
@@ -383,7 +383,7 @@ class _GameShaderInternal(object):
 
     # Alpha extrema that carry no information: the padding every RGBA writer
     # adds for free, and an empty channel that would render the surface
-    # invisible. Every alpha judgement here reads through this one pair.
+    # invisible. Every alpha judgment here reads through this one pair.
     _FLAT_ALPHA = ((0, 0), (255, 255))
 
     @staticmethod
@@ -439,7 +439,7 @@ class _GameShaderInternal(object):
         Parameters:
             texture (str): Path to the image to probe.
             band (str): ``"A"`` for the alpha band, ``"L"`` for the luminance
-                of the colour bands.
+                of the color bands.
 
         Returns:
             tuple | None: None for an absent band or an unreadable file.
@@ -506,7 +506,7 @@ class _GameShaderInternal(object):
         Painter's default templates ship a solid-white ``_Opacity`` beside
         every opaque set. It makes nothing transparent, so it must not be
         allowed to summon a transparency graph (and, before mayatk's `_AO`
-        presets, to cost the AO slot). Solid black is honoured: it is what
+        presets, to cost the AO slot). Solid black is honored: it is what
         was authored.
 
         Judged on ``_opacity_band``, not luminance: a white-RGB / real-alpha
@@ -532,7 +532,7 @@ class _GameShaderInternal(object):
             ``(texture, type, reason)`` rows for what was dropped, reported
             alongside the superseded maps so the drop is never silent. An
             ``Albedo_Transparency`` whose alpha is mere padding stays in the
-            set for its colour but is not a source.
+            set for its color but is not a source.
         """
         keep, sources, retired = [], [], []
         for texture in textures:
@@ -635,9 +635,9 @@ class _GameShaderInternal(object):
         opacity_map: List[str],
         type_cache: Dict[str, Optional[str]],
     ) -> Tuple[List[str], List[str], List[tuple]]:
-        """Move a standalone opacity map into the colour map's alpha channel.
+        """Move a standalone opacity map into the color map's alpha channel.
 
-        The colour map's alpha is where a StingrayPBS opacity is READ: it is
+        The color map's alpha is where a StingrayPBS opacity is READ: it is
         the transparent graph's only per-pixel route, the masked graph selects
         it with `use_opacity_map` = 1, and every engine importer looks there
         and nowhere else (see :attr:`OPACITY_SLOTS`). A set that ships
@@ -648,8 +648,8 @@ class _GameShaderInternal(object):
         one `Albedo_Transparency` is the same operation the artist would run in
         the exporter, and it is what makes the alpha reachable everywhere.
 
-        A colour map that ALREADY carries an alpha is left alone (it is its own
-        opacity source), as is a set whose colour map is missing — there is
+        A color map that ALREADY carries an alpha is left alone (it is its own
+        opacity source), as is a set whose color map is missing — there is
         nothing to pack into, and the caller reports that separately.
 
         Parameters:
@@ -659,13 +659,13 @@ class _GameShaderInternal(object):
 
         Returns:
             tuple: ``(textures, opacity_map, superseded)`` — the set with the
-            colour map and the standalone opacity replaced by the packed map,
+            color map and the standalone opacity replaced by the packed map,
             the opacity sources repointed at it, and the
             ``(texture, type, reason)`` rows so neither input vanishes silently.
         """
         standalone = [t for t in opacity_map if type_cache.get(t) == "Opacity"]
         # By the CACHE, not the filename: a padding-alpha Albedo_Transparency
-        # is reclassified there as the plain colour map it is (see
+        # is reclassified there as the plain color map it is (see
         # `_create_single_network`), and the packer must see it the same way.
         color = [t for t in textures if type_cache.get(t) in ("Base_Color", "Diffuse")]
         if not standalone or not color:
@@ -676,7 +676,7 @@ class _GameShaderInternal(object):
 
         # The band is resolved here (`_opacity_band`) because the generic
         # packer takes the LUMINANCE of whatever fills its alpha slot; the
-        # packer's own resize to the colour map's size is left to it.
+        # packer's own resize to the color map's size is left to it.
         alpha_band = self._opacity_band(alpha)
         colour_img = self._open_image(color)
         if alpha_band is None or colour_img is None:
@@ -748,16 +748,16 @@ class _GameShaderInternal(object):
         it to advertise that the workflow *supports* transparency
         (``MapRegistry.get_workflow_presets`` enables the flag for every map
         type the workflow registers), not to assert that THIS set carries an
-        alpha. Honouring it cost real maps: Autodesk's transparent graph
+        alpha. Honoring it cost real maps: Autodesk's transparent graph
         carried no ``TEX_ao_map``, so an opaque set built under a
         transparency-capable preset silently lost its AO to a slot that only
         existed to serve an opacity nothing was going to drive -- and it still
         puts a solid body through the transparent queue for nothing.
 
         Deliberately NOT evidence: an alpha packed into a plain ``Base_Color``.
-        The factory rewrites a base colour to its registry mode (RGB) during
+        The factory rewrites a base color to its registry mode (RGB) during
         ``prepare_maps``, so that alpha is already gone when this runs; a
-        base colour meant to carry one is an ``Albedo_Transparency`` and
+        base color meant to carry one is an ``Albedo_Transparency`` and
         classifies as such.
 
         Parameters:
@@ -1173,10 +1173,10 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
         1. Retire an opacity source that cannot make anything transparent
            (`_retire_inert_opacity`) -- it must not summon a transparency graph,
            or cost the AO slot, for nothing.
-        2. Honour `Opacity: None` (`_ignore_opacity_sources`): an assertion by
-           the caller, applied BEFORE the packer reaches for a colour map to
+        2. Honor `Opacity: None` (`_ignore_opacity_sources`): an assertion by
+           the caller, applied BEFORE the packer reaches for a color map to
            fold an alpha into and before `_wants_opacity` weighs the sources.
-        3. For StingrayPBS, move a standalone opacity into the colour map's
+        3. For StingrayPBS, move a standalone opacity into the color map's
            alpha (`_pack_opacity_into_color_map`) -- the only per-pixel route
            the transparent graph has, and where every engine importer reads a
            Stingray cutout from (Unity Built-in tests `_MainTex` alpha against
@@ -1262,7 +1262,7 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
         # set named for a lobe (`Hero_Coat`) wires its `Hero_Coat_Roughness` as
         # Roughness, an OpenPBR set its `rock_Coat_Roughness` as coat roughness.
         type_cache = ptk.MapFactory.resolve_map_types(textures)
-        # An `Albedo_Transparency` whose alpha is mere padding IS a base colour:
+        # An `Albedo_Transparency` whose alpha is mere padding IS a base color:
         # left classified as the alpha-bearing type it would supersede a real
         # standalone `Opacity` in the conflict pass (the registry rule cannot
         # see image content) and then carry no opacity itself -- the set's

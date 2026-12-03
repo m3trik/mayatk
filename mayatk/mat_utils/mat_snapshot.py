@@ -124,7 +124,7 @@ class _MatSnapshotInternal:
         ``TEX_global_diffuse_cube`` / ``TEX_global_specular_cube`` /
         ``TEX_brdf_lut`` IBL inputs, an animCurve, a utility node) and re-wires
         the rest at whatever arity ``ShaderAttributeMap`` declares. Both cost
-        the round trip its identity: a greyscale map found on a float3 slot's
+        the round trip its identity: a grayscale map found on a float3 slot's
         compound plug comes back driving the three children instead.
 
         Recording the wiring itself is what makes the restore a restore.
@@ -536,7 +536,7 @@ class MatSnapshot(_MatSnapshotInternal):
         own inputs: every node upstream of the materials is recorded by UUID
         with its incoming plug connections, its settable scalar values and the
         attributes it carries, and ``file`` nodes with the string attributes a
-        rewire changes (path, colour space, ...).  :meth:`restore_network`
+        rewire changes (path, color space, ...).  :meth:`restore_network`
         then reverses a graph rewrite verbatim -- new nodes deleted, stale
         connections broken, the recorded ones re-made, changed values put
         back, added attributes removed -- which the per-material snapshot

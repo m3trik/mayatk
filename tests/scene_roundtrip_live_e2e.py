@@ -321,7 +321,7 @@ def _write(text, work, name, via="fbx"):
 
 #: Executable discovery, through the primitive the bridges themselves use
 #: (``$ENV -> find_app -> install-dir scan``, newest install wins) rather than a
-#: fourth hand-rolled copy of it. ``MAYATK_MAYAPY`` is honoured first so this
+#: fourth hand-rolled copy of it. ``MAYATK_MAYAPY`` is honored first so this
 #: agrees with ``run_tests.py`` about which Maya the suite means.
 _APPS = {
     "blender": dict(

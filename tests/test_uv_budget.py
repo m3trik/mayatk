@@ -134,7 +134,7 @@ class TestInstancing(MayaTkTestCase):
 
 
 class TestAnalysis(MayaTkTestCase):
-    """End-to-end behaviour of the public entry point."""
+    """End-to-end behavior of the public entry point."""
 
     def _scene(self):
         made = [

@@ -17,7 +17,7 @@ size, and each answers a question an artist would actually ask:
 - :meth:`TubeRigMetrics.rigidity_drift` "does this zone move as one rigid piece?"
 - :meth:`TubeRigMetrics.spacing_uniformity` "does stretch distribute evenly, or bunch?"
 - :meth:`TubeRigMetrics.bone_lengths`  "did posing stretch bones rotation never should?"
-- :meth:`TubeRigMetrics.ring_twist`    "do neighbouring rings stay rotationally aligned?"
+- :meth:`TubeRigMetrics.ring_twist`    "do neighboring rings stay rotationally aligned?"
 - :meth:`TubeRigMetrics.end_roll`      "did the end ring roll away from its control?"
 - :meth:`BindPoseMetrics.error`        "does a skin's dagPose record the bind it deforms from?"
 
@@ -107,13 +107,13 @@ class TubeRigMetrics(_TubeRigMetricsInternal):
 
     @classmethod
     def ring_twist(cls, mesh, rings=None) -> Dict:
-        """Signed rotation (deg) between neighbouring rings about the local tangent.
+        """Signed rotation (deg) between neighboring rings about the local tangent.
 
         The metric the spline-twist defect is invisible without. Measured by
         EDGE CORRESPONDENCE -- the same vertex index on consecutive rings,
         projected into the plane normal to the segment between their centres --
-        so it is independent of ring id order and, unlike an unlabelled-angle
-        metric, can see a 180 degree flip (an unlabelled angle has period
+        so it is independent of ring id order and, unlike an unlabeled-angle
+        metric, can see a 180 degree flip (an unlabeled angle has period
         360/sides and reports one as zero).
 
         A straight, untwisted tube reads 0 everywhere at rest AND under pose.
@@ -186,7 +186,7 @@ class TubeRigMetrics(_TubeRigMetricsInternal):
     def end_roll(cls, mesh, rest_points, rings=None, at_start: bool = False) -> float:
         """Roll (deg) of an end ring about its own axis, vs its REST pose.
 
-        ``ring_twist`` answers "do neighbours agree with each other", which a
+        ``ring_twist`` answers "do neighbors agree with each other", which a
         rig can satisfy while the whole tube has rolled off its control. This
         answers "did the end land where its control asked".
 
@@ -340,7 +340,7 @@ class TubeRigMetrics(_TubeRigMetricsInternal):
     def control_usability(controls, tube_radius: float) -> Dict:
         """Can these controls actually be picked apart in a viewport?
 
-        A control wider than the gap to its neighbour swallows it, and a
+        A control wider than the gap to its neighbor swallows it, and a
         chain of them reads as one blob with nothing individually selectable
         — the failure behind "this rig has no controls". ``size_vs_gap``
         below 1 means each control fits its own slot.

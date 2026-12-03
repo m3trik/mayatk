@@ -607,7 +607,7 @@ class ReferenceManager(
                 )
             if read:
                 # A USD row in another unit or up axis (a Blender default export
-                # is metre / Z-up; mayaUsd converts neither): its top nodes go
+                # is meter / Z-up; mayaUsd converts neither): its top nodes go
                 # under a host-side conform group -- a parent edit Maya re-applies
                 # on every reload, and an unlink keeps the group with its content.
                 UsdUtils.conform_roots(
@@ -847,7 +847,7 @@ class ReferenceManager(
                 imported — one of :attr:`NAMESPACE_MODES`:
 
                 - ``"remove"``: merge the namespace into the root, so every imported
-                  node loses its prefix (the long-standing behaviour).
+                  node loses its prefix (the long-standing behavior).
                 - ``"keep"``: leave every imported node namespaced.
                 - ``"root"``: keep the prefix on the reference's top-level
                   transform(s) only and merge everything below into the root, so the

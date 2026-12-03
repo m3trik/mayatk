@@ -266,14 +266,14 @@ class _CurveOptimizeInternal:
                     # with one index-range call.
                     #
                     # Otherwise only the two keys left facing each vanished
-                    # block.  An auto tangent re-solves from its neighbours,
+                    # block.  An auto tangent re-solves from its neighbors,
                     # so those two would shift when the run between them goes
-                    # — every other key keeps both neighbours and cannot
+                    # — every other key keeps both neighbors and cannot
                     # move.  SCOPED: freezing the rest would re-type tangents
                     # OUTSIDE the user's selection, which is the whole thing a
                     # scoped edit promises not to do.  PER-FRAME DENSE (a
                     # sample_by=1 bake): every survivor but those two keeps
-                    # neighbours one frame away, where no tangent algorithm
+                    # neighbors one frame away, where no tangent algorithm
                     # can move a frame, so the whole-curve freeze was pure
                     # cost -- two keyTangent edits across every key of every
                     # baked curve (measured: the same removal, the same

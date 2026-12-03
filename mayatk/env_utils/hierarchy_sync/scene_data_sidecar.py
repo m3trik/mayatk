@@ -56,7 +56,7 @@ class MayaSidecarHost:
         deformer or poly op.  FBX writes the evaluated mesh only, never the
         intermediate as a node, so it is not part of the shipped hierarchy;
         recording it made the exporter's check fail with
-        ``+ GRP|mesh|meshShapeOrig`` after an innocuous modelling edit.
+        ``+ GRP|mesh|meshShapeOrig`` after an innocuous modeling edit.
         Applied to the WHOLE export set, not just descendants: ``all`` mode
         (``cmds.ls(transforms=True, geometry=True)``) lists intermediates as
         first-class objects.  Transforms pass through untouched.

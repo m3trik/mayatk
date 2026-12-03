@@ -658,7 +658,7 @@ class MarmosetBridge(ptk.HandoffBridge, _MarmosetBridgeInternal):
             # Every source point lies ON the target: this is the same surface
             # twice (a UV re-layout / material consolidation), not a
             # high->low bake. A ray-cast bake is the wrong tool for it --
-            # wherever the mesh touches itself the ray hits the neighbouring
+            # wherever the mesh touches itself the ray hits the neighboring
             # piece first, and no cage value can fix a contact region. The
             # remap that job wants is the UV Transfer tool.
             self.logger.warning(
@@ -946,7 +946,7 @@ class MarmosetBridge(ptk.HandoffBridge, _MarmosetBridgeInternal):
         Maya's own cleanup, so a texture shared with another material is never
         yanked out from under it. A shader that refuses to go (referenced,
         locked) is reported and left alone -- the rebuild then keeps its
-        uniquified name, which is the pre-existing behaviour: degraded, not a
+        uniquified name, which is the pre-existing behavior: degraded, not a
         reason to abandon the remaining texture sets.
 
         Reclaiming the freed name is :meth:`MatUtils.claim_material_name` --

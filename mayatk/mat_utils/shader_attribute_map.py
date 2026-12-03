@@ -234,7 +234,7 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
             ambientOcclusion=None,
         ),
         # The PBR trio reads its scalar maps off ``outColorR``, never the alpha:
-        # a grey map carries its value in every channel, and a PACKED one keeps
+        # a gray map carries its value in every channel, and a PACKED one keeps
         # the scalar in RGB and something else in A -- Unity's
         # MetallicSmoothness puts smoothness there, so ``outAlpha`` turned a
         # non-metal ~78% metal (a transferred table rendered at a third of its
@@ -245,7 +245,7 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
         # film's weight. ``subsurfaceRadius`` is OpenPBR's SCALAR radius, which
         # is Standard Surface's ``subsurfaceScale``; its float3
         # ``subsurfaceRadius`` is OpenPBR's ``subsurfaceRadiusScale``. Thin film
-        # stays undeclared: Standard Surface measures it in nanometres with no
+        # stays undeclared: Standard Surface measures it in nanometers with no
         # weight (thickness 0 is off), so OpenPBR's default 0.5 um film -- off
         # only by its weight -- would arrive switched on.
         "aiStandardSurface": ShaderAttrs(

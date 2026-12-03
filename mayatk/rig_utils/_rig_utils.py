@@ -393,7 +393,7 @@ class RigUtils(ptk.HelpMixin):
             # Driven channels ARE the animation: the pivot bake and the freezes
             # below would write them, and the drivers overwrite every write on
             # the next evaluation -- a keyed cube played offset by the rig's
-            # pose. The pose is cancelled in its offsetParentMatrix instead.
+            # pose. The pose is canceled in its offsetParentMatrix instead.
             driven = XformUtils._transform_is_driven(obj)
 
             if not is_group and not driven:
@@ -417,7 +417,7 @@ class RigUtils(ptk.HelpMixin):
             # manipulator-pivot orientation the user has set.  Query the
             # actual manip-pivot orientation so the locator axes match
             # what the user sees in the viewport, and use the bounding-box
-            # centre for position so the rig is visually meaningful.
+            # center for position so the rig is visually meaningful.
             if is_group:
                 children = cmds.listRelatives(obj, children=True, type="transform")
                 if children:
@@ -469,7 +469,7 @@ class RigUtils(ptk.HelpMixin):
                             cmds.select(prev_sel, replace=True)
                         else:
                             cmds.select(clear=True)
-                    # Override translation with bounding-box centre
+                    # Override translation with bounding-box center
                     flat[12] = center[0]
                     flat[13] = center[1]
                     flat[14] = center[2]
@@ -1004,7 +1004,7 @@ class RigUtils(ptk.HelpMixin):
             # origin), not ``xform -q -ws -t`` which returns the rotate
             # pivot's world position — they differ for nodes with non-zero
             # rotatePivot. The LOC child sees the world-matrix translation.
-            # The matrix answers in the internal centimetre; the anchor, and
+            # The matrix answers in the internal centimeter; the anchor, and
             # every pivot, vertex and ``translate`` written below, in the
             # working unit -- so its translation joins them there. (A delta
             # only ever meets the matrices' unitless 3x3 part below.)
@@ -1040,7 +1040,7 @@ class RigUtils(ptk.HelpMixin):
                 so the pivot terms cancel only while ``R`` is identity and
                 ``S`` is 1 — the shape every fixture in the test suite happens
                 to have. On anything else a bare pivot write drags the node
-                with it by ``rp·(I - R)`` (and the scale analogue), and a
+                with it by ``rp·(I - R)`` (and the scale analog), and a
                 rotated GRP drags its whole subtree, displacing even identity
                 leaves it never touched. ``-preserve`` folds that term into
                 ``rotatePivotTranslate`` / ``scalePivotTranslate``, which is

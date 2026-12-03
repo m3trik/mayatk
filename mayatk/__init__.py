@@ -798,7 +798,7 @@ MOVED_NAMES = {
         "tentacle.slots.tools._app_bridge.host_bridge.HostBridge",
         "0.30.0",
     ),
-    # The library answers the colour; the Materials panel paints the icon.
+    # The library answers the color; the Materials panel paints the icon.
     "get_mat_swatch_icon": ("mayatk.MatUtils.get_mat_swatch_color", "0.30.0"),
     # The render-effect channel resolver became its class's own classmethod.
     "spec_for": (

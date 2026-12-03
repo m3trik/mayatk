@@ -607,7 +607,7 @@ class ArnoldBridgeTest(unittest.TestCase):
 
     @staticmethod
     def _ao_wired(ai):
-        """True if anything drives the base-colour multiply's AO input."""
+        """True if anything drives the base-color multiply's AO input."""
         mult = cmds.listConnections(f"{ai}.baseColor", type="aiMultiply") or []
         return bool(mult) and any(
             cmds.listConnections(f"{mult[0]}.{plug}", source=True, destination=False)
@@ -663,7 +663,7 @@ class ArnoldBridgeTest(unittest.TestCase):
         )
 
     def test_specular_drives_metalness(self):
-        # Specular has no aiStandardSurface analogue → used as a metalness proxy.
+        # Specular has no aiStandardSurface analog → used as a metalness proxy.
         shader, _, _ = self._make_base_material("matSpec", ["model_Specular.png"])
         self.bridge.add(materials=shader)
         ai = self.bridge.get_bridge(shader)

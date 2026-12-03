@@ -211,7 +211,7 @@ class TestConvertToStingray(MayaTkTestCase, _DecalSceneMixin):
     def test_opacity_is_actually_driven(self):
         """The slot EXISTING is not the same as it being wired.
 
-        The decal's transparency comes from its COLOUR texture's alpha. On
+        The decal's transparency comes from its COLOR texture's alpha. On
         the ShaderFX graphs that alpha is read through the ``use_opacity_map``
         selector (1) -- never by binding the colour file as the mask map,
         whose sampler reads RED (``ShaderAttributeMap.select_color_alpha``).
@@ -696,7 +696,7 @@ class TestNormalMapCarries(MayaTkTestCase, _DecalSceneMixin):
         self.assertTrue(cmds.listConnections(f"{new_mat}.TEX_normal_map"))
 
     def test_a_height_bump_is_not_a_normal_map(self):
-        """A ``bump2d`` in Bump mode carries a greyscale height: wired into
+        """A ``bump2d`` in Bump mode carries a grayscale height: wired into
         ``TEX_normal_map`` it reads as a tangent-space normal and tilts every
         texel. Only Tangent Space Normals is one."""
         cmds.setAttr("decal_bump.bumpInterp", 0)

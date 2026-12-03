@@ -317,7 +317,7 @@ class TestAnimUtils(MayaTkTestCase):
         tangent stays auto and re-eases where it lands.  Writing the type
         first and the angle second forced every moved key to ``fixed``, so
         each retime through ``scale_keys`` or the shot sequencer's clip motion
-        fossilised the animator's adaptive tangents a little more (measured
+        fossilized the animator's adaptive tangents a little more (measured
         2026-08-31: auto/auto came back fixed/fixed).  ``set_tangent_info``
         already had the right order (angles first, types last)."""
         for t, v in ((21, 0), (25, 3), (30, 1)):
@@ -1540,7 +1540,7 @@ class TestAnimUtils(MayaTkTestCase):
         """Every in-scope interior goes; only the RUN's own boundaries stand.
 
         The window's edges are removable like any other interior: a key whose
-        neighbours hold the same value cannot move the curve by leaving, so
+        neighbors hold the same value cannot move the curve by leaving, so
         keeping it would just preserve a useless key.
         """
         crv = self._hold("translateZ", [0, 10, 20, 30, 40, 50])
@@ -1630,7 +1630,7 @@ class TestAnimUtils(MayaTkTestCase):
         self.assertEqual(len(self._key_times("rotateZ")), 21)
 
     def test_remove_intermediate_keys_unscoped_still_strips_every_attribute(self):
-        """No attributes and no Channel Box highlight — the old behaviour."""
+        """No attributes and no Channel Box highlight — the old behavior."""
         self._ramp("translateZ")
         self._ramp("rotateZ")
 
@@ -1921,7 +1921,7 @@ class TestAnimUtils(MayaTkTestCase):
         Regression: only tangent *angles* were carried across, so every key
         came back "fixed" — the holds became smooth ramps.  A hold is stored
         on the OUT tangent of the key that precedes the segment, so mirroring
-        has to migrate it to the neighbour as its opposite (step <-> stepnext),
+        has to migrate it to the neighbor as its opposite (step <-> stepnext),
         not swap it onto the in side (which Maya rejects/ignores).
         """
         cmds.setKeyframe(self.cube, attribute="translateX", time=5, value=5)
@@ -4716,7 +4716,7 @@ class TestAnimUtils(MayaTkTestCase):
 
     @staticmethod
     def _auto_tangents_facing_gaps(curve):
-        """``(time, side)`` of every 'auto' tangent facing a neighbour more
+        """``(time, side)`` of every 'auto' tangent facing a neighbor more
         than one frame away -- what FBX's eTangentAuto re-solves and
         overshoots.  One frame away, no tangent algorithm can move a frame."""
         times = cmds.keyframe(curve, q=True, timeChange=True) or []
@@ -4821,7 +4821,7 @@ class TestAnimUtils(MayaTkTestCase):
 
         # No 'auto' tangent may face a gap wider than one frame: FBX exports
         # it as eTangentAuto, whose own algorithm overshoots across the
-        # vanished run (the incident).  A survivor with a neighbour one frame
+        # vanished run (the incident).  A survivor with a neighbor one frame
         # away on each side keeps its 'auto': no algorithm can move a frame
         # there, so the per-frame-dense curve is not frozen whole (measured
         # 2026-09-19 at production scale: the same keys, the same drift in

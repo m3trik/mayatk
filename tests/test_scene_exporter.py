@@ -609,7 +609,7 @@ class TestSceneExporter(MayaTkTestCase):
         )
 
     def test_a_cancel_after_the_write_began_finishes_the_deliverable(self):
-        """Past the write a stop request is reported, not honoured: a GLB
+        """Past the write a stop request is reported, not honored: a GLB
         abandoned between its conversion and its texture pass is a file that
         looks complete and is not. Added: 2026-09-04
         """
@@ -785,7 +785,7 @@ class TestSceneExporter(MayaTkTestCase):
         the restore was staged only once ``bake()`` returned a session, and the
         session was recorded only at its end. Measured 2026-09-27: the layer,
         the cut offsetParentMatrix drive, nine baked curves, and a cf=100 node
-        the layer write inserted under metres (ty 400.0 for an authored 4.0
+        the layer write inserted under meters (ty 400.0 for an authored 4.0
         once the orphan layer went).
         Added: 2026-09-27
         """
@@ -822,7 +822,7 @@ class TestSceneExporter(MayaTkTestCase):
 
     def test_the_bake_fallback_repins_the_recorded_conversions(self):
         """When ``SmartBake.restore`` fails, the fallback deletes the override
-        layer -- under the export's metres, where Maya rebuilds the driver link
+        layer -- under the export's meters, where Maya rebuilds the driver link
         at cf=100. It re-pins the factors the session recorded, as the restore
         itself does.
         Added: 2026-09-27
@@ -1093,7 +1093,7 @@ class TestSceneExporter(MayaTkTestCase):
 
         Removed: check_and_delete_visibility_keys, delete_unused_materials,
         delete_env_nodes.  These were removed as non-export-scoped or
-        undesired destructive behaviour.
+        undesired destructive behavior.
         Fixed: 2026-03-04
         """
         defs = self.exporter.task_manager.task_definitions
@@ -1637,7 +1637,7 @@ class TestSceneExporter(MayaTkTestCase):
         self.assertEqual(entry["widget_type"], "SpinBox")
         self.assertEqual(entry["value_method"], "value")
         self.assertEqual(entry["setValue"], 16)
-        # 0 is the OFF position, so it must be reachable and labelled as such.
+        # 0 is the OFF position, so it must be reachable and labeled as such.
         self.assertEqual(entry["set_limits"][0], 0)
         self.assertEqual(entry["setCustomDisplayValues"], {0: "OFF"})
 
@@ -3849,7 +3849,7 @@ class TestSceneExporter(MayaTkTestCase):
         self.assertEqual(sorted(result), ["group", "group_alt"])
 
     def test_detect_reparenting_finds_moved_subtree(self):
-        """detect_reparenting recognises a subtree moved under a new parent."""
+        """detect_reparenting recognizes a subtree moved under a new parent."""
         from mayatk.env_utils.hierarchy_sync.scene_data_sidecar import (
             SceneDataSidecar,
         )
@@ -4327,7 +4327,7 @@ class TestSceneExporter(MayaTkTestCase):
         self.assertNotIn("last_diff", raw["hierarchy"])
 
     def test_cancelled_export_diff_never_attaches_to_another_asset(self):
-        """A flagged-then-cancelled export's diff must not ride into the next
+        """A flagged-then-canceled export's diff must not ride into the next
         asset's manifest when the check doesn't re-run (stale check_ran flag)."""
         import json
 
@@ -4358,7 +4358,7 @@ class TestSceneExporter(MayaTkTestCase):
         self.assertFalse(passed)
         self.assertIsNotNone(tm._hierarchy_last_diff)
 
-        # Export A is cancelled; a different asset exports next with the
+        # Export A is canceled; a different asset exports next with the
         # check off (_hierarchy_check_ran deliberately survives — existing
         # behavior — so the write proceeds).
         tm.run = tm.run.replace(export_path=os.path.join(self.temp_dir, "assetB.fbx"))
@@ -4650,7 +4650,7 @@ class TestSceneExporter(MayaTkTestCase):
 
         passed, messages = self.exporter.task_manager.check_hierarchy_vs_existing_fbx()
         self.assertFalse(passed, "Wrapped hierarchy should differ from manifest")
-        # The new diff summarises wrapping as "Reparenting detected"; the
+        # The new diff summarizes wrapping as "Reparenting detected"; the
         # legacy "missing"/"new" wording only surfaces for items that
         # *aren't* explained by reparenting.
         joined = " ".join(m.lower() for m in messages)
@@ -7895,7 +7895,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
         )
 
     def _fake_toktx_discovery(self, installed):
-        """``Ktx2Encoder.resolve_toktx`` honouring the auto_install/prompt
+        """``Ktx2Encoder.resolve_toktx`` honoring the auto_install/prompt
         contract with no binary, catalog, or network: consent "installs"
         *installed*; anything else is the fix-shaped error."""
         from pythontk.img_utils.ktx2_encoder import Ktx2Encoder
@@ -8001,7 +8001,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
 
         The lightmap manifest riding the FBX names its EXRs against the folder
         the bake was COMMITTED from. That is history, not a contract:
-        reorganise the project (measured -- maps moved from
+        reorganize the project (measured -- maps moved from
         ``production/maya/sourceimages`` to ``production/sourceimages``) and
         every lookup misses, so the GLB ships unlit while the bake sits one
         folder away. The exporter is the one participant that knows where they
@@ -8292,7 +8292,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
         self.assertTrue(status, f"an ordinary orig shape was flagged: {msgs}")
 
     def _instanced_wall_with_leading_orig(self):
-        """The production office's ``WALL_A``, small: a modelled mesh whose
+        """The production office's ``WALL_A``, small: a modeled mesh whose
         real shape is instanced under a second wall, with its orig shape
         listed ahead of it. Returns ``(wall_a, wall_b, orig)``."""
         from mayatk.mat_utils._mat_utils import MatUtils
@@ -8301,7 +8301,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
         wall_a = cmds.ls(cmds.polyCube(name="pipe_wall_a")[0], long=True)[0]
         cmds.delete(wall_a, constructionHistory=True)
         MatUtils.assign_mat(wall_a, MatUtils.create_mat("lambert", name="pipe_wall_mat"))
-        # Modelling on a mesh with no history leaves an orig shape behind it.
+        # Modeling on a mesh with no history leaves an orig shape behind it.
         cmds.polyExtrudeFacet(f"{wall_a}.f[0]", localTranslateZ=0.1)
         shapes = cmds.listRelatives(wall_a, shapes=True, fullPath=True)
         real = [s for s in shapes if not NodeUtils.is_intermediate(s)][0]
@@ -8344,7 +8344,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
         walls. The repair moves the orig back -- moving the instanced real
         shape forward silently keeps the order, and deleting history refuses
         an instanced shape -- and the FBX then carries the authored material,
-        with the modelling history untouched.
+        with the modeling history untouched.
         Added: 2026-11-24
         """
         wall_a, wall_b, orig = self._instanced_wall_with_leading_orig()
@@ -8575,7 +8575,7 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
             self.assertTrue(self._run_export(group))
 
         # 6.5 snaps to 6.0 — "nearest" rounds half to even, which is Maya's
-        # and Python's behaviour and not the point of the test.
+        # and Python's behavior and not the point of the test.
         self.assertEqual(
             at_write.get("times"), [1.0, 6.0, 12.0], "the write saw unsnapped keys"
         )
@@ -11408,7 +11408,7 @@ class TestFlattenShearedChains(unittest.TestCase):
         down the chain -- measured +17.8%% bone stretch by jnt_11 in the
         delivered GLB. With small inter-joint rotations the LOCAL shear
         stays under tolerance, so the shear metric alone never fires: the
-        check needs the SSC rule, and the flatten (which neutralises SSC
+        check needs the SSC rule, and the flatten (which neutralizes SSC
         and bakes world-fitted locals) is the shipping fix.
         """
         rig = cmds.group(empty=True, name="rig_GRP")
@@ -11527,7 +11527,7 @@ class TestFlattenShearedChains(unittest.TestCase):
         is never keyed, so the last-written value sticks statically and
         the post-bake scan finds sheared locals again (the exact residue
         that blocked the production export at 0.10-0.35 skew). The bake
-        has to neutralise segmentScaleCompensate together with the OPM.
+        has to neutralize segmentScaleCompensate together with the OPM.
         """
         from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
         from mayatk.core_utils.diagnostics.transform_diag import (
@@ -12692,7 +12692,7 @@ class TestRegistryDerivedCombosPersistByValue(unittest.TestCase):
     ``texture_file_type`` and ``optimize_textures`` are built from pythontk's
     container/format registry. Templates persist a combo by index, so inserting
     a format upstream shifts every index after it and a template that stored
-    "JPG" silently starts selecting its neighbour after a pythontk upgrade --
+    "JPG" silently starts selecting its neighbor after a pythontk upgrade --
     with no warning, because the uncovered-keys check cannot see it: the KEY is
     still covered, only its meaning moved.
 

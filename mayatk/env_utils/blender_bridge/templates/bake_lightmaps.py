@@ -39,7 +39,7 @@ could land on another object's map, and Beside Material Textures would treat the
 own previous map as a stranger's.
 
 **Why Blender rather than Maya's own LightmapBaker**: Cycles bakes white-card irradiance
-natively (``DIFFUSE`` minus the colour pass), needs no Arnold licence, denoises the result,
+natively (``DIFFUSE`` minus the color pass), needs no Arnold license, denoises the result,
 and runs on the GPU. mayatk's Arnold baker remains the Maya-native path.
 
 **Blender owns the whole lightmap job, UVs included.** A layout generated here exists in
@@ -66,7 +66,7 @@ travels separately, per instance.
    that dial is tuned from a number rather than a guess.
 2. The world: ``ENVIRONMENT_HDR`` (+ ``WORLD_STRENGTH``), an equirect image -- or, left
    empty, the Maya scene's own Arnold sky dome, which crosses as the manifest's
-   ``world`` (its image or flat colour, the level Arnold renders it at, and the way it
+   ``world`` (its image or flat color, the level Arnold renders it at, and the way it
    is turned) unless Include Environment is off. The explicit image wins: it is the
    artist's override of what the scene says.
 
@@ -96,7 +96,7 @@ round trip, the scene comes back lit -- not the mechanics it happens to share wi
 the bridge's one blocking spec and the same :class:`pythontk.ScriptRunDeliverer`). The
 distinction that matters to the artist is where the artifact GOES: ``save_as`` hands
 them a file, this hands the manifest to the bridge's ``_ingest`` hook -- keyed off the
-artifact's suffix -- and leaves no deliverable at all. Labelling that ``save_as`` in a
+artifact's suffix -- and leaves no deliverable at all. Labeling that ``save_as`` in a
 dropdown sends them looking for one.
 
 ``round_trip`` covers two artifact shapes, and this is the second: RizomUV's has the
@@ -186,7 +186,7 @@ LIGHTMAP_PREFIX = __LIGHTMAP_PREFIX__
 LIGHTMAP_SUFFIX = __LIGHTMAP_SUFFIX__
 
 # An explicit world image; empty lets the scene's own sky dome light the world when it
-# travelled -- sent = __INCLUDE_ENVIRONMENT__ (the Maya side decides whether to WRITE it).
+# traveled -- sent = __INCLUDE_ENVIRONMENT__ (the Maya side decides whether to WRITE it).
 ENVIRONMENT_HDR = __ENVIRONMENT_HDR__
 WORLD_STRENGTH = __WORLD_STRENGTH__
 EMISSION_STRENGTH = __EMISSION_STRENGTH__
@@ -222,8 +222,8 @@ def apply_texture_manifest(new_objects):
     """Replay the sidecar through blendertk's applier.
 
     Not optional here the way it is for a plain import: a lightmap bakes the *materials'*
-    response to light, so an unshaded (grey) import would bake a grey room. A missing
-    sidecar is still tolerated (a flat-coloured scene bakes fine); a present-but-failing
+    response to light, so an unshaded (gray) import would bake a gray room. A missing
+    sidecar is still tolerated (a flat-colored scene bakes fine); a present-but-failing
     one is logged loudly.
     """
     manifest = FBX_PATH + ".manifest.json"
@@ -379,7 +379,7 @@ def light_scene():
     from blendertk.light_utils._light_utils import LightUtils
 
     warnings = []
-    # An explicit HDRI wins; else the scene's sky dome, when one travelled; else black
+    # An explicit HDRI wins; else the scene's sky dome, when one traveled; else black
     # (below). MayaSceneImport owns the manifest's world schema and that precedence.
     apply_world = getattr(MayaSceneImport, "apply_world", None)
     if apply_world is not None:
@@ -387,7 +387,7 @@ def light_scene():
             FBX_PATH + ".manifest.json", hdri=ENVIRONMENT_HDR, strength=WORLD_STRENGTH
         )
     else:
-        # A blendertk from before the dome travelled (mayatk publishes first): the
+        # A blendertk from before the dome traveled (mayatk publishes first): the
         # world this template set then -- the explicit HDRI, else flat ambient.
         hdri = ENVIRONMENT_HDR or None
         world = {

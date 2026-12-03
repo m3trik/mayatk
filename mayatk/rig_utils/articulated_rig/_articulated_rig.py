@@ -23,7 +23,7 @@ builds four things from one plan:
 - **the ``articulation`` record** (``ptk.SceneRecords.ARTICULATION``, produced
   at export by :meth:`ArticulatedRig.export_record`) that tells the runtimes
   each joint's rest frame, channels and limits, and which parts a hand grabs,
-  in metres, every joint on the identity anchor (it nests on its pivot).
+  in meters, every joint on the identity anchor (it nests on its pivot).
 
 The plan comes from the parts' geometry (:meth:`ArticulatedRig.analyze` over
 ``ptk.ArticulationAnalysis``) or from the caller; either way it is stored on
@@ -305,7 +305,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
     :meth:`scene_rigs`.
 
     The plan, the record and every value a method takes or returns are in
-    centimetres and degrees, whatever units the scene works in: each method
+    centimeters and degrees, whatever units the scene works in: each method
     that moves a number between the plan and Maya runs under them
     (``Units.working_as``), and so does the solver it writes -- an expression
     keeps the units it was made in.
@@ -355,7 +355,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         "ball": ("ball", "y"),
         "slide": ("two_way_arrow", "z"),
     }
-    #: Maya override colours per joint type, and the end control's.
+    #: Maya override colors per joint type, and the end control's.
     CONTROL_COLORS: Dict[str, int] = {
         "hinge": 17,
         "swivel": 18,
@@ -375,7 +375,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
     #: there, over that geometry's reach from the axis: a slide's arrow floats
     #: above its tubes, a swivel's ring around its housing (measured on the
     #: production magnifier: the telescope's arrow, sized from the inner rod
-    #: and centred on the axis, sat 87% inside the outer tube).
+    #: and centered on the axis, sat 87% inside the outer tube).
     CLEARANCE = 1.25
     #: The end control's box keeps this margin around the end link (a
     #: fraction of the link's largest extent) and draws this much heavier.
@@ -392,7 +392,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
     ADJUST_ATTR = "articulatedRigAdjust"
     PIVOT_ATTR = "articulatedRigPivot"
     HANDLE_SUFFIX = "_pivot"
-    #: A handle's axes in Maya's own colours (X red, Y green, Z blue), and
+    #: A handle's axes in Maya's own colors (X red, Y green, Z blue), and
     #: their length over its joint's control size.
     AXIS_COLORS = (13, 14, 6)
     HANDLE_SCALE = 2.0
@@ -743,7 +743,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
     ) -> Optional[Dict[str, Any]]:
         """Where the end control goes on a plan AT REST: on *part*'s link --
         default the link at the end of the longest chain -- aligned with that
-        link's joint and centred on its geometry (the magnifier's lens).
+        link's joint and centered on its geometry (the magnifier's lens).
         ``{"part": uuid, "frame": [16 floats]}``, the frame in group space;
         None for a part of the fixed root link (nothing to solve). See
         ``ptk.ArticulationPlan.default_end``.
@@ -1043,7 +1043,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         frame = om.MMatrix(spec["end"]["frame"])
         cmds.xform(grp, matrix=list(frame), objectSpace=True)
         # The box hugs the end link as it stands at rest, in the control's
-        # frame; the pivot is its centre (the default frame's origin).
+        # frame; the pivot is its center (the default frame's origin).
         to_frame = cls._matrix(grp).inverse()
         points = [
             om.MPoint(*p) * to_frame
@@ -1583,7 +1583,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         turns with it. Its ``ikBlend`` fades the solve over FK (0 = the FK
         pose) and ``followRotation`` lets the end link keep its own turn
         instead. Placed at rest on *part*'s link (default: the link at the
-        end of the longest chain), aligned with that link's joint and centred
+        end of the longest chain), aligned with that link's joint and centered
         on its geometry. Dropping it drops its animation (with a warning).
 
         Returns:
@@ -2015,7 +2015,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         and the parts a hand grabs.
 
         Parameters:
-            unit_scale: Metres per plan unit (the plan is in centimetres);
+            unit_scale: Meters per plan unit (the plan is in centimeters);
                 1 keeps the plan's own, the units this rig's solver poses in.
         """
         # The part's name NOW (a runtime binds by it): a rename after the
@@ -2037,7 +2037,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         (``FbxUtils.PRODUCERS``). Pure: reads the rigs' plans, never writes.
 
         ``{"version": 2, "rigs": [...]}``, one :meth:`record` per rig in
-        glTF's frame (``ptk.SceneRecords.FRAME``): its lengths in metres as
+        glTF's frame (``ptk.SceneRecords.FRAME``): its lengths in meters as
         the file's joint frames hold them (:meth:`unit_scale`), every joint on
         the identity anchor -- a Maya rig nests each joint on its pivot, and
         its MEL solver turns it there (``ptk.ArticulationPlan.joint_records``
@@ -2053,22 +2053,22 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             return None
         return ptk.SceneRecords.ARTICULATION.make({"rigs": rigs})
 
-    #: Metres per plan unit (Maya's internal centimetre) in a joint's frame as
-    #: the record states it: the FBX's own value read as centimetres. Maya's
-    #: FBX writer writes every local in centimetres whatever the working unit
+    #: Meters per plan unit (Maya's internal centimeter) in a joint's frame as
+    #: the record states it: the FBX's own value read as centimeters. Maya's
+    #: FBX writer writes every local in centimeters whatever the working unit
     #: and the plug-in's unit conversion -- that converts by the ROOT's scale
     #: and the file's UnitScaleFactor alone -- and FBX2glTF reads a local as
     #: the file value x 0.01 whatever the UnitScaleFactor (measured
     #: 2026-11-08, Maya 2025: the Scene Exporter at Units cm, m and mm, and
     #: FBXExportConvertUnitString m and mm -- a joint at 24 in every file, at
     #: 0.24 in every GLB). An FBX importer that converts the file's unit into
-    #: the locals instead (24 m from a metre file) scales the record by that
+    #: the locals instead (24 m from a meter file) scales the record by that
     #: conversion. Mirror of blendertk's.
     _FRAME_METRES = 0.01
 
     @classmethod
     def unit_scale(cls, ctx=None) -> float:
-        """Metres per plan unit -- the plan's centimetres (Maya's internal
+        """Meters per plan unit -- the plan's centimeters (Maya's internal
         unit) -- in the joints' frames as the record states them
         (:attr:`_FRAME_METRES`): each joint in its parent's frame, below the
         root that carries the write's unit, so *ctx*'s unit

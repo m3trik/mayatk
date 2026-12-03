@@ -787,7 +787,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
     #: irradiance are both "1.0 = full", so that one maps 1:1. And a NON-normalized
     #: area light, whose intensity is radiance (W/m2/sr) -- converted exactly by
     #: ``energy = radiance * pi * area``, on the Blender side where the area is
-    #: known in metres (see ``_manifest_lights``).
+    #: known in meters (see ``_manifest_lights``).
     WATTS_PER_INTENSITY: float = 1000.0
 
     #: The bake round trip's template. Named here because two code paths have to
@@ -978,7 +978,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         all (measured on 5.1.2). Its *transform* does still ship as a null, though
         (probe-measured), so the FBX keeps doing the placement it is good at --
         including the Y-up/cm to Z-up/m conversion -- and this carries only what FBX
-        drops. That is the same division of labour the material section already uses.
+        drops. That is the same division of labor the material section already uses.
 
         It also buys what FBX could never do: ``aiAreaLight`` is a plugin node type
         FBX cannot represent at all, and it is read here like any other.
@@ -993,7 +993,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         radiance). Only the second needs the lamp's real size, which is why it is
         finished on the far side rather than here.
 
-        Scoped BY ITS ARGUMENT, and honours it: every light under *transforms* is
+        Scoped BY ITS ARGUMENT, and honors it: every light under *transforms* is
         recorded, exactly like meshes. The send passes the artist's sent roots,
         and a bake with Include Scene Lighting (its default) the scene's other
         lights besides, each named after the null it rides
@@ -1114,7 +1114,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                     # office rig into 5.4e8 W per fixture and a lightmap pinned at the
                     # half-float ceiling. Radiance is a per-unit-area quantity that
                     # survives the crossing untouched, so it is what travels, and the
-                    # side that knows the lamp's real metres finishes the conversion.
+                    # side that knows the lamp's real meters finishes the conversion.
                     normalized = cmds.attributeQuery(
                         "aiNormalize", node=shape, exists=True
                     ) and bool(cmds.getAttr(f"{shape}.aiNormalize"))
@@ -1185,7 +1185,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
           minutes into the bake. Untextured, the flat ``color`` travels instead.
         - ``strength``: ``intensity * 2**aiExposure``. A world is radiance on both
           sides, so it maps 1:1, with no wattage anchor.
-        - ``center``: the world direction the image's centre (latlong u = 0.5)
+        - ``center``: the world direction the image's center (latlong u = 0.5)
           faces, in Maya axes (``axis_up``) -- the dome's local +Z, measured with
           kick against a u-ramp. A direction rather than a rotation, so the side
           that owns Blender's panorama convention converts it.
@@ -1237,7 +1237,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         matrix = cmds.xform(transform, query=True, matrix=True, worldSpace=True)
         length = math.sqrt(sum(v * v for v in matrix[8:11])) or 1.0
         center = [v / length for v in matrix[8:11]]
-        # Read off the dome's UP axis: the record carries only where the centre
+        # Read off the dome's UP axis: the record carries only where the center
         # faces, so a roll about that direction keeps ``center`` level while
         # Arnold renders the horizon tilted, and an upside-down dome keeps it
         # level with its sky rendered below.
@@ -1403,7 +1403,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         written over a file another object in this scene still reads.
 
         Cycles rather than mayatk's Arnold ``LightmapBaker``: it bakes white-card
-        irradiance natively, needs no licence, denoises, and runs on the GPU. Pick one
+        irradiance natively, needs no license, denoises, and runs on the GPU. Pick one
         per project -- the two will not match visually.
 
         **Lighting: every scene light is used by default** -- the Lightmap Baker
@@ -1830,7 +1830,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         anchors, anchors that do not agree on a single scale, a candidate that
         is not clearly closest, or a genuine tie (two duplicates stacked at the
         same point). In every such case the caller reports them as ambiguous,
-        which is the behaviour this replaced.
+        which is the behavior this replaced.
 
         Returns:
             ``{returned name: Maya node}`` for the matches it is willing to make.
@@ -1932,7 +1932,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         another -- wrong in a way that reads as a bad bake. When the manifest carries
         each object's location, :meth:`_disambiguate_by_position` settles those on
         geometry; whatever it declines is returned for the caller to report and skipped,
-        which is the behaviour a manifest without locations still gets.
+        which is the behavior a manifest without locations still gets.
 
         Parameters:
             locations: ``{returned name: world position}`` from the manifest, in
@@ -2448,7 +2448,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         The declarations ride the same reader as ``BRIDGE_MODES`` (which takes the field
         name as a parameter), so a template stays the one place its own contract is
         written down -- no per-template branching in the bridge or the panel. The RAW
-        reader, deliberately: the mode-flavoured one folds legacy spellings, which has
+        reader, deliberately: the mode-flavored one folds legacy spellings, which has
         no business touching an extension or a timeout.
         """
         declared = ptk.ScriptTemplate.declared_values(template_path, field)

@@ -387,7 +387,7 @@ class TestNodeUtils(MayaTkTestCase):
             )
 
     def test_get_shapes_descend_excludes_intermediates(self):
-        """noIntermediate is honoured through the descent (orig shapes stay out)."""
+        """noIntermediate is honored through the descent (orig shapes stay out)."""
         deformed = cmds.polyCube(name="descendDeformed")[0]
         cmds.cluster(deformed)
         grp = cmds.group(deformed, name="descend_deform_grp")

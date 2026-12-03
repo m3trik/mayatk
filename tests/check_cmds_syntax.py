@@ -136,7 +136,7 @@ INTERACTIVE_MEL_PROCS = frozenset(
         # drInit.mel global proc (the Modeling Toolkit's constraint-field
         # refresher); the selection slot probes `exists` before calling it,
         # and tentacle's mel-reference test allow-lists it for the same
-        # reason — sourced only when the plugin's UI has initialised.
+        # reason — sourced only when the plugin's UI has initialized.
         "dR_updateSelConstField",
         # cleanUpScene.mel global proc (Optimize Scene Size's per-category
         # entry point); sourced explicitly before the call — whatIs only knows
@@ -156,9 +156,9 @@ SUPPRESSED = PLUGIN_CMDS | INTERACTIVE_MEL_PROCS | MEL_SYNTAX_CONSTRUCTS
 # ---------------------------------------------------------------------------
 # Maya validates flag names BEFORE touching the scene, so calling
 # cmds.X(flag=True) with no positional args tells us whether the flag is
-# recognised regardless of whether a real scene object exists.
+# recognized regardless of whether a real scene object exists.
 
-# TypeError sub-strings that mean the flag NAME is not recognised.
+# TypeError sub-strings that mean the flag NAME is not recognized.
 # Maya 2025 raises TypeError with "Invalid flag 'name'" for unknown flags.
 # These patterns must only match flag-NAME errors, not mode/combination errors
 # (which come as RuntimeError, not TypeError).
@@ -358,7 +358,7 @@ def _probe_flag(cmds_mod, cmd_name: str, flag_name: str) -> str:
     """
     Call cmds.cmd_name(flag_name=True) in Maya and classify the outcome.
 
-    Maya validates flag NAMES before touching the scene, so an unrecognised
+    Maya validates flag NAMES before touching the scene, so an unrecognized
     name raises TypeError with "Invalid flag 'name'" immediately.
 
     Mode/combination errors ("Invalid flag combination", "Invalid flag for
@@ -367,7 +367,7 @@ def _probe_flag(cmds_mod, cmd_name: str, flag_name: str) -> str:
 
     Returns one of:
       "ok"         — executed without error
-      "flag_error" — flag NAME not recognised by Maya  ← only this is reported
+      "flag_error" — flag NAME not recognized by Maya  ← only this is reported
       "type_error" — flag exists but True is the wrong value type
       "mode_error" — flag exists; wrong mode or flag combination
       "no_scene"   — flag OK; command needs real scene objects
@@ -466,7 +466,7 @@ def validate(
 
     Flag probing: for each unique (cmd, flag) pair call cmds.cmd(flag=True)
     in Maya standalone.  Maya parses flag names before touching the scene, so
-    an unrecognised flag raises TypeError immediately — this is the signal we
+    an unrecognized flag raises TypeError immediately — this is the signal we
     use, not help-text parsing.
     """
     import maya.cmds as cmds

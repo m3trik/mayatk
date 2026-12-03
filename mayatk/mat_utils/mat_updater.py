@@ -27,7 +27,7 @@ class MatUpdater(ptk.LoggingMixin):
     #: ``connect`` is the :class:`GameShader` method that wires a map in,
     #: ``shader`` names the shader family for
     #: :meth:`GameShader.resolve_opacity_sources` (StingrayPBS takes its
-    #: opacity in the colour map's alpha; the others take a separate map), and
+    #: opacity in the color map's alpha; the others take a separate map), and
     #: ``attrs`` are the plugs :meth:`disconnect_associated_attributes` clears
     #: before the rewire. Keeping them together is the point -- they were two
     #: structures keyed by the same thing, and that is precisely how the bug
@@ -914,7 +914,7 @@ class MatUpdater(ptk.LoggingMixin):
 
         # Settle where the opacity lives, exactly as a fresh build does. A
         # StingrayPBS graph has no sampler for a separate opacity map (the
-        # alpha rides the colour map), so without this the factory's own
+        # alpha rides the color map), so without this the factory's own
         # Base_Color + Opacity split — what every preset with
         # ``albedo_transparency`` off produces — arrives as a map with nowhere
         # to go: the material's working alpha was disconnected for the rewire

@@ -35,7 +35,7 @@ class RenderEffects(ptk.LoggingMixin):
     authored material is never bound or duplicated; lookdev is the WebXR push.
     ``opacity`` is the first channel and the one that drives *presence*
     (mirrors to ``visibility``; at 0 the object is hidden); ``highlight`` is an
-    additive emissive intensity with a per-object colour.
+    additive emissive intensity with a per-object color.
 
     .. note:: Use :meth:`key_fade` to animate an opacity fade with
               automatic visibility mirroring and :meth:`key_pulse` for a
@@ -74,7 +74,7 @@ class RenderEffects(ptk.LoggingMixin):
     # effect is a new row in ``CHANNELS`` and travels with no transport change,
     # and so does any other keyed user attribute.
 
-    #: Attribute types a record carries: numeric scalars (a colour travels as
+    #: Attribute types a record carries: numeric scalars (a color travels as
     #: its three leaves, which are these).
     _RECORD_TYPES = frozenset(
         {
@@ -101,7 +101,7 @@ class RenderEffects(ptk.LoggingMixin):
     @classmethod
     def channel_records(cls, objects=None) -> Dict[str, Dict[str, Dict]]:
         """``{long transform: {attribute: {"value", "keys"}}}`` -- every
-        render-effect channel *objects* carry (keyed or not: a colour stop is
+        render-effect channel *objects* carry (keyed or not: a color stop is
         a value) and every other keyed numeric user attribute, a key being
         ``[time, value, interpolation]``.
 
@@ -122,7 +122,7 @@ class RenderEffects(ptk.LoggingMixin):
             for attr in cmds.listAttr(node, userDefined=True) or []:
                 plug = f"{node}.{attr}"
                 try:
-                    # A compound (the colour) is listed beside its leaves; the
+                    # A compound (the color) is listed beside its leaves; the
                     # leaves are the records.
                     if cmds.attributeQuery(attr, node=node, numberOfChildren=True):
                         continue
@@ -167,7 +167,7 @@ class RenderEffects(ptk.LoggingMixin):
             if spec is not None:
                 # The preset adds what is missing and keeps what is there: an
                 # FBX import may already have made a bare ``highlight`` from the
-                # sender's custom property, with no colour compound beside it.
+                # sender's custom property, with no color compound beside it.
                 if not cmds.objExists(plug):
                     # A compound the importer shaped its own way blocks the
                     # preset's: Maya's FBX importer spells a Blender vector
@@ -512,7 +512,7 @@ class RenderEffects(ptk.LoggingMixin):
         Animator with EMPTY paths, so several objects' ``opacity`` (or
         ``highlight``) curves collapse into indistinguishable bindings; the
         historical workaround reconstructs a fade from the stepped visibility
-        mirror, which is lossy and has no analogue for a pulse. Object
+        mirror, which is lossy and has no analog for a pulse. Object
         transform animation, by contrast, is a channel every FBX consumer
         bakes natively with its hierarchy path intact. So each keyed channel
         gets a child transform named ``<leaf>__<channel>`` whose ``scale.x``
@@ -783,10 +783,10 @@ class RenderEffects(ptk.LoggingMixin):
                 as the floor allows (one frame under *whole_frames*).
             lead_out: The same at *end*, going back down to dim.
             color: Optional ``(r, g, b)`` for the BRIGHT end of the channel's
-                colour ramp -- what the object reads at intensity 1.
+                color ramp -- what the object reads at intensity 1.
             dim_color: Optional ``(r, g, b)`` for the other end, read at
                 intensity 0. Leaving either ``None`` keeps what the object
-                carries; a channel created here takes the recipe's colours.
+                carries; a channel created here takes the recipe's colors.
             auto_create: Create the channel on objects that lack it.
             channel: The channel name or spec; ``"highlight"``.
             delete_visibility_keys: See :meth:`key_fade`; no effect unless the
@@ -878,8 +878,8 @@ class RenderEffects(ptk.LoggingMixin):
         a behavior template puts it (``EffectRecipe.window``) and written by the
         one writer (:meth:`OpacityAttributeMode.write_keys`). It deletes
         nothing -- the build takes out its own previous keys first -- and
-        writes the recipe's colours only on a channel it creates, so a revised
-        object keeps its colours through a rebuild.
+        writes the recipe's colors only on a channel it creates, so a revised
+        object keeps its colors through a rebuild.
 
         The effect is declared once, in ``ptk.EffectRecipe.EFFECTS``: the
         channel it keys (``EffectRecipe.channel_of``, the name a row of
@@ -929,8 +929,8 @@ class RenderEffects(ptk.LoggingMixin):
 
     @classmethod
     def _seed_colors(cls, objects, spec: ChannelSpec, recipe) -> None:
-        """Give channels just created the recipe's colours (no-op for a
-        channel without a colour ramp)."""
+        """Give channels just created the recipe's colors (no-op for a
+        channel without a color ramp)."""
         if not objects or spec.color_stops is None:
             return
         with CoreUtils.preserved_selection():
@@ -949,7 +949,7 @@ class RenderEffects(ptk.LoggingMixin):
     ) -> Dict:
         """The WebXR-push overlay that previews one effect on *objects* at *keys*.
 
-        Nothing is created, keyed or coloured -- the preview never touches the
+        Nothing is created, keyed or colored -- the preview never touches the
         scene. The objects' names go into
         ``ptk.MeshConvert.effect_preview_channels``, and the result goes to
         ``WebXrPreview.push(data_export=...)``, which builds the GLB exactly as
@@ -960,7 +960,7 @@ class RenderEffects(ptk.LoggingMixin):
             objects: Maya nodes; shapes resolve to their transforms.
             channel: The channel name or spec; ``"highlight"``.
             keys: ``[(frame, value), ...]`` -- a ``ptk.RampKeys`` plan.
-            colors: ``(bright, dim)`` for a coloured channel; ``None`` in either
+            colors: ``(bright, dim)`` for a colored channel; ``None`` in either
                 place leaves that end to the reader's default.
             fps: The rate *keys* are quoted in; the scene's when ``None``.
 
@@ -1044,7 +1044,7 @@ class RenderEffects(ptk.LoggingMixin):
         return resolved
 
     # ------------------------------------------------------------------
-    # Colour revision
+    # Color revision
     # ------------------------------------------------------------------
 
     @classmethod
@@ -1068,7 +1068,7 @@ class RenderEffects(ptk.LoggingMixin):
     def channel_colors(
         cls, objects=None, channel="highlight", stop: str = "hi"
     ) -> Dict[str, Tuple]:
-        """What each object's channel colour is authored as right now.
+        """What each object's channel color is authored as right now.
 
         The read half of :meth:`set_channel_color` -- what a revision starts
         from, and what proves one landed.
@@ -1095,7 +1095,7 @@ class RenderEffects(ptk.LoggingMixin):
 
     @classmethod
     def channel_color_stops(cls, objects=None, channel="highlight") -> Dict[str, Tuple]:
-        """Both ends of each object's colour ramp, high first.
+        """Both ends of each object's color ramp, high first.
 
         What an editor showing the two ends side by side seeds from: reading
         the pair in ONE pass is what lets it tell a mixed selection from an
@@ -1120,10 +1120,10 @@ class RenderEffects(ptk.LoggingMixin):
     def set_channel_color(
         cls, objects=None, color=None, channel="highlight", stop: str = "hi"
     ) -> List[str]:
-        """Restate an already-authored channel colour, leaving its keys alone.
+        """Restate an already-authored channel color, leaving its keys alone.
 
         The revision path for a look signed off after the pulses were keyed.
-        The colour lives on its own attribute rather than in the curve, so it
+        The color lives on its own attribute rather than in the curve, so it
         can be rewritten at any time and the animation is untouched -- which is
         what makes a scene-wide recolour a one-liner instead of a re-key.
 
@@ -1140,7 +1140,7 @@ class RenderEffects(ptk.LoggingMixin):
             The short names of the objects written.
 
         Raises:
-            ValueError: When *color* is missing, or the channel has no colour.
+            ValueError: When *color* is missing, or the channel has no color.
         """
         spec = ChannelSpec.resolve(channel)
         if color is None:
@@ -1183,7 +1183,7 @@ class RenderEffects(ptk.LoggingMixin):
         that channel's mirror (``key_fade`` writes it, and ``create`` refuses a
         node whose visibility is already keyed), and opacity at 0 is presence
         by the record's contract -- a mirror beside it would hide the node for
-        the fade-in it should be fading over. The highlight's colour stops are
+        the fade-in it should be fading over. The highlight's color stops are
         the node's own, read once: a node missing a stop states nothing for it,
         so a reader falls back to THAT stop's default.
         """
@@ -1235,7 +1235,7 @@ class RenderEffects(ptk.LoggingMixin):
         (``FbxUtils.PRODUCERS``).  Pure: it reads the curves and never writes.
 
         Version 2: which nodes carry which channels (:meth:`visibility_tracks`)
-        and their colours. The curves are the file's own, each on its proxy in
+        and their colors. The curves are the file's own, each on its proxy in
         each take the write makes (:meth:`stage_export_proxies`), so no frame
         and no rate is published: a curve scopes to its clip by construction.
 

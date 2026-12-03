@@ -183,7 +183,7 @@ class MatManifest(ptk.HelpMixin):
             objects: Maya transform/shape nodes (strings or nodes).
 
         Returns:
-            Manifest dict ready for serialisation.
+            Manifest dict ready for serialization.
         """
         manifest: Dict[str, Any] = {"materials": {}}
 

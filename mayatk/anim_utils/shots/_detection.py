@@ -24,7 +24,7 @@ from mayatk.mat_utils.render_opacity.channels import CHANNELS as _RENDER_EFFECTS
 
 #: The attributes whose curves make a transform shot CONTENT: the standard
 #: transform/visibility channels plus the per-object render-effect channels
-#: (``opacity``, ``highlight`` and its colour), which are deliverable
+#: (``opacity``, ``highlight`` and its color), which are deliverable
 #: animation -- a highlight pulse keyed inside a shot is that shot's content
 #: as much as a move is, and travels with it.  A curve on anything else (a
 #: marker such as ``audio_trigger``) never makes an object look animated.

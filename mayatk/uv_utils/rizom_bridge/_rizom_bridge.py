@@ -28,7 +28,7 @@ _SCRIPT_DIR = _PKG_DIR / "scripts"
 # install-dir fallback (the Rizom installer doesn't register the exe with the
 # Windows App-Paths key, so PATH/registry lookup misses a normal install; newest
 # ``Rizom Lab\<version>`` folder wins) AND the user-facing "couldn't find it"
-# sentence -- so launch, the availability gate that greys the panel's launch
+# sentence -- so launch, the availability gate that grays the panel's launch
 # button, and the message explaining why all read one declaration.
 #
 # Glob ORDER is load-bearing, not cosmetic: ``resolve_app_path`` treats pattern
@@ -217,7 +217,7 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
         ``riz_uv_script.lua``) shared by every process running a bridge -- a
         second Maya, the Blender twin (byte-identical names), and this repo's
         own test suite. RizomUV keeps re-reading the ``-cfi`` script *after*
-        launch (the same mtime-watch behaviour the send flow designs around),
+        launch (the same mtime-watch behavior the send flow designs around),
         so a concurrent run replacing the script mid-flight left RizomUV
         exiting 0 without ever reaching ``ZomSave`` -- reproduced, and the
         cause of a user-reported "exited cleanly but did not modify the FBX".
@@ -446,7 +446,7 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
 
         chunk_name = f"RizomUV: {preset or 'script'}"
         # The export selects its copies, then deletes them: a run that failed
-        # or was cancelled left NOTHING selected, so the next Process read an
+        # or was canceled left NOTHING selected, so the next Process read an
         # empty scope (a finished run selects what it processed).
         selection = cmds.ls(selection=True, long=True) or []
         try:

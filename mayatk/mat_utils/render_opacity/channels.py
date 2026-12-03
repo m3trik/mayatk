@@ -4,7 +4,7 @@
 
 One row per effect a transform can carry as a keyable float: its attribute
 (created from an ``Attributes`` YAML preset), whether it drives *presence*
-(mirrors to ``visibility`` and gates the GLB) and an optional sibling colour
+(mirrors to ``visibility`` and gates the GLB) and an optional sibling color
 attribute. Nothing here shows the channel in the viewport: lookdev is the
 WebXR push, which shows the deliverable itself (see ``material_mode.py`` for
 why the in-scene preview was retired). The glTF
@@ -57,13 +57,13 @@ class ChannelSpec:
         return CHANNELS[channel]
 
     def stop_attr(self, stop: str = "hi") -> Optional[str]:
-        """The Maya attribute holding one end of this channel's colour ramp.
+        """The Maya attribute holding one end of this channel's color ramp.
 
         Parameters:
-            stop: ``"hi"`` (the colour at a sample of 1.0) or ``"lo"`` (at 0.0).
+            stop: ``"hi"`` (the color at a sample of 1.0) or ``"lo"`` (at 0.0).
 
         Returns:
-            The attribute name, or ``None`` when this channel has no colour --
+            The attribute name, or ``None`` when this channel has no color --
             or no such end, which is how a one-stop channel answers ``"lo"``.
 
         Raises:
@@ -97,7 +97,7 @@ class ChannelSpec:
     @property
     def attrs(self) -> Tuple[str, ...]:
         """The transform attributes this channel owns: the keyable channel and,
-        for a coloured one, the three leaves of its colour compound -- every
+        for a colored one, the three leaves of its color compound -- every
         plug an anim curve of this channel can land on (what the shot system
         reads as content beside the transform channels)."""
         leaves = (

@@ -328,13 +328,13 @@ Edit: `ManifestEdits.add_object`).
 Under the table, the selected line as an inspector (drag the splitter to fold
 it away): its header, a property grid of its own cells (a step's Step, Name,
 Description and Notes, then its status and issues; an object's Object, Step and
-Notes): each Local Edits may change a field, an edit in the redline's colour
+Notes): each Local Edits may change a field, an edit in the redline's color
 with Sheet's to go back. What its rows say (its voice, its page) is their
 components'. Then a component each behavior: its tick keeps it or
 takes it away here (a Local Edit), its state, its menu, what it keys, its row's
 own Notes (one to one with the sheet), and the
 look values its recipe takes from a row (fade, opacity, pulses) at the object's
-level, one it has of its own edged and written in the redline's colour, its right-click
+level, one it has of its own edged and written in the redline's color, its right-click
 Revert taking the sheet's again. Several object lines selected show the
 behaviors they share, a value or a tick set on each.
 

@@ -630,7 +630,7 @@ class MayaPreviewSession:
         sits at the top of the user's history."""
         # No op follows a cancel, so the restored (in-place) shading is what
         # the user is left looking at; it renders correctly even though a
-        # future op could collapse it -- acceptable for a cancelled preview.
+        # future op could collapse it -- acceptable for a canceled preview.
         # Undo off: the reassert's set edits recorded >= 3 steps on a
         # multi-material mesh, so Ctrl+Z after a discard spent them before it
         # reached the user's own work (the failed-commit discard too).

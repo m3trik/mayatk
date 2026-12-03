@@ -172,11 +172,11 @@ class TestSceneDiagnostics(_AuditCase):
 
 
 class TestColorSpaceFromRegistry(_AuditCase):
-    """The colour-space fix reads the map registry's ``color_space``.
+    """The color-space fix reads the map registry's ``color_space``.
 
-    It kept its own list of colour map types, which had drifted: it called
-    ``Sheen`` (a weight) colour data and knew none of the OpenPBR lobe tints,
-    so a sheen colour map was "fixed" to Raw.
+    It kept its own list of color map types, which had drifted: it called
+    ``Sheen`` (a weight) color data and knew none of the OpenPBR lobe tints,
+    so a sheen color map was "fixed" to Raw.
     """
 
     def _detect(self, filename):
@@ -351,7 +351,7 @@ class TestAuditUvSets(_AuditCase):
 
 class TestAuditBudget(_AuditCase):
     def test_adaptive_budget_uses_world_size_in_cm(self):
-        """A prop modelled small and scaled up is budgeted at the size it
+        """A prop modeled small and scaled up is budgeted at the size it
         renders, and the UI unit changes nothing (polyEvaluate's object-space,
         UI-unit box shrank every budget 100x in a meter scene)."""
         cube = cmds.polyCube(name="scaled", width=1, height=1, depth=1)[0]

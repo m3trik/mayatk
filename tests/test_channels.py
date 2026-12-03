@@ -848,7 +848,7 @@ class TestFreezeUnfreezeTransforms(MayaTkTestCase):
     def test_freeze_move_unfreeze_keeps_post_freeze_move_in_local(self):
         """Regression: freeze, move, unfreeze must NOT snap back to pre-freeze pose.
 
-        User-reported behaviour:  freezing + moving + unfreezing used to
+        User-reported behavior:  freezing + moving + unfreezing used to
         discard the post-freeze move and snap the object back to its
         pre-freeze world position.  Under the cumulative contract the
         post-freeze move composes onto the bake history, so the visible
@@ -1039,7 +1039,7 @@ class TestOffCurveState(MayaTkTestCase):
 
     Repro (Channels, Maya 2025): move a keyed object without keying it.  Maya's
     Channel Box turns those fields a lighter red -- the value is lost on the
-    next frame change -- but the panel kept the plain keyed colour.
+    next frame change -- but the panel kept the plain keyed color.
     """
 
     def setUp(self):

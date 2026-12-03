@@ -281,7 +281,7 @@ class HotkeyCollisions(_HotkeyCollisionsInternal):
         """Convert an ``assignCommand`` keyString array to a Maya hotkey token.
 
         e.g. ``["I", "0", "1", ...]`` (Ctrl+I) -> ``"ctl+i"``. A single upper-case
-        letter is normalised to ``sht+`` + its lower-case form (Maya stores
+        letter is normalized to ``sht+`` + its lower-case form (Maya stores
         shift+letter as the upper-case glyph). Returns ``""`` for an empty array
         or a keyless entry — Maya reports the key as the literal string ``"NONE"``
         (case varies across versions) for a runtime/name command whose hotkey has

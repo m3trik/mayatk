@@ -376,7 +376,7 @@ class SceneDiagnostics(_SceneDiagnosticsInternal):
 
         **Crash-safe strategy**: Color management is temporarily *disabled* before
         any node attributes are touched.  This prevents Maya's OCIO subsystem from
-        validating (and crashing on) stale colour-space strings mid-edit.  CM is
+        validating (and crashing on) stale color-space strings mid-edit.  CM is
         re-enabled only after every node has a valid value, using ``evalDeferred``
         so the DG is idle.
 
@@ -429,7 +429,7 @@ class SceneDiagnostics(_SceneDiagnosticsInternal):
         }
 
         # ------------------------------------------------------------------
-        # 1. Query available colour spaces (CM must be on for this query).
+        # 1. Query available color spaces (CM must be on for this query).
         # ------------------------------------------------------------------
         available_spaces = cls._get_available_color_spaces()
         if not available_spaces:
@@ -450,7 +450,7 @@ class SceneDiagnostics(_SceneDiagnosticsInternal):
         # ------------------------------------------------------------------
         nodes_to_fix: Set[str] = set()
 
-        # Method 1: Maya's built-in missing colour-space query.
+        # Method 1: Maya's built-in missing color-space query.
         try:
             missing = cmds.colorManagementPrefs(query=True, missingColorSpaceNodes=True)
             if missing:
@@ -467,7 +467,7 @@ class SceneDiagnostics(_SceneDiagnosticsInternal):
             if verbose:
                 cmds.warning(f"missingColorSpaceNodes query failed: {exc}")
 
-        # Method 2: Scan all file nodes for colour spaces not in the config.
+        # Method 2: Scan all file nodes for color spaces not in the config.
         if scan_all or force_update:
             scan_found = 0
             try:
@@ -492,7 +492,7 @@ class SceneDiagnostics(_SceneDiagnosticsInternal):
             return result
 
         # ------------------------------------------------------------------
-        # 3. Determine fallback colour spaces.
+        # 3. Determine fallback color spaces.
         # ------------------------------------------------------------------
         color_space = fallback_color_space or cls._find_best_color_space(
             available_spaces
@@ -519,7 +519,7 @@ class SceneDiagnostics(_SceneDiagnosticsInternal):
             print(f"{tag}Raw/Data space fallback: {raw_space}")
 
         # ------------------------------------------------------------------
-        # 4. Pre-compute the target colour space for every node (read-only).
+        # 4. Pre-compute the target color space for every node (read-only).
         #    Done while CM is still enabled so colorManagementFileRules works.
         # ------------------------------------------------------------------
         # (node, current, target, detection_source)
@@ -594,7 +594,7 @@ class SceneDiagnostics(_SceneDiagnosticsInternal):
             return result
 
         # ------------------------------------------------------------------
-        # 5. DISABLE colour management so setAttr on .colorSpace does NOT
+        # 5. DISABLE color management so setAttr on .colorSpace does NOT
         #    trigger OCIO validation (the main crash vector).
         # ------------------------------------------------------------------
         cm_was_enabled = True
@@ -612,7 +612,7 @@ class SceneDiagnostics(_SceneDiagnosticsInternal):
                     cmds.warning(f"Could not disable CM: {exc}")
 
         # ------------------------------------------------------------------
-        # 6. Apply colour-space changes (CM is OFF — no OCIO crash risk).
+        # 6. Apply color-space changes (CM is OFF — no OCIO crash risk).
         # ------------------------------------------------------------------
         for node_name, current_space, target_space, det_source in plan:
             try:
@@ -651,7 +651,7 @@ class SceneDiagnostics(_SceneDiagnosticsInternal):
                 cmds.warning(f"Failed to set colorSpace on '{node_name}': {exc}")
 
         # ------------------------------------------------------------------
-        # 7. RE-ENABLE colour management & fix globals (deferred so the DG
+        # 7. RE-ENABLE color management & fix globals (deferred so the DG
         #    is idle and all attribute values are already correct).
         # ------------------------------------------------------------------
         if not dry_run:
@@ -752,7 +752,7 @@ class SceneDiagnostics(_SceneDiagnosticsInternal):
                 map_type = ptk.MapFactory.resolve_map_type(candidate)
                 if map_type:
                     # The registry's color_space is the SSoT. A list kept here
-                    # drifted from it -- it called Sheen (a weight) colour and
+                    # drifted from it -- it called Sheen (a weight) color and
                     # knew none of the OpenPBR lobe tints.
                     entry = ptk.MapRegistry().get(map_type)
                     is_color = entry is not None and entry.color_space == "sRGB"

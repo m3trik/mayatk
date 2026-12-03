@@ -110,7 +110,7 @@ class WorldFitBake:
 
         *orient* turns a node's FRAME without moving it: ``{node: 16 row-major
         floats}``, pre-multiplied onto its world matrix so the keys describe
-        ``R * world`` -- the node's axes relabelled, its position and the shape of
+        ``R * world`` -- the node's axes relabeled, its position and the shape of
         its motion untouched. Only a caller that also re-bases whatever reads the
         node's world matrix may use it (``SkinUtils.flatten_influences`` moves each
         skinCluster's ``bindPreMatrix`` by ``R^-1``); an AXIS-ALIGNED rotation
@@ -201,7 +201,7 @@ class WorldFitBake:
     ) -> dict:
         """Reparent *node* under *target* and key the pre-sampled locals *rows*.
 
-        Neutralises everything that would fight the keys: TRS driver connections
+        Neutralizes everything that would fight the keys: TRS driver connections
         are cut (recorded), offsetParentMatrix is reset to identity (source /
         value recorded), a node that ignores its parent (``inheritsTransform``
         off -- the ``Matrices.pin_world_matrix`` idiom) is made to inherit
@@ -269,7 +269,7 @@ class WorldFitBake:
         # The driver BEHIND any unitConversion, with its factor: the cut orphans
         # the conversion node, so its name would dangle by restore time, and a
         # re-inserted conversion is sized from the working unit at connect
-        # time (metres during an export) -- the session store's answer.
+        # time (meters during an export) -- the session store's answer.
         from mayatk.anim_utils.smart_bake.bake_session import BakeSessionStore
 
         for attr, _ in cls.CHANNELS:
@@ -374,7 +374,7 @@ class WorldFitBake:
                 # values 30 cm off on a fixture, 78.4 on production looms).
                 keys, frames, rows = True, list(frames)[:1], list(rows)[:1]
             if not keys:
-                # Internal units, as sampled: centimetres and radians.
+                # Internal units, as sampled: centimeters and radians.
                 modifier = om2.MDGModifier()
                 for (attr, kind), value in zip(cls.CHANNELS, rows[0]):
                     plug = dep.findPlug(attr, False)
@@ -918,7 +918,7 @@ class WorldFitBake:
     def restore_node(record: dict) -> bool:
         """Reverse one :meth:`bake_node` (or ``ikblend``) record: delete the
         fitted curves, reparent back, and put the joint orients, values and
-        wiring the bake neutralised back. True when the node was found."""
+        wiring the bake neutralized back. True when the node was found."""
 
         def _resolve(uuid):
             return (cmds.ls(uuid, long=True) or [None])[0] if uuid else None

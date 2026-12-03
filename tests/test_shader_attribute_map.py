@@ -505,7 +505,7 @@ class TestConnectChannel(MayaTkTestCase):
         the map connected and disconnected are byte-identical), and the
         ``use_opacity_map`` selector routes past it anyway. The declaration
         stays readable for conversion, but the connector must refuse to write
-        it -- the per-pixel route on that graph is the colour map's alpha.
+        it -- the per-pixel route on that graph is the color map's alpha.
         """
         shader = self._stingray(opacity=True)
         self.assertFalse(
@@ -528,7 +528,7 @@ class TestConnectChannel(MayaTkTestCase):
 
     def test_mask_map_toggle_selects_the_mask_map(self):
         """``use_opacity_map`` is a SOURCE SELECTOR on the ShaderFX graphs, not
-        an enable: 1 reads the colour map's alpha, 0 the mask map's red channel.
+        an enable: 1 reads the color map's alpha, 0 the mask map's red channel.
         The shared rule has to carry the value, or every route that "enables"
         a just-connected ``TEX_mask_map`` points the graph away from it."""
         self.assertEqual(

@@ -518,7 +518,7 @@ class TestExportRoundTrip(MayaTkTestCase):
         Fixed: 2026-10-11 -- the store saves each member's node UUID
         (``member_ids``, additive) and the export finds a renamed member by
         it, naming it as it is now; the store is not changed.  A UUID that
-        names no node keeps the old behaviour."""
+        names no node keeps the old behavior."""
         keyed = cmds.ls(self.create_test_cube("keyedCube"), long=True)[0]
         for t, v in ((20, 0), (30, 5)):
             cmds.setKeyframe(keyed, attribute="translateX", t=t, v=v)

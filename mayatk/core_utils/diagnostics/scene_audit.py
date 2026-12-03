@@ -1685,7 +1685,7 @@ class SceneAnalyzer(ptk.LoggingMixin):
 
         The API answers in Maya's internal unit (cm) whatever the UI unit is,
         and the box is transformed by the instance's own world matrix -- so a
-        prop modelled small and scaled up is measured at the size it renders.
+        prop modeled small and scaled up is measured at the size it renders.
         ``polyEvaluate -boundingBox`` is object-space and in UI units, which in
         a meter scene shrank every budget 100x.
         """

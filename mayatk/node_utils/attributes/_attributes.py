@@ -385,7 +385,7 @@ class Attributes(ptk.HelpMixin):
 
         ``addAttr -at float3`` creates only the PARENT; the children are added
         with ``-parent``, and a list default can only be applied afterwards
-        with a typed ``setAttr`` (``defaultValue`` takes one float). Colour
+        with a typed ``setAttr`` (``defaultValue`` takes one float). Color
         compounds (``used_as_color``) get ``R``/``G``/``B`` children and a
         swatch in the Attribute Editor; others get ``X``/``Y``/``Z``.
         """

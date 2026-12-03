@@ -706,7 +706,7 @@ class Parameters(ParamRegistry):
 # so it isn't rediscovered: an all-unique-mesh scene is slightly worse at 1024
 # (send-1 coverage 0.2124 -> 0.2088). ``ZomPack`` is a heuristic solver, so
 # re-sending is a fresh dice roll rather than a refinement -- which is why the
-# old behaviour looked like "the second one works".
+# old behavior looked like "the second one works".
 #
 # The gated knobs stay gated because none earns its place on 2020.1, not
 # merely out of caution -- a row the panel shows must change the result:

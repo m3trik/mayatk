@@ -84,7 +84,7 @@ class _StoredTransformsInternal:
     #: shape these callers pass (long DAG paths, namespaces, compound children,
     #: multis, shapes — measured), but objExists is ~20x cheaper (0.017 ms vs
     #: 0.335 ms per two probes) and this runs FOUR times per node across the
-    #: whole subtree: it was 41% of a 2000-node freeze. The one behavioural
+    #: whole subtree: it was 41% of a 2000-node freeze. The one behavioral
     #: difference is a NONEXISTENT node, where attributeQuery raises and
     #: objExists returns False — the softer answer, and these callers only ever
     #: run on nodes they have just enumerated.
@@ -363,7 +363,7 @@ class _StoredTransformsInternal:
         boundary's local matrix (``L' = W_cur · A_new⁻¹ · A_cur · W_P_cur⁻¹``,
         preserving its world exactly), and its whole subtree is pruned from
         the sweep — nothing below a world-preserved transform moves.  Measured
-        on a production module scene, the previous warn-but-move behaviour
+        on a production module scene, the previous warn-but-move behavior
         displaced 314 instanced meshes by the restored group's full delta.
 
         Every read here is world-space and must happen in phase 1, before

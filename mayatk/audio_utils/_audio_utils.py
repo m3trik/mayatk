@@ -534,7 +534,7 @@ class AudioUtils(ptk.HelpMixin):
         full = f"{carrier}.{attr}"
         if cmds.attributeQuery(attr, node=carrier, exists=True):
             # Opportunistic migration: older scenes labeled this enum
-            # "off:<track_id>"; normalise to "off:on".
+            # "off:<track_id>"; normalize to "off:on".
             try:
                 current = cmds.addAttr(full, query=True, enumName=True) or ""
                 if current != "off:on":

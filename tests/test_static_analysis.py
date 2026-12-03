@@ -97,7 +97,7 @@ class TestStaticAnalysis(unittest.TestCase):
             if not m:
                 continue
             path = m.group("path")
-            # pyflakes may emit either forward or back slashes; normalise.
+            # pyflakes may emit either forward or back slashes; normalize.
             norm = path.replace("\\", "/")
             root_norm = root_str.replace("\\", "/")
             if not norm.startswith(root_norm):

@@ -105,32 +105,32 @@ class OpacityAttributeMode(ptk.LoggingMixin):
         return f"{(cmds.ls(obj, long=True) or [obj])[0]}.{attr}"
 
     # ------------------------------------------------------------------
-    # Colour
+    # Color
     # ------------------------------------------------------------------
 
     @classmethod
     def set_color(
         cls, objects, color, spec: ChannelSpec = HIGHLIGHT, stop: str = "hi"
     ) -> List[str]:
-        """Write the channel's colour attribute on *objects*, leaving keys alone.
+        """Write the channel's color attribute on *objects*, leaving keys alone.
 
         Parameters:
             objects: Nodes carrying the channel. One that does not is skipped
-                with a warning: the colour attribute is authored by the create
+                with a warning: the color attribute is authored by the create
                 path, so a miss means the channel was never added.
             color: ``(r, g, b)`` in the linear 0-1 range the consumers read
                 (see the channel table). Extra components are ignored, so a
                 picker's RGBA passes straight in.
             spec: The channel name or spec; ``highlight`` is the only channel
-                that owns a colour today.
-            stop: Which end of the channel's colour ramp to write -- ``"hi"``
-                (the default; the colour at intensity 1) or ``"lo"`` (at 0).
+                that owns a color today.
+            stop: Which end of the channel's color ramp to write -- ``"hi"``
+                (the default; the color at intensity 1) or ``"lo"`` (at 0).
 
         Returns:
             The short names of the objects written.
 
         Raises:
-            ValueError: When the channel has no such colour attribute, or
+            ValueError: When the channel has no such color attribute, or
                 *color* is not three components.
         """
         spec = ChannelSpec.resolve(spec)
@@ -154,13 +154,13 @@ class OpacityAttributeMode(ptk.LoggingMixin):
     def get_color(
         cls, obj, spec: ChannelSpec = HIGHLIGHT, stop: str = "hi"
     ) -> Optional[Tuple[float, float, float]]:
-        """One end of the channel's authored colour ramp on *obj*.
+        """One end of the channel's authored color ramp on *obj*.
 
-        ``None`` when the channel has no colour, no such end, or is not on
+        ``None`` when the channel has no color, no such end, or is not on
         *obj* -- and also when the attribute is simply absent, which is how an
         object authored before a channel grew a second stop reads: the caller
         then falls back to that stop's own default rather than to the other
-        end's colour.
+        end's color.
         """
         spec = ChannelSpec.resolve(spec)
         attr = spec.stop_attr(stop)
@@ -176,7 +176,7 @@ class OpacityAttributeMode(ptk.LoggingMixin):
 
     @classmethod
     def get_color_stops(cls, obj, spec: ChannelSpec = HIGHLIGHT) -> Tuple:
-        """Every end of the channel's colour ramp on *obj*, high first.
+        """Every end of the channel's color ramp on *obj*, high first.
 
         An end the object does not carry reads as ``None`` rather than as its
         default, so a caller can tell "never authored" from "authored black" --
@@ -310,7 +310,7 @@ class OpacityAttributeMode(ptk.LoggingMixin):
                 floor allows (one frame under *whole_frames*).
             lead_out: The same at *end*, going back down to dim.
             color: Optional ``(r, g, b)`` written to the channel's BRIGHT
-                colour attr -- what the object reads at intensity 1.
+                color attr -- what the object reads at intensity 1.
             dim_color: Optional ``(r, g, b)`` for the other end, read at
                 intensity 0. ``None`` leaves whatever the object carries, which
                 for a freshly created channel is black: the pulse then fades to

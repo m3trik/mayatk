@@ -342,7 +342,7 @@ class _KeyEditInternal:
                     attr_key_data.setdefault((obj, attr), []).extend(frames)
 
         # Collect every value before any key goes in (a new key reshapes its
-        # neighbours), one scene evaluation per frame for all plugs; then set
+        # neighbors), one scene evaluation per frame for all plugs; then set
         # keys. Both phases scrub the playhead, so restore it regardless.
         plugs_at = {}
         for (obj, attr), frames in attr_key_data.items():

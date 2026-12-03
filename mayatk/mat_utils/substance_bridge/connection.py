@@ -56,7 +56,7 @@ from .substance_rpc.installer import Installer
 
 # Declarative Painter discovery. ONE AppSpec carries the canonical names AND the
 # user-facing "couldn't find it" sentence, so every layer -- SubstanceBridge,
-# SubstanceConnection, and the availability gate that greys the panel's launch
+# SubstanceConnection, and the availability gate that grays the panel's launch
 # button -- reads one declaration and a future name change happens once.
 APP = ptk.AppSpec(
     name="Adobe Substance 3D Painter",

@@ -162,7 +162,7 @@ class TestReadingEachFamily(_Scene):
         self.assertEqual([round(c, 4) for c in entry["emissiveFactor"]], [2.0, 1.0, 0.0])
 
     def test_a_surfaces_opacity_and_transmission_read_as_the_model_rules(self):
-        """The opacity colour's one value and the transmission note are the
+        """The opacity color's one value and the transmission note are the
         model's (``ptk.MaterialFamilies``): a tinted opacity reads as its
         channels' mean, a glass says the record states no transmission.
         Added: 2026-10-31"""

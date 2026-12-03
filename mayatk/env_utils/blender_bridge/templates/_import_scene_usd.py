@@ -189,7 +189,7 @@ def _classified_names(bpy):
     First claim wins when two materials share an image, and it HAS to: an image
     datablock carries exactly one filepath, so one file is all that can be written
     for it. Materials sharing an image in the same role (the norm) all resolve to
-    the same map type either way; the pathological cross-role case (base colour in
+    the same map type either way; the pathological cross-role case (base color in
     one material, roughness in another) is unrepresentable, not merely unhandled.
     """
     names, roles = {}, {}
@@ -819,7 +819,7 @@ def fold_single_mesh_xforms(filepath):
     ``export_animation`` are both on (probe: a keyed cube exports as a bare
     Xform), so an animated export runs unmerged and is folded back here through
     the ``pxr`` Blender bundles. Dependency-free copy of
-    ``btk.UsdUtils.fold_single_mesh_xforms``, drift-guarded BEHAVIOURALLY by
+    ``btk.UsdUtils.fold_single_mesh_xforms``, drift-guarded BEHAVIORALLY by
     ``test_scene_import.py::test_template_fold_matches_the_engine_s_behavior``.
     """
     from pxr import Sdf, Usd, UsdGeom

@@ -785,7 +785,7 @@ class _U3dPackInternal:
                 )
         if not moves:
             return
-        # polyEditUV honours pin weights: a pinned UV refuses to move, tearing
+        # polyEditUV honors pin weights: a pinned UV refuses to move, tearing
         # its shell across tiles (the Pack panel's Pin and Stack leave pins
         # behind). Lift them for the moves and put the exact weights back.
         comps = [c for group in moves.values() for c in group]
@@ -926,7 +926,7 @@ class _U3dPackInternal:
         """Hold what u3dLayout packed to the xatlas path's own check.
 
         u3dLayout misjudges a FOLDED shell's footprint and packs its
-        neighbours onto it (production door: 15 of its 16 folded shells in an
+        neighbors onto it (production door: 15 of its 16 folded shells in an
         overlap, 1,982 texels). The meshes of one pack share its box, so they
         are judged together -- one mesh's shell on another's shows in
         neither alone. A layout with islands on each other is packed again by

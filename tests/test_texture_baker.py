@@ -394,7 +394,7 @@ class TestBakeDevice(MayaTkTestCase):
         GPU + adaptive: every texel the preset's AA, Arnold's adaptive sampler
         up to AA x GI. GPU with ``adaptive`` off: AA x GI on every texel. A GPU
         budget no larger than the floor has nothing to adapt into, and the
-        CPU honours the GI samples itself -- both pin adaptive sampling OFF.
+        CPU honors the GI samples itself -- both pin adaptive sampling OFF.
         """
         baker = TextureBaker(samples=4)
         on_gpu = mock.patch.object(TextureBaker, "_renders_on_gpu", return_value=True)
@@ -569,7 +569,7 @@ class TestBakeProgressCallback(MayaTkTestCase):
     """on_progress fires per object and can cancel -- no renderer needed.
 
     on_progress is invoked at the top of each object's iteration (before the
-    render), so cancelling on the first call stops the bake before any render
+    render), so canceling on the first call stops the bake before any render
     happens -- the wiring + cancel path are testable without Arnold.
     """
 
@@ -1801,7 +1801,7 @@ def _cv2_available() -> bool:
 class TestBakeRegion(_LayoutFixtures, MayaTkTestCase):
     """``region=``: Arnold renders only part of the layout (RTT's u/v start/scale).
 
-    Measured (mtoa 5.4.5, a UV-colour shader): the map is then exactly a map
+    Measured (mtoa 5.4.5, a UV-color shader): the map is then exactly a map
     whose uv extent is the region, rows top-down. Added 2026-10-02 so a reused
     layout covering a third of its square renders a third of the texels.
     """
@@ -2748,7 +2748,7 @@ class TestTextureConversionNeverAbortsABake(MayaTkTestCase):
             pass  # a parent still holds something: it stays
 
     def _plane_with_a_long_texture(self):
-        """A lit plane whose colour is a valid image at a 250-character path:
+        """A lit plane whose color is a valid image at a 250-character path:
         readable, but its ``.tx`` name is not."""
         os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
         import cv2
@@ -2833,7 +2833,7 @@ class TestTextureConversionNeverAbortsABake(MayaTkTestCase):
         cmds.connectAttr(mat + ".outColor", sg + ".surfaceShader")
         cmds.sets(plane, edit=True, forceElement=sg)
         cmds.shadingNode("aiSkyDomeLight", asLight=True, name="staleTxSky")
-        # The names MtoA looks for, the colour-managed one included.
+        # The names MtoA looks for, the color-managed one included.
         space = cmds.getAttr(node + ".colorSpace").replace(" ", "_")
         rendering = (
             cmds.colorManagementPrefs(query=True, renderingSpaceName=True) or "ACEScg"
@@ -2892,9 +2892,9 @@ class TestRenderPanorama(MayaTkTestCase):
 
     Its layout is a contract with every reader (the GLB's probe, the WebXR
     page's equirect lookup): u = 0.5 + atan2(z, x) / 2pi, top row +Y. Arnold's
-    spherical camera centres -Z instead, so a render taken as it comes would
+    spherical camera centers -Z instead, so a render taken as it comes would
     reflect every room a quarter turn off -- which only a scene with a wall of
-    a known colour each way can see.
+    a known color each way can see.
     """
 
     WALLS = {
@@ -2908,7 +2908,7 @@ class TestRenderPanorama(MayaTkTestCase):
         plane = cmds.polyPlane(name=name, width=400, height=400, sx=1, sy=1)[0]
         cmds.xform(plane, translation=position, rotation=rotation)
         util = cmds.shadingNode("aiUtility", asShader=True, name=name + "Util")
-        cmds.setAttr(util + ".shadeMode", 2)  # flat: the colour, unlit
+        cmds.setAttr(util + ".shadeMode", 2)  # flat: the color, unlit
         cmds.setAttr(util + ".color", *rgb, type="double3")
         sg = cmds.sets(
             renderable=True, noSurfaceShader=True, empty=True, name=name + "SG"

@@ -199,7 +199,7 @@ class GeometryMatcher(_GeometryMatcherInternal):
             lengths = np.linalg.norm(acc, axis=1)
             nz = lengths > 1e-9
             acc[nz] /= lengths[nz, None]
-            # Fully-cancelling vertices stay zero — their dot contributes
+            # Fully-canceling vertices stay zero — their dot contributes
             # rejection, which is correct (contradictory shading).
             normals = acc
         except Exception:

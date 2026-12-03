@@ -487,7 +487,7 @@ class TestMayapyWrapper(_StructuralChecks, unittest.TestCase):
         )
 
     def test_bootstrap_fetches_through_the_resolved_interpreter(self):
-        """pip, not a raw download: it honours the proxy / index-url / CA bundle this machine is
+        """pip, not a raw download: it honors the proxy / index-url / CA bundle this machine is
         configured with, and it fails through the same interpreter every menu operation needs —
         so a blocked box finds out once, here, instead of at the first install."""
         block = self.analyzer.section("fetchShared") + self.analyzer.section(

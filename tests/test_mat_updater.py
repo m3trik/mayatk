@@ -206,7 +206,7 @@ class TestUpdateMaterialsRetype(MayaTkTestCase, _MaterialSceneMixin):
         )
 
     def test_without_a_shader_type_the_legacy_material_is_skipped(self):
-        """The pre-existing behaviour, pinned so the widening above is visibly
+        """The pre-existing behavior, pinned so the widening above is visibly
         the thing that changes it."""
         results = MatUpdater.update_materials(
             materials=[self.mat], config=dict(self.config)
@@ -266,7 +266,7 @@ class TestUpdateNetworkKeepsOpacity(MayaTkTestCase):
     """``update_network`` has to settle the opacity the way a build does.
 
     StingrayPBS has no sampler for a SEPARATE opacity map -- the alpha rides
-    the colour map (`GameShader.OPACITY_SLOTS`). A build packs the two before
+    the color map (`GameShader.OPACITY_SLOTS`). A build packs the two before
     wiring; the rewire did not, so a set the factory had split into a
     `Base_Color` + an `Opacity` (what every preset with ``albedo_transparency``
     off produces) disconnected the material's working alpha and reported the
@@ -334,7 +334,7 @@ class TestUpdateNetworkKeepsOpacity(MayaTkTestCase):
         """The other half of the shared resolution: an inert source.
 
         Painter's default templates ship a solid-white ``_Opacity`` beside
-        every opaque set. Packing it would rewrite the colour map and put the
+        every opaque set. Packing it would rewrite the color map and put the
         meshes through the transparent queue for nothing.
         """
         from PIL import Image

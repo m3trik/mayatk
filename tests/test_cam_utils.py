@@ -259,7 +259,7 @@ class TestViewStateAndClipFitting(MayaTkTestCase):
     def test_zoom_view_dollies_a_perspective_camera_about_its_world_coi(self):
         cube = self._make_cube_at(-10)
         cmds.select(cube)
-        cmds.viewFit(self.cam_shape)  # centre of interest on the cube
+        cmds.viewFit(self.cam_shape)  # center of interest on the cube
         coi_before = cmds.getAttr(f"{self.cam_shape}.centerOfInterest")
         world_coi = cmds.camera(self.cam_shape, q=True, worldCenterOfInterest=True)
         pivot = cmds.getAttr(f"{self.cam_shape}.tumblePivot")[0]

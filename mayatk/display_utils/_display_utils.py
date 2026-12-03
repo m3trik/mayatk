@@ -539,7 +539,7 @@ class DisplayUtils(ptk.HelpMixin):
                 smooth, 2 smooth preview.
             level (int|None): ``smoothLevel`` -- preview division levels (0-15).
             adaptive_level (int|None): ``smoothTessLevel`` -- adaptive tessellation
-                level (1-10). Only the ADAPTIVE draw type honours it, and a mesh
+                level (1-10). Only the ADAPTIVE draw type honors it, and a mesh
                 follows the global draw type by default, so setting this also
                 clears ``useGlobalSmoothDrawType`` and switches the shape to
                 OpenSubdiv Adaptive -- otherwise the value is inert.
@@ -939,7 +939,7 @@ class DisplayUtils(ptk.HelpMixin):
     def toggle_material_override() -> Optional[bool]:
         """Toggle the focused viewport's default-material override: every
         material reads as Maya's flat default, for silhouette and form. Twin of
-        blendertk's (every 3D viewport's solid colour: Single).
+        blendertk's (every 3D viewport's solid color: Single).
 
         Returns:
             (bool/None): The state set; None with no 3D viewport.

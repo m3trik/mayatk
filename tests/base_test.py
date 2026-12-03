@@ -86,7 +86,7 @@ class TestAssets:
 
     @classmethod
     def path(cls, *parts: str) -> str:
-        """A path under :meth:`root`, honouring the root's :attr:`ALIASES_FILE`.
+        """A path under :meth:`root`, honoring the root's :attr:`ALIASES_FILE`.
 
         Returns the neutral path unless it is absent AND the legacy name is
         present -- so a fresh layout, a legacy layout and a half-renamed one all

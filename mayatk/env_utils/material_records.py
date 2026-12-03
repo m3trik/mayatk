@@ -70,7 +70,7 @@ class MaterialRecords(ptk.HelpMixin):
     #: legacy models'.
     UNLIT_SHADERS = frozenset({"surfaceShader"})
 
-    #: Shaders whose transparency is a plain ``opacity`` colour rather than a
+    #: Shaders whose transparency is a plain ``opacity`` color rather than a
     #: graph: a driven or non-opaque channel IS alpha blend, and the FBX
     #: cannot say so (measured 2026-09-02: a standardSurface whose opacity
     #: came from a texture's alpha reached the GLB OPAQUE). openPBR's is the
@@ -312,7 +312,7 @@ class MaterialRecords(ptk.HelpMixin):
     @classmethod
     def _legacy_values(cls, mat: str, node_type: str) -> Dict[str, Any]:
         """One of Maya's own models in FBX's terms, as its FBX exporter writes
-        them: the colour and its ``diffuse`` factor, ``transparency`` (factor
+        them: the color and its ``diffuse`` factor, ``transparency`` (factor
         1), ``incandescence`` (factor 1), a Phong's ``cosinePower`` as its
         shininess and a Blinn's eccentricity converted
         (:meth:`blinn_shininess`)."""
@@ -335,7 +335,7 @@ class MaterialRecords(ptk.HelpMixin):
 
     @classmethod
     def _unlit_values(cls, mat: str, node_type: str) -> Dict[str, Any]:
-        """Maya's unlit model: its colour, and its ``outTransparency`` as the
+        """Maya's unlit model: its color, and its ``outTransparency`` as the
         opacity, blending wherever it is driven or above zero."""
         clear = ptk.MaterialFamilies.as_floats(
             cls._value(mat, "outTransparency"), 3, 0.0
@@ -356,7 +356,7 @@ class MaterialRecords(ptk.HelpMixin):
         silhouette x its plane's ``opacity`` fade, read at the current frame
         (a keyed fade also ships as a fade track, which drives the same
         factor). A texture alone states nothing: its alpha rides the base
-        colour texture. The FBX carries neither: a shadow plane held at 0.836
+        color texture. The FBX carries neither: a shadow plane held at 0.836
         reached WebXR at alpha 1.0, solid black where VP2 drew it
         half-transparent (2026-10-15).
         """
@@ -424,7 +424,7 @@ class MaterialRecords(ptk.HelpMixin):
         from *clear* -- the value that means fully opaque -- on any component?
         Maya allows a compound and its children to be wired independently, so
         both are checked. A scalar channel (openPBR's ``geometryOpacity``) is
-        its own single component; read as a colour it raised, and the reader
+        its own single component; read as a color it raised, and the reader
         took the failure for "opaque"."""
         plug = f"{mat}.{channel}"
         if not cmds.objExists(plug):

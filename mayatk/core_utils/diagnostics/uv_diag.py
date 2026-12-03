@@ -708,7 +708,7 @@ class UvDiagnostics:
         real_sets = UvDiagnostics._get_real_uv_sets(shape)  # Re-query real sets
 
         # Delete non-primary REAL sets - keep deleting until only primary remains.
-        # Honour the caller-supplied ``sets_to_delete`` allow-list so the
+        # Honor the caller-supplied ``sets_to_delete`` allow-list so the
         # ``remove_empty=True, keep_only_primary=False`` mode can preserve
         # populated secondary sets.
         max_iterations = 50  # Safety limit (some meshes have many UV sets)

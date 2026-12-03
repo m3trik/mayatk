@@ -1568,7 +1568,7 @@ _mayatk_main_mod._mayatk_last_captured_output = "".join(_mayatk_output_buffer)
         (``force_new_instance=False``) is never closed -- only the connection
         state resets, as in *interactive* mode. Closing a session you did not
         launch is the explicit :meth:`close_instance`. For *standalone* mode
-        it uninitialises the embedded interpreter.
+        it uninitializes the embedded interpreter.
 
         The same rule holds for the ``with`` block (:meth:`__exit__`) and the
         ``auto_cleanup`` atexit hook, which both call this.

@@ -7,7 +7,7 @@ a scaled asset node the way the production prop sits (``ASSET`` x2 > ``ARM``
 > six part groups): a base plate and post, a pole on a knob swivel, an elbow
 knob, an upper tube with a collar knob, an outer rod with an inner rod running
 inside it, and a head on a small ball. Every part is a GROUP of shells, as a
-modelled prop's often are.
+modeled prop's often are.
 
 Pinned here: the proposal, a build that moves nothing at rest and a teardown
 that puts everything back exactly, every control on its own joint and the
@@ -218,9 +218,9 @@ class TestBuild(ArticulatedRigCase):
         )
 
     def test_a_rig_built_in_metres_and_radians_is_the_rig_built_in_cm(self):
-        """The plan is in centimetres and degrees, and a build in a scene that
+        """The plan is in centimeters and degrees, and a build in a scene that
         works in other units used to write those numbers as its units: the
-        joints would land 100x off in metres. Every method now runs in the
+        joints would land 100x off in meters. Every method now runs in the
         plan's units, so the build and its solved pose are the same.
         Added: 2026-10-17"""
         cmds.currentUnit(linear="m", angle="rad")
@@ -281,7 +281,7 @@ class TestBuild(ArticulatedRigCase):
 
     def test_the_telescope_arrow_floats_clear_of_its_tubes(self):
         """The slide's arrow rides above the two tubes, in the arm's plane:
-        centred on the axis and sized from the inner rod, it sat inside the
+        centered on the axis and sized from the inner rod, it sat inside the
         outer tube (87% of it, on the production magnifier)."""
         rig = self.build()
         ctrl, joint = rig.control("LEG_4"), rig.joint("LEG_4")
@@ -438,7 +438,7 @@ class TestEndControl(ArticulatedRigCase):
         self.assertIsNotNone(end)
         self.assertEqual(cmds.nodeType(rig.solver), ArticulatedRig.SOLVER_TYPE)
         self.assertAtRest()
-        # aligned with the head's joint, centred on the head's geometry (the
+        # aligned with the head's joint, centered on the head's geometry (the
         # lens) in that frame, the box around all of it
         frame = _world(rig.joint("HEAD"))
         self.assertTrue(_same_turn(_rotation(end), _rotation(rig.joint("HEAD"))))
@@ -1398,13 +1398,13 @@ class TestRecord(ArticulatedRigCase):
 
     def test_the_record_is_in_metres_whatever_the_working_unit(self):
         """Articulation v2 (2026-11-08) is in glTF's frame: the plan's
-        centimetres are written as metres -- each rest translate and slide
+        centimeters are written as meters -- each rest translate and slide
         limit a hundredth of the rig's own record, rotations and angles as
-        they are -- in a centimetre scene, a metre one, and for a writer that
-        states its unit (``ExportContext.unit_scale``: metres per working
+        they are -- in a centimeter scene, a meter one, and for a writer that
+        states its unit (``ExportContext.unit_scale``: meters per working
         unit). Added: 2026-11-08"""
         rig = self.build()
-        plan = rig.record()  # the plan's centimetres, as the solver poses
+        plan = rig.record()  # the plan's centimeters, as the solver poses
         for unit, ctx in (
             ("cm", None),
             ("m", None),
@@ -1430,10 +1430,10 @@ class TestRecord(ArticulatedRigCase):
 
     def test_the_glb_frames_each_joint_as_the_record_states_it(self):
         """The real hop under every file unit: the Scene Exporter at Units cm,
-        m and mm, and a preset converting the file to metres (the FBX
+        m and mm, and a preset converting the file to meters (the FBX
         plug-in's own conversion, ``FBXExportConvertUnitString``), through
         FBX2glTF -- every joint's glTF local is the record's rest translate,
-        the record the GLB carries. Maya writes each local in centimetres
+        the record the GLB carries. Maya writes each local in centimeters
         whatever the unit (the conversion rides the root's scale and the
         file's UnitScaleFactor), and FBX2glTF reads it x 0.01 whatever the
         UnitScaleFactor, so a reader poses the record's numbers on the nodes

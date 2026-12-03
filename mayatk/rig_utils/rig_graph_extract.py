@@ -920,7 +920,7 @@ class RigGraphExtractor(_RigGraphExtractorInternal, ptk.HelpMixin):
         nodes ARE the rig (this extractor's graph, plus every constraint and IK
         node). ``ptk.RigMachinery`` turns them into the answer -- protection
         propagating up, the sweep down, and a short name shared with a node that
-        must survive resolved in favour of keeping, because a carrier keeps
+        must survive resolved in favor of keeping, because a carrier keeps
         names and loses paths.
 
         Named, never deleted: on a live scene the apparatus still drives the

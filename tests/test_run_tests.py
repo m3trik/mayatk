@@ -845,7 +845,7 @@ class TestAHungChunk(unittest.TestCase):
     the default for every module would make every real hang cost as much. It
     gets its own budget (``MODULE_TIMEOUTS``); the flag stays the floor.
 
-    A killed mayapy that will not exit (held by its licence checkout, or stuck
+    A killed mayapy that will not exit (held by its license checkout, or stuck
     in a driver call) made ``proc.wait(timeout=30)`` raise ``TimeoutExpired``
     through the run, which then ended with a traceback instead of recording
     the module.

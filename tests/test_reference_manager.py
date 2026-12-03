@@ -1345,7 +1345,7 @@ class TestUsdRowsAgainstRealMaya(unittest.TestCase):
         return os.path.normcase(os.path.normpath(path))
 
     def _metre_z_up_stage(self):
-        """Blender's default USD export shape: metres, Z up -- a 0.2 x 0.2 x 1 m
+        """Blender's default USD export shape: meters, Z up -- a 0.2 x 0.2 x 1 m
         box standing on Z. mayaUsd 0.30 converts neither on read."""
         from pxr import Gf, Usd, UsdGeom
 
@@ -1995,7 +1995,7 @@ class TestReferenceRemoval(unittest.TestCase):
 class TestRemovalReleasesFosteredNodes(unittest.TestCase):
     """Unreferencing left ``ROOM_ENVRNfosterParent1`` in production: a
     local node parented under a referenced one is parked by Maya under a foster
-    parent that outlives the reference. Live: it is Maya's removal behaviour."""
+    parent that outlives the reference. Live: it is Maya's removal behavior."""
 
     def setUp(self):
         self._store = ptk.TempArtifacts("mtk_rm_foster_test", policy="scoped")

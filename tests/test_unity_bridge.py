@@ -429,7 +429,7 @@ class TestUnityScopeResolution(MayaTkTestCase):
         )
 
     def test_unknown_scope_falls_back_to_selection(self):
-        """An unrecognised scope must never silently widen the send."""
+        """An unrecognized scope must never silently widen the send."""
         cmds.polyCube()
         cmds.select(clear=True)
         self.assertEqual(self._resolve("bogus"), [])

@@ -94,7 +94,7 @@ class TestLightLayerBaker(MayaTkTestCase):
         self.assertEqual(canon["group"], self.Baker.GROUP)
 
     def test_a_whole_rig_bakes_as_it_is(self):
-        """Not a layer: its colours and strengths kept, no gain -- what applying
+        """Not a layer: its colors and strengths kept, no gain -- what applying
         the rig bakes, to hold the sum of its layers to (portability)."""
         canon = self.Baker().layer_payload(KEY, white=False)
         attrs = canon["lights"][0]["attrs"]

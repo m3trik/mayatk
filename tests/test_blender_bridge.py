@@ -154,7 +154,7 @@ class TestBlenderBridgeTemplates(unittest.TestCase):
         One row per dial and switch of that baker's panel -- Quality, Packing,
         Processor, Resolution + Denoise, Samples + Adaptive, Bounces, output folder
         + Beside Textures, name affix -- so an artist who has used the panel
-        recognises the recipe. Pinned by KEY rather than by widget count so adding an
+        recognizes the recipe. Pinned by KEY rather than by widget count so adding an
         unrelated row cannot quietly satisfy it (``TestBridgeMirrorsTheBlenderBaker``
         derives the same set from the baker itself).
 
@@ -1329,10 +1329,10 @@ class TestBridgeRebuildDeclaredOpacity(MayaTkTestCase):
         # this test exists for. Driving the slot is a separate, tracked
         # problem: ``Standard_Transparent.sfx`` has no sampler for a separate
         # opacity map -- ``opacity`` is a scalar uniform, and
-        # ``use_opacity_map`` selects the COLOUR MAP'S alpha instead. So
+        # ``use_opacity_map`` selects the COLOR MAP'S alpha instead. So
         # ``connect_channel`` now refuses the wire rather than making the
         # dead connection it used to report as a success. Landing the map
-        # means packing it into the colour alpha first; until then the
+        # means packing it into the color alpha first; until then the
         # channel is honestly missing, NOT silently wrong.
         # See .claude/BACKLOG.md 2026-08-25 | mayatk | S2 | "manifest replay
         # cannot restore a SEPARATE opacity texture onto a transparent
@@ -1545,7 +1545,7 @@ class TestBlenderBridgeSaveAs(MayaTkTestCase):
         )
 
     def _textured_cube(self, name, tex_path):
-        """A cube wearing a lambert whose colour comes from a file node at *tex_path*."""
+        """A cube wearing a lambert whose color comes from a file node at *tex_path*."""
         os.makedirs(os.path.dirname(tex_path), exist_ok=True)
         with open(tex_path, "wb") as f:
             f.write(b"\x89PNG\r\n\x1a\n")  # header only; nothing decodes it
@@ -1880,7 +1880,7 @@ class TestBridgeLightmapRoundTrip(unittest.TestCase):
 
     @staticmethod
     def _as_blender(point):
-        """Y-up centimetres to Z-up metres -- what the FBX crossing actually does.
+        """Y-up centimeters to Z-up meters -- what the FBX crossing actually does.
 
         The resolver is never told this. It is applied only to build the fixture,
         so a resolver that assumed any particular mapping would fail the test.
@@ -1917,7 +1917,7 @@ class TestBridgeLightmapRoundTrip(unittest.TestCase):
         self.assertEqual(resolved["PROPS_083.001"], "|DA2|PROPS_083")
 
     def test_a_manifest_without_locations_still_refuses_to_guess(self):
-        """An older Blender side ships no location; behaviour must not change."""
+        """An older Blender side ships no location; behavior must not change."""
         resolved, ambiguous, _un = BlenderBridge._resolve_returned_objects(
             ["wheel"],
             ["|a|wheel", "|b|wheel"],
@@ -2502,7 +2502,7 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
         importer sets ``lamp.cycles.cast_shadow`` (removed in Cycles 5.x), so ONE
         light aborts the entire import, geometry and all (measured on 5.1.2). Its
         transform still ships as a null the importer places correctly, so the
-        manifest carries only the parameters -- the same division of labour the
+        manifest carries only the parameters -- the same division of labor the
         material section uses, and the only route that can carry an ``aiAreaLight``
         at all.
         """
@@ -3296,7 +3296,7 @@ class TestBridgeLightManifest(MayaTkTestCase):
         the power -- but area is a SQUARED length, and this side only has a scale in
         Maya's working units. Multiplying here put a cm scene out by 1e4 (2500x after
         the 2x2 local square), so what travels is the unit-independent quantity:
-        radiance, which the far side turns into watts against the lamp's real metres.
+        radiance, which the far side turns into watts against the lamp's real meters.
 
         No ``energy`` at all, deliberately -- the two are alternatives, and a record
         carrying both would let a reader pick the wrong one silently.
@@ -3322,13 +3322,13 @@ class TestBridgeLightManifest(MayaTkTestCase):
         """Regression, pinned to the rig that produced a fully saturated lightmap.
 
         ROOM_ENV (2026-08-29): four ``areaLight`` fixtures, ``aiNormalize`` off,
-        intensity 100, transform scale 179.15872 x 29.967792 in a CENTIMETRE scene --
+        intensity 100, transform scale 179.15872 x 29.967792 in a CENTIMETER scene --
         a 3.58 m x 0.60 m luminaire. The old path shipped
         ``100 * 1000 W * (179.15872 * 29.967792)`` = 5.37e8 W per fixture; the return
         manifest recorded 536899136.0 and every atlas came back pinned at 65504, the
         half-float ceiling. The lamp's real emitting area is 2.147 m2, so the honest
         figure is ``100 * pi * 2.147`` ~ 674 W -- and that conversion happens where
-        the metres are, which is why this side must ship radiance and nothing else.
+        the meters are, which is why this side must ship radiance and nothing else.
         """
         transform, shape = self._light("areaLight", intensity=100.0)
         cmds.setAttr(f"{transform}.scaleX", 179.15872)
@@ -3369,7 +3369,7 @@ class TestBridgeLightManifest(MayaTkTestCase):
         )
 
     def test_a_hidden_light_is_recorded_as_hidden_not_dropped(self):
-        """The reader honours the scope it is given; the BAKE owns the bake's rule.
+        """The reader honors the scope it is given; the BAKE owns the bake's rule.
 
         Visibility is INHERITED, so a light whose own flag is on is still off under a
         hidden group -- the exact shape that cost a production room a full bake. What
@@ -3481,7 +3481,7 @@ class TestBridgeSceneLighting(MayaTkTestCase):
       send on a null of its own at its world matrix -- exporting the light's own
       transform would ship its ancestors' geometry too (probed) -- gone again once
       the payload is written. Off: only the lights inside the send (the
-      2026-08-09 behaviour).
+      2026-08-09 behavior).
     * ``INCLUDE_HIDDEN_LIGHTS`` (off): a hidden light crosses switched on, on a
       null of its own -- its own null arrives hidden, and Blender never evaluates
       a hidden object, so it would be placed at the origin (probed).
@@ -3725,11 +3725,11 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
         cmds.connectAttr(f"{texture}.outColor", f"{shape}.color", force=True)
 
     def test_a_textured_dome_travels_as_the_world(self):
-        """The image, the level Arnold renders it at, and where its centre faces.
+        """The image, the level Arnold renders it at, and where its center faces.
 
         Strength is ``intensity * 2**aiExposure``: a world is radiance on both
         sides, so it maps 1:1 with no wattage anchor. Measured with kick against
-        a u-ramp: a latlong dome's image centre (u = 0.5) faces its local +Z, so a
+        a u-ramp: a latlong dome's image center (u = 0.5) faces its local +Z, so a
         30 degree turn faces it at (sin 30, 0, cos 30) -- sent in Maya axes, like
         a light's aim, for the side that knows Blender's panorama to convert.
         """
@@ -3781,8 +3781,8 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
 
     def test_a_dome_tilted_off_its_up_axis_is_warned(self):
         """Only a turn about the up axis reaches the bake: the record says where
-        the image's centre faces. A roll about that direction leaves it level --
-        at rotateZ 30 the centre still faces (0, 0, 1) -- while Arnold renders
+        the image's center faces. A roll about that direction leaves it level --
+        at rotateZ 30 the center still faces (0, 0, 1) -- while Arnold renders
         the horizon tilted, so the tilt is read off the dome's UP axis: a roll,
         a pitch or an upside-down dome is warned, a turn is not (2026-09-15)."""
         transform, _shape = self._dome(intensity=1.0)
@@ -3862,7 +3862,7 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
         the template calls it rather than set the world itself. mayatk publishes
         before blendertk and the template runs against whichever blendertk the
         Blender side has, so one without the applier keeps the world the
-        template set before the dome travelled -- the explicit HDRI, else flat
+        template set before the dome traveled -- the explicit HDRI, else flat
         ambient -- in the same report. The template only ever runs inside
         Blender, so ``light_scene`` runs here on stand-ins, both ways."""
         import ast
@@ -3924,7 +3924,7 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
         self.assertEqual((report["hdri"], report["sky_dome"]), ("", "Sky (sky.exr)"))
         self.assertFalse(report["warnings"], "the dome lights the bake")
 
-        class NoApplier:  # a blendertk from before the dome travelled
+        class NoApplier:  # a blendertk from before the dome traveled
             pass
 
         report = run(NoApplier, "C:/maps/studio.hdr")
@@ -4376,7 +4376,7 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
             cmds.ls(type="transform", long=True) or []
         )
         self.assertEqual(got, want, "the template copy has drifted from the bridge")
-        # Pin the behaviour itself, so a matching drift on BOTH sides still fails.
+        # Pin the behavior itself, so a matching drift on BOTH sides still fails.
         self.assertEqual(got.get("ref:grp"), "group")
         self.assertEqual(got.get("ref:loc"), "locator")
         self.assertNotIn("ref:jnt", got)  # a joint is not a group
@@ -4609,8 +4609,8 @@ class TestBridgeReflectionProbe(MayaTkTestCase):
     2026-10-17
     """
 
-    #: The crossing the fixture simulates: the Blender record is in metres, Maya
-    #: in centimetres -- what the template's FBX import makes of a Maya scene.
+    #: The crossing the fixture simulates: the Blender record is in meters, Maya
+    #: in centimeters -- what the template's FBX import makes of a Maya scene.
     _SCALE = 0.01
 
     def setUp(self):

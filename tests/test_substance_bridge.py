@@ -1212,7 +1212,7 @@ class TestMeshMapClassification(unittest.TestCase):
 
     def test_a_set_named_for_a_lobe_ships_its_normal(self):
         # Read alone `Hero_Coat_Normal` is a coat normal (no mesh map); beside
-        # its set's base colour it is the set `Hero_Coat`'s own normal.
+        # its set's base color it is the set `Hero_Coat`'s own normal.
         self.assertEqual(
             SubstanceBridge.mesh_map_files(
                 ["C:/t/Hero_Coat_BaseColor.png", "C:/t/Hero_Coat_Normal.png"]
@@ -1359,7 +1359,7 @@ class TestTextureAffixNaming(unittest.TestCase):
 
     Painter classifies a map by the LAST token of its name, so a suffix has
     to sit before the map-type token. A suffix appended to the whole stem
-    (``body_Normal_hero``) is a map Painter can no longer recognise, which
+    (``body_Normal_hero``) is a map Painter can no longer recognize, which
     would make the affix silently break the thing staging exists to do.
     """
 

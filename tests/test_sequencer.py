@@ -810,7 +810,7 @@ class TestSequencerMaya(unittest.TestCase):
         envelope rule), so a key there is the shot's own overhang and extend
         encloses it.  The leading gap is the PREVIOUS shot's envelope, so a
         key there -- and anything beyond it -- is never claimed, whatever the
-        distance.  The old probe skipped only neighbours' spans: a key parked
+        distance.  The old probe skipped only neighbors' spans: a key parked
         before the first shot dragged this shot's head across it and rippled
         the first shot 60 frames back.
         """
@@ -2189,7 +2189,7 @@ class TestClassifyObjects(unittest.TestCase):
 
 
 class TestShotStore(unittest.TestCase):
-    """Tests for ShotStore CRUD and serialisation."""
+    """Tests for ShotStore CRUD and serialization."""
 
     def setUp(self):
         from mayatk.anim_utils.shots._shots import ShotStore
@@ -2371,7 +2371,7 @@ class TestResizeShotBoundsRipple(unittest.TestCase):
     """Every edge move ripples, so the gap keeps its width — and the pivot's
     OWN keys, including the ones a shrink strands outside the new bounds,
     never move.  The two halves are in tension: the ripple runs BEFORE the
-    pivot's bounds are written precisely so the neighbour's move window,
+    pivot's bounds are written precisely so the neighbor's move window,
     bounded by the pivot's OLD boundary, cannot reach the stranded keys."""
 
     def setUp(self):
@@ -2700,8 +2700,8 @@ class TestFitExtendOneSided(unittest.TestCase):
 @unittest.skipUnless(HAS_MAYA, "requires Maya")
 class TestExtendToKeys(unittest.TestCase):
     """Extend encloses the keys it reaches for -- they stay put and the
-    neighbours ripple from the NEW bound -- and a bounded *reach* reads both
-    gaps, never a neighbour's span."""
+    neighbors ripple from the NEW bound -- and a bounded *reach* reads both
+    gaps, never a neighbor's span."""
 
     def setUp(self):
         cmds.file(new=True, force=True)
@@ -2781,7 +2781,7 @@ class TestExtendToKeys(unittest.TestCase):
 @unittest.skipUnless(HAS_MAYA, "requires Maya")
 class TestTerminalRedundantKeys(unittest.TestCase):
     """A key on the LAST shot's end (or the first's start) that duplicates
-    its neighbour across a flat span, under constant infinity, holds no
+    its neighbor across a flat span, under constant infinity, holds no
     bound: the plateau test used to refuse every terminal key, which is how
     a disowned end sample pinned the last shot's trailing trim for good."""
 
@@ -2842,7 +2842,7 @@ class TestBoundsGrowRipplesTheNeighbourWhole(unittest.TestCase):
     bound moves whole (the user, 2026-09-06: "we should only be modifying
     the current shot, everything else ripples unless ctrl is held").  A grow
     never claims what it covers -- claiming is Ctrl's gesture, through
-    ShotSequencer.set_shot_edge(push=True) -- so the neighbour's head keys and the
+    ShotSequencer.set_shot_edge(push=True) -- so the neighbor's head keys and the
     lead-out hanging in the gap before a head grow ride with their shot.
     Measured on the production assembly before this: Step 7's start dragged
     -30 moved Step 6 -30 but left its highlight lead-out (2131.2 .. 2142)
@@ -2866,7 +2866,7 @@ class TestBoundsGrowRipplesTheNeighbourWhole(unittest.TestCase):
     @unittest.skipUnless(HAS_MAYA, "requires Maya")
     def test_a_tail_shrink_takes_its_own_end_sample_out_of_the_neighbours_way(self):
         """The plain-drag twin of the trim case (TestDirectionalTrim carries
-        the production numbers): a shrink ripples the neighbour back onto the
+        the production numbers): a shrink ripples the neighbor back onto the
         frames the shot gave up, so the shot's claimed end sample has to be
         resolved against the new bound BEFORE that landing -- while the
         frames around it are still its own and the plateau it sits in still
@@ -2931,8 +2931,8 @@ class TestBoundsGrowRipplesTheNeighbourWhole(unittest.TestCase):
 
     @unittest.skipUnless(HAS_MAYA, "requires Maya")
     def test_a_tail_shrink_carries_the_gap_content_in(self):
-        """...and a shrink brings it in with the neighbour, so the gap keeps
-        both its width and its content instead of landing the neighbour on it."""
+        """...and a shrink brings it in with the neighbor, so the gap keeps
+        both its width and its content instead of landing the neighbor on it."""
         loc = self._keyed("tail_loc2", ((10, 0), (20, 1), (45, 1)))
         other = self._keyed("nbr_loc2", ((60, 0), (80, 5)))
         seq = ShotSequencer(
@@ -2949,7 +2949,7 @@ class TestBoundsGrowRipplesTheNeighbourWhole(unittest.TestCase):
     def test_a_plain_shrink_stops_at_the_shots_content(self):
         """A bound never passes the shot's own animation: the same rule the
         trim keeps.  Keys a shrink passed used to be stranded exactly where the
-        neighbour's ripple then landed.  Cutting content off to the neighbour
+        neighbor's ripple then landed.  Cutting content off to the neighbor
         is Ctrl's gesture."""
         loc = self._keyed("clamp_loc", ((10, 0), (20, 1), (35, 4)))
         other = self._keyed("clamp_nbr", ((60, 0), (80, 5)))
@@ -3035,8 +3035,8 @@ class TestBoundsGrowRipplesTheNeighbourWhole(unittest.TestCase):
     @unittest.skipUnless(HAS_MAYA, "requires Maya")
     def test_a_tail_grow_on_contiguous_shots_keeps_every_key(self):
         """Every-frame baked content across a shared seam (a bake, a
-        respace(0) layout): the shot's keys stay, the neighbour's move whole,
-        and the one new key is the neighbour's opening pose re-keyed at its
+        respace(0) layout): the shot's keys stay, the neighbor's move whole,
+        and the one new key is the neighbor's opening pose re-keyed at its
         new start -- the fencepost split.  Linear motion makes any collision
         a refusal rather than a silent merge."""
         loc = self._keyed("baked_loc", tuple((t, float(t)) for t in range(0, 121)))
@@ -3210,7 +3210,7 @@ class TestASplitSeamPlaysOnAsItDid(unittest.TestCase):
     """BACKLOG 2026-09-07: pulling contiguous shots apart splits their shared
     sample -- the preceding shot keeps it, the following shot gets a copy at
     its new start -- and a DERIVED tangent on it re-derives on both sides from
-    the new neighbour.  Measured (``probe_gap0_split.py``): a SPLINE sample
+    the new neighbor.  Measured (``probe_gap0_split.py``): a SPLINE sample
     played 0.343 off in the preceding shot and 0.197 off in the following one,
     a CLAMPED one 0.196 and 0.394; AUTO (an extremum here) and LINEAR were
     exact.  The split now holds the original's IN half and the copy's OUT half
@@ -3353,7 +3353,7 @@ class TestASplitSeamPlaysOnAsItDid(unittest.TestCase):
     def test_a_tangent_the_split_did_not_move_keeps_its_type(self):
         """A half the split did not move keeps its type and lock rather than
         turning ``fixed``: LINEAR halves facing each shot still point at the
-        same neighbours."""
+        same neighbors."""
         crv, seq = self._curve("linear")
         seq.move_shot(1, 60)
         self.assertEqual(self._half(crv, 60, "outTangentType"), "linear")
@@ -3367,7 +3367,7 @@ class TestAMidMotionSeamKeepsBothSides(unittest.TestCase):
     NO key on it reshaped both shots.  A curve moving through the shared frame
     (keys 0/40/100 under A [0,50] and B [50,100]) had no sample to split, so
     every op that pulled B away re-timed the segment both shots shared: A's
-    last key gained a moved neighbour and its tangent re-derived from A's
+    last key gained a moved neighbor and its tangent re-derived from A's
     first frame on, the gap hold stepped A's tail, and B opened at another
     value -- measured A 1.21 off and B 1.10 for a 10-frame move.
 
@@ -3481,7 +3481,7 @@ class TestAMidMotionSeamKeepsBothSides(unittest.TestCase):
 
     def test_room_at_the_first_shots_tail(self):
         """The trailing pad wrote A's end before it rippled, so B read as no
-        neighbour and the split was never seen (keyed seams too)."""
+        neighbor and the split was never seen (keyed seams too)."""
         self._assert_both_play_on(
             lambda s: None, lambda s, a, b: s.add_shot_space(a, 10, edge="trailing")
         )
@@ -3793,7 +3793,7 @@ class TestTheSOLAcceptanceFindings(unittest.TestCase):
         return max(abs(x - y) for x, y in zip(before, self._played(crv, lo, hi)))
 
     def test_deleting_a_shot_keeps_both_neighbours_playing(self):
-        """The deleted shot's keys were its neighbours' too where a curve
+        """The deleted shot's keys were its neighbors' too where a curve
         crossed into them: the value its last key held over every shot
         after it, the ramp out of the previous shot's last key, the next
         shot's opening segment (production, gap 10: "A02" KEYS 78 off over
@@ -3901,7 +3901,7 @@ class TestTheSOLAcceptanceFindings(unittest.TestCase):
         halves only past 0.01 degrees: on the production curve a 1-frame
         slide re-derived 941's out slope by 0.003 degrees and B played
         0.0004 off (2 frames 0.0008, +3 frames 0.0012).  Maya's re-derivation
-        from unmoved neighbours is exact -- over every SOL op at gap 0 and 10
+        from unmoved neighbors is exact -- over every SOL op at gap 0 and 10
         each drift the hold was asked about was 0 or under 1e-12 -- so the
         hold now uses the plan writer's 1e-6 too."""
         cmds.file(new=True, force=True)
@@ -4325,7 +4325,7 @@ class TestExplicitPlacementsFollowTheClosingRule(unittest.TestCase):
 
 
 class TestAShiftRetimeKeepsItsFlushNeighbour(unittest.TestCase):
-    """A Shift retime (``resize_shot``) of a shot flush with its neighbour
+    """A Shift retime (``resize_shot``) of a shot flush with its neighbor
     retimes that shot only.  Bug (BACKLOG 2026-10-11): growing A's end, the
     ripple copied the seam sample onto B's new start and the retime scaled
     A's own onto it -- two keys at 60 (SOL: A01_1's end +8 stacked KEYS
@@ -4407,11 +4407,11 @@ class TestALinkedDuplicateRetimesOnce(unittest.TestCase):
 
 class TestAPlainEdgeShrinkKeepsItsFlushNeighbour(unittest.TestCase):
     """A plain edge shrink (``resize_shot_bounds``) of a shot flush with its
-    neighbour ripples that neighbour onto the new bound under the closing
+    neighbor ripples that neighbor onto the new bound under the closing
     rule: flush where the two poses agree, a frame short where they differ
     (maintainer 2026-10-11), and every shot plays on.  Bug (BACKLOG
     2026-10-11): a ramp crossing the seam keyless was compressed between the
-    edited shot's last key and the neighbour's first -- SOL "C02_2"
+    edited shot's last key and the neighbor's first -- SOL "C02_2"
     SOCKET_WRENCH 0.096 off over 55 frames; here A 0.13 and B 0.29 off."""
 
     def setUp(self):
@@ -4820,7 +4820,7 @@ class TestMoveToShotKeepsWhatStaysInTheSource(unittest.TestCase):
         )
         return seq, crv, q0
 
-    # 75 is no extreme: its slope comes from both neighbours.
+    # 75 is no extreme: its slope comes from both neighbors.
     TAIL = ((10, 3), (55, 0), (65, 2), (75, 4), (85, 6), (95, 1), (110, 5), (140, 0))
     HEAD = ((10, 3), (55, 6), (65, 5), (75, 3), (85, 1), (95, 0), (110, 5), (140, 0))
 
@@ -4844,7 +4844,7 @@ class TestMoveToShotKeepsWhatStaysInTheSource(unittest.TestCase):
 
 class TestMoveToShotCopiesASharedSeamSample(unittest.TestCase):
     """Move to Shot copies, not carries, a run's sample on a FLUSH seam: it
-    is the neighbour's pose too.  Bug (2026-10-11, a production scene at gap
+    is the neighbor's pose too.  Bug (2026-10-11, a production scene at gap
     0): "B12"'s last run opened on B11's end, SOLENOID's first key; carried
     away, every shot before played the new first key's extrapolation --
     4.85 off over 1734 frames."""
@@ -4995,7 +4995,7 @@ class TestABoundEnclosesFractionalContent(unittest.TestCase):
     frame past the first key and an end up to half a frame short of the last
     -- and a retime leaves keys on fractional frames.  Measured on the production assembly: a trim put "Step 4.1"'s start
     at 985 over its fade's first key at 984.556, which then sat in the span the
-    trim gave up, carried by the NEIGHBOUR's envelope from the next edit on.
+    trim gave up, carried by the NEIGHBOR's envelope from the next edit on.
     Content-enclosing bounds now snap outward (``ShotStore.snap`` down / up).
     Fixed: 2026-09-19
     """
@@ -5194,7 +5194,7 @@ class TestAShrinkingRetimeNeverScalesItsNeighbour(unittest.TestCase):
 
     Bug: ``resize_shot`` (and ``set_shot_duration``, since removed) rippled
     first whatever the direction -- the order a GROW needs (vacate the room, then scale into it).
-    On a shrink wider than the gap the ripple landed the neighbour's keys, and
+    On a shrink wider than the gap the ripple landed the neighbor's keys, and
     the pivot's own trailing-gap content, inside the span the pivot's content
     still occupied, and the scale then retimed them along with it: equal
     poses landing on the pivot's keys were merged away (a -6 duration change
@@ -5579,11 +5579,11 @@ class TestDirectionalTrim(unittest.TestCase):
     @unittest.skipUnless(HAS_MAYA, "requires Maya")
     def test_a_trim_takes_its_own_end_sample_out_of_the_neighbours_way(self):
         """The shot's claimed end sample follows the bound inward, or goes,
-        BEFORE the neighbour ripples back over the frames it sat on.
+        BEFORE the neighbor ripples back over the frames it sat on.
 
         Bug: the trim wrote the bound, rippled the next shot back and only
         then reconciled -- by which time the pivot's stepped end sample sat
-        between the neighbour's landed keys, where no plateau test could
+        between the neighbor's landed keys, where no plateau test could
         call it redundant, so it was disowned and left there mid-content.
         Measured 2026-09-06 on the production assembly: Trim Trailing Space
         on "Step 3.1" [81, 431] moved the end to 401 and "Shot 3.3" to
@@ -5663,7 +5663,7 @@ class TestDirectionalTrim(unittest.TestCase):
     @unittest.skipUnless(HAS_MAYA, "requires Maya")
     def test_a_trim_cuts_the_end_sample_of_a_member_flat_through_the_shot(self):
         """A member flat through the shot has a sample on its end that holds
-        nothing.  It is neither left where the neighbour's content is about
+        nothing.  It is neither left where the neighbor's content is about
         to arrive nor carried to the new bound (where it would hold nothing
         again, and stand in the sequencer as the member's only "key"): it is
         cut as the bound leaves it, claim and all (2026-09-07)."""
@@ -5823,7 +5823,7 @@ class TestDirectionalTrim(unittest.TestCase):
 class TestAGapKeepsItsWidth(unittest.TestCase):
     """A gap changes width only when the gap itself is dragged.
 
-    Bug: `resize_shot_bounds` rippled the neighbours only for a GROWING
+    Bug: `resize_shot_bounds` rippled the neighbors only for a GROWING
     edge, so every shrink silently widened the adjacent gap — the one place
     a gap resized without anyone asking.  A shot resize now ripples in both
     directions, so all downstream shots and gaps follow the bound.
@@ -5884,8 +5884,8 @@ class TestAGapKeepsItsWidth(unittest.TestCase):
         """Bounds-only means the keys never move -- and since 2026-09-06 the
         bound never passes them either: a plain shrink stops at the shot's
         content, exactly as the trim does, because keys it stranded were left
-        where the neighbour's ripple then landed.  Cutting content off to the
-        neighbour is Ctrl's gesture; ``clamp=False`` is the engine's."""
+        where the neighbor's ripple then landed.  Cutting content off to the
+        neighbor is Ctrl's gesture; ``clamp=False`` is the engine's."""
         cmds.setKeyframe(str(self.a), at="translateX", time=90, value=3)
         self.seq.resize_shot_bounds(0, 0, 80)
         self.assertEqual(self.seq.shot_by_id(0).end, 90.0, "held at the last key")
@@ -5902,7 +5902,7 @@ class TestASlideNeverCrossesANeighbour(unittest.TestCase):
 
     Bug: `slide_shot` / `move_shot` / `set_shot_start` moved the shot whole
     and rippled only the side they were told to, so a slide TOWARD the other
-    side went straight over the neighbour.  The store then held two shots
+    side went straight over the neighbor.  The store then held two shots
     claiming one span, which makes key ownership — and every envelope derived
     from it — ambiguous, and the panel drew the shot ending mid-content.
     Production case: an outer gap drag pulled "Step 4.8" 212 frames earlier,
@@ -5961,7 +5961,7 @@ class TestASlideNeverCrossesANeighbour(unittest.TestCase):
         self._assert_no_overlap()
 
     def test_a_slide_into_real_room_still_moves(self):
-        """The clamp only holds at a neighbour — open room still absorbs it."""
+        """The clamp only holds at a neighbor — open room still absorbs it."""
         self.seq.store.shots[1].start = 140
         self.seq.store.shots[1].end = 240
         self.seq.slide_shot(1, 120, direction="downstream")
@@ -6999,7 +6999,7 @@ class TestShotStoreListeners(unittest.TestCase):
 
 
 class TestColumnMap(unittest.TestCase):
-    """Test ColumnMap serialisation round-trip and custom-alias parsing."""
+    """Test ColumnMap serialization round-trip and custom-alias parsing."""
 
     def test_to_dict_round_trip(self):
         """to_dict → from_dict produces an identical ColumnMap."""
@@ -7008,7 +7008,7 @@ class TestColumnMap(unittest.TestCase):
         self.assertEqual(original, restored)
 
     def test_custom_aliases_round_trip(self):
-        """Custom header aliases survive serialisation."""
+        """Custom header aliases survive serialization."""
         custom = ColumnMap(
             step_id=("ID",),
             description=("Description", "Desc"),
@@ -8468,9 +8468,9 @@ class TestKeyMoveTangentFidelity(unittest.TestCase):
     def test_move_object_keys_preserves_default_tangent_types(self):
         """The recreate path must not convert auto/linear tangents to fixed.
 
-        Auto tangent *angles* are derived from the neighbouring keys, so they
+        Auto tangent *angles* are derived from the neighboring keys, so they
         legitimately recompute once the cluster sits beside a different
-        neighbour; the tangent TYPE and the lock/breakdown flags must not.
+        neighbor; the tangent TYPE and the lock/breakdown flags must not.
         """
         cube = cmds.polyCube(name="defaultTans")[0]
         for t, v in ((1, 0.0), (5, 5.0), (10, 2.0)):
@@ -8596,7 +8596,7 @@ class TestOrderedRippleClearsUnownedKeys(unittest.TestCase):
 
     The key sits in the gap after a shot that does not move, so the shot
     sliding back onto it carried nothing of it: it landed over the key and
-    played it (B 0.5 where it played 1.0), the travelling keys passing it.
+    played it (B 0.5 where it played 1.0), the traveling keys passing it.
     Maintainer 2026-10-12, "same as respace": the seam keeps a frame and the
     gap's keys are retimed into it, the poses on both bounds pinned first
     (pythontk ``_retime_closed_gap``).  A band move, a plain slide and a
@@ -8715,7 +8715,7 @@ class TestShotEdgeClampsAtNeighbour(unittest.TestCase):
     Two shots claiming one span makes key ownership, and every envelope
     derived from it, ambiguous.  Without *push* the edge can only eat the
     adjacent gap (at zero gap, nothing); with it -- the Ctrl drag since
-    2026-10-06 -- the neighbour's bound gives way instead, so the two stay
+    2026-10-06 -- the neighbor's bound gives way instead, so the two stay
     flush and never overlap.  (``ShotSequencer.set_shot_edge``; the
     controller's ``_set_shot_edge`` it replaced pinned the same clamp.)
     """
@@ -8861,7 +8861,7 @@ class TestUndoPairing(unittest.TestCase):
         self.assertFalse(store.has_boundary_snapshot())
 
     def test_empty_chunk_leaves_the_previous_entry_on_top(self):
-        """The Maya behaviour the pairing -- and the no-op step -- exist for."""
+        """The Maya behavior the pairing -- and the no-op step -- exist for."""
         store = self._store()
         loc = cmds.spaceLocator(name="prev_loc")[0]
         cmds.setKeyframe(loc, at="translateX", t=1, v=0)
@@ -9567,7 +9567,7 @@ class TestRespacePreservesEachShot(unittest.TestCase):
         """Maya's ``step`` discards an out-tangent's angle and weight, so a
         hold released on a FIXED tangent came back flat -- and the seam key
         next to a pin is fixed (``setKeyframe -insert`` fixes the inserted
-        key's neighbours).  Measured 2026-10-05: a merge that released the
+        key's neighbors).  Measured 2026-10-05: a merge that released the
         hold on 10 played A's last 10 frames 0.8 off.  A locked tangent is
         one slope through its key, so the release restores the out side from
         the in side."""
@@ -9739,7 +9739,7 @@ class TestMovingShotCarriesItsEnvelope(unittest.TestCase):
     The movers act on the scene's keyed content within ``[env_start,
     env_end)`` -- never on ``shot.objects`` alone, which would leave an
     object keyed there but absent from the list behind: the shot moves and
-    part of its animation does not, landing inside a neighbour.
+    part of its animation does not, landing inside a neighbor.
     Measured on a production assembly — one "resize all gaps" stranded 146
     keys across 6 of 12 shots, and one shot whose entire membership was
     unresolvable (renamed rig) moved 341 frames carrying nothing.
@@ -9844,7 +9844,7 @@ class TestMovingShotCarriesItsEnvelope(unittest.TestCase):
 
         Where the preceding shot has no key on the curve at all, the sample
         is the following shot's opening pose alone — it moves with that shot
-        rather than being left behind on a curve its neighbour has no stake
+        rather than being left behind on a curve its neighbor has no stake
         in.  (Regression: a first cut duplicated it, stranding a stray key.)
         """
         loc = self._keyed("b_only_loc", (40, 50, 60))  # nothing before 40
@@ -10325,7 +10325,7 @@ class TestShotLifecycle(unittest.TestCase):
         self.assertEqual(self._ranges(), [("C", 80.0, 100.0)])
 
     def test_delete_of_the_last_shot_takes_its_trailing_content(self):
-        """The final shot's envelope runs past its end, and the cut honours
+        """The final shot's envelope runs past its end, and the cut honors
         it; A keeps the pose ``lastB`` stood in before B (its pin)."""
         a = self._cube("lastA", {1: 0, 20: 1})
         b = self._cube("lastB", {40: 0, 60: 1, 80: 2})  # 80 is a trailing tail
@@ -11080,7 +11080,7 @@ class TestSlidingARunKeepsItsOwnShape(unittest.TestCase):
     segment's starting key tangent flattening, a little more each drag.
     """
 
-    #: Derived tangent types -- the ones Maya reads from both neighbours.
+    #: Derived tangent types -- the ones Maya reads from both neighbors.
     DERIVED = ("spline", "auto", "clamped", "plateau")
 
     def setUp(self):
@@ -11221,7 +11221,7 @@ class TestLandingOnOccupiedFrames(unittest.TestCase):
         span the gap are already flat.
 
         With smooth (spline) tangents the middle key is what PINS the plateau:
-        remove it and the surviving segment bows between its neighbours, and
+        remove it and the surviving segment bows between its neighbors, and
         their angles are recomputed to boot.  Absorbing it therefore silently
         edits a curve the drag never touched -- reported from production as
         the dragged segment's starting key "going flat", drifting a little
@@ -11249,7 +11249,7 @@ class TestLandingOnOccupiedFrames(unittest.TestCase):
         Here the previous key STEPS, so the segment left behind plays
         constant either way -- but that key's IN tangent is ``spline``, and
         Maya derives a spline slope from the keys on BOTH sides.  Cutting the
-        hold therefore reshapes the tangent on the neighbour's far side,
+        hold therefore reshapes the tangent on the neighbor's far side,
         which is what marched one production visibility key from 2.12 to 0.81
         degrees over four unrelated group drags.
         """
@@ -11400,7 +11400,7 @@ class TestLandingOnOccupiedFrames(unittest.TestCase):
 
     def test_a_same_value_merge_never_reorders_a_displaced_block(self):
         """A displaced key merges into a same-valued key it would be pushed
-        onto only when it is ALONE (the old seam pose onto the neighbour's
+        onto only when it is ALONE (the old seam pose onto the neighbor's
         identical opening pose): the rest of a block are still pushed by the
         same delta, past the key the merged one joined -- 50 (5), 55 (8) ahead
         of 56 (5) came out 56 (5), 61 (8), the return to 5 after the 8 gone."""
@@ -11460,7 +11460,7 @@ class TestGroupMoveOrderIsRigid(unittest.TestCase):
     translation stays rigid.  Applied in the order a scene's ``selectedItems``
     happened to yield, one clip's landing fell inside a pending clip's SOURCE
     range and got dragged a second time -- the group came apart, which is what
-    a multi-select drag looked like whenever it travelled further than the gap
+    a multi-select drag looked like whenever it traveled further than the gap
     between two of its clips.
     """
 
@@ -11522,7 +11522,7 @@ class TestClipOverrunIsNotRippledTwice(unittest.TestCase):
     time and the clip landed at drag + ripple.  Found on a production
     assembly: a sequence dragged +20 past the shot end came out +38, its keys
     interleaved with the next shot's and their auto tangents recomputed in the
-    new neighbourhood -- which is what "my start tangents went flat" was.
+    new neighborhood -- which is what "my start tangents went flat" was.
     """
 
     def setUp(self):
@@ -11566,7 +11566,7 @@ class TestClipOverrunIsNotRippledTwice(unittest.TestCase):
 
     def test_the_whole_key_record_arrives_at_the_right_frame(self):
         """Position and tangent record are one claim: the double-move landed
-        the keys in a neighbourhood that re-derived their tangents, so a test
+        the keys in a neighborhood that re-derived their tangents, so a test
         that only checked types could not tell the two orders apart."""
         a = self._cube("ovrE", {10: 0, 15: 4, 20: 1})
         cmds.keyTangent(f"{a}.translateX", edit=True, itt="linear", ott="linear")
@@ -12008,7 +12008,7 @@ class TestSwapAndCopyShotKeys(unittest.TestCase):
         self.assertEqual(self.keys("sw_b"), [(40, 0), (50, 5), (60, 0)])
         self.assertEqual(self.keys("sw_a"), [(70, 0), (80, 5), (90, 0)])
         first, last = self.seq.sorted_shots()[0], self.seq.sorted_shots()[-1]
-        # The animated member travelled; the manifest's stayed with the step.
+        # The animated member traveled; the manifest's stayed with the step.
         self.assertEqual(
             (first.objects, first.metadata), (["doc_a", "sw_c"], {"step": "1"})
         )

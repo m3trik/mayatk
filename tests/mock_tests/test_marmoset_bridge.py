@@ -394,7 +394,7 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
         # bake_low contributes mesh_c -> 'target' (parent chain).
         # loose_low has _low in its OWN name -> 'target' (own-name match).
         # The values are the sidecar's wire format, read verbatim by the
-        # Toolbag-side ``split_source_target`` -- an unrecognised word there
+        # Toolbag-side ``split_source_target`` -- an unrecognized word there
         # is silently ignored, so they're asserted literally.
         self.assertEqual(
             out,
@@ -803,7 +803,7 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
         self.assertIn("MAP_AO = True", rendered)
 
     def test_auto_maps_overrides_the_per_map_toggles(self):
-        """The widgets are greyed while Auto is on -- their values must not win."""
+        """The widgets are grayed while Auto is on -- their values must not win."""
         rendered = self._render_auto(
             {"mat": {"roughness": "c:/t/mat_Roughness.png"}},
             MAP_ALBEDO=True,
@@ -856,7 +856,7 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
     def test_auto_maps_says_the_per_map_toggles_are_not_read(self):
         """Auto is ON by default, so a caller can supersede itself.
 
-        The panel greys those rows, which says it on screen; a scripted
+        The panel grays those rows, which says it on screen; a scripted
         ``send(params={"MAP_NORMAL": False})`` has only the log, so the one
         line auto always emits has to carry the disclosure.
         """
@@ -1069,9 +1069,9 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
     def test_auto_maps_greys_exactly_the_toggles_it_replaces(self):
         """The governed list and the roster must describe the same set.
 
-        The registry greys every ``MAP_*`` row; ``derive_auto_maps`` resolves
+        The registry grays every ``MAP_*`` row; ``derive_auto_maps`` resolves
         every key in ``MAP_KEY_TYPES``. A toggle in one list but not the other
-        is either greyed while still steering the bake, or live while being
+        is either grayed while still steering the bake, or live while being
         overridden -- both silent, and both indistinguishable from a working
         panel until someone compares a bake to what the checkboxes said.
         """
@@ -1086,10 +1086,10 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
         self.assertEqual(governed["AUTO_CAGE"], {"CAGE_OFFSET"})
 
     def test_cage_offset_range_survives_a_centimetre_scene(self):
-        """A distance in SCENE UNITS must not carry a metres-scale clamp.
+        """A distance in SCENE UNITS must not carry a meters-scale clamp.
 
         A 1.0 maximum made the control unable to reach source geometry
-        standing 4-9 cm off its target in a centimetre scene (ROOM_ENV):
+        standing 4-9 cm off its target in a centimeter scene (ROOM_ENV):
         the detail was absent from the bake and the one control that looked
         responsible was already at its maximum.
         """
@@ -1100,7 +1100,7 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
     def test_the_auto_toggles_are_on_by_default(self):
         """Both defaults answer a question the scene can answer for itself.
 
-        AUTO_CAGE: no fixed offset is right in both a centimetre and a metre
+        AUTO_CAGE: no fixed offset is right in both a centimeter and a meter
         scene. AUTO_MAPS: a fixed roster bakes flat files for channels the
         source has no texture in and misses ones it does carry.
         """
@@ -1328,7 +1328,7 @@ class TestBakeTemplateGrouping(unittest.TestCase):
         self.assertEqual(baker.groups[0].target.maxOffset, 0.02)
 
     def test_a_manual_offset_too_small_for_the_geometry_is_flagged(self):
-        """The ROOM_ENV failure: a 0.02 cage in a centimetre scene reaches
+        """The ROOM_ENV failure: a 0.02 cage in a centimeter scene reaches
         nothing that stands off the target, and said nothing about it."""
         import io
         import contextlib
@@ -1650,7 +1650,7 @@ class TestResolveToolbagLogPath(unittest.TestCase):
 )
 class TestClassifyLogLine(unittest.TestCase):
     """Each Toolbag log line must route to the right severity so the
-    bridge panel colour-codes errors visibly (red) and skips (yellow)."""
+    bridge panel color-codes errors visibly (red) and skips (yellow)."""
 
     def assertLevel(self, expected_level, line):
         result = ToolbagLog.classify_log_line(line)

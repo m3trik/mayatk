@@ -73,7 +73,7 @@ class ChannelBox:
         names and values) lives on the root control itself.
 
         Calls ``processEvents()`` first to let Maya finish any pending
-        widget rebuilds, which stabilises the C++ pointer.
+        widget rebuilds, which stabilizes the C++ pointer.
 
         Parameters:
             require_rows (bool): Return None while the model has no rows.

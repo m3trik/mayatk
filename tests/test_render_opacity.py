@@ -683,7 +683,7 @@ class TestChannelRecords(MayaTkTestCase):
 
     def test_apply_replaces_an_importer_shaped_compound(self):
         """Maya's FBX importer spells a Blender vector property as a double3
-        with ``0/1/2`` leaves; the declared colour must still land."""
+        with ``0/1/2`` leaves; the declared color must still land."""
         from mayatk.mat_utils.render_opacity.render_effects import RenderEffects
 
         cube = cmds.polyCube(name="fbx_cube")[0]
@@ -895,10 +895,10 @@ class TestHighlightChannel(MayaTkTestCase):
         self.assertFalse(cmds.keyframe(f"{self.cube}.visibility", q=True, kc=True))
 
     def test_create_writes_the_recipes_default_colours(self):
-        """Two files state this colour: the attribute preset Create authors
+        """Two files state this color: the attribute preset Create authors
         from, and the effect recipe's defaults -- what the Render Effects
         panel's row shows before anything is picked (tentacle's panel test pins
-        its seeds to the recipe). Drift between them shows one colour and
+        its seeds to the recipe). Drift between them shows one color and
         writes another, and nothing else would catch it."""
         RenderEffects.create(objects=[self.cube], mode="attribute", channel="highlight")
 
@@ -1209,7 +1209,7 @@ class TestEffectWriters(MayaTkTestCase):
         self.assertEqual(self._rgb("highlightColorDim"), [0.0, 0.0, 0.5])
 
     def test_an_existing_channel_keeps_its_colours(self):
-        """A revised object keeps its colours through a rebuild."""
+        """A revised object keeps its colors through a rebuild."""
         RenderEffects.create(objects=[self.cube], mode="attribute", channel="highlight")
         RenderEffects.set_channel_color([self.cube], (0.0, 1.0, 0.0))
         recipe = ptk.EffectRecipe(pulse_bright=(1, 0, 0))
@@ -1233,9 +1233,9 @@ class TestEffectWriters(MayaTkTestCase):
 
 
 class TestChannelColourRevision(MayaTkTestCase):
-    """Re-colouring an authored highlight after the pulses were keyed.
+    """Re-coloring an authored highlight after the pulses were keyed.
 
-    The colour is its own attribute rather than part of the curve, which is
+    The color is its own attribute rather than part of the curve, which is
     what lets a signed-off look change without a re-key.
     """
 
@@ -1310,11 +1310,11 @@ class TestChannelColourRevision(MayaTkTestCase):
 
 
 class TestHighlightColourStops(MayaTkTestCase):
-    """The highlight rides BETWEEN two authored colours.
+    """The highlight rides BETWEEN two authored colors.
 
     The bright end is what the object reads at intensity 1, the dim end at 0.
     Before the dim end existed the low half of a pulse was the ABSENCE of a
-    colour, so an artist asking for the opposing half had nothing to set.
+    color, so an artist asking for the opposing half had nothing to set.
     """
 
     def setUp(self):
@@ -1323,7 +1323,7 @@ class TestHighlightColourStops(MayaTkTestCase):
         RenderEffects.create(objects=[self.cube], mode="attribute", channel="highlight")
 
     def _rgb(self, attr):
-        # 6 decimals, the precision the tool states and compares colours to.
+        # 6 decimals, the precision the tool states and compares colors to.
         # At 3 the seed reads as its own rounding and a real drift hides.
         return [round(c, 6) for c in cmds.getAttr(f"{self.cube}.{attr}")[0]]
 
@@ -1334,7 +1334,7 @@ class TestHighlightColourStops(MayaTkTestCase):
             )
 
     def test_the_dim_end_seeds_black(self):
-        """Which is what collapses the two-end ramp to the one-colour shape
+        """Which is what collapses the two-end ramp to the one-color shape
         this channel had before the end existed."""
         self.assertEqual(self._rgb("highlightColorDim"), [0.0, 0.0, 0.0])
 

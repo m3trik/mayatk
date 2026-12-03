@@ -4,7 +4,7 @@
 
 Maya answers a length in one of two units, by HOW it is asked:
 
-* its INTERNAL unit, the centimetre, whatever the working unit: the API
+* its INTERNAL unit, the centimeter, whatever the working unit: the API
   (``MFnMesh``, ``MTransformationMatrix``), ``xform -matrix``, ``getAttr`` of a
   matrix, and a distance a renderer reads straight off a plain float
   (``aiRadius``, an area light's local 2x2 plate);
@@ -17,10 +17,10 @@ plain number (a stamp, a record) holds whatever unit was current when it was
 written, so it must say which.
 
 The Scene Exporter switches the working unit (``set_linear_unit``) before it
-produces the records, so a value and a unit read apart disagree: a metre export
-once labelled every centimetre light position metres. Each conversion here
+produces the records, so a value and a unit read apart disagree: a meter export
+once labeled every centimeter light position meters. Each conversion here
 names the kind of query that produced the value and runs at the moment the
-value is read. A deliverable record ships metres (``ptk.SceneRecords``).
+value is read. A deliverable record ships meters (``ptk.SceneRecords``).
 """
 import contextlib
 import math
@@ -37,14 +37,14 @@ import pythontk as ptk
 class Units(ptk.HelpMixin):
     """Lengths and angles between Maya's units and the ones a deliverable ships.
 
-    A *source* or *target* is ``"internal"`` (the centimetre; radians for an
+    A *source* or *target* is ``"internal"`` (the centimeter; radians for an
     angle), ``"working"`` (the working unit now) or a unit name -- ``"cm"``,
     ``"m"``, ``"in"`` ... (:attr:`ptk.MathUtils.LENGTH_UNIT_FACTORS`), or
     ``"deg"``, ``"rad"``, ``"min"``, ``"sec"`` for an angle. Values are a
     number or a (nested) sequence of numbers; ``None`` passes through.
     """
 
-    #: Metres in Maya's internal linear unit, the centimetre.
+    #: Meters in Maya's internal linear unit, the centimeter.
     INTERNAL_M: float = 0.01
     #: Radians in one of each angle unit Maya can work in.
     RADIANS_PER: dict = {
@@ -64,9 +64,9 @@ class Units(ptk.HelpMixin):
 
         Inside, Maya takes and answers every value in those units, and a MEL
         expression or a connection made inside fixes its conversion to them
-        (measured: an expression made in metres evaluates in metres after a
-        switch to centimetres). So a tool whose stored numbers are in fixed
-        units -- the articulated rig's plan, in centimetres and degrees -- runs
+        (measured: an expression made in meters evaluates in meters after a
+        switch to centimeters). So a tool whose stored numbers are in fixed
+        units -- the articulated rig's plan, in centimeters and degrees -- runs
         right in a scene that works in any. A unit switch is not undoable:
         undo and redo replay the block's edits and leave the user's units be.
         """
@@ -80,7 +80,7 @@ class Units(ptk.HelpMixin):
 
     @classmethod
     def metres_per(cls, unit: str = "internal") -> float:
-        """Metres in one *unit* (``"internal"``, ``"working"`` or a unit name).
+        """Meters in one *unit* (``"internal"``, ``"working"`` or a unit name).
 
         Raises:
             ValueError: An unknown unit name.
@@ -98,8 +98,8 @@ class Units(ptk.HelpMixin):
         """A length (or lengths) from *source* units to *target* units.
 
         Example:
-            Units.convert(m[12:15])  # a world matrix's translation, in metres
-            Units.convert(1.0, "m", "working")  # a metre, as cmds.xform takes it
+            Units.convert(m[12:15])  # a world matrix's translation, in meters
+            Units.convert(1.0, "m", "working")  # a meter, as cmds.xform takes it
         """
         return cls._scaled(value, cls.metres_per(source) / cls.metres_per(target))
 

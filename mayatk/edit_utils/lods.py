@@ -44,7 +44,7 @@ class LodUtils(ptk.HelpMixin):
 
     #: The camera a new ``lodGroup`` switches by in the viewport.
     CAMERA = "persp"
-    #: The :meth:`generate` keywords this host honours (a shared panel greys
+    #: The :meth:`generate` keywords this host honors (a shared panel grays
     #: the rest): polyReduce holds borders, hard edges and UV borders.
     GENERATE_OPTIONS = ("levels", "ratio", "preserve_borders", "preserve_hard_edges", "preserve_uv_borders")
 

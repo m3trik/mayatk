@@ -485,7 +485,7 @@ class NodeUtils(ptk.HelpMixin):
                 # filtered with ``ls -shapes`` -- NOT with a surface-type list,
                 # which would silently drop a shaded non-surface (a fluidShape
                 # takes a shading engine; measured) that the direct-child branch
-                # above accepts. ``noIntermediate`` IS honoured here (measured
+                # above accepts. ``noIntermediate`` IS honored here (measured
                 # on a deformed mesh's orig shape).
                 descendants = (
                     cmds.listRelatives(

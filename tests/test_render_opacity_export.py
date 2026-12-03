@@ -849,8 +849,8 @@ class TestRenderEffectsExport(MayaTkTestCase):
     def test_a_preview_overlay_carries_the_boxes_colours_into_the_glb(self):
         """The WebXR preview action's whole path short of the browser: a real
         selection export of an object with NO keys, overlaid with the panel's
-        plan, builds a GLB whose emissive channel rides between the colours the
-        box was set to -- and a second build with other colours differs. Live
+        plan, builds a GLB whose emissive channel rides between the colors the
+        box was set to -- and a second build with other colors differs. Live
         report (2026-09-13): every push looked the same whatever Bright and Dim
         were set to."""
         import pythontk as ptk
@@ -1193,7 +1193,7 @@ class TestRenderEffectsRealExport(MayaTkTestCase):
         self.assertIn((9.0, 0), gate_a)
         self.assertEqual(gate_b[0], (0.0, 0))
         self.assertIn((5.0, 1), gate_b)
-        # The pulse peaks in the colour it was keyed with.
+        # The pulse peaks in the color it was keyed with.
         peak = max(a[("glower", "highlight")][1], key=sum)
         self.assertEqual(tuple(round(c, 3) for c in peak), (1.0, 0.5, 0.0))
 

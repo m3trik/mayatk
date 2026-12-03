@@ -47,7 +47,7 @@ unambiguous.
 
 ## What the routes carry today
 
-- **Texture**: the silhouette PNG is the plane material's base-colour texture, so *Embed Textures* ships it in the FBX and the GLB sidecar's base-colour / alpha-mode sections rebuild the material for the viewer. Unity's import binds an embedded texture to the created material as a **sub-asset**; the template importer looks the record's texture up in the project by name, falls back to that bound sub-asset, and rewires the material to a pipeline-correct unlit-transparent shader (`ConfigureUnlitTransparent`: URP / HDRP / built-in). Import settings can be pinned only on a **loose** PNG, and only on its first import: `OnPreprocessTexture` recognises the `_shadow` stem and sets alpha-is-transparency, sRGB and mipmaps. A sub-asset gets Unity's defaults (sRGB, platform compression) with no hook.
+- **Texture**: the silhouette PNG is the plane material's base-color texture, so *Embed Textures* ships it in the FBX and the GLB sidecar's base-color / alpha-mode sections rebuild the material for the viewer. Unity's import binds an embedded texture to the created material as a **sub-asset**; the template importer looks the record's texture up in the project by name, falls back to that bound sub-asset, and rewires the material to a pipeline-correct unlit-transparent shader (`ConfigureUnlitTransparent`: URP / HDRP / built-in). Import settings can be pinned only on a **loose** PNG, and only on its first import: `OnPreprocessTexture` recognizes the `_shadow` stem and sets alpha-is-transparency, sRGB and mipmaps. A sub-asset gets Unity's defaults (sRGB, platform compression) with no hook.
 - **Records**: `shadows` on the `data_export` carrier — v1 was `{name, texture, intensity}` per plane, v2 added what an engine needs to place the plane itself, and v3 (below) gives every plane its horizon map and its fade's terms; records join to nodes by name, like the lightmap channel, and a reader refuses a version it does not know (re-export).
 - **Animation**: a baked plane's placement rides as transform keys (a reader with `follow_source` re-places it from the source and contact instead). The fade is no animation: the record states its terms (`intensity`, `falloff_power`, `fade_height`, `source_ramp`) and every reader evaluates it each frame (`ShadowProjection.fade`); the plane's material previews it in the DCC (its `<plane>_fade` node, composed over the plane's own `opacity`, which stays the authored value), so no take keys it and no shadow plane rides `render_effects`.
 - **The source**: a locator or a real light. A real light exports on the FBX route; on the GLB route FBX2glTF keeps its transform as a plain node (this pipeline writes no `KHR_lights_punctual`), and a locator is a plain node on both. Either way the engine has the source's transform at runtime, by name — nothing about the light needs baking.
@@ -91,7 +91,7 @@ in azimuth, and no way to express where within a view's bin the shape sits.
 
 A horizon map stores, per ground texel and per azimuth bin, the elevation
 interval the occluder blocks. Between bins the shader blends the two
-neighbouring intervals. That blend is right in **elevation** — the far edge of
+neighboring intervals. That blend is right in **elevation** — the far edge of
 a box's shadow lengthens and shortens smoothly as the light rises and falls —
 but in **azimuth** it is a crossfade. Take a thin pole and a light half way
 between bins k and k+1: the texels that see the pole in bin k get its
@@ -100,7 +100,7 @@ texels along the true bearing get nothing from either. With the bake sampling
 a ray per bin that is two faint ghost lines along the bin directions; with a
 bake taking the whole wedge it is two fans at half alpha. Either is a double
 exposure — R3 — and the fix is not a larger K: two chair legs 0.4 m apart
-subtend 22.5° at one metre, so K = 16 merges them from a metre out and K = 64
+subtend 22.5° at one meter, so K = 16 merges them from a meter out and K = 64
 from four.
 
 The missing information is *where within the bin the occluder sits*. Store it.
@@ -114,10 +114,10 @@ Per ground texel `t` and per azimuth bin `k` of K, four 8-bit values:
   the lateral edges of the shadow come out where the light's bearing enters
   and leaves `[φa, φb]`, so a thin pole casts one line on the true bearing.
 - `lo, hi` — the **elevation interval** the occluder blocks along the ray at
-  the coverage's centre `(φa + φb)/2` (0° to 90° at 0.35° steps): `[0, θ]`
+  the coverage's center `(φa + φb)/2` (0° to 90° at 0.35° steps): `[0, θ]`
   outside a grounded footprint, `[θ, 90°]` under an overhang, `[θ1, θ2]` for
-  a slab seen edge-on. Sampled on the coverage centre rather than the bin
-  centre so it always lands on the occluder.
+  a slab seen edge-on. Sampled on the coverage center rather than the bin
+  center so it always lands on the occluder.
 
 The shader, per pixel (fragment and source in the target's frame):
 
@@ -137,7 +137,7 @@ alpha  = intensity · covφ · cove
 Two fetches and about thirty ALU. An empty bin is all zeros (`φa = φb`,
 `lo = hi`): an *overlap* of zero, never a smoothstep that leaks. Tiles are
 sampled bilinear with the UV clamped to the tile's inner half texel, no
-mipmaps, so filtering never crosses into a neighbouring bin. The interval is
+mipmaps, so filtering never crosses into a neighboring bin. The interval is
 continuous across footprint and overhang edges — outside a grounded box it
 tends to `[0, 90°]` at the wall and under it is `[0, 90°]`; outside a table
 top `[atan(h/d_far), atan((h+t)/d_near)]` closes to `[atan(h/d_far), 90°]`
@@ -147,20 +147,20 @@ an interval down to nothing over one texel: a soft edge where the penumbra
 already is. Elevation near the zenith is stable: every bin agrees at 90°.
 
 What one interval per bin cannot say: two members at *different azimuths in
-the same bin* (two legs from a metre away at K = 16) merge into their hull —
+the same bin* (two legs from a meter away at K = 16) merge into their hull —
 one wider, correctly placed shadow instead of two — and two blocking layers
 with a gap on the *same* ray (a lamp's base and its shade, a stool's footrest
 ring) over-block the gap. Tables, chairs, sofas and shelves with solid sides
 are one contiguous interval per ray and come out exact. A jump in `hi`
-between neighbouring bins (a chair's seat in one bin, its back in the next)
-is lerped across the bin: a bevelled corner instead of a step. All of these
+between neighboring bins (a chair's seat in one bin, its back in the next)
+is lerped across the bin: a beveled corner instead of a step. All of these
 are bounded by K, and the reference test below measures them per prop.
 
 **Bake — two height fields, not a triangle sweep.** Rasterize the target
 from above and from below into `z_top` and `z_bot` over its footprint (a
 z-buffer variant of the rasterizer's triangle fill; 32² to 64²). Then, per
 texel: the coverage `[φa, φb]` per bin from the footprint outline's angular
-extremes within the wedge, and `[lo, hi]` by marching the coverage-centre ray
+extremes within the wedge, and `[lo, hi]` by marching the coverage-center ray
 through the two fields (`hi = max atan(z_top / d)`, `lo = min atan(z_bot /
 d)`). Measured on a chair-sized 32² footprint at K = 16, dense per-texel
 reduction over the whole footprint, numpy 2.4, one desktop:
@@ -205,7 +205,7 @@ The alpha channel is *data* — the import flags below keep it so.
 **Reference and oracle.** A numpy `alpha(texel, light)` of the map is the
 reference every shader is pinned to. Its own oracle is `rasterize_shadow` at
 random source positions (70 ms per direction for 2 000 triangles at 256²,
-measured): at bin-centre bearings the umbra must match within a texel; at
+measured): at bin-center bearings the umbra must match within a texel; at
 random bearings the test *reports* the fraction of texels that disagree and
 the far-edge error, and asserts the bound. That same number drives an
 **adaptive K**: bake at 16, measure, double while the error exceeds the
@@ -242,7 +242,7 @@ a pop is acceptable. **C** is retired: dominated on every row.
    entry — the `lightmaps` shape, on `shadows` — tells the viewer
    which material's `emissiveMap` is a map, to set `NoColorSpace`, no
    mipmaps and clamp, and to clear the slot. The projected silhouette stays in
-   base colour, which is the fallback (R6). Two constraints: the plane's GLB
+   base color, which is the fallback (R6). Two constraints: the plane's GLB
    material must stay a PBR material (three.js drops `emissiveTexture` for
    `KHR_materials_unlit`; this pipeline never writes it), and the embedded
    sub-asset copy is never the one bound, because its settings cannot be
@@ -372,7 +372,7 @@ later without touching the phases.
 | Mobile texture format | RGBA8 uncompressed, pinned per platform the way the lightmap importer pins its formats; block formats only after the reference test measures them | `ShadowPlaneImporter.OnPreprocessTexture`, `_horizon` stem |
 | Carrier | The `shadows` record by name on the `data_export` carrier, its maps embedded in the FBX; on the GLB route the record verbatim in the root `extras` and each file it names as media (`SceneRecords.GLB_MEDIA`), resolved by name | DCC `export_record`, `ShadowPlaneImporter`, `MeshConvert.apply_glb_shadows`, the viewer's `shadow_rig` |
 | Runtime placement | `followSource` on the plane, default on: the engine places the quad from the source when the record names one and the node exists, else the baked keys play | plane attribute → record `follow_source` |
-| Planes per selection | `Combined` (today's behaviour) or `Per object` | panel `Planes:` combo, `ShadowRig.create_per_object` |
+| Planes per selection | `Combined` (today's behavior) or `Per object` | panel `Planes:` combo, `ShadowRig.create_per_object` |
 | Atlas | `Shared` when two or more planes of a type exist, `Off` below that, `Instanced` as an export option | panel `Atlas:` combo, `ShadowRig.pack_atlas` |
 | Label | *Horizon* — shipped; the combo listed it as *Morphing* while planned | `RIG_BUILDERS` |
 
@@ -454,7 +454,7 @@ Each phase ships on its own and lands behind the previous one's tests.
    `from_rgba(pixels, params)`; `ImgUtils.rasterize_height_fields(meshes,
    size, *, up)` for the top and bottom z-buffers, beside `rasterize_shadow`.
    Tests in `test_shadow_horizon.py`, on box, table, chair and thin-pole
-   fixtures: bin-centre umbra within one texel of `rasterize_shadow`; random
+   fixtures: bin-center umbra within one texel of `rasterize_shadow`; random
    bearings disagree on at most 2 % of shadow texels for the box and table
    and 5 % for the chair at its adaptive K; the pole casts one shadow on the
    true bearing at every tested bearing; far-edge error at most two texels;
@@ -495,7 +495,7 @@ Each phase ships on its own and lands behind the previous one's tests.
 | R3 · no ghosting | coverage per bin; hold, never fade | the random-bearing bound and the thin-pole fixture |
 | R4 · penumbra | the disc's overlap in both axes | the penumbra-width test |
 | R5 · mobile | two fetches and about thirty ALU; the VRAM table | a static shader-cost count; the fifty-prop assertion |
-| R6 · fallback | silhouette in base colour; the baked keys | the controller-less import test |
+| R6 · fallback | silhouette in base color; the baked keys | the controller-less import test |
 | R7 · DCC truth | silhouette preview, then the viewport shader | the panel tests |
 | R8 · bake time | 0.73 s at 256², measured | the 3 s bake test |
 
@@ -510,7 +510,7 @@ DCC keeps per-plane shaders sharing one atlas texture, and the engines
 consolidate and instance from the records (since v3 no fade rides a
 material: every reader evaluates it, so planes sharing a map batch
 whatever their fades); and the
-DCC never instances planes — instancing is an engine-side optimisation
+DCC never instances planes — instancing is an engine-side optimization
 derived from the records, so R6 stays intact. Everything below is what the
 three work streams (pythontk + DCCs, Unity, viewer) build against.
 
@@ -552,8 +552,8 @@ version 2 record is refused: re-export.
   (`draw: false`).
 - Lengths (`source_size`, `ground`, `radius`, `height`, `fade_height`,
   `source_ramp`, `horizon.bounds`, `horizon.height_scale`) are DCC units; `unit_scale` is
-  metres per DCC unit (Maya cm → 0.01, Blender 1.0) so an engine that
-  imported in metres multiplies. Node fields are leaf names, joined the way
+  meters per DCC unit (Maya cm → 0.01, Blender 1.0) so an engine that
+  imported in meters multiplies. Node fields are leaf names, joined the way
   the records already join. `source_angle` is the angular *diameter* in
   radians (a sun: 0.0093). `canvas` is the stamp the expression reads --
   `[u0, u1, w0, w1]`: the far edge in top-disk radii from where the head
@@ -568,14 +568,14 @@ version 2 record is refused: re-export.
   with `contact` = the contact node's world position, `light` = the source
   node's world position (or `direction` = the way a directional source
   shines, written as its far point), `ground`, `radius`, `height`,
-  `max_stretch`, then `ShadowModel.placement(canvas)` → the quad's centre,
+  `max_stretch`, then `ShadowModel.placement(canvas)` → the quad's center,
   extent along the bearing, extent across; yaw = `atan2(bearing.x,
   bearing.z)` as the Maya expression writes it. The placement applies only
   while `follow_source` and both nodes resolve; otherwise the imported keys
   play.
 - **The fade** is `ShadowProjection.fade`, which every reader evaluates each
   frame from the same terms (no producer keys it, so no shadow plane rides
-  `render_effects`), in metres:
+  `render_effects`), in meters:
   `fade = clamp(intensity / max(0.001, stretch^falloff_power) * clamp((L.y -
   C.y) / source_ramp, 0, 1) * clamp(1 - max(0, C.y - ground) / max(0.001,
   fade_height), 0, 1), 0, 1)` with `stretch = max(1, length / max(1e-4,
@@ -583,12 +583,12 @@ version 2 record is refused: re-export.
   fade`, never past `intensity`; one whose source or contact does not
   resolve draws at `intensity`. The source-height ramp spans the plane's
   `source_ramp` -- the ramp its producer's preview has, **one unit of the
-  rig**, in the record's unit: a Maya centimetre rig states 1 written in
-  centimetres and 0.01 written in metres (the Scene Exporter can switch the
+  rig**, in the record's unit: a Maya centimeter rig states 1 written in
+  centimeters and 0.01 written in meters (the Scene Exporter can switch the
   working unit; the expression keeps its rig's), a Blender rig 1. A record
-  that ramped over its own unit faded a centimetre rig exported in metres a
+  that ramped over its own unit faded a centimeter rig exported in meters a
   hundred times slower than its preview. The 1e-4 and 0.001 floors are
-  guards, in metres as the model's are; `source_ramp` is over 0. Both producers' live
+  guards, in meters as the model's are; `source_ramp` is over 0. Both producers' live
   previews (Maya's expression, blendertk's material driver) are written from
   the same stamps and measured equal to it within 1e-6 at every frame (Maya
   3.4e-8, Blender 1.3e-7); the conformance cases
@@ -605,7 +605,7 @@ log-polar, two-layer map described under *Options* (D). Measured against the
 exact projection on a 192-pixel canvas at three lights it disagreed 3 % on a
 box, 7 % on a table, 8 % on a chair (20 % under a grazing light), 14 % on a
 lamp, 19 % on a stool with stretchers and 22 % on an arch -- thin members'
-shadows drawn as bin-quantised combs, a seat over a stretcher filled solid
+shadows drawn as bin-quantized combs, a seat over a stretcher filled solid
 (one interval per column per layer cannot hold two), a lintel's shadow smeared
 across bins. Those were the representation, not defects, so the rig now ships
 option **G**: a **height-field map** the shader **marches**. The same canvas:
@@ -620,15 +620,15 @@ reader -- the silhouette fallback stands -- and nothing decodes them any more.
   arrives in its own Z-up frame and every consumer reads it through the turn
   back, +90 deg about X, told from the plane's quad lying in its local X/Y --
   unitytk `ZUpFrameAxes`, the viewer's `Z_UP_FRAME`). The bake runs in a
-  **rigid** copy of that frame (axes normalised):
+  **rigid** copy of that frame (axes normalized):
   the contact locator hangs under the target (or the targets' common
   parent) and inherits its scale,
-  while every consumer normalises the axes -- measured, a target scaled x2
+  while every consumer normalizes the axes -- measured, a target scaled x2
   baked a 1 m map of a 2 m cube before this.
 - **Footprint** (`horizon.bounds = [a0, a1, b0, b1]`, frame units): the
   target's horizontal extent padded by `ShadowHorizon.DEFAULT_PADDING` (10 %
   of the larger of the horizontal extent and the HEIGHT, each side; it was
-  the extent alone until 2026-10-10), rasterised at `horizon.size` pixels per
+  the extent alone until 2026-10-10), rasterized at `horizon.size` pixels per
   side (`S`, a power of two: 128 default, 256 the adaptive ladder's next
   rung). The march runs only inside it, so the padding is also how far a
   penumbra can reach sideways past the prop's outline -- and a penumbra's
@@ -636,7 +636,7 @@ reader -- the silhouette fallback stands -- and nothing decodes them any more.
   5 cm pole's was cut at 5 mm and drew a quarter of its shadow too light.
 - **Columns**: per pixel up to `horizon.spans` (`K`, default 2) solid
   vertical spans `[lo, hi]`, heights above the ground plane -- the surface
-  crossings at the pixel centre, sorted and paired by the faces' orientation
+  crossings at the pixel center, sorted and paired by the faces' orientation
   (a closed mesh enters and leaves, whatever its winding; a duplicate crossing
   from a shared edge is a duplicate), so a seat over a stretcher keeps
   daylight between them; a column with more spans merges its smallest gaps
@@ -648,7 +648,7 @@ reader -- the silhouette fallback stands -- and nothing decodes them any more.
   column (pixels) and that column's hull; per solid pixel the **interior**
   distance to the nearest empty one (`HeightFieldMap.interior`, the inner
   penumbra's sideways turn); and, for the shader, a **pyramid** over the
-  columns -- per level the hull of a cell *and its eight neighbours* (an
+  columns -- per level the hull of a cell *and its eight neighbors* (an
   empty pixel's nearest column can sit in the next cell over) and the cell's
   least distance, zero exactly when it holds a column.
 - **Channels** (one RGBA8 image, `S` tall and `S x (K + 2)` wide; row 0 of
@@ -710,7 +710,7 @@ alpha = opacity (rho > 0 ? disc(blocked ? -min(rise, side) / rho : clearance / r
 ```
 
   So the penumbra straddles the hard edge, half out and half in, and a
-  member thinner than the penumbra keeps no umbra: its shadow greys out with
+  member thinner than the penumbra keeps no umbra: its shadow grays out with
   distance. A blocked ray's depth is the least turn that frees it: up, over
   every span above it ANYWHERE along the walk (tilting up only moves where a
   ray meets a thin seat, so the seat's thickness is no escape), or sideways
@@ -742,7 +742,7 @@ alpha = opacity (rho > 0 ? disc(blocked ? -min(rise, side) / rho : clearance / r
   table, chair and stool 0.00 %, arch 0.2 % (raw 1.1 / 2.2 / 1.8 / 2.3 /
   4.8 %, edge registration on thin shadows); 7-16 traversal steps per ray on
   average, p98 32-106, against 300-550 for a plain half-pixel march (the
-  centred penumbra, 2026-10-10: 22 on average, p98 98, on the chair under a
+  centered penumbra, 2026-10-10: 22 on average, p98 98, on the chair under a
   3 deg source -- the penumbra is 2-8x wider, and a blocked ray walks on
   until it is buried `rho` deep). Two
   things the measurements taught: 8-bit heights cost the arch and the lamp
@@ -769,7 +769,7 @@ median of interleaved rounds, ms a frame over no shadows):
 | PCF shadow map | +2.7-3.0 | +3.0-3.8 |
 | projected rig (one fetch a pixel) | +0.3 | +0.1 |
 | horizon march per pixel, the outward ramp | +4.1-7.5 | +5.9 |
-| horizon march per pixel, the centred penumbra | +10-17 | +11-19 |
+| horizon march per pixel, the centered penumbra | +10-17 | +11-19 |
 | horizon cache, a target and a render per plane, all re-marched each frame | +8-13 | +1.0 |
 | **horizon cache, one atlas, one pass, all re-marched each frame** | **+3.4** | **+0.6-1.1** |
 | horizon cache, the light still | +0.3 | +0.3 |
@@ -906,11 +906,11 @@ for the horizon type -- from the same `shadow_horizon.glsl` body, assembled at
 run time by `ShadowHorizon.shader_source()` behind a per-DCC host prologue.
 Same name (`ShadowPreview`: `attach` / `detach` / `toggle` /
 `prepare_for_export`, the panel's **Live Horizon Preview** box), same
-behaviour, a different mechanism where the DCCs leave no choice:
+behavior, a different mechanism where the DCCs leave no choice:
 
 | | Maya (`mayatk/rig_utils/shadow_rig/shadow_preview.py`) | Blender (`blendertk/rig_utils/shadow_rig/shadow_preview.py`) |
 |:--|:--|:--|
-| Mechanism | a hardware **material**: `dx11Shader` + `.fx` on DirectX 11, `GLSLShader` + `.ogsfx` on OpenGL Core Profile, the effect written beside the horizon PNG so a saved scene rebinds it; legacy OpenGL (Pixel Shader 4) refused with the message that says so. Both bind the map's **16-bit promotion** (`<map>_preview16.png`, written beside it, refreshed after a re-bake): VP2's OpenGL path sRGB-decodes any 8-bit texture a `GLSLShader` samples -- Raw colour space, colour management and `MayaGammaCorrection` change nothing (measured: R came back as the piecewise sRGB decode of its byte, A untouched) -- and a 16-bit texture has no sRGB format to decode | a `gpu.shader.create_from_info` **overlay** in a `SpaceView3D` `POST_VIEW` handler (EEVEE nodes cannot bit-test a data map); the plane hidden while it stands in; refused headless, where the GPU module has no backend |
+| Mechanism | a hardware **material**: `dx11Shader` + `.fx` on DirectX 11, `GLSLShader` + `.ogsfx` on OpenGL Core Profile, the effect written beside the horizon PNG so a saved scene rebinds it; legacy OpenGL (Pixel Shader 4) refused with the message that says so. Both bind the map's **16-bit promotion** (`<map>_preview16.png`, written beside it, refreshed after a re-bake): VP2's OpenGL path sRGB-decodes any 8-bit texture a `GLSLShader` samples -- Raw color space, color management and `MayaGammaCorrection` change nothing (measured: R came back as the piecewise sRGB decode of its byte, A untouched) -- and a 16-bit texture has no sRGB format to decode | a `gpu.shader.create_from_info` **overlay** in a `SpaceView3D` `POST_VIEW` handler (EEVEE nodes cannot bit-test a data map); the plane hidden while it stands in; refused headless, where the GPU module has no backend |
 | What it borrows | the plane's shading-group *membership* only -- the real network stays wired and `_plane_shading_groups` reads the snapshot, so the silhouette's file node, the opacity chain and the export record are the same with it on | the plane's viewport visibility only; nothing the record reads |
 | The frame | `O` / `A` / `B` / `Up` driven live by `decomposeMatrix` + `vectorProduct` nodes off the contact's world matrix; up is the contact's `+Y` | the contact's **local** frame (`X`, `Y`, up `Z` -- not the record's exporter-axes `HORIZON_FRAME`) through `matrix_world`, refilled per draw |
 | Export | the `"shadow_preview"` stager (`FbxUtils.register_export_stager`) detaches every preview before any producer runs and re-attaches it after the write; the `shadows` producer publishes the record from the real materials | the same `"shadow_preview"` stager (blendertk's `FbxUtils.register_export_stager`) stands the overlay down for the write and back up after it; the same producer publishes |
@@ -940,8 +940,8 @@ Blender overlay is read back through the viewport's display transform.
   invisible to every positional test. Nothing rendered that path before; the
   viewer's directional coverage was the *projected* rig's placement, and
   Unity's horizon tests are all positional. Its fixture must also sit **off**
-  a bin centre: a directional source gives every fragment the same `s` at
-  once, so a centred bearing puts `s` at exactly 0.5 — a dead tie in `side`
+  a bin center: a directional source gives every fragment the same `s` at
+  once, so a centered bearing puts `s` at exactly 0.5 — a dead tie in `side`
   and a boundary in `floor(s · 16)`, decided by whether the GPU's float32
   `atan2` lands a hair either side of numpy's float64.
 

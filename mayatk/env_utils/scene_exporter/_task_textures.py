@@ -401,7 +401,7 @@ class _TextureTasksMixin(_TaskDataMixin):
         The same hunt heals the lightmap markers first
         (:meth:`LightmapRecords.heal_lightmap_paths`): a committed lightmap is
         a texture dependency with no file node -- its marker records the
-        folder the bake was committed FROM -- so a project reorganised since
+        folder the bake was committed FROM -- so a project reorganized since
         leaves the FBX manifest pointing at nothing while the EXR sits one
         folder away. A map found by the same unique-match rule gets its
         recorded folder rewritten and the manifest republished; files are

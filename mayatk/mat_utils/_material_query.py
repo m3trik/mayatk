@@ -817,7 +817,7 @@ class _MaterialQueryInternal:
 
         try:
             name = str(mat)
-            # The attribute that holds the base colour's VALUE on this type --
+            # The attribute that holds the base color's VALUE on this type --
             # the shader map's answer, so openPBR / aiStandardSurface /
             # StingrayPBS swatch like standardSurface instead of probing a
             # `color` they do not have and answering nothing.
@@ -827,5 +827,5 @@ class _MaterialQueryInternal:
             )
             rgb = cmds.getAttr(f"{name}.{color_attr}")[0][:3]
             return tuple(max(0.0, min(1.0, float(c))) for c in rgb)
-        except Exception:  # noqa: BLE001 -- no such node, or no colour to read
+        except Exception:  # noqa: BLE001 -- no such node, or no color to read
             return None

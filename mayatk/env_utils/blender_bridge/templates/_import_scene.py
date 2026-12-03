@@ -192,7 +192,7 @@ def _classified_names(bpy):
     First claim wins when two materials share an image, and it HAS to: an image
     datablock carries exactly one filepath, so one file is all that can be written
     for it. Materials sharing an image in the same role (the norm) all resolve to
-    the same map type either way; the pathological cross-role case (base colour in
+    the same map type either way; the pathological cross-role case (base color in
     one material, roughness in another) is unrepresentable, not merely unhandled.
     """
     names, roles = {}, {}

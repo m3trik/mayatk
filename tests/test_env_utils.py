@@ -556,7 +556,7 @@ class TestExportSceneAsFbxShipsWhereMayaDraws(MayaTkTestCase):
 class TestListReferenceNodes(MayaTkTestCase):
     """Screening of the reference nodes Maya cannot answer for.
 
-    Built live because the whole point is Maya's own behaviour: a scene that
+    Built live because the whole point is Maya's own behavior: a scene that
     references a file which is ALREADY open cannot form that reference, and what it
     leaves behind is a reference node with no file. Found in production — ROOM_ENV
     open, PROPS_ASSEMBLY (which references ROOM_ENV) referenced in — where it threw
@@ -670,7 +670,7 @@ class TestClearOrphanFosterParents(MayaTkTestCase):
     (``ROOM_ENVRNfosterParent1``): Maya parks the local nodes that were
     parented under referenced ones there, and removing the reference only drops the
     ``<RN>.fosterParent`` link. Built live because the whole point is Maya's own
-    removal behaviour.
+    removal behavior.
     """
 
     def setUp(self):

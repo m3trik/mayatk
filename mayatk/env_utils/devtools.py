@@ -198,14 +198,14 @@ class DevTools(CoreUtils):
         elif isinstance(root_paths, str):
             root_paths = [root_paths]
 
-        # Normalise ext to a list
+        # Normalize ext to a list
         if isinstance(ext, str):
             ext = [ext]
 
         pattern = re.compile(query, re.IGNORECASE) if regex else None
         results = []
 
-        # Normalise ext list to bare extensions (e.g. '.mel')
+        # Normalize ext list to bare extensions (e.g. '.mel')
         ext_list = []
         for e in ext:
             e = e.lstrip("*")
@@ -745,7 +745,7 @@ class WidgetInspector(CoreUtils):
                 name = prop.name()
                 try:
                     val = w.property(name)
-                    # Only keep JSON-serialisable types
+                    # Only keep JSON-serializable types
                     if isinstance(val, (str, int, float, bool, type(None))):
                         props[name] = val
                 except Exception:

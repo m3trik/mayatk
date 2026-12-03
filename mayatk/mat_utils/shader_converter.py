@@ -77,7 +77,7 @@ class _ShaderConverterInternal(object):
         ``blinn.normalCamera`` is driven by a ``bump2d``, never by the file
         directly, so a naive one-hop read finds a utility node and gives up.
         A ``bump2d`` passes its file through only as Tangent Space Normals
-        (``bumpInterp`` 1): in Bump mode the file is a greyscale height, which
+        (``bumpInterp`` 1): in Bump mode the file is a grayscale height, which
         a target's normal slot would read as a normal map.
         """
         node = plug.split(".")[0]

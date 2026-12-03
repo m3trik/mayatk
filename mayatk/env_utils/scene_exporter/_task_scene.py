@@ -341,7 +341,7 @@ class _SceneTasksMixin(_TaskDataMixin):
         planned node's world matrix is sampled per frame from the UNTOUCHED
         scene first, then the node is reparented under its target with
         fitted TRS keys written and its offsetParentMatrix, TRS drivers,
-        segmentScaleCompensate and joint orients neutralised (all recorded).
+        segmentScaleCompensate and joint orients neutralized (all recorded).
         Two disproven alternatives, both shipped and measured on the production
         wire looms: leaving the live offsetParentMatrix rewrap for FBX
         freezes it whenever its upstream does not translate to FBX; and

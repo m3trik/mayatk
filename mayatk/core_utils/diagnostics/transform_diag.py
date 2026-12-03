@@ -236,7 +236,7 @@ class TransformDiagnostics(_TransformDiagnosticsInternal):
             baked_scale = stored["scale"] if stored is not None else None
             # A baked non-uniform scale under a rotated parent is the classic
             # way a freeze manufactures shear; distinguish it from shear the
-            # author actually modelled in.
+            # author actually modeled in.
             baked_nonuniform = bool(
                 baked_scale
                 and max(baked_scale) - min(baked_scale) > cls.SHEAR_TOLERANCE

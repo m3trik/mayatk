@@ -13,7 +13,7 @@ that the whole stand follows.
 (pythontk `geo_utils/articulation/`) · the runtimes
 unitytk `ArticulatedRig` / `ArticulatedJoint` and the WebXR preview's `articulated_rig`
 script ([WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/webxr_preview.md))
-· the Blender twin blendertk `btk.ArticulatedRig` (same names, behaviour and
+· the Blender twin blendertk `btk.ArticulatedRig` (same names, behavior and
 panel; its end control is solved by blendertk and baked into the file at save).
 
 ## The idea: one set of numbers everywhere
@@ -102,11 +102,11 @@ rig.teardown()
 ## The end control
 
 One control on the end part -- by default the link at the end of the longest
-chain (the magnifier's lens), aligned with its joint and centred on its
+chain (the magnifier's lens), aligned with its joint and centered on its
 geometry, a red box around it. It is an IK target: **translate** it and the
 chain from the root moves the end part there; **rotate** it and a
 ball-mounted end part turns with it, the chain moving the ball so the box's
-centre stays put (a hinged end has no turn of its own to take: its rotation is
+center stays put (a hinged end has no turn of its own to take: its rotation is
 locked). Its attributes:
 
 - **IK Blend** (0-1, keyable) -- how much the solve adds over FK. 0 is the FK
@@ -164,7 +164,7 @@ An arm whose parts lie in one plane hinges about **the plane's normal**. On the
 production magnifier every knob stands 3.4 cm off the plane, while a wing knob's
 own long axis is its span and lies IN the plane -- so the plane, not the knob,
 gives the axis. Authored pivots are not used: on the production magnifier four
-of six sat at bounding-box centres.
+of six sat at bounding-box centers.
 
 Rotations are left unbounded (geometry cannot say how far a knob lets an arm
 fold); set them with **Set Limits From Pose**.
@@ -235,19 +235,19 @@ build and on every edit, opted into every FBX export):
            "grab": [{"node": "LEG_1", "joint": 0}, …]}]}
 ```
 
-- **glTF's frame** (`ptk.SceneRecords.FRAME`): every length in metres, every
+- **glTF's frame** (`ptk.SceneRecords.FRAME`): every length in meters, every
   rotation a quaternion `(x, y, z, w)`, each in its parent joint's frame -- so
   no axis converts, whatever the scene's up axis. A length is the FBX's own
   value x 0.01, as glTF frames the file: Maya's FBX writer writes every local
-  in centimetres whatever the working unit or its own unit conversion (which
+  in centimeters whatever the working unit or its own unit conversion (which
   rides the root's scale and the file's UnitScaleFactor), and FBX2glTF reads
   a local as the file value x 0.01 whatever the UnitScaleFactor, so a GLB's
   joint local is the record's exactly. `export_record` writes the plan's
-  centimetres x 0.01 (`ArticulatedRig.unit_scale`), the same numbers under
+  centimeters x 0.01 (`ArticulatedRig.unit_scale`), the same numbers under
   every Units setting. Unity's FBX import converts the file's unit into the
   locals instead, and its importer scales the record by that conversion
   (measured 2026-11-08: a joint 24 in the file imports at 0.24 from a
-  centimetre file, 24 from a metre one).
+  centimeter file, 24 from a meter one).
 - `t` / `q`: the joint's rest translate and orient **in its parent joint's
   frame** (the root joints' parent is `<name>_RIG`: rig space). `anchor` is the
   frame its channels turn and slide in, in that rest frame: a part poses as
@@ -263,7 +263,7 @@ build and on every edit, opted into every FBX export):
   its anchors).
 - A part is posed from its parent JOINT's pose, never its node's scene
   parent's: a runtime places each part from the joint chain.
-- Channels in degrees and in metres; `null` limits are unbounded; `weight` is
+- Channels in degrees and in meters; `null` limits are unbounded; `weight` is
   how readily a grab moves that channel against the others.
 - `grab`: the parts a hand takes, each by name UNDER its joint's node (a
   production assembly repeats part names).
@@ -313,7 +313,7 @@ until it helps, so a target out of reach leaves the point as near as the
 limits allow and a drag past the reach moves the arm smoothly (the plain step
 overshot there and thrashed from flail to flail). A
 held link on a **ball** is split the way a wrist is: the ball takes the hand's
-rotation (clamped), the chain above places the ball's centre, and a last
+rotation (clamped), the chain above places the ball's center, and a last
 position solve closes whatever the limits left open (measured over 160 cold
 starts: 4 missed by more than 1% of the reach, all pinned against a limit). A
 grab followed frame by frame starts each solve from the last state, so a

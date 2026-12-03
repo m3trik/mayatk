@@ -118,7 +118,7 @@ class Migrate(_MigrateInternal):
 
         Converts each (label, frame) with non-"None" label into a
         ``value=1`` start key on ``audio_clip_<tid>``.  When a "None" key
-        follows a labelled key, it becomes a ``value=0`` stop key on the
+        follows a labeled key, it becomes a ``value=0`` stop key on the
         most-recent track.
 
         File paths: reads ``<obj>.<category>_file_map`` (or
@@ -203,7 +203,7 @@ class Migrate(_MigrateInternal):
                 tid_paths[tid] = path
 
         # 5. Walk entries in time order and author per-track keys.
-        #    A "None" key becomes a stop on the last active labelled track.
+        #    A "None" key becomes a stop on the last active labeled track.
         active_tid: Optional[str] = None
         for frame, _idx, label in entries:
             if label and label != "None" and label in label_to_tid:

@@ -104,7 +104,7 @@ class TestPlanRespace(QuickTestCase):
 
         A lock is a statement about a gap, not about this one operation, so
         an override must not quietly clear it -- the next respace without
-        the override has to honour it again.
+        the override has to honor it again.
         """
         store = _store(
             [
@@ -120,7 +120,7 @@ class TestPlanRespace(QuickTestCase):
         self.assertAlmostEqual(plan.moves[2].new_start, 10, msg="no 15-frame hold")
         self.assertAlmostEqual(plan.moves[3].new_start, 20)
         self.assertTrue(store.is_gap_locked(1, 2), "the lock itself is untouched")
-        # And honoured again the moment the override is off.
+        # And honored again the moment the override is off.
         again = ShotPlanner.plan_respace(store, gap=0, start_frame=0)
         self.assertAlmostEqual(again.moves[2].new_start, 25)
 
