@@ -130,7 +130,7 @@ def _material_files(bpy, mat):
 _NODE_TABLE = {
     "ShaderNodeTexImage": {"kind": "image", "outputs": {"Color": "rgb", "Alpha": "a"}},
     "ShaderNodeSeparateColor": {
-        "kind": {"by": "mode", "kinds": {"RGB": "separate"}},
+        "kind": {"by": "mode", "when": {"RGB": "separate"}},
         "inputs": {"Color": "in"},
         "outputs": {"Red": "r", "Green": "g", "Blue": "b"},
     },
@@ -145,7 +145,7 @@ _NODE_TABLE = {
         "outputs": {"X": "r", "Y": "g", "Z": "b"},
     },
     "ShaderNodeInvert": {
-        "kind": {"by": "Fac", "kinds": {"1.0": "invert"}},
+        "kind": {"by": "Fac", "when": {"1.0": "invert"}},
         "inputs": {"Color": "in"},
         "outputs": {"Color": "out"},
     },
@@ -160,7 +160,7 @@ _NODE_TABLE = {
         "outputs": {"Normal": "out"},
     },
     "ShaderNodeMix": {
-        "kind": {"by": "blend_type", "kinds": {"MIX": "mix", "MULTIPLY": "mix"}},
+        "kind": {"by": "blend_type", "when": {"MIX": "mix", "MULTIPLY": "mix"}},
         "inputs": {
             "Factor_Float": "factor",
             "Factor_Vector": "factor",
@@ -174,12 +174,12 @@ _NODE_TABLE = {
         "outputs": {"Result_Float": "out", "Result_Vector": "out", "Result_Color": "out"},
     },
     "ShaderNodeMixRGB": {
-        "kind": {"by": "blend_type", "kinds": {"MIX": "mix", "MULTIPLY": "mix"}},
+        "kind": {"by": "blend_type", "when": {"MIX": "mix", "MULTIPLY": "mix"}},
         "inputs": {"Fac": "factor", "Color1": "a", "Color2": "b"},
         "outputs": {"Color": "out"},
     },
     "ShaderNodeMath": {
-        "kind": {"by": "operation", "kinds": {"MULTIPLY": "mix", "GREATER_THAN": "mix"}},
+        "kind": {"by": "operation", "when": {"MULTIPLY": "mix", "GREATER_THAN": "mix"}},
         "inputs": {"Value": "a", "Value_001": "b"},
         "outputs": {"Value": "out"},
     },

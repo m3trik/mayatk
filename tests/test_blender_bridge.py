@@ -713,6 +713,41 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
             f"no slot channel resolves to a map type: {sorted(slots)}",
         )
 
+    def test_a_map_a_slot_cannot_state_rides_in_files_alone(self):
+        """``slots`` says which file drives a channel, never how it is read, so
+        the Blender side wires a slot's file whole. A packed map's green or an
+        inverted map stated there would be wired wrong: each still crosses in
+        ``files`` and is placed by its name. A scalar read from the red is the
+        plain map, and is stated."""
+        import json
+
+        cube = self._textured_cube()
+
+        def texture(name):
+            node = cmds.shadingNode("file", asTexture=True)
+            cmds.setAttr(f"{node}.fileTextureName", os.path.join(self.tmp, name), type="string")
+            return node
+
+        cmds.connectAttr(f"{texture('thing_packed.png')}.outColorG", "mfx_mat.specularRoughness")
+        cmds.connectAttr(f"{texture('thing_metal.png')}.outColorR", "mfx_mat.metalness")
+        reverse = cmds.shadingNode("reverse", asUtility=True)
+        cmds.connectAttr(f"{texture('thing_gloss.png')}.outColorR", f"{reverse}.inputX")
+        cmds.connectAttr(f"{reverse}.outputX", "mfx_mat.coatRoughness")
+
+        fbx = os.path.join(self.tmp, "paths.fbx")
+        BlenderBridge()._write_manifest([cube], fbx)
+        with open(fbx + ".manifest.json", encoding="utf-8") as fh:
+            entry = next(e for e in json.load(fh)["materials"] if e["name"] == "mfx_mat")
+
+        self.assertEqual(
+            {channel: os.path.basename(path) for channel, path in entry["slots"].items()},
+            {"baseColor": "cube_BaseColor.png", "metallic": "thing_metal.png"},
+        )
+        self.assertEqual(
+            sorted(os.path.basename(path) for path in entry["files"]),
+            ["cube_BaseColor.png", "thing_gloss.png", "thing_metal.png", "thing_packed.png"],
+        )
+
     def test_untextured_material_writes_no_sidecar(self):
         """A flat color rides the FBX fine -- no sidecar, no spurious warning."""
         cube = cmds.polyCube(name="mfx_plain")[0]

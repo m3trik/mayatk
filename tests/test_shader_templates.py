@@ -1289,3 +1289,87 @@ class TestGraphRoundTrip(MayaTkTestCase):
         logger.addHandler(_Capture())
         self.assertEqual(ShaderTemplates.restore_template(path, logger=logger), {})
         self.assertTrue(any("version" in message for message in records), records)
+
+
+class TestGraphOutline(MayaTkTestCase):
+    """``GraphCollector.outline``: a network as a reader walks it -- its node
+    types, the values asked for, its images and its links -- without the cost
+    of a capture (every value of every node)."""
+
+    def setUp(self):
+        super().setUp()
+        self.shader = cmds.shadingNode("standardSurface", asShader=True, name="ol_mat")
+        self.tex = cmds.shadingNode("file", asTexture=True, isColorManaged=True, name="ol_file")
+        cmds.setAttr(f"{self.tex}.fileTextureName", "C:/x/T_ORM.png", type="string")
+        cmds.setAttr(f"{self.tex}.alphaIsLuminance", True)
+
+    @staticmethod
+    def _links(document):
+        return sorted(document["links"], key=lambda link: (link["source"], link["output"], link["input"]))
+
+    def test_it_is_a_sound_document_of_types_images_and_links(self):
+        cmds.connectAttr(f"{self.tex}.outColor", f"{self.shader}.baseColor")
+        document = GraphCollector.outline([self.shader, self.tex])
+        self.assertEqual(ptk.MaterialGraph.problems(document), [])
+        self.assertEqual(document["app"], GraphCollector.APP)
+        self.assertEqual(document["name"], self.shader)
+        surface, image = document["nodes"]
+        self.assertEqual(surface, {"id": "ol_mat", "type": "standardSurface"})
+        self.assertEqual((image["id"], image["type"], image["image"]["file"]), ("ol_file", "file", "C:/x/T_ORM.png"))
+        self.assertEqual(
+            document["links"],
+            [{"source": "ol_file", "output": "outColor", "target": "ol_mat", "input": "baseColor"}],
+        )
+
+    def test_only_the_values_asked_for_are_stated(self):
+        cmds.setAttr(f"{self.shader}.specularRoughness", 0.7)
+        plain = GraphCollector.outline([self.shader, self.tex])
+        self.assertFalse(any("values" in node for node in plain["nodes"]))
+        asked = GraphCollector.outline([self.shader, self.tex], values=("alphaIsLuminance", "bumpInterp"))
+        self.assertEqual(
+            {node["id"]: node.get("values") for node in asked["nodes"]},
+            {"ol_mat": None, "ol_file": {"alphaIsLuminance": True}},
+        )
+
+    def test_a_component_plug_names_the_plug_it_is_a_component_of(self):
+        reverse = cmds.shadingNode("reverse", asUtility=True, name="ol_reverse")
+        cmds.connectAttr(f"{self.tex}.outColorG", f"{reverse}.inputX")
+        cmds.connectAttr(f"{reverse}.outputX", f"{self.shader}.opacityR")
+        cmds.connectAttr(f"{self.tex}.outAlpha", f"{self.shader}.metalness")
+        document = GraphCollector.outline([self.shader, self.tex, reverse])
+        self.assertEqual(ptk.MaterialGraph.problems(document), [])
+        self.assertEqual(
+            self._links(document),
+            [
+                {"source": "ol_file", "output": "outAlpha", "target": "ol_mat", "input": "metalness"},
+                {
+                    "source": "ol_file",
+                    "output": "outColorG",
+                    "output_of": ["outColor", 1],
+                    "target": "ol_reverse",
+                    "input": "inputX",
+                    "input_of": ["input", 0],
+                },
+                {
+                    "source": "ol_reverse",
+                    "output": "outputX",
+                    "output_of": ["output", 0],
+                    "target": "ol_mat",
+                    "input": "opacityR",
+                    "input_of": ["opacity", 0],
+                },
+            ],
+        )
+
+    def test_a_capture_names_them_too(self):
+        cmds.connectAttr(f"{self.tex}.outColorG", f"{self.shader}.specularRoughness")
+        cmds.connectAttr(f"{self.tex}.outColor", f"{self.shader}.baseColor")
+        self.assertEqual(
+            self._links(GraphCollector.collect([self.shader, self.tex])),
+            self._links(GraphCollector.outline([self.shader, self.tex])),
+        )
+
+    def test_a_link_to_a_node_outside_is_left_out_and_none_is_no_document(self):
+        cmds.connectAttr(f"{self.tex}.outColor", f"{self.shader}.baseColor")
+        self.assertEqual(GraphCollector.outline([self.tex])["links"], [])
+        self.assertEqual(GraphCollector.outline([]), {})

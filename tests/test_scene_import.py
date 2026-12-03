@@ -625,7 +625,7 @@ class TestPullManifestSlots(unittest.TestCase):
         }
         for node_type, entry in ns["_NODE_TABLE"].items():
             kind = entry["kind"]
-            kinds = list(kind["kinds"].values()) if isinstance(kind, dict) else [kind]
+            kinds = list(kind["when"].values()) if isinstance(kind, dict) else [kind]
             with self.subTest(node_type=node_type):
                 self.assertLessEqual(set(kinds), known)
 

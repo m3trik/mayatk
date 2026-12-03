@@ -16,8 +16,9 @@ written into the pack store and never into a source folder
 embeds with the other maps (``ptk.FbxMedia.embed_dependencies``).
 
 This module only GATHERS: each shader type's values in its family's
-vocabulary (:attr:`MaterialRecords.FAMILIES`) and its maps by logical
-channel (:class:`~mayatk.mat_utils.mat_manifest.MatManifest`). What they mean
+vocabulary (:attr:`MaterialRecords.FAMILIES`) and its maps as its reading
+states them (:meth:`~mayatk.mat_utils.mat_manifest.MatManifest.reading`: each
+map by the channel it drives and how it reaches it). What they mean
 in glTF's terms is the model's, shared with the FBX reader that states a
 record-less file -- so a Maya file read back states what this produced. It is
 the one reader of the scene's materials: the export's compatibility check
@@ -181,18 +182,14 @@ class MaterialRecords(ptk.HelpMixin):
                 continue
             family, method = row
             values = getattr(cls, method)(mat, node_type)
+            # Read once, off this material alone: its maps, and the file nodes
+            # their placement is read from.
+            reading, file_nodes = MatManifest._read(mat)
             if family != "stingray_pbs":  # its graph carries its own uv_*
-                values.update(cls._uv_values(mat, notes))
+                values.update(cls._uv_values(mat, notes, file_nodes))
             found.append(
-                ptk.MaterialFamilies.entry(
-                    family,
-                    mat,
-                    values,
-                    # Its maps by channel, read off this material alone: the
-                    # objects are expanded once, above (``MatManifest.build``
-                    # would expand and resolve them again).
-                    MatManifest._process_material(mat),
-                    unlit=mat in unlit,
+                ptk.MaterialFamilies.statement(
+                    {**reading, "family": family, "props": values, "unlit": mat in unlit},
                     notes=notes,
                 )
             )
@@ -215,17 +212,25 @@ class MaterialRecords(ptk.HelpMixin):
     }
 
     @classmethod
-    def _uv_values(cls, mat: str, notes: Optional[List[str]] = None) -> Dict[str, Any]:
+    def _uv_values(
+        cls,
+        mat: str,
+        notes: Optional[List[str]] = None,
+        file_nodes: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
         """The UV transform *mat*'s maps share, in the family's vocabulary
         (``uv_offset``, ``uv_scale``: Maya's UV space, which the model turns
-        into glTF's): the ``place2dTexture`` feeding its file nodes, its
-        ``offset`` and ``repeatUV``. Empty with none, or one that changes
-        nothing. Maps placed differently state the first one's, and a rotation
-        or a frame the record has no term for is said in *notes*."""
+        into glTF's): the ``place2dTexture`` feeding its file nodes
+        (*file_nodes*, ``{channel: file node}``, when the caller has read
+        them), its ``offset`` and ``repeatUV``. Empty with none, or one that
+        changes nothing. Maps placed differently state the first one's, and a
+        rotation or a frame the record has no term for is said in *notes*."""
         from mayatk.mat_utils.mat_manifest import MatManifest
 
+        if file_nodes is None:
+            file_nodes = MatManifest._channel_file_nodes(mat)
         found = None
-        for file_node in MatManifest._channel_file_nodes(mat).values():
+        for file_node in file_nodes.values():
             placed = (
                 cmds.listConnections(
                     f"{file_node}.uvCoord",

@@ -7,7 +7,12 @@ types or attributes to keep: every attribute a node carries off its default
 (``Attributes.get_attributes``), every string it holds, the attributes a
 person added (each with its declaration, so a rebuild can add it again), each
 image by its map type, its color space and its tiles, and every connection
-between the nodes by plug name. A node's id is its name.
+between the nodes by plug name (a plug that is one component of another, a
+color's red, says which: ``output_of``, ``input_of``). A node's id is its name.
+
+A reader of a network that rebuilds nothing takes its outline instead
+(:meth:`GraphCollector.outline`): the same document, less every value it did
+not ask for.
 
 What a document does not carry: an attribute another node drives (the
 connection is kept instead), a message attribute, a node's outputs, what Maya
@@ -21,7 +26,7 @@ one form both write (``ptk.MaterialGraph``).
 """
 
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 try:
     import maya.cmds as cmds
@@ -55,6 +60,10 @@ class _GraphCollectorInternal:
     #: Node types whose dynamic attributes are their own graph's (a ShaderFX
     #: graph makes its texture slots), never ones a person added.
     GENERATED_ATTR_TYPES = frozenset({"StingrayPBS", "ShaderfxShader"})
+
+    #: The attribute types whose children are the components of one value
+    #: (a color's red, a vector's X).
+    COMPONENT_TYPES = frozenset({"float3", "double3"})
 
     _INDEX = re.compile(r"\[\d+\]")
     _UV_TILE = re.compile(r"u(\d+)_v(\d+)\Z", re.IGNORECASE)
@@ -128,6 +137,58 @@ class _GraphCollectorInternal:
             if (f"{head}.{parent}" if head else parent) in driven:
                 return True
         return False
+
+    @classmethod
+    def _component(cls, node: str, node_type: str, attr: str, known: Dict[Tuple[str, str], Any]) -> Optional[List[Any]]:
+        """``[the plug, which component]`` where *attr* is one component of a
+        three-part plug of *node* (``outColorG`` is ``["outColor", 1]``), else
+        None. *known* keeps each answer by node type and attribute."""
+        head, _, last = attr.rpartition(".")
+        leaf = cls._INDEX.sub("", last)
+        key = (node_type, leaf)
+        if key not in known:
+            found = None
+            try:
+                parent = (cmds.attributeQuery(leaf, node=node, listParent=True) or [None])[0]
+                if parent and cmds.attributeQuery(parent, node=node, attributeType=True) in cls.COMPONENT_TYPES:
+                    children = cmds.attributeQuery(parent, node=node, listChildren=True) or []
+                    found = (parent, children.index(leaf))
+            except (RuntimeError, ValueError):
+                found = None
+            known[key] = found
+        if known[key] is None:
+            return None
+        parent, index = known[key]
+        return [f"{head}.{parent}" if head else parent, index]
+
+    @classmethod
+    def _links(cls, name: str, types: Dict[str, str], known: Dict[Tuple[str, str], Any]) -> List[Dict[str, Any]]:
+        """Each connection from *name* into a node of *types* (the network's
+        nodes, by name), by plug name; an end that is one component of a plug
+        says which (:meth:`_component`)."""
+        pairs = (
+            cmds.listConnections(
+                name, connections=True, plugs=True, source=False, destination=True, skipConversionNodes=True
+            )
+            or []
+        )
+        links: List[Dict[str, Any]] = []
+        for source, target in zip(pairs[0::2], pairs[1::2]):
+            target_node, _, target_attr = target.partition(".")
+            if target_node not in types:
+                continue
+            link: Dict[str, Any] = {
+                "source": name,
+                "output": source.partition(".")[2],
+                "target": target_node,
+                "input": target_attr,
+            }
+            for key, node, attr in (("output_of", name, link["output"]), ("input_of", target_node, target_attr)):
+                part = cls._component(node, types[node], attr, known)
+                if part:
+                    link[key] = part
+            links.append(link)
+        return links
 
     @classmethod
     def _custom(cls, node: str) -> List[Dict[str, Any]]:
@@ -243,8 +304,8 @@ class GraphCollector(_GraphCollectorInternal):
         names = list(dict.fromkeys(str(n) for n in ptk.make_iterable(nodes) if n))
         if not names:
             return {}
-        inside = set(names)
         types = {name: cmds.nodeType(name) for name in names}
+        known: Dict[Tuple[str, str], Any] = {}
         paths = [
             cmds.getAttr(f"{name}.{cls.IMAGE_ATTRS[types[name]]}") or ""
             for name in names
@@ -277,26 +338,58 @@ class GraphCollector(_GraphCollectorInternal):
             if image_attr:
                 entry["image"] = cls._image(name, image_attr, map_types, files)
             entries.append(entry)
-            pairs = (
-                cmds.listConnections(
-                    name, connections=True, plugs=True, source=False, destination=True, skipConversionNodes=True
-                )
-                or []
-            )
-            for source, target in zip(pairs[0::2], pairs[1::2]):
-                target_node, _, target_attr = target.partition(".")
-                if target_node in inside:
-                    links.append(
-                        {
-                            "source": name,
-                            "output": source.partition(".")[2],
-                            "target": target_node,
-                            "input": target_attr,
-                        }
-                    )
+            links.extend(cls._links(name, types, known))
         document["nodes"] = entries
         document["links"] = links
         return document
+
+    @classmethod
+    def outline(cls, nodes, values: Iterable[str] = ()) -> Dict[str, Any]:
+        """The network *nodes* are, as a reader walks it; ``{}`` for none.
+
+        The document :meth:`collect` writes, less what only a rebuild needs: a
+        node states the *values* named alone, no setting and no attribute a
+        person added, and an image states its file. Reading every value of
+        every node is nearly all of a capture's cost (measured on a material
+        of thirteen nodes: 286 ms captured, 7 ms outlined), which a reader of
+        each material of a scene cannot pay.
+
+        Parameters:
+            nodes: The network's nodes (:meth:`network` gathers them).
+                Connections to a node outside them are left out.
+            values: The attributes to state, where a node has them: what the
+                reader's table follows (``ptk.MaterialWalk.asks``).
+        """
+        names = list(dict.fromkeys(str(n) for n in ptk.make_iterable(nodes) if n))
+        if not names:
+            return {}
+        asked = tuple(values)
+        types = {name: cmds.nodeType(name) for name in names}
+        known: Dict[Tuple[str, str], Any] = {}
+        entries: List[Dict[str, Any]] = []
+        links: List[Dict[str, Any]] = []
+        for name in names:
+            entry: Dict[str, Any] = {"id": name, "type": types[name]}
+            held = {
+                attr: cls._plain(cmds.getAttr(f"{name}.{attr}"))
+                for attr in asked
+                if cmds.attributeQuery(attr, node=name, exists=True)
+            }
+            if held:
+                entry["values"] = held
+            image_attr = cls.IMAGE_ATTRS.get(types[name])
+            if image_attr:
+                entry["image"] = cls._image(name, image_attr, {}, True)
+            entries.append(entry)
+            links.extend(cls._links(name, types, known))
+        surface = next((n for n in names if cls._is_surface(types[n])), names[0])
+        return {
+            "version": ptk.MaterialGraph.VERSION,
+            "app": cls.APP,
+            "name": surface,
+            "nodes": entries,
+            "links": links,
+        }
 
     @staticmethod
     def _is_surface(node_type: str) -> bool:

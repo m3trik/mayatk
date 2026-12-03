@@ -74,14 +74,13 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
         ):
             mock_cmds.nodeType.return_value = "standardSurface"
 
-            def side_effect_get_tex(mat, attr):
-                if mat == mock_shader_name and attr == "baseColor":
-                    return "fileNode1"
-                return None
-
-            with unittest.mock.patch(
-                "mayatk.mat_utils._mat_utils.MatUtils.get_texture_file_node",
-                side_effect=side_effect_get_tex,
+            # The file node behind each map the material's reading states: the
+            # seam between the reader (run on real networks in
+            # tests/test_mat_manifest.py) and the manifest built from it.
+            with unittest.mock.patch.object(
+                MatManifest,
+                "_channel_file_nodes",
+                return_value={"baseColor": "fileNode1"},
             ):
                 with unittest.mock.patch(
                     "mayatk.mat_utils._mat_utils.MatUtils._paths_from_file_nodes",

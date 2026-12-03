@@ -477,12 +477,12 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         group send must carry its descendant meshes' materials and its nested
         groups/locators.
 
-        Texture resolution reuses :meth:`MatManifest.build`, which reads each
-        shader's DECLARED slots through the ``ShaderAttributeMap`` SSoT instead
-        of walking history -- history drags a Stingray network's env/BRDF
-        plumbing in alongside the real maps. A material that resolves no
-        textures is dropped: a flat color rides the FBX fine and needs no
-        rebuild.
+        Texture resolution reuses :meth:`MatManifest.build`, which states the
+        maps a shader's DECLARED slots are driven by (``MatManifest.reading``,
+        the one walk the delivery shares) instead of listing its history --
+        history drags a Stingray network's env/BRDF plumbing in alongside the
+        real maps. A material that resolves no textures is dropped: a flat
+        color rides the FBX fine and needs no rebuild.
 
         *include_environment* adds ``world`` -- the scene's sky dome, lit as the
         bake's world (:meth:`_manifest_world`); only the bake asks for it.
@@ -577,6 +577,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             # dict.fromkeys de-dupes while preserving slot order (one file can
             # feed several slots, e.g. a packed ORM).
             files = [p for p in dict.fromkeys((slots or {}).values()) if p]
+            stated = ptk.MaterialReading.slots(MatManifest.reading(mat_name))
             entries.append(
                 {
                     "name": name,
@@ -590,8 +591,12 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                     # MSAO/ORM -- and consults this for files that classify to
                     # nothing, e.g. a plain color map named after a product
                     # ("Agilent_PNA.png"), which would otherwise be unrebuildable
-                    # even though Maya knew it was the baseColor.
-                    "slots": {ch: p for ch, p in (slots or {}).items() if p},
+                    # even though Maya knew it was the baseColor. A slot says
+                    # which file, never how it is read, so only a map the
+                    # receiver wires right from it is stated
+                    # (``ptk.MaterialReading.slots``): a packed map's green or
+                    # an inverted map rides in ``files`` alone.
+                    "slots": {ch: p for ch, p in (slots or {}).items() if p and ch in stated},
                 }
             )
         self._dump_manifest(
