@@ -917,12 +917,23 @@ class TestShadowRig(_ShadowCase):
 
     def test_rebuild_keeps_the_name_and_reads_the_new_geometry(self):
         """rebuild tears the rig down and builds it again from its stamps
-        against the target's CURRENT geometry, keeping the plane's name."""
+        against the target's CURRENT geometry, keeping the plane's name and
+        its map's: each Rebuild wrote ``Box_shadow_1.png``, ``_2``... beside
+        the old map, left on disk (fixed 2026-12-03)."""
         rig = self._make()
         self._textures.append(rig.texture_path)
         cmds.setAttr(f"{self.cube}.scaleY", 2)  # now 4 tall
         new = ShadowRig.rebuild(rig.shadow_plane, texture_res=32)
         self.assertIsNotNone(new)
+        self._textures.append(new.texture_path)
+        self.assertEqual(
+            os.path.normcase(new.texture_path), os.path.normcase(rig.texture_path)
+        )
+        folder = os.path.dirname(rig.texture_path)
+        self.assertEqual(
+            sorted(f for f in os.listdir(folder) if f.startswith("Box_shadow")),
+            ["Box_shadow.png"],
+        )
         self.assertEqual(new.shadow_plane, "Box_shadow")
         self.assertFalse(cmds.objExists("Box_shadow1"))
         self.assertAlmostEqual(cmds.getAttr("Box_shadow.objectHeight"), 4.0, places=3)
@@ -2235,8 +2246,7 @@ class TestIntensityAndGround(_ShadowCase):
 
         original = self.rig.texture_path  # setUp removes it; a rebuild keeps the name
         rig = ShadowRig.rebuild(self.plane)
-        if os.path.normcase(rig.texture_path) != os.path.normcase(original):
-            self.addCleanup(os.remove, rig.texture_path)
+        self.assertEqual(os.path.normcase(rig.texture_path), os.path.normcase(original))
         for attr, value in before.items():
             self.assertAlmostEqual(
                 cmds.getAttr(f"{rig.shadow_plane}.{attr}"), value, places=4,

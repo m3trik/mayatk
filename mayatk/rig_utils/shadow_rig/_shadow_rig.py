@@ -2208,18 +2208,22 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             from mayatk.rig_utils.shadow_rig.shadow_preview import ShadowPreview
 
             previewed = ShadowPreview.is_attached(plane)
-            cls.delete_rigs([plane])
-            rebuilt = cls.create(
-                targets,
-                texture_res=texture_res,
-                source_name=source,
-                recursive=recursive,
-                ground_height=ground,
-                shader_type=shader_type,
-                rig_type=rig_type,
-                horizon_size=horizon.get("size"),
-                horizon_spans=horizon.get("spans"),
-            )
+            # The maps only this plane reads are held aside: the new maps take
+            # their names, where each Rebuild wrote <name>_1, _2... beside
+            # them and left them on disk, and a failed build puts them back.
+            with ptk.FileUtils.held_aside(cls._own_maps(plane)):
+                cls.delete_rigs([plane])
+                rebuilt = cls.create(
+                    targets,
+                    texture_res=texture_res,
+                    source_name=source,
+                    recursive=recursive,
+                    ground_height=ground,
+                    shader_type=shader_type,
+                    rig_type=rig_type,
+                    horizon_size=horizon.get("size"),
+                    horizon_spans=horizon.get("spans"),
+                )
             if atlased:
                 # The rig left its atlas on delete; a rebuilt rig rejoins it.
                 cls.pack_atlas([rebuilt.shadow_plane])
@@ -2228,6 +2232,27 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                 # down, the rebuilt plane gets it back.
                 cls._reattach_preview(rebuilt.shadow_plane)
             return rebuilt
+
+    @classmethod
+    def _own_maps(cls, plane):
+        """The maps *plane* reads that no other plane does: its silhouette and
+        horizon map, unless a duplicated rig shares one. Mirror of blendertk's."""
+
+        def maps(each):
+            paths = (cls._plane_texture_path(each), cls._plane_horizon_path(each))
+            return [p for p in paths if p]
+
+        def key(path):
+            return os.path.normcase(os.path.abspath(path))
+
+        me = cmds.ls(plane, long=True)
+        others = {
+            key(p)
+            for each in cls.find_shadow_planes()
+            if cmds.ls(each, long=True) != me
+            for p in maps(each)
+        }
+        return [p for p in maps(plane) if key(p) not in others]
 
     @staticmethod
     def _texture_size(path):
