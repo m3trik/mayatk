@@ -3455,52 +3455,15 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         cmds.orientConstraint(end_ctrl, j2, mo=True)
 
         if enable_stretch:
-            # Measure the control distance in the rig's local space via
-            # multMatrix so scaling the rig group can't double-transform.
-            start_local_mm = cmds.createNode(
-                "multMatrix", name=f"{self.rig_name}_start_local_MM"
-            )
-            cmds.connectAttr(
-                f"{str(start_ctrl)}.worldMatrix[0]",
-                f"{start_local_mm}.matrixIn[0]",
-                force=True,
-            )
-            cmds.connectAttr(
-                f"{rig_grp}.worldInverseMatrix[0]",
-                f"{start_local_mm}.matrixIn[1]",
-                force=True,
-            )
-
-            end_local_mm = cmds.createNode(
-                "multMatrix", name=f"{self.rig_name}_end_local_MM"
-            )
-            cmds.connectAttr(
-                f"{str(end_ctrl)}.worldMatrix[0]",
-                f"{end_local_mm}.matrixIn[0]",
-                force=True,
-            )
-            cmds.connectAttr(
-                f"{rig_grp}.worldInverseMatrix[0]",
-                f"{end_local_mm}.matrixIn[1]",
-                force=True,
-            )
-
-            dist_node = cmds.createNode("distanceBetween", name=f"{self.rig_name}_dist")
-            cmds.connectAttr(
-                f"{start_local_mm}.matrixSum", f"{dist_node}.inMatrix1", force=True
-            )
-            cmds.connectAttr(
-                f"{end_local_mm}.matrixSum", f"{dist_node}.inMatrix2", force=True
-            )
-
-            initial_dist = (end_pos - start_pos).length()
-
+            distance = self._rig_space_distance(start_ctrl, end_ctrl, "dist")
             norm_md = cmds.createNode(
                 "multiplyDivide", name=f"{self.rig_name}_scale_MD"
             )
             cmds.setAttr(f"{norm_md}.operation", 2)  # Divide
-            cmds.connectAttr(f"{dist_node}.distance", f"{norm_md}.input1X", force=True)
-            cmds.setAttr(f"{norm_md}.input2X", initial_dist)
+            cmds.connectAttr(distance, f"{norm_md}.input1X", force=True)
+            # The rest length is the network's own reading, in the rig's
+            # space: a world one is off by any scale the rig group carries.
+            cmds.setAttr(f"{norm_md}.input2X", cmds.getAttr(distance))
 
             # Start joint scales to stretch toward end
             cmds.connectAttr(f"{norm_md}.outputX", f"{j1}.scaleX", force=True)
@@ -3516,6 +3479,27 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         self._finalize_controls([start_ctrl, end_ctrl])
         self.create_settings_control(size=size)
         return [start_ctrl, end_ctrl]
+
+    def _rig_space_distance(self, start: str, end: str, stem: str) -> str:
+        """The plug of a ``distanceBetween`` measuring *start* to *end* in the
+        rig group's space, named ``<rig>_<stem>``.
+
+        A world distance grows and shrinks with any scale above the rig (the
+        mesh's parent, which the group sits under, or the group itself), and
+        everything inside the rig inherits that scale already: a network fed
+        the world distance applies it twice.
+        """
+        rig_grp = str(self.rig_group)
+        dist_node = cmds.createNode("distanceBetween", name=f"{self.rig_name}_{stem}")
+        ends = (("start", start, "inMatrix1"), ("end", end, "inMatrix2"))
+        for side, node, plug in ends:
+            mm = cmds.createNode("multMatrix", name=f"{self.rig_name}_{stem}_{side}_MM")
+            cmds.connectAttr(f"{node}.worldMatrix[0]", f"{mm}.matrixIn[0]", force=True)
+            cmds.connectAttr(
+                f"{rig_grp}.worldInverseMatrix[0]", f"{mm}.matrixIn[1]", force=True
+            )
+            cmds.connectAttr(f"{mm}.matrixSum", f"{dist_node}.{plug}", force=True)
+        return f"{dist_node}.distance"
 
     @CoreUtils.undoable
     def setup_spline_twist(
@@ -3654,20 +3638,17 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         auto_bend_grp = _TubeRigInternal._parent_to(auto_bend_grp, orient_grp)
         offset_grp = _TubeRigInternal._parent_to(offset_grp, auto_bend_grp)
 
-        # Logic: (Initial_Length - Current_Dist) * autoBend -> translateY
-        dist_node = cmds.createNode("distanceBetween", name=f"{self.rig_name}_ab_dist")
-        cmds.connectAttr(
-            f"{start_ctrl}.worldMatrix[0]", f"{dist_node}.inMatrix1", force=True
-        )
-        cmds.connectAttr(
-            f"{end_ctrl}.worldMatrix[0]", f"{dist_node}.inMatrix2", force=True
-        )
+        # Logic: (rest length - current length) * autoBend -> translateY, both
+        # in the rig's space, as the bend group's translateY is: measured in
+        # world, a parent scaled down after the build read as compression and
+        # bowed the hose at rest.
+        distance = self._rig_space_distance(start_ctrl, end_ctrl, "ab_dist")
 
-        # Calculate compression: initial_length - current_dist
+        # Calculate compression: rest length - current length
         pma = cmds.createNode("plusMinusAverage", name=f"{self.rig_name}_ab_sub")
         cmds.setAttr(f"{pma}.operation", 2)  # Subtract
-        cmds.setAttr(f"{pma}.input1D[0]", initial_length)
-        cmds.connectAttr(f"{dist_node}.distance", f"{pma}.input1D[1]", force=True)
+        cmds.setAttr(f"{pma}.input1D[0]", cmds.getAttr(distance))
+        cmds.connectAttr(distance, f"{pma}.input1D[1]", force=True)
 
         # Clamp min 0 (ignore stretching, only bend on compression)
         clamp = cmds.createNode("clamp", name=f"{self.rig_name}_ab_clamp")
@@ -3703,24 +3684,29 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             self.logger.warning(f"setup_spline_stretch: no shape under {curve}")
             return
 
+        # The curve's length in the rig group's space (as _rig_space_distance
+        # measures the anchor's): its world length carries every scale above
+        # the rig, which the joints inherit already. Dividing by the group's
+        # own scaleX missed its parent's: under a parent scaled 2x the group
+        # is parented at 0.5, so the chain rested stretched 2x.
+        rig_space = cmds.createNode(
+            "transformGeometry", name=f"{self.rig_name}_curve_rig_space_TG"
+        )
+        cmds.connectAttr(
+            f"{curve_shape}.worldSpace[0]", f"{rig_space}.inputGeometry", force=True
+        )
+        cmds.connectAttr(
+            f"{rig_grp}.worldInverseMatrix[0]", f"{rig_space}.transform", force=True
+        )
         curve_info = cmds.createNode("curveInfo", name=f"{self.rig_name}_curveInfo")
         cmds.connectAttr(
-            f"{curve_shape}.worldSpace[0]", f"{curve_info}.inputCurve", force=True
+            f"{rig_space}.outputGeometry", f"{curve_info}.inputCurve", force=True
         )
         initial_length = cmds.getAttr(f"{curve_info}.arcLength")
 
-        scale_comp_md = cmds.createNode(
-            "multiplyDivide", name=f"{self.rig_name}_scale_comp_MD"
-        )
-        cmds.setAttr(f"{scale_comp_md}.operation", 2)  # Divide
-        cmds.connectAttr(
-            f"{curve_info}.arcLength", f"{scale_comp_md}.input1X", force=True
-        )
-        cmds.connectAttr(f"{rig_grp}.scaleX", f"{scale_comp_md}.input2X", force=True)
-
         norm_md = cmds.createNode("multiplyDivide", name=f"{self.rig_name}_norm_MD")
         cmds.setAttr(f"{norm_md}.operation", 2)
-        cmds.connectAttr(f"{scale_comp_md}.outputX", f"{norm_md}.input1X", force=True)
+        cmds.connectAttr(f"{curve_info}.arcLength", f"{norm_md}.input1X", force=True)
         cmds.setAttr(f"{norm_md}.input2X", initial_length)
 
         # Clamp logic for separate stretch/squash control

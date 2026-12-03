@@ -3160,6 +3160,59 @@ class TestRigHardening(unittest.TestCase):
         ws = cmds.xform(str(joints[len(joints) // 2]), q=True, ws=True, s=True)
         self.assertAlmostEqual(ws[0], 2.0, places=3, msg="FK joint double-transforms")
 
+    @staticmethod
+    def _tube_under(scale, name):
+        """A tube parented under a group scaled *scale*, its world size kept
+        (as ``cmds.parent`` keeps it), and the group."""
+        holder = cmds.group(empty=True, name=f"{name}_holder_GRP")
+        cmds.setAttr(f"{holder}.scale", scale, scale, scale, type="double3")
+        return holder, cmds.parent(_make_tube(), holder)[0]
+
+    def test_a_spline_rests_unstretched_under_a_scaled_parent(self):
+        """The stretch divided the curve's world length by the rig group's own
+        scaleX. Under a parent scaled 2x the group is parented at 0.5, so the
+        chain rested stretched 2x (the parametric bind refused its overshooting
+        joints), and a parent scaled after the build stretched it by that
+        scale. The curve is measured in the rig group's space. Fixed:
+        2026-12-03"""
+        holder, tube = self._tube_under(2.0, "ScaledParent")
+        rig = TubeRig(tube, rig_name="ScaledParent")
+        rig.build(strategy="spline", num_joints=-1)
+        joints = [str(j) for j in rig.bundle.joints]
+
+        def stretch():
+            return [round(cmds.getAttr(f"{j}.scaleX"), 4) for j in joints]
+
+        self.assertEqual(stretch(), [1.0] * len(joints), "stretched at rest")
+        cmds.setAttr(f"{holder}.scale", 3.0, 1.0, 1.0, type="double3")
+        self.assertEqual(stretch(), [1.0] * len(joints), "stretched by the parent")
+        x_min, _, _, x_max, _, _ = cmds.exactWorldBoundingBox(tube)
+        self.assertAlmostEqual(x_min, -7.5, places=3)
+        self.assertAlmostEqual(x_max, 7.5, places=3)
+
+    def test_auto_bend_rests_straight_when_the_parent_scales(self):
+        """Auto-bend compared the controls' world distance with the rest
+        length, so a parent scaled down after the build read as compression
+        and bowed the hose at rest. Fixed: 2026-12-03"""
+        holder, tube = self._tube_under(1.0, "BendScale")
+        rig = TubeRig(tube, rig_name="BendScale")
+        rig.build(strategy="spline", num_joints=-1, enable_auto_bend=True)
+        bend = f"{rig.rig_name}_mid_autoBend_GRP"
+        cmds.setAttr(f"{holder}.scale", 0.5, 0.5, 0.5, type="double3")
+        self.assertAlmostEqual(cmds.getAttr(f"{bend}.translateY"), 0.0, places=4)
+
+    def test_an_anchor_rests_unstretched_in_a_scaled_rig_group(self):
+        """The anchor stretch measures in the rig group's space but took its
+        rest length in world, so a rig group the caller hands in, scaled 2x
+        in world, rested at half length. The rest length is the network's own
+        reading. Fixed: 2026-12-03"""
+        holder, tube = self._tube_under(2.0, "AnchorGroup")
+        rig = TubeRig(tube, rig_name="AnchorGroup")
+        rig.rig_group = cmds.group(empty=True, name="AnchorGroup_mine", parent=holder)
+        rig.build(strategy="anchor")
+        start = str(rig.bundle.joints[0])
+        self.assertAlmostEqual(cmds.getAttr(f"{start}.scaleX"), 1.0, places=4)
+
     def test_referenced_rig_is_animatable(self):
         """Build, save, reference into a fresh scene: channel contract
         intact, controls posable, spaces switch, settings proxies live."""
