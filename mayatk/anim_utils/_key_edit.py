@@ -18,6 +18,8 @@ try:
 except Exception:
     cmds = mel = None
 
+from mayatk.core_utils._core_utils import CoreUtils
+
 
 class _KeyEditInternal:
     """Private helpers and ``AnimUtils`` method bodies; see the module docstring."""
@@ -343,8 +345,7 @@ class _KeyEditInternal:
         for (obj, attr), frames in attr_key_data.items():
             for frame in frames:
                 plugs_at.setdefault(frame, []).append((obj, attr))
-        original_time = cmds.currentTime(query=True)
-        try:
+        with CoreUtils.preserved_frame():
             frame_values = {}
             for frame in sorted(plugs_at):
                 cmds.currentTime(frame, edit=True)
@@ -372,8 +373,6 @@ class _KeyEditInternal:
                                 continue
                         cmds.setAttr(plug, value)
                         cmds.setKeyframe(plug)
-        finally:
-            cmds.currentTime(original_time, edit=True)
 
     @classmethod
     def _remove_intermediate_keys(

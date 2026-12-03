@@ -44,6 +44,8 @@ except ImportError:
 
 import pythontk as ptk
 
+from mayatk.core_utils._core_utils import CoreUtils
+
 
 class _RigGraphBuilderInternal:
     """Resolution and the per-op builders."""
@@ -491,11 +493,8 @@ class RigGraphBuilder(_RigGraphBuilderInternal, ptk.HelpMixin):
         scene for no reason. Maya evaluates a hidden node, so unlike Blender's
         there is nothing else to arrange here (schema 15.5).
         """
-        current = cmds.currentTime(query=True)
-        try:
+        with CoreUtils.preserved_frame():
             yield
-        finally:
-            cmds.currentTime(current)
 
     @staticmethod
     def linear_unit() -> str:

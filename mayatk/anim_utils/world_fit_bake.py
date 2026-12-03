@@ -27,6 +27,8 @@ try:
 except ImportError:  # pragma: no cover - Maya environment required
     cmds = None
 
+from mayatk.core_utils._core_utils import CoreUtils
+
 
 class WorldFitBake:
     """Sample world matrices from the untouched scene, then reparent and key.
@@ -147,8 +149,7 @@ class WorldFitBake:
             selection.add(node)
             dag_paths[node] = selection.getDagPath(0)
         held: Dict[Tuple[str, str], "om2.MMatrix"] = {}
-        restore_time = cmds.currentTime(query=True)
-        try:
+        with CoreUtils.preserved_frame():
             for frame in frames:
                 cmds.currentTime(frame)
                 inverses = {t: dag_paths[t].inclusiveMatrixInverse() for t in targets}
@@ -186,8 +187,6 @@ class WorldFitBake:
                     out[(path, target)].append(
                         [t3.x, t3.y, t3.z, cur[0], cur[1], cur[2], *s3]
                     )
-        finally:
-            cmds.currentTime(restore_time)
         return out
 
     @classmethod
@@ -529,23 +528,17 @@ class WorldFitBake:
             for node, parent in still.items():
                 for frame in moving[parent]:
                     judged_at.setdefault(frame, []).append(node)
-            restore = cmds.currentTime(query=True)
-            moved = False
-            try:
+            with CoreUtils.preserved_frame():
                 for frame in frames:  # the caller's order
                     judged = [n for n in judged_at.pop(frame, ()) if n not in placed]
                     if not judged:
                         continue
                     cmds.currentTime(frame, edit=True)
-                    moved = True
                     for node in judged:
                         if off_origin(parents[node]):
                             placed[node] = parents[node]
                     if len(placed) == len(parents):
                         break
-            finally:
-                if moved:
-                    cmds.currentTime(restore, edit=True)
         return {node: placed[node] for node in sorted(placed)}
 
     @staticmethod
@@ -633,8 +626,7 @@ class WorldFitBake:
             except RuntimeError:
                 verdict[candidate] = False
 
-        restore_time = cmds.currentTime(query=True)
-        try:
+        with CoreUtils.preserved_frame():
             for frame in list(frames) if frames else [None]:
                 if frame is not None:
                     cmds.currentTime(frame)
@@ -658,8 +650,6 @@ class WorldFitBake:
                         continue
                     if TransformDiagnostics._matrix_skew(m) > tolerance:
                         verdict[candidate] = False
-        finally:
-            cmds.currentTime(restore_time)
         return verdict
 
     @staticmethod

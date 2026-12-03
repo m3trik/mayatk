@@ -333,7 +333,6 @@ class TransformDiagnostics(_TransformDiagnosticsInternal):
             except RuntimeError:
                 continue
 
-        restore_time = cmds.currentTime(query=True)
         worst: Dict[str, float] = {}
         # One world-matrix read per node per frame: a parent is also a target
         # on any full-chain scan, so caching halves the queries. Cleared every
@@ -348,7 +347,7 @@ class TransformDiagnostics(_TransformDiagnosticsInternal):
                 world[node] = m
             return m
 
-        try:
+        with CoreUtils.preserved_frame():
             for frame in list(frames) if frames else [None]:
                 if frame is not None:
                     cmds.currentTime(frame)
@@ -369,8 +368,6 @@ class TransformDiagnostics(_TransformDiagnosticsInternal):
                     skew = cls._matrix_skew([local[i] for i in range(16)])
                     if skew > tolerance and skew > worst.get(obj, 0.0):
                         worst[obj] = skew
-        finally:
-            cmds.currentTime(restore_time)
 
         return worst
 
