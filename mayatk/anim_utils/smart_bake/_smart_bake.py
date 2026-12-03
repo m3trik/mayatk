@@ -144,8 +144,9 @@ class BakeResult:
     kept_drivers: Dict[str, str] = field(default_factory=dict)
     """Drivers ``mute_drivers`` or ``delete_inputs`` left as they were,
     ``{node: reason}``: one that also drives something this bake did not key
-    (muting or deleting it would freeze that), and a scene object the trace
-    reports as a driver (a keyed locator at the head of a utility chain)."""
+    (muting or deleting it would freeze that), a scene object the trace
+    reports as a driver (a keyed locator at the head of a utility chain), and
+    one that refused (a locked node or ``nodeState``, a referenced node)."""
 
     flattened: Dict[str, str] = field(default_factory=dict)
     """Nodes world-fitted under an ancestor instead of baked in place,
@@ -3153,8 +3154,8 @@ class SmartBake(_SmartBakeInternal):
                             prior = cmds.getAttr(f"{node}.nodeState")
                             cmds.setAttr(f"{node}.nodeState", 2)  # Blocking
                             muted.append((node, int(prior)))
-                    except RuntimeError:
-                        pass
+                    except RuntimeError as error:  # a locked nodeState
+                        kept[node] = f"could not mute it ({str(error).strip()})"
         return muted, kept
 
     #: The bake in progress, ``(result, session)``, from the moment its manifest
@@ -3759,8 +3760,10 @@ class SmartBake(_SmartBakeInternal):
                             try:
                                 cmds.delete(node)
                                 result.deleted.append(node)
-                            except RuntimeError:
-                                pass  # Node already deleted or protected
+                            except RuntimeError as error:  # locked, referenced
+                                result.kept_drivers[node] = (
+                                    f"could not delete it ({str(error).strip()})"
+                                )
 
         # Optimize keys if requested -- on every curve this bake wrote, read
         # plug by plug from the channels it baked, never the whole object:

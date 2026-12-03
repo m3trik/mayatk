@@ -2108,6 +2108,38 @@ class TestDriversTheBakeDoesNotOwn(unittest.TestCase):
         self.assertEqual(result.deleted, [own])
         self.assertEqual(sorted(result.kept_drivers), ["driver_LOC", shared])
 
+    def test_a_driver_it_cannot_mute_is_kept_and_named(self):
+        """A driver whose ``nodeState`` is locked refuses the mute: it was
+        dropped without a word, as if muted."""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        baked, _, _, own = self._scene()
+        cmds.setAttr(f"{own}.nodeState", lock=True)
+
+        result = SmartBake(objects=[baked], mute_drivers=True).execute()
+
+        self.assertEqual(result.muted_drivers, [])
+        self.assertIn("could not mute it", result.kept_drivers.get(own, ""))
+        self.assertIn(f"Kept {own}: could not mute it", "\n".join(result.describe()))
+
+    def test_a_driver_it_cannot_delete_is_kept_and_named(self):
+        """A locked driver refuses Delete Inputs: it stayed without a word."""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        baked, _, _, own = self._scene()
+        cmds.lockNode(own, lock=True)
+
+        result = SmartBake(
+            objects=[baked],
+            delete_inputs=True,
+            use_override_layer=False,
+            backup_file=False,
+        ).execute()
+
+        self.assertTrue(cmds.objExists(own))
+        self.assertEqual(result.deleted, [])
+        self.assertIn("could not delete it", result.kept_drivers.get(own, ""))
+
 
 class TestOptimizeEveryBakedCurve(unittest.TestCase):
     """``optimize_keys`` reduces every curve the bake wrote, and only those,
