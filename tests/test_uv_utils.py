@@ -279,7 +279,7 @@ class TestLightmapUvs(MayaTkTestCase):
         """The two bake paths must overwrite each other, not accumulate sets.
 
         blendertk spells its default "Lightmap" and mayatk "lightmap"; Maya UV set
-        names are case-sensitive, so honouring the incoming name blindly left the
+        names are case-sensitive, so honoring the incoming name blindly left the
         Arnold bake's set orphaned at channel 2 -- still in every export.
         """
         cube = cmds.polyCube(name="lmRoundTripA")[0]
@@ -899,8 +899,8 @@ class TestUvUtils(MayaTkTestCase):
     def _empty_scene(self):
         """Start from an empty scene.
 
-        The neighbour pool is scene-wide, so this class's second fixture cube
-        would otherwise count as a neighbour and blur what each case proves.
+        The neighbor pool is scene-wide, so this class's second fixture cube
+        would otherwise count as a neighbor and blur what each case proves.
         """
         cmds.file(new=True, force=True)
 
@@ -933,7 +933,7 @@ class TestUvUtils(MayaTkTestCase):
         self.assertEqual(UvUtils.get_neighbor_shell_bounds(plane), [])
 
     def test_get_neighbor_shell_bounds_is_scoped_to_the_uv_set(self):
-        """A mesh whose current UV set has a different name is not a neighbour —
+        """A mesh whose current UV set has a different name is not a neighbor —
         it does not share the UV space even where its UVs occupy the same numbers.
         """
         self._empty_scene()
@@ -978,7 +978,7 @@ class TestUvUtils(MayaTkTestCase):
 
         An instanced shape has one DAG path per instance and `cmds.ls` reports
         only the first, so keying the exclusion on the path string leaked the
-        input's own shell back as its own neighbour — shell snap would then park
+        input's own shell back as its own neighbor — shell snap would then park
         a shell against itself.
         """
         self._empty_scene()
@@ -986,7 +986,7 @@ class TestUvUtils(MayaTkTestCase):
         instance = cmds.instance(plane)[0]
         cmds.move(3, 0, 0, instance)  # moved in 3D; the UVs are shared
 
-        # Both instances resolve to the same shape, so neither has a neighbour.
+        # Both instances resolve to the same shape, so neither has a neighbor.
         self.assertEqual(UvUtils.get_neighbor_shell_bounds(plane), [])
         self.assertEqual(UvUtils.get_neighbor_shell_bounds(instance), [])
 
@@ -2216,7 +2216,7 @@ class TestCylinderSeamRules(MayaTkTestCase):
         self.assertEqual(_uv_shells(chamfer), 4)  # cap, cyl, ring, cap
 
     def test_trim_ratio_is_the_fillet_size_preference(self):
-        """``trim_ratio`` sets how small a band must be to ride a neighbour:
+        """``trim_ratio`` sets how small a band must be to ride a neighbor:
         the bead of :meth:`test_bead_ring_stays_a_ring` (4.5% of the radius)
         is trim at the default 12% but a wall of its own at 2%, and then
         carries its own lengthwise cut."""
@@ -2906,7 +2906,7 @@ class TestPackUvs(MayaTkTestCase):
         self.assertLessEqual(v1, 1.0)
 
     def test_a_pinned_shell_moves_whole_and_keeps_its_pins(self):
-        # polyEditUV honours pin weights: a pinned UV refuses to move, so the
+        # polyEditUV honors pin weights: a pinned UV refuses to move, so the
         # write-back tore a shell carrying pins (Pin / Stack leave them) -- its
         # pinned UVs stayed out of the tile while the rest were packed.
         plane = cmds.polyPlane(name="pk_pinned", sx=2, sy=2, ch=False)[0]
@@ -3149,7 +3149,7 @@ class TestPackUvs(MayaTkTestCase):
 
     def test_uv_shell_scope_packs_only_that_shell(self):
         """A UV-shell selection (the Pack tool's other component case) packs the
-        shell into the target tile without disturbing its neighbours."""
+        shell into the target tile without disturbing its neighbors."""
         cyl = cmds.polyCylinder(name="pk_shell", ch=False)[0]
         cmds.polyAutoProjection(cyl, layoutMethod=0, layout=2, planes=6, ch=False)
         shells = UvUtils.get_uv_shell_sets(cyl, returned_type="shell")
@@ -3302,7 +3302,7 @@ class TestPackUvsU3d(MayaTkTestCase):
         self.assertLessEqual(u1, 10.0)
 
     def test_a_mesh_u3dlayout_leaves_overlapping_is_packed_by_xatlas_instead(self):
-        """u3dLayout misjudges a folded shell's footprint and packs neighbours
+        """u3dLayout misjudges a folded shell's footprint and packs neighbors
         onto it (a production door: 1,982 texels where two surface points meet,
         from none). Any pack that adds overlap is caught (the overlap guard) and
         that mesh packed by xatlas instead, said in ``fallbacks``. Stood in for
@@ -3417,7 +3417,7 @@ class TestPackUvsU3d(MayaTkTestCase):
         self.assertEqual(result.failed[0][1], "non-manifold vertices")
 
     def test_grid_distribution_moves_pinned_shells_whole(self):
-        """polyEditUV honours pin weights, so the whole-tile moves that deal
+        """polyEditUV honors pin weights, so the whole-tile moves that deal
         shells to a Tiles U/V grid left a shell's pinned UVs where they were:
         the shell torn across tiles before u3dLayout ever packed it (the Pack
         panel's Pin and Stack buttons leave pins behind). Pins are lifted for
@@ -3786,6 +3786,45 @@ class TestUvShellTools(MayaTkTestCase):
     def test_rotate_with_nothing_is_nothing(self):
         self.assertEqual(UvUtils.rotate_uvs([], 45.0), 0)
 
+    def test_every_shell_tool_moves_a_pinned_shell_whole(self):
+        """``polyEditUV`` will not move a pinned UV, so a shell carrying pins
+        (Pin and Stack leave them) tore under rotate, mirror, move, gather to
+        a UDIM and texel density: its pinned UVs stayed while the rest moved
+        (measured). Each lifts the pins for the move and puts them back, as
+        stack and restore already did. Fixed: 2026-12-03"""
+        ops = {
+            "rotate_uvs": lambda p: UvUtils.rotate_uvs(p, 90.0),
+            "mirror_uvs": lambda p: UvUtils.mirror_uvs(p),
+            "move_to_uv_space": lambda p: UvUtils.move_to_uv_space(p, 0.25, 0.5),
+            "gather_to_udim": lambda p: UvUtils.gather_to_udim(p, udim=1001),
+            "set_texel_density": lambda p: UvUtils.set_texel_density(
+                p, density=3.0, map_size=1024
+            ),
+        }
+
+        def layout(plane):
+            return [
+                tuple(round(c, 4) for c in cmds.polyEditUV(uv, query=True))
+                for uv in cmds.ls(f"{plane}.map[*]", flatten=True)
+            ]
+
+        for name, op in ops.items():
+            with self.subTest(op=name):
+                cmds.file(new=True, force=True)
+                free = cmds.polyPlane(width=1, height=1, sx=2, sy=2)[0]
+                pinned = cmds.polyPlane(width=1, height=1, sx=2, sy=2)[0]
+                if name == "gather_to_udim":  # off its tile, so there is a move
+                    for plane in (free, pinned):
+                        UvUtils.move_to_uv_space(plane, 2.0, 1.0)
+                pins = cmds.ls(f"{pinned}.map[0:2]", flatten=True)
+                cmds.polyPinUV(pins, value=1.0)
+                before = layout(free)
+                op(free)
+                op(pinned)
+                self.assertNotEqual(layout(free), before, "fixture: nothing moved")
+                self.assertEqual(layout(pinned), layout(free), "the pinned shell tore")
+                self.assertEqual(list(UvUtils.get_uv_pin_weights(pins)), [1.0] * 3)
+
     def spread_planes(self, axis, count=3):
         """*count* separated 1x1 UV shells strung out along *axis*, as faces."""
         planes = [
@@ -3807,7 +3846,7 @@ class TestUvShellTools(MayaTkTestCase):
     def assert_gaps(self, axis, spacing):
         """Distribute along *axis*; every resulting gap is *spacing*.
 
-        A hardcoded 0 butted every shell against its neighbour, so the row
+        A hardcoded 0 butted every shell against its neighbor, so the row
         bled across its own seams at render time.
         """
         planes, faces = self.spread_planes(axis)

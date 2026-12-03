@@ -181,8 +181,10 @@ class UvUtils(ptk.HelpMixin):
         uvs = cmds.polyListComponentConversion(objects, toUV=True) or []
         uvs = cmds.ls(uvs, flatten=True) or []
 
-        # Move the UVs to the given u and v coordinates
-        cmds.polyEditUV(uvs, u=u, v=v, relative=relative)
+        # Move the UVs to the given u and v coordinates, pins and all: a
+        # pinned UV refuses polyEditUV, and its shell would tear.
+        with UvUtils.pins_lifted(uvs):
+            cmds.polyEditUV(uvs, u=u, v=v, relative=relative)
 
     @staticmethod
     def _flat_uvs(objects) -> List[str]:
@@ -233,10 +235,11 @@ class UvUtils(ptk.HelpMixin):
         coords = [cmds.polyEditUV(uv, query=True, uValue=True, vValue=True) for uv in uvs]
         pivot_u = sum(c[0] for c in coords) / len(coords)
         pivot_v = sum(c[1] for c in coords) / len(coords)
-        for uv in uvs:
-            cmds.polyEditUV(
-                uv, pivotU=pivot_u, pivotV=pivot_v, angle=angle, relative=True
-            )
+        with cls.pins_lifted(uvs):
+            for uv in uvs:
+                cmds.polyEditUV(
+                    uv, pivotU=pivot_u, pivotV=pivot_v, angle=angle, relative=True
+                )
         return len(uvs)
 
     @classmethod
@@ -280,7 +283,7 @@ class UvUtils(ptk.HelpMixin):
     ) -> int:
         """Lay the UV shells of *objects* out in a row -- Maya's
         ``texDistributeShells``: rightward along U, downward along V, *spacing*
-        (UV units) between neighbours, from the selection's center.
+        (UV units) between neighbors, from the selection's center.
 
         Returns:
             int: The UVs it ran on; 0 when the input holds none.
@@ -555,16 +558,19 @@ class UvUtils(ptk.HelpMixin):
         )
 
         margin = ptk.MathUtils.uv_tile_margin(map_size)
-        moved = 0
+        moves = []
+        for uvs, bounds in shells:
+            du, dv = ptk.MathUtils.fit_into_tile(bounds, tile, margin)
+            if du or dv:
+                moves.append((uvs, du, dv))
         # One edit per shell adds up on a dense scene; counted, so a caller's
-        # own suspension outlives this one.
-        with CoreUtils.suspended_refresh():
-            for uvs, bounds in shells:
-                du, dv = ptk.MathUtils.fit_into_tile(bounds, tile, margin)
-                if du or dv:
-                    cmds.polyEditUV(uvs, u=du, v=dv, relative=True)
-                    moved += 1
-        return moved
+        # own suspension outlives this one. A pinned UV refuses polyEditUV, so
+        # the moving shells' pins are lifted for the move and put back.
+        lifting = [uv for uvs, _, _ in moves for uv in uvs]
+        with CoreUtils.suspended_refresh(), cls.pins_lifted(lifting):
+            for uvs, du, dv in moves:
+                cmds.polyEditUV(uvs, u=du, v=dv, relative=True)
+        return len(moves)
 
     @staticmethod
     def get_neighbor_shell_bounds(objects) -> List[Tuple[float, float, float, float]]:
@@ -573,7 +579,7 @@ class UvUtils(ptk.HelpMixin):
         The pool is every non-intermediate mesh whose **current UV set name**
         matches the input's — that name is what makes two meshes share one UV
         space, so a mesh sitting in a different set (a lightmap channel, say)
-        is not a neighbour even though its UVs occupy the same numbers.
+        is not a neighbor even though its UVs occupy the same numbers.
         Visibility is deliberately not consulted: a hidden mesh still owns its
         place in the layout.
 
@@ -585,7 +591,7 @@ class UvUtils(ptk.HelpMixin):
                 are about to move.
 
         Returns:
-            list: ``(u_min, v_min, u_max, v_max)`` per neighbouring shell,
+            list: ``(u_min, v_min, u_max, v_max)`` per neighboring shell,
             unordered. Empty when the input is alone in its UV set.
         """
         import maya.api.OpenMaya as om
@@ -598,7 +604,7 @@ class UvUtils(ptk.HelpMixin):
         # Keyed on the shape's MObject, never its path: an instanced shape has
         # one path per instance, and `cmds.ls` below reports only the first, so
         # path keys would miss a selection made through any other instance and
-        # leak the input's own shells back as neighbours.
+        # leak the input's own shells back as neighbors.
         def shape_key(dag_path):
             return om.MObjectHandle(dag_path.node()).hashCode()
 
@@ -712,75 +718,82 @@ class UvUtils(ptk.HelpMixin):
             cmds.warning("No UVs found to flip.")
             return
 
-        for uv_list in uv_groups:
-            # 1. Get all UVs and coordinates
-            coords_flat = cmds.polyEditUV(uv_list, query=True)
-            if not coords_flat:
-                continue
-
-            us = coords_flat[0::2]
-            vs = coords_flat[1::2]
-
-            orig_slots = list(zip(us, vs))
-
-            # 2. Direct mapping approach
-            # We want the final UV *positions* to remain exactly the same set of points
-            # (preserve footprint), while the UV *assignment* is permuted as if the
-            # shell was flipped. The reliable way to do this is:
-            #   - compute where each UV would go if we did a geometric flip (targets)
-            #   - solve a one-to-one assignment from targets -> original slots
-            #   - move each UV to its assigned original slot
-            # This avoids row/col inference, which breaks on tapered/tilted shells.
-
-            # Calculate Center for Mirroring
-            if pivot:
-                center_u, center_v = pivot
-            else:
-                center_u = (min(us) + max(us)) / 2.0
-                center_v = (min(vs) + max(vs)) / 2.0
-
-            # Compute flipped target position for each UV (geometric flip, not applied)
-            targets = []
-            for u, v in orig_slots:
-                if do_flip_u:
-                    targets.append((center_u - (u - center_u), v))
-                else:
-                    targets.append((u, center_v - (v - center_v)))
-
-            n = len(uv_list)
-            if n > 350:
-                cmds.warning(
-                    "Large UV shell detected; direct-mapping flip may take a moment."
-                )
-
-            if not preserve_position:
-                # Geometric flip: actually mirrors UV coordinates around the pivot.
-                for i, (u, v) in enumerate(targets):
-                    cmds.polyEditUV(uv_list[i], u=u, v=v, relative=False)
-                continue
-
-            # Footprint-preserving flip:
-            # Solve a one-to-one assignment from flipped targets -> original slots,
-            # then move each UV to the assigned original slot.
-            cost = [[0.0] * n for _ in range(n)]
-            for i in range(n):
-                tu, tv = targets[i]
-                row = cost[i]
-                for j in range(n):
-                    su, sv = orig_slots[j]
-                    du = tu - su
-                    dv = tv - sv
-                    row[j] = du * du + dv * dv
-
-            row_ind, col_ind = ptk.MathUtils.linear_sum_assignment(cost)
-            assignment = {r: c for r, c in zip(row_ind, col_ind)}
-
-            for uv_idx in range(n):
-                slot_idx = assignment.get(uv_idx)
-                if slot_idx is None:
+        # A pinned UV refuses polyEditUV, and its shell would tear: lift the
+        # pins for the flip and put them back.
+        with cls.pins_lifted([uv for uv_list in uv_groups for uv in uv_list]):
+            for uv_list in uv_groups:
+                # 1. Get all UVs and coordinates
+                coords_flat = cmds.polyEditUV(uv_list, query=True)
+                if not coords_flat:
                     continue
-                u, v = orig_slots[slot_idx]
-                cmds.polyEditUV(uv_list[uv_idx], u=u, v=v, relative=False)
+
+                us = coords_flat[0::2]
+                vs = coords_flat[1::2]
+
+                orig_slots = list(zip(us, vs))
+
+                # 2. Direct mapping approach
+                # We want the final UV *positions* to remain exactly the same set
+                # of points (preserve footprint), while the UV *assignment* is
+                # permuted as if the shell was flipped. The reliable way to do
+                # this is:
+                #   - compute where each UV would go under a geometric flip
+                #     (targets)
+                #   - solve a one-to-one assignment from targets -> original slots
+                #   - move each UV to its assigned original slot
+                # This avoids row/col inference, which breaks on tapered/tilted
+                # shells.
+
+                # Calculate Center for Mirroring
+                if pivot:
+                    center_u, center_v = pivot
+                else:
+                    center_u = (min(us) + max(us)) / 2.0
+                    center_v = (min(vs) + max(vs)) / 2.0
+
+                # Each UV's flipped target position (geometric flip, not applied)
+                targets = []
+                for u, v in orig_slots:
+                    if do_flip_u:
+                        targets.append((center_u - (u - center_u), v))
+                    else:
+                        targets.append((u, center_v - (v - center_v)))
+
+                n = len(uv_list)
+                if n > 350:
+                    cmds.warning(
+                        "Large UV shell detected; direct-mapping flip may take a "
+                        "moment."
+                    )
+
+                if not preserve_position:
+                    # Geometric flip: mirrors the UV coordinates about the pivot.
+                    for i, (u, v) in enumerate(targets):
+                        cmds.polyEditUV(uv_list[i], u=u, v=v, relative=False)
+                    continue
+
+                # Footprint-preserving flip:
+                # Solve a one-to-one assignment from flipped targets -> original slots,
+                # then move each UV to the assigned original slot.
+                cost = [[0.0] * n for _ in range(n)]
+                for i in range(n):
+                    tu, tv = targets[i]
+                    row = cost[i]
+                    for j in range(n):
+                        su, sv = orig_slots[j]
+                        du = tu - su
+                        dv = tv - sv
+                        row[j] = du * du + dv * dv
+
+                row_ind, col_ind = ptk.MathUtils.linear_sum_assignment(cost)
+                assignment = {r: c for r, c in zip(row_ind, col_ind)}
+
+                for uv_idx in range(n):
+                    slot_idx = assignment.get(uv_idx)
+                    if slot_idx is None:
+                        continue
+                    u, v = orig_slots[slot_idx]
+                    cmds.polyEditUV(uv_list[uv_idx], u=u, v=v, relative=False)
 
     @staticmethod
     def get_uv_shell_sets(objects=None, returned_type="shell", whole_shells=False):
@@ -920,7 +933,7 @@ class UvUtils(ptk.HelpMixin):
         One bulk ``polyPinUV -q -value`` -- probed to answer in argument order --
         with a per-UV fallback if Maya ever returns a list of another length.
         Pairs with :meth:`set_uv_pin_weights` for save / restore around an
-        operation that has to move pinned UVs (``polyEditUV`` honours pins;
+        operation that has to move pinned UVs (``polyEditUV`` honors pins;
         the stack commands don't).
         """
         uvs = [str(uv) for uv in (ptk.make_iterable(uvs) or [])]
@@ -950,7 +963,7 @@ class UvUtils(ptk.HelpMixin):
     def pins_lifted(uvs):
         """Zero the pin weights of *uvs* inside the block, then put each one back.
 
-        ``polyEditUV`` honours pin weights: a pinned UV refuses to move, so a
+        ``polyEditUV`` honors pin weights: a pinned UV refuses to move, so a
         move of a shell carrying pins (Pin and Stack leave them behind) tears
         it. One bulk query decides; an unpinned scope costs nothing more. The
         exact weights are restored on every exit, a raise included.
@@ -1028,7 +1041,7 @@ class UvUtils(ptk.HelpMixin):
         The command has no query form (``-onlyMatch`` reports one representative
         per similarity group, not a reference's matches), so this is a dry run:
         the candidates' UV positions are read through the API, the shells are
-        stacked, every group member then sits on the reference shell's centre,
+        stacked, every group member then sits on the reference shell's center,
         and the shells the command reports are moved back UV-by-UV with
         ``polyEditUV`` (recorded, index-preserving — the UV-set snapshot primitive
         renumbers ``.map[]`` indices, which would break index-keyed pins and
@@ -1086,7 +1099,7 @@ class UvUtils(ptk.HelpMixin):
                 before[shape] = mesh_fn(shape).getUVs()
 
         stacked = cmds.polyUVStackSimilarShells(*targets, tolerance=tolerance) or []
-        shells = []  # (long uv names, post-stack centre, touches the reference)
+        shells = []  # (long uv names, post-stack center, touches the reference)
         after = {}
         moved = []  # (uv name, u, v) to put back
         for entry in stacked:
@@ -1105,8 +1118,8 @@ class UvUtils(ptk.HelpMixin):
                 vs.append(post_v[index])
                 if (pre_u[index], pre_v[index]) != (post_u[index], post_v[index]):
                     moved.append((name, pre_u[index], pre_v[index]))
-            centre = ((min(us) + max(us)) / 2.0, (min(vs) + max(vs)) / 2.0)
-            shells.append((names, centre, any(n in ref_set for n in names)))
+            center = ((min(us) + max(us)) / 2.0, (min(vs) + max(vs)) / 2.0)
+            shells.append((names, center, any(n in ref_set for n in names)))
 
         if moved:
             # A pinned UV would refuse to move back: lift the pins on the moved
@@ -1115,14 +1128,14 @@ class UvUtils(ptk.HelpMixin):
                 for name, u, v in moved:
                     cmds.polyEditUV(name, uValue=u, vValue=v, relative=False)
 
-        ref_centres = [c for _, c, is_ref in shells if is_ref]
+        ref_centers = [c for _, c, is_ref in shells if is_ref]
         result = []
-        for names, centre, is_ref in shells:
+        for names, center, is_ref in shells:
             if is_ref and not include_reference:
                 continue
             if any(
-                abs(centre[0] - rc[0]) < 1e-4 and abs(centre[1] - rc[1]) < 1e-4
-                for rc in ref_centres
+                abs(center[0] - rc[0]) < 1e-4 and abs(center[1] - rc[1]) < 1e-4
+                for rc in ref_centers
             ):
                 result.append(names)
         return result
@@ -2352,7 +2365,7 @@ class UvUtils(ptk.HelpMixin):
             mip_levels (int): Mip levels that must stay bleed-free. Floors the
                 island gutter at ``2**mip_levels`` pixels, since each level
                 halves the map and a gutter thinner than the chain averages
-                neighbouring islands together. 0 disables the floor.
+                neighboring islands together. 0 disables the floor.
             padding_factor (int): Gutter divisor for
                 :meth:`calculate_uv_padding` — the same rule ``pack_uvs`` and
                 the RizomUV bridge derive their spacing from.
@@ -2363,7 +2376,7 @@ class UvUtils(ptk.HelpMixin):
             level (bool): Re-balance the solved pages so they fill evenly
                 rather than leaving a near-empty tail page. Never changes the
                 map count.
-            alternates (bool): Solve the neighbouring rows (one map size and
+            alternates (bool): Solve the neighboring rows (one map size and
                 one page count either side). False returns the chosen row only.
 
         Returns:
@@ -2747,41 +2760,46 @@ class UvUtils(ptk.HelpMixin):
             return (0, 0)
 
         scaled = skipped = 0
-        for node, node_uvs in Components.map_components_to_objects(uvs).items():
-            sel = om.MSelectionList()
-            sel.add(node)
-            dag = sel.getDagPath(0)
-            dag.extendToShape()
-            _, shell_ids = om.MFnMesh(dag).getUvShellsIds()
+        # A pinned UV refuses polyEditUV, and its shell would tear: lift the
+        # pins for the scale and put them back.
+        with cls.pins_lifted(uvs):
+            for node, node_uvs in Components.map_components_to_objects(uvs).items():
+                sel = om.MSelectionList()
+                sel.add(node)
+                dag = sel.getDagPath(0)
+                dag.extendToShape()
+                _, shell_ids = om.MFnMesh(dag).getUvShellsIds()
 
-            # Group the input UVs by the shell they belong to, so each shell
-            # (or selected part of one) scales about its own center.
-            groups = defaultdict(list)
-            for comp in cmds.ls(node_uvs, flatten=True) or []:
-                groups[shell_ids[int(comp.split("[")[1].rstrip("]"))]].append(comp)
+                # Group the input UVs by the shell they belong to, so each shell
+                # (or selected part of one) scales about its own center.
+                groups = defaultdict(list)
+                for comp in cmds.ls(node_uvs, flatten=True) or []:
+                    groups[shell_ids[int(comp.split("[")[1].rstrip("]"))]].append(comp)
 
-            for comps in groups.values():
-                faces = (
-                    cmds.polyListComponentConversion(comps, fromUV=True, toFace=True)
-                    or []
-                )
-                area_3d = sum(cmds.polyEvaluate(faces, worldFaceArea=True) or [0.0])
-                area_uv = sum(cmds.polyEvaluate(faces, uvFaceArea=True) or [0.0])
-                if area_3d <= 0 or area_uv <= 0:
-                    skipped += 1
-                    continue
-                current = sqrt(area_uv / area_3d) * map_size
-                (u_min, u_max), (v_min, v_max) = cmds.polyEvaluate(
-                    comps, boundingBoxComponent2d=True
-                )
-                cmds.polyEditUV(
-                    comps,
-                    pivotU=(u_min + u_max) / 2,
-                    pivotV=(v_min + v_max) / 2,
-                    scaleU=density / current,
-                    scaleV=density / current,
-                )
-                scaled += 1
+                for comps in groups.values():
+                    faces = (
+                        cmds.polyListComponentConversion(
+                            comps, fromUV=True, toFace=True
+                        )
+                        or []
+                    )
+                    area_3d = sum(cmds.polyEvaluate(faces, worldFaceArea=True) or [0.0])
+                    area_uv = sum(cmds.polyEvaluate(faces, uvFaceArea=True) or [0.0])
+                    if area_3d <= 0 or area_uv <= 0:
+                        skipped += 1
+                        continue
+                    current = sqrt(area_uv / area_3d) * map_size
+                    (u_min, u_max), (v_min, v_max) = cmds.polyEvaluate(
+                        comps, boundingBoxComponent2d=True
+                    )
+                    cmds.polyEditUV(
+                        comps,
+                        pivotU=(u_min + u_max) / 2,
+                        pivotV=(v_min + v_max) / 2,
+                        scaleU=density / current,
+                        scaleV=density / current,
+                    )
+                    scaled += 1
 
         if skipped:
             cmds.warning(
@@ -3777,7 +3795,7 @@ class UvUtils(ptk.HelpMixin):
             # arriving from another app overwrites that channel instead of parking
             # a second one beside it. Maya UV set names are case-sensitive and the
             # two ends spell the default differently (blendertk "Lightmap",
-            # mayatk "lightmap"), so honouring the incoming name blindly left the
+            # mayatk "lightmap"), so honoring the incoming name blindly left the
             # previous bake's set behind on every hand-off. An explicit uv_set
             # argument still wins -- that is the caller overriding on purpose.
             detected = UvDiagnostics.find_lightmap_uv_set(shape)
