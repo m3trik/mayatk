@@ -4657,7 +4657,7 @@ class TestPanelSelectionApi(unittest.TestCase):
             with self.subTest(step):
                 cmds.select(selection)
                 before = set(cmds.ls(long=True))
-                with self.assertRaises(NotImplementedError) as caught:
+                with self.assertRaises(ValueError) as caught:
                     call()
                 self.assertIn("Available: anchor, fk, spline", str(caught.exception))
                 self.assertEqual(set(cmds.ls(long=True)), before)
@@ -4666,7 +4666,7 @@ class TestPanelSelectionApi(unittest.TestCase):
         cmds.select(joints[0])
         before = set(cmds.ls(long=True))
         with mock.patch.dict(TubeRig.STRATEGIES, {"custom": TubeRig.STRATEGIES["fk"]}):
-            with self.assertRaises(NotImplementedError) as caught:
+            with self.assertRaises(ValueError) as caught:
                 TubeRig.create_controls_from_selection("custom")
         self.assertIn("no step-by-step controls", str(caught.exception))
         self.assertEqual(set(cmds.ls(long=True)), before)

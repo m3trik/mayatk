@@ -943,13 +943,13 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         blendertk's.
 
         Raises:
-            NotImplementedError: No strategy registers *name*; the message names
-                the ones that do.
+            ValueError: No strategy registers *name*; the message names the ones
+                that do.
         """
         strategy_cls = cls.STRATEGIES.get(name)
         if strategy_cls is None:
-            raise NotImplementedError(
-                f"Strategy '{name}' not implemented. "
+            raise ValueError(
+                f"Unknown tube rig strategy '{name}'. "
                 f"Available: {', '.join(sorted(cls.STRATEGIES))}."
             )
         return strategy_cls
@@ -1034,9 +1034,8 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             List[str]: The joints, root first.
 
         Raises:
-            NotImplementedError: No strategy registers *strategy*.
-            ValueError: No centerline could be read from the mesh
-                (:meth:`resolve_centerline`).
+            ValueError: No strategy registers *strategy*, or no centerline could
+                be read from the mesh (:meth:`resolve_centerline`).
         """
         self._strategy(strategy)
         if strategy == "anchor":
@@ -1082,14 +1081,14 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             names.
 
         Raises:
-            NotImplementedError: No strategy registers *strategy*, or it has no
-                step-by-step controls (one registered for the one-click build).
-            ValueError: The selection holds no fitting chain, or the chain
-                already has controls (the message says what to do instead).
+            ValueError: No strategy registers *strategy*, or it has no
+                step-by-step controls (one registered for the one-click build),
+                the selection holds no fitting chain, or the chain already has
+                controls (the message says what to do instead).
         """
         cls._strategy(strategy)
         if strategy not in ("spline", "anchor", "fk"):  # the branches below
-            raise NotImplementedError(
+            raise ValueError(
                 f"Strategy '{strategy}' has no step-by-step controls; build it "
                 "in one click (TubeRig.build)."
             )
@@ -1163,9 +1162,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             tuple: ``(mesh, joint_count, skin)`` -- leaf names, for a report.
 
         Raises:
-            ValueError: The selection is not ``[root joint] -> [tube mesh]``.
+            ValueError: The selection is not ``[root joint] -> [tube mesh]``,
+                or no strategy registers *strategy*.
             RuntimeError: The bind itself failed.
-            NotImplementedError: No strategy registers *strategy*.
         """
         cls._strategy(strategy)
         sel = cmds.ls(selection=True, flatten=True) or []
@@ -1232,8 +1231,8 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
         Raises:
             ValueError: The selection is not a root joint plus one or two
-                anchors at different ends, or the rig is not bound yet.
-            NotImplementedError: No strategy registers *strategy*.
+                anchors at different ends, the rig is not bound yet, or no
+                strategy registers *strategy*.
         """
         cls._strategy(strategy)
         sel = cmds.ls(selection=True, flatten=True) or []
@@ -1735,9 +1734,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             **kwargs: Additional arguments for the build process.
 
         Raises:
-            ValueError: No centerline could be read (:meth:`resolve_centerline`).
+            ValueError: No strategy registers *strategy* (:meth:`_strategy`),
+                or no centerline could be read (:meth:`resolve_centerline`).
             RuntimeError: A step failed, the bind among them (:meth:`skin_mesh`).
-            NotImplementedError: No strategy registers *strategy* (:meth:`_strategy`).
         """
         strat = self._strategy(strategy)()
 
