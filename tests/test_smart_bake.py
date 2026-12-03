@@ -1006,6 +1006,46 @@ class TestSmartBake(unittest.TestCase):
         self.assertIn(blend_shape, analysis)
         self.assertIn("driven_key", analysis[blend_shape].driven_channels)
 
+    def test_a_blend_shape_in_front_of_a_skin_cluster_bakes(self):
+        """A face's blend shape sits in front of its skinCluster, so it feeds
+        the skinCluster, not the shape: a direct connection query of the shape
+        missed it, and its driven weight was never baked."""
+        from maya import cmds
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        base = cmds.polyCube(name="skinned_base")[0]
+        target = cmds.polyCube(name="skinned_target")[0]
+        cmds.move(0, 1, 0, f"{target}.vtx[0:3]", relative=True)
+        blend_shape = cmds.blendShape(target, base, name="face_blendShape")[0]
+        cmds.delete(target)
+        joint = cmds.joint(name="skinned_JNT")
+        cmds.select(clear=True)
+        cmds.skinCluster(joint, base, toSelectedBones=True)
+        weight = f"{blend_shape}.{target}"
+        driver = cmds.spaceLocator(name="face_driver")[0]
+        cmds.setDrivenKeyframe(
+            weight, currentDriver=f"{driver}.tx", driverValue=0, value=0
+        )
+        cmds.setDrivenKeyframe(
+            weight, currentDriver=f"{driver}.tx", driverValue=10, value=1
+        )
+        cmds.setKeyframe(driver, attribute="translateX", time=1, value=0)
+        cmds.setKeyframe(driver, attribute="translateX", time=10, value=10)
+        cmds.playbackOptions(minTime=1, maxTime=10)
+
+        result = SmartBake(objects=[base], use_override_layer=False).execute()
+
+        self.assertIn(blend_shape, result.baked)
+        self.assertEqual(
+            cmds.nodeType(
+                cmds.listConnections(weight, source=True, destination=False)[0]
+            ),
+            "animCurveTU",
+            "the weight is keyed in time",
+        )
+        cmds.currentTime(10)
+        self.assertAlmostEqual(cmds.getAttr(weight), 1.0, places=3)
+
     def test_animation_layer_passthrough(self):
         """Verify animation layers are traced through properly."""
         from maya import cmds

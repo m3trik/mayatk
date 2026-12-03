@@ -426,8 +426,11 @@ class _SmartBakeInternal:
 
     @staticmethod
     def _blend_shapes_of(objects: List[str]) -> Set[str]:
-        """blendShape deformers feeding the shapes under *objects* -- one
-        ``listRelatives`` and one ``listConnections`` over the batch."""
+        """blendShape deformers in the deformer chains of the shapes under
+        *objects* -- one ``listRelatives`` and one ``findDeformers`` over the
+        batch. A face's blend shape sits in front of its skinCluster, feeding
+        the skinCluster rather than the shape, so the chain is read, not the
+        shape's own inputs."""
         try:
             shapes = (
                 cmds.listRelatives(
@@ -450,12 +453,8 @@ class _SmartBakeInternal:
                     continue
         if not shapes:
             return set()
-        return set(
-            cmds.listConnections(
-                shapes, type="blendShape", source=True, destination=False
-            )
-            or []
-        )
+        deformers = cmds.findDeformers(shapes) or []
+        return set(cmds.ls(deformers, type="blendShape") or [])
 
     @staticmethod
     def _layer_sample_kind(plug) -> Optional[str]:
