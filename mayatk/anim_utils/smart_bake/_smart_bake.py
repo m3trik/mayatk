@@ -3330,8 +3330,9 @@ class SmartBake(_SmartBakeInternal):
         is handed back as the bake found it, override layer or Scene Keys.
         That takes a restorable bake (the default): with ``restorable=False``
         or ``delete_inputs`` nothing is recorded to reverse, so only the
-        override layer goes (a saved backup is the way back). A bake that keys
-        nothing removes its own override layer.
+        override layer goes, and a base-layer bake stopped part-way says so,
+        naming what it baked and the ways back (Ctrl+Z, a saved backup). A
+        bake that keys nothing removes its own override layer.
 
         The viewport holds still while it runs (``suspend_refresh``): each of
         its frame changes would otherwise redraw an interactive Maya.
@@ -3374,7 +3375,9 @@ class SmartBake(_SmartBakeInternal):
         whatever ran, and :meth:`BakeSessionStore.restore_session` reverses it
         under whatever working unit is live (it re-pins the recorded conversion
         factors -- the exporter's meters made a bare layer delete a cf=100).
-        Without a restorable session only the override layer is removed.
+        Without a restorable session only the override layer is removed; on
+        the base layer nothing is, and a warning names what was baked and the
+        ways back.
 
         Never raises: the caller re-raises the bake's own error, which a
         rollback failure must not mask. A session it could not reverse is
@@ -3390,6 +3393,16 @@ class SmartBake(_SmartBakeInternal):
             elif result.override_layer:
                 BakeSessionStore.remove_override_layer(
                     session or {}, layer=result.override_layer
+                )
+            else:  # the base layer, with nothing recorded to reverse it from
+                ways = "Ctrl+Z reverts it"
+                if result.backup_path:
+                    ways += f", or open the backup saved before it: {result.backup_path}"
+                cmds.warning(
+                    "SmartBake: the bake stopped part-way and was not rolled back "
+                    "-- it recorded no restorable session (restorable=False or "
+                    f"delete_inputs). Baked so far: {sorted(result.baked) or 'nothing'}"
+                    f"; {ways}."
                 )
         except Exception as error:  # noqa: BLE001 -- never masks the bake's error
             if session is None:

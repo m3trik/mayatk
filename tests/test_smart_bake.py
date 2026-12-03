@@ -1994,6 +1994,36 @@ class TestNondestructiveRestore(unittest.TestCase):
         self.assertEqual(cmds.ls(f"{SmartBake._EXPRESSION_HOLDER}*"), [])
         self._assert_the_expressions_drive(a, b)
 
+    def test_a_stopped_bake_with_nothing_to_reverse_says_so(self):
+        """A base-layer bake that records nothing to reverse (``delete_inputs``)
+        is not rolled back when stopped part-way, and it said nothing: the
+        panel read "canceled" over a scene half baked. It warns now, naming
+        what it baked and the ways back. Fixed: 2026-12-03"""
+        from unittest import mock
+
+        from maya import cmds
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        a, b, _ = self._expression_scene()
+
+        def stop_at_the_optimize(done, total, text):
+            return False if text.startswith("Optimizing") else None
+
+        backup = "C:/backups/shot_backup.ma"
+        with mock.patch.object(SmartBake, "_save_backup", return_value=backup):
+            with mock.patch.object(cmds, "warning") as warned:
+                with self.assertRaises(ptk.OperationCancelled):
+                    SmartBake(
+                        objects=[a, b],
+                        use_override_layer=False,
+                        delete_inputs=True,
+                        optimize_keys="flat",
+                    ).execute(progress_callback=stop_at_the_optimize)
+
+        said = " ".join(str(call) for call in warned.call_args_list)
+        for words in ("not rolled back", a, "Ctrl+Z", backup):
+            self.assertIn(words, said)
+
     # -- session semantics ---------------------------------------------------
 
     def test_lifo_restore_order(self):
