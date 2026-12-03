@@ -734,16 +734,20 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         if not mesh:
             mesh = cls._bound_mesh(grp)
         rig = cls(mesh or grp, rig_name=name, rig_group=grp)
-        root = cmds.ls(f"{name}_jnt_1", type="joint", long=True) or []
+
+        # By name, but under this group only: a copy's members keep the
+        # original's names, and the copy's path can sort first.
+        def own(*names: str, **kwargs) -> List[str]:
+            found = cmds.ls(*names, long=True, **kwargs) or []
+            return [n for n in found if n.startswith(f"{grp}|")]
+
+        root = own(f"{name}_jnt_1", type="joint")
         if root:
             rig.joints = [str(j) for j in RigUtils.get_joint_chain_from_root(root[0])]
         else:
-            anchors = cmds.ls(
-                f"{name}_start_jnt", f"{name}_end_jnt", type="joint", long=True
-            )
-            rig.joints = anchors or None
+            rig.joints = own(f"{name}_start_jnt", f"{name}_end_jnt", type="joint") or None
         rig.skin_cluster = SkinUtils.get_skin_cluster(mesh) if mesh else None
-        rig.ik_handle = (cmds.ls(f"{name}_ikHandle", long=True) or [None])[0]
+        rig.ik_handle = (own(f"{name}_ikHandle") or [None])[0]
         return rig
 
     # ------------------------------------------------------------------

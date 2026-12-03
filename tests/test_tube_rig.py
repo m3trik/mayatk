@@ -3379,6 +3379,24 @@ class TestSceneRecord(unittest.TestCase):
             "unbind the original",
         )
 
+    def test_the_original_keeps_its_own_joints_beside_a_copy(self):
+        """A copy's members keep the original's names, so a lookup by name
+        found both chains and took the copy's for the original (its path sorts
+        first): Remove Rig or a rename on the original reached the copy."""
+        tube = _make_tube()
+        rig = TubeRig(tube, rig_name="hose")
+        rig.build(strategy="spline", num_joints=6)
+        grp = cmds.ls("hose_GRP", long=True)[0]
+        cmds.duplicate(grp)
+
+        found = TubeRig.from_scene(grp)
+
+        self.assertTrue(found.joints)
+        self.assertEqual(
+            [j for j in found.joints if not str(j).startswith(grp + "|")], []
+        )
+        self.assertTrue(str(found.ik_handle or grp).startswith(grp))
+
     def test_a_rig_still_resolves_to_its_own_mesh(self):
         """The identity check must not cost the normal path."""
         tube = _make_tube()
