@@ -1263,7 +1263,8 @@ class LightmapBaker(ptk.LoggingMixin):
 
         One :meth:`bake` per way of baking -- packed (atlases first; *packing*
         forces one way) and lit (the recorded rule, :meth:`_lit_as`; ``None``:
-        none recorded) -- the reflection probe after the last. A way refused
+        none recorded) -- the reflection probe after the last (that way
+        refused, once after the ways, lit as the last that baked). A way refused
         (its lights all off, say) costs only its own objects: they are
         reported unbaked and the rest still bake; ``refused`` only when every
         way was. The shared body of :meth:`rebake_changed` and :meth:`rebake`;
@@ -1302,6 +1303,8 @@ class LightmapBaker(ptk.LoggingMixin):
 
         probe = self.reflection_probe
         not_baked: List[str] = []
+        part = None
+        lit_last = None  # the rule of the last way that baked
         try:
             for i, (chosen, rule, targets) in enumerate(passes):
                 # One probe, of the room as the LAST bake leaves it.
@@ -1314,6 +1317,8 @@ class LightmapBaker(ptk.LoggingMixin):
                         **bake_kwargs,
                     )
                 self._merge_result(result, part)
+                if part.maps:
+                    lit_last = rule
                 if cancelled:
                     break
                 if part.refused and not part.maps:
@@ -1328,6 +1333,16 @@ class LightmapBaker(ptk.LoggingMixin):
                     not_baked.extend(missed)
         finally:
             self.reflection_probe = probe
+        last_refused = part is not None and not part.maps
+        if probe and not cancelled and result.maps and last_refused:
+            # The probe was the last way's to take, and that way was refused:
+            # taken once, lit as the last way that baked (bake's own guard).
+            try:
+                with self._lit_as(lit_last), self._lighting(list(result.maps)):
+                    with self._staged(self.record):
+                        result.probe = self.bake_probe(result.maps)
+            except Exception as e:
+                self.logger.warning("Reflection probe not captured: %s", e)
         if result.maps:
             result.refused = None
             result.unbaked.extend(o for o in not_baked if o not in result.unbaked)
@@ -5028,7 +5043,10 @@ class LightmapBaker(ptk.LoggingMixin):
             return np.array(rows, dtype=np.float64) if rows else None
         except Exception as error:
             cls._went_without(
-                obj, "its open edges", "its seams are not stitched to its neighbors'", error
+                obj,
+                "its open edges",
+                "its seams are not stitched to its neighbors'",
+                error,
             )
             return None
 

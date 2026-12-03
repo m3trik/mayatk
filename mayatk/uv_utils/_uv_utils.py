@@ -2,7 +2,7 @@
 # coding=utf-8
 import contextlib
 import uuid
-from typing import Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple, Union
 from dataclasses import dataclass, field
 
 try:
@@ -2121,22 +2121,59 @@ class UvUtils(ptk.HelpMixin):
     def get_uv_coords(cls, objects, pins: bool = False) -> dict:
         """``{uv: (u, v)}`` for every UV *objects* hold (a component scopes it),
         ``(u, v, pin weight)`` with *pins*; :meth:`set_uv_coords` puts it back --
-        a stack / unstack toggle's snapshot. Queried UV by UV: a bulk
-        ``polyEditUV`` query's ordering is ambiguous. Twin of blendertk's (keyed
-        by object there, one entry per face corner).
+        a stack / unstack toggle's snapshot. Read mesh by mesh
+        (:meth:`_uv_positions`). Twin of blendertk's (keyed by object there, one
+        entry per face corner).
         """
         uvs = cls._flat_uvs(objects)
         weights = cls.get_uv_pin_weights(uvs) if pins else None
+        positions = cls._uv_positions(uvs)
         snapshot = {}
         for index, uv in enumerate(uvs):
-            position = cmds.polyEditUV(uv, query=True)
-            if position and len(position) >= 2:
-                snapshot[uv] = (
-                    (position[0], position[1], weights[index])
-                    if pins
-                    else (position[0], position[1])
-                )
+            position = positions.get(uv)
+            if position is not None:
+                snapshot[uv] = (*position, weights[index]) if pins else position
         return snapshot
+
+    @staticmethod
+    def _uv_positions(uvs) -> Dict[str, Tuple[float, float]]:
+        """``{uv: (u, v)}`` for flat UV names (``node.map[i]``), one
+        ``MFnMesh.getUVs`` a mesh: the current set, indexed by UV id, where
+        ``polyEditUV`` takes a call a UV (a bulk query's order is ambiguous).
+        A node that is not one mesh (a transform over two) is read UV by UV."""
+        import maya.api.OpenMaya as om
+
+        by_node: Dict[str, List[Tuple[str, int]]] = {}
+        for uv in uvs:
+            node, sep, index = uv.rpartition(".map[")
+            if sep and index.endswith("]") and index[:-1].isdigit():
+                by_node.setdefault(node, []).append((uv, int(index[:-1])))
+            else:  # not a flat UV name: asked of polyEditUV as it is
+                by_node.setdefault("", []).append((uv, -1))
+        positions: Dict[str, Tuple[float, float]] = {}
+        for node, items in by_node.items():
+            shapes = (
+                cmds.ls(node, type="mesh", long=True)
+                or cmds.listRelatives(
+                    node, shapes=True, noIntermediate=True, type="mesh", fullPath=True
+                )
+                or []
+                if node
+                else []
+            )
+            if len(shapes) == 1:
+                found = om.MSelectionList()
+                found.add(shapes[0])
+                us, vs = om.MFnMesh(found.getDagPath(0)).getUVs()
+                for uv, i in items:
+                    if 0 <= i < len(us):
+                        positions[uv] = (us[i], vs[i])
+                continue
+            for uv, _ in items:
+                position = cmds.polyEditUV(uv, query=True)
+                if position and len(position) >= 2:
+                    positions[uv] = (position[0], position[1])
+        return positions
 
     @classmethod
     @CoreUtils.undoable
@@ -3825,7 +3862,9 @@ class UvUtils(ptk.HelpMixin):
                     try:
                         cmds.polyUVSet(shape, delete=True, uvSet=name)
                     except Exception as e:  # noqa: BLE001
-                        cmds.warning(f"[uv-layout] {shape}: could not remove '{name}' ({e}).")
+                        cmds.warning(
+                            f"[uv-layout] {shape}: could not remove '{name}' ({e})."
+                        )
                 if prev_current in (
                     cmds.polyUVSet(shape, query=True, allUVSets=True) or []
                 ):
@@ -3847,7 +3886,9 @@ class UvUtils(ptk.HelpMixin):
                     try:
                         UvUtils.reorder_uv_sets(shape, order)
                     except Exception as e:
-                        cmds.warning(f"[uv-layout] {shape}: could not reorder UV sets ({e}).")
+                        cmds.warning(
+                            f"[uv-layout] {shape}: could not reorder UV sets ({e})."
+                        )
                 if not cmds.attributeQuery(
                     UvDiagnostics.LIGHTMAP_UV_TAG, node=shape, exists=True
                 ):
@@ -3867,7 +3908,9 @@ class UvUtils(ptk.HelpMixin):
 
             applied[obj] = name
             if not quiet:
-                om.MGlobal.displayInfo(f"[uv-layout] {shape}: wrote {loops} UVs into '{name}'.")
+                om.MGlobal.displayInfo(
+                    f"[uv-layout] {shape}: wrote {loops} UVs into '{name}'."
+                )
         return applied
 
     @classmethod
@@ -4115,13 +4158,14 @@ class UvUtils(ptk.HelpMixin):
                     om.MGlobal.displayInfo(f"[lightmap-uv] {shape}: {results[shape]}")
             except Exception as e:  # loud even when quiet -- a silent skip is worse
                 cmds.warning(f"[lightmap-uv] {shape}: skipped ({e}).")
-                # A skipped mesh is left as it was found: not on the lightmap
-                # set -- whatever reads UVs next (export, texture work) reads the
-                # current one -- and holding no set made for it, which, empty
-                # under the lightmap's name, is what the bake that follows
-                # resolves as the mesh's lightmap and bakes into. Best effort:
-                # this mesh is already skipped, so a failed cleanup must not
-                # escalate into the batch's problem.
+                # A skipped mesh is put back on its current set -- whatever
+                # reads UVs next (export, texture work) reads that one -- and
+                # holds no set made for it, which, empty under the lightmap's
+                # name, is what the bake that follows resolves as the mesh's
+                # lightmap and bakes into. A lightmap set it was regenerating
+                # keeps what the projection wrote (the call is one undo).
+                # Best effort: this mesh is already skipped, so a failed cleanup
+                # must not escalate into the batch's problem.
                 try:
                     if prev_current:
                         cmds.polyUVSet(shape, currentUVSet=True, uvSet=prev_current)
@@ -4131,7 +4175,8 @@ class UvUtils(ptk.HelpMixin):
                             cmds.polyUVSet(shape, delete=True, uvSet=made)
                 except Exception as err:  # noqa: BLE001
                     cmds.warning(
-                        f"[lightmap-uv] {shape}: not left as it was found ({err})."
+                        f"[lightmap-uv] {shape}: its cleanup failed ({err}); "
+                        "a set made for it may remain."
                     )
         return results
 

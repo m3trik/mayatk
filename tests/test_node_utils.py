@@ -1598,6 +1598,28 @@ class TestInstancedShapeHelpers(MayaTkTestCase):
         )[0]
         self.assertGreater(cmds.polyEvaluate(sib_shape, vertex=True), 0)
 
+    def test_a_kept_shared_intermediate_is_reported_as_maya_info(self):
+        """Not quiet, the shape left shared is reported as the class's other
+        reports are, through ``MGlobal.displayInfo``. Bug: it was printed, the
+        one quiet-gated report the 2026-12-02 pass missed. Fixed: 2026-12-03"""
+        import contextlib
+        import io
+        from unittest import mock
+
+        import maya.api.OpenMaya as om
+
+        src, _sib = self._make_history_group("uiq")
+        mglobal = mock.MagicMock(wraps=om.MGlobal)
+        mglobal.displayInfo = mock.Mock()
+        printed = io.StringIO()
+        with mock.patch.object(om, "MGlobal", mglobal):
+            with contextlib.redirect_stdout(printed):
+                NodeUtils.uninstance(src, quiet=False)
+
+        said = " ".join(str(c.args[0]) for c in mglobal.displayInfo.call_args_list)
+        self.assertIn("keeps a shared intermediate", said)
+        self.assertNotIn("keeps a shared intermediate", printed.getvalue())
+
 
 class TestPreserveInstancing(MayaTkTestCase):
     """``NodeUtils.preserve_instancing`` — localize a shape-editing op to the

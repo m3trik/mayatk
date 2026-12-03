@@ -133,7 +133,9 @@ class CamUtils(ptk.HelpMixin):
             cmds.showHidden(new_camera)
             new_camera = cmds.rename(new_camera, name)
             return new_camera
-        cmds.warning("create_camera_from_view: no viewport has focus; no camera created.")
+        cmds.warning(
+            "create_camera_from_view: no viewport has focus; no camera created."
+        )
         return None
 
     @classmethod
@@ -501,7 +503,9 @@ class CamUtils(ptk.HelpMixin):
                     return search_name
 
         except Exception as e:
-            cmds.warning(f"Could not search for the default camera '{camera_name}': {e}")
+            cmds.warning(
+                f"Could not search for the default camera '{camera_name}': {e}"
+            )
 
         return None
 

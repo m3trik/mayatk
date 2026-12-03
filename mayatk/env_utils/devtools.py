@@ -938,7 +938,10 @@ class WidgetInspector(CoreUtils):
                     break
                 for menu in menus:
                     filled.add(menu)
-                    menu.aboutToShow.emit()
+                    try:
+                        menu.aboutToShow.emit()
+                    except RuntimeError:  # deleted by a menu filled before it
+                        continue
 
         results = []
         try:

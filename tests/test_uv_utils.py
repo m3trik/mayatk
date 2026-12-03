@@ -3547,11 +3547,15 @@ class TestUvUtilsEdgeCases(MayaTkTestCase):
         """
         cmds.polyUVSet(self.cube, create=True, uvSet="empty_set")
         UvUtils.remove_empty_uv_sets(self.cube, quiet=True)
-        self.assertNotIn("empty_set", cmds.polyUVSet(self.cube, query=True, allUVSets=True))
+        self.assertNotIn(
+            "empty_set", cmds.polyUVSet(self.cube, query=True, allUVSets=True)
+        )
         results = UvUtils.create_lightmap_uvs(self.cube)
         self.assertEqual(len(results), 1)
         shape = next(iter(results))
-        self.assertIn(results[shape]["uv_set"], cmds.polyUVSet(shape, query=True, allUVSets=True))
+        self.assertIn(
+            results[shape]["uv_set"], cmds.polyUVSet(shape, query=True, allUVSets=True)
+        )
 
 
 class TestTransferUvsPreservesDeformers(MayaTkTestCase):
@@ -4042,6 +4046,32 @@ class TestUvPanelOperations(MayaTkTestCase):
             self.assertAlmostEqual(got[1], want[1], places=5)
         weights = UvUtils.get_uv_pin_weights(cmds.ls(f"{plane}.map[*]", flatten=True))
         self.assertEqual(weights, [1.0, 0.0, 0.0, 0.0])
+
+    def test_a_snapshot_reads_each_mesh_in_one_call(self):
+        """A snapshot was read UV by UV, a ``polyEditUV`` query each: thousands
+        of calls on every mesh ``unwrap_cylinder`` unfolds, to cover a rare
+        failure. Read mesh by mesh now, the same positions, a component's scope
+        kept, a deformed mesh read through its visible shape. Fixed: 2026-12-03"""
+        from unittest import mock
+
+        cyl = cmds.polyCylinder(subdivisionsAxis=12, subdivisionsHeight=3)[0]
+        cmds.polyEditUV(f"{cyl}.map[*]", u=0.25, v=0.5, relative=True)
+        cmds.cluster(cyl)  # an intermediate (Orig) shape under the transform
+        uvs = cmds.ls(f"{cyl}.map[*]", flatten=True)
+        want = {uv: tuple(cmds.polyEditUV(uv, query=True)[:2]) for uv in uvs}
+        face = f"{cyl}.f[0]"
+        in_face = cmds.ls(cmds.polyListComponentConversion(face, toUV=True), fl=True)
+
+        with mock.patch.object(cmds, "polyEditUV", wraps=cmds.polyEditUV) as asked:
+            got = UvUtils.get_uv_coords(cyl)
+            scoped = UvUtils.get_uv_coords(face)
+
+        self.assertEqual(asked.call_count, 0)
+        self.assertEqual(set(got), set(want))
+        for uv, (u, v) in want.items():
+            self.assertAlmostEqual(got[uv][0], u, places=5)
+            self.assertAlmostEqual(got[uv][1], v, places=5)
+        self.assertEqual(sorted(scoped), sorted(in_face))
 
     def test_stack_similar_overlaps_the_twins_and_pins_them(self):
         a, b = self.twins()

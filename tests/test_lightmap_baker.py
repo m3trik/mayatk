@@ -4355,7 +4355,10 @@ class TestBakeLeavesOutWhatMoves(MayaTkTestCase):
             "Nothing to bake: 1 in the Exclude set, 1 hidden or templated, "
             "2 moved by the animation.",
         )
-        self.assertEqual(said([], ["a", "b"]), "Nothing to bake: all 2 objects are in the Exclude set.")
+        self.assertEqual(
+            said([], ["a", "b"]),
+            "Nothing to bake: all 2 objects are in the Exclude set.",
+        )
 
     def test_a_moving_mesh_is_no_part_of_the_room_the_baseline_reads(self):
         from mayatk.mat_utils.bake_sets import LightmapExcludeSet
@@ -8135,9 +8138,9 @@ class TestRebakeChanged(MayaTkTestCase):
         def spy(cls, path, *args, **kwargs):
             img = lmb_module.TextureBaker._read_exr(path)
             layout = kwargs.get("uv_triangles")
-            covered = (
-                cls._coverage_mask(layout, img.shape[:2]) if layout is not None else None
-            )
+            covered = None
+            if layout is not None:
+                covered = cls._coverage_mask(layout, img.shape[:2])
             if covered is not None:
                 planted = np.array(img[..., :3], np.float32)
                 planted[~covered] = 5.0
@@ -8649,7 +8652,9 @@ class TestRebakeChanged(MayaTkTestCase):
 
         def bake(baker, objects=None, packing="atlas", **kwargs):
             if packing == refused_packing:
-                return lmb_module.LightmapBakeResult(refused="No light can light this bake.")
+                return lmb_module.LightmapBakeResult(
+                    refused="No light can light this bake."
+                )
             return real_bake(baker, objects, packing=packing, **kwargs)
 
         return bake
@@ -8685,6 +8690,22 @@ class TestRebakeChanged(MayaTkTestCase):
         self.assertEqual(sorted(result.maps), sorted([a, b]))
         self.assertIsNone(result.refused, "one bake baked")
         self.assertEqual(result.unbaked, [c])
+
+    def test_a_refused_last_way_still_takes_the_reflection_probe(self):
+        """The last way's bake takes the probe, so a refused last way took none,
+        and the room's reflections stayed as they were beside its new maps.
+        Taken once after the ways now, lit as the last one that baked.
+        Fixed: 2026-12-03"""
+        a, b, c = self._two_ways()
+        baker = self._baker()
+        baker.reflection_probe = True
+        baker.bake_probe = mock.Mock(return_value="probe.hdr")
+        with mock.patch.object(LightmapBaker, "bake", self._refusing("per_object")):
+            result = baker.rebake([a, b, c], output_dir=self.out)
+        self.assertEqual(sorted(result.maps), sorted([a, b]))
+        self.assertEqual(baker.bake_probe.call_count, 1)
+        self.assertEqual(result.probe, "probe.hdr")
+        self.assertTrue(baker.reflection_probe, "the setting is the caller's")
 
     def test_a_renamed_atlas_keeps_its_baseline(self):
         """``rename_lightmap`` re-stamped the markers and records but not the

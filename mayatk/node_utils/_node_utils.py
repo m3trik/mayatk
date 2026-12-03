@@ -2153,9 +2153,11 @@ class NodeUtils(ptk.HelpMixin):
         # makeIdentity so a shared orig shape no longer blocks a freeze. Only
         # a fully independent datablock needs delete_history.
         if not quiet:
+            import maya.api.OpenMaya as om
+
             # Caller-neutral wording: this runs under uninstance AND under
             # preserve_instancing, and naming one of them misreports the other.
-            print(
+            om.MGlobal.displayInfo(
                 f"instance fork: '{CoreUtils.short_name(obj)}' keeps a shared "
                 "intermediate (history) shape — forking it would empty the other "
                 "instances. Pass delete_history=True for a fully independent copy."

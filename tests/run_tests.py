@@ -176,6 +176,10 @@ GUI_REQUIRED = {
         "by design) and rides out dead-port retries headlessly (376s)"
     ),
     "test_native_menu_window": "wraps Maya's GUI menu bar (no menus in batch)",
+    "test_devtools": (
+        "TestDumpActions builds Qt widgets: mayapy's QGuiApplication cannot "
+        "host one, and headless they skip"
+    ),
     "test_style_setter": (
         "cmds.displayRGBColor queries return None under batch, breaking the "
         "color snapshot/restore harness"

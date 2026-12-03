@@ -247,7 +247,9 @@ class TestDumpActions(QuickTestCase):
         super().setUp()
         from qtpy import QtWidgets
 
-        if QtWidgets.QApplication.instance() is None:
+        # mayapy's application is a QGuiApplication: a widget there aborts the
+        # process (measured), so the guard asks for a QApplication by type.
+        if not isinstance(QtWidgets.QApplication.instance(), QtWidgets.QApplication):
             self.skipTest("needs a QApplication")
         self.widget = QtWidgets.QWidget()
         self.addCleanup(self.widget.deleteLater)
@@ -294,6 +296,31 @@ class TestDumpActions(QuickTestCase):
         self.assertEqual(
             [(e.get("menu"), e["text"]) for e in found],
             [("lazy", "Item"), ("lazy", "More"), ("more", "Deep")],
+        )
+
+    def test_populate_passes_over_a_menu_another_fill_deleted(self):
+        """A Maya menu's postMenuCommand can rebuild a menu filled after it, so a
+        menu in the round can be gone by its turn. Bug: its ``aboutToShow``
+        raised "already deleted" out of the fill, and the dump was lost; the
+        read loops already pass over a deleted menu. Fixed: 2026-12-03"""
+        from qtpy import QtWidgets, shiboken
+        from mayatk.env_utils.devtools import WidgetInspector
+
+        first = QtWidgets.QMenu(self.widget)
+        first.setObjectName("first")
+        doomed = QtWidgets.QMenu(self.widget)
+        doomed.setObjectName("doomed")
+        doomed.addAction("Gone")
+
+        def rebuild():
+            first.addAction("Item")
+            shiboken.delete(doomed)
+
+        first.aboutToShow.connect(rebuild)
+
+        found = WidgetInspector.dump_actions(self.widget, populate=True)
+        self.assertEqual(
+            [(e.get("menu"), e["text"]) for e in found], [("first", "Item")]
         )
 
 
