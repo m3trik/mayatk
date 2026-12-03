@@ -190,6 +190,20 @@ class TestCamUtilsEdgeCases(MayaTkTestCase):
         self.assertAlmostEqual(cmds.getAttr(f"{self.cam1}.nearClipPlane"), 0.1)
         self.assertAlmostEqual(cmds.getAttr(f"{self.cam1}.farClipPlane"), 10000)
 
+    def test_a_camera_of_empty_names_is_no_camera(self):
+        """``[""]`` names no camera. Bug: the names were unpacked into
+        ``cmds.ls``, which lists every node when given none, so every camera
+        in the scene was re-clipped.
+        Added: 2026-12-02
+        """
+        before = {
+            shape: cmds.getAttr(f"{shape}.nearClipPlane")
+            for shape in cmds.ls(type="camera")
+        }
+        mtk.adjust_camera_clipping(camera=[""], near_clip=7.0)
+        after = {shape: cmds.getAttr(f"{shape}.nearClipPlane") for shape in before}
+        self.assertEqual(after, before)
+
     def test_get_default_camera_fallback(self):
         """Test _get_default_camera fallback logic."""
         from mayatk.cam_utils._cam_utils import CamUtils

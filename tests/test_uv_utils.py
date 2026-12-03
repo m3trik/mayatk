@@ -145,25 +145,23 @@ class TestLightmapUvs(MayaTkTestCase):
         """Regenerated because the old set failed the check -- and the new one
         can fail it too (a 9544-face production door kept 375 overlapping
         faces, 2026-10-08): faces sharing texels mix each other's light. The
-        result says so, and the log names the mesh, quiet or not."""
-        import contextlib
-        import io
+        result says so, and a warning names the mesh, quiet or not."""
         from unittest import mock
 
         cube = cmds.polyCube(name="lmCubeOverlap")[0]
         shape = self._shape(cube)
-        out = io.StringIO()
         with (
             mock.patch.object(
                 UvDiagnostics, "is_bakeable_lightmap", return_value=False
             ),
-            contextlib.redirect_stdout(out),
+            mock.patch.object(cmds, "warning") as warn,
         ):
             res = UvUtils.create_lightmap_uvs([cube], map_size=256, quiet=True)
+        said = " ".join(str(c.args[0]) for c in warn.call_args_list)
         self.assertTrue(res[shape]["created"])
         self.assertIs(res[shape]["bakeable"], False)
-        self.assertIn("overlap", out.getvalue())
-        self.assertIn("lmCubeOverlap", out.getvalue())
+        self.assertIn("overlap", said)
+        self.assertIn("lmCubeOverlap", said)
 
         clean = UvUtils.create_lightmap_uvs(
             [cmds.polyCube(name="lmCubeClean")[0]], map_size=256
@@ -3461,6 +3459,20 @@ class TestUvUtilsEdgeCases(MayaTkTestCase):
         # Passing empty list should warn and return 0
         density = UvUtils.get_texel_density([], 1024)
         self.assertEqual(density, 0)
+
+    def test_one_object_by_name_is_one_object(self):
+        """A bare name is one object. Bug: ``get_transform_node`` hands one
+        transform back as a bare name, and the loop walked it character by
+        character ("No object matches name: ['t']").
+        Added: 2026-12-02
+        """
+        cmds.polyUVSet(self.cube, create=True, uvSet="empty_set")
+        UvUtils.remove_empty_uv_sets(self.cube, quiet=True)
+        self.assertNotIn("empty_set", cmds.polyUVSet(self.cube, query=True, allUVSets=True))
+        results = UvUtils.create_lightmap_uvs(self.cube)
+        self.assertEqual(len(results), 1)
+        shape = next(iter(results))
+        self.assertIn(results[shape]["uv_set"], cmds.polyUVSet(shape, query=True, allUVSets=True))
 
 
 class TestTransferUvsPreservesDeformers(MayaTkTestCase):

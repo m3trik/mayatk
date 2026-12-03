@@ -725,7 +725,7 @@ class NodeUtils(ptk.HelpMixin):
                     if connected_transforms:
                         result.extend(connected_transforms)
             except Exception as e:
-                print(f"Error processing node '{node}': {e}")
+                cmds.warning(f"get_transform_node: skipped '{node}': {e}")
                 continue
 
         result = list(set(result))
@@ -829,7 +829,7 @@ class NodeUtils(ptk.HelpMixin):
                     if h:
                         history = [h[-1]]
                 except Exception as error:
-                    print(f"{__file__} in get_history_node\n\t# Error: {error} #")
+                    cmds.warning(f"get_history_node: skipped '{node}': {error}")
                     continue
             result.extend(history)
 
@@ -1437,7 +1437,7 @@ class NodeUtils(ptk.HelpMixin):
                     Attributes.set_attributes(node_name, quiet=False, **attributes)
                 return node_name
             except Exception as e:
-                print(f"Failed to create node of type '{node_type}'. Error: {e}")
+                cmds.warning(f"Failed to create a node of type '{node_type}': {e}")
                 return None
 
     @staticmethod

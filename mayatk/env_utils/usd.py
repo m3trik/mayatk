@@ -1566,7 +1566,7 @@ class UsdUtils(ptk.HelpMixin):
         Returns:
             ``{old name: new name}`` for every node renamed.
         """
-        if not nodes:  # `cmds.ls([])` lists the whole scene
+        if not nodes:
             return {}
         fresh = set(nodes)
         renamed: Dict[str, str] = {}

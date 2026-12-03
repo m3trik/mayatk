@@ -659,7 +659,7 @@ class UvUtils(ptk.HelpMixin):
         cls,
         objects,
         axis: str = "u",
-        pivot: tuple | None = None,
+        pivot: Optional[tuple] = None,
         per_shell: bool = True,
         preserve_position: bool = True,
     ):
@@ -3573,14 +3573,14 @@ class UvUtils(ptk.HelpMixin):
                 None,
             )
             if not tweak:
-                print(f"[uv-layout] {shape}: no UV tweak node to write through.")
+                cmds.warning(f"[uv-layout] {shape}: no UV tweak node to write through.")
                 return False
 
             sel = om.MSelectionList()
             sel.add(shape)
             n_uv = om.MFnMesh(sel.getDagPath(0)).numUVs(uv_set)
             if n_uv != loops:
-                print(
+                cmds.warning(
                     f"[uv-layout] {shape}: unitize produced {n_uv} UVs for {loops} "
                     "loops; skipped rather than scrambled."
                 )
@@ -3600,7 +3600,7 @@ class UvUtils(ptk.HelpMixin):
             base_u, base_v = fn.getUVs(uv_set)
             _counts, ids = fn.getAssignedUVs(uv_set)
             if len(ids) != loops:
-                print(
+                cmds.warning(
                     f"[uv-layout] {shape}: {len(ids)} UV assignments for {loops} "
                     "loops; skipped."
                 )
@@ -3754,7 +3754,7 @@ class UvUtils(ptk.HelpMixin):
 
             expected = [int(c) for c in (layout.get("poly_counts") or [])]
             if list(counts) != expected or fn.numVertices != layout.get("num_verts"):
-                print(
+                cmds.warning(
                     f"[uv-layout] {shape}: topology changed since the layout was made "
                     f"({fn.numPolygons} polys / {fn.numVertices} verts vs "
                     f"{len(expected)} / {layout.get('num_verts')}); skipped."
@@ -3767,7 +3767,7 @@ class UvUtils(ptk.HelpMixin):
                 buf.byteswap()
             loops = int(sum(counts))
             if len(buf) != loops * 2:
-                print(
+                cmds.warning(
                     f"[uv-layout] {shape}: expected {loops * 2} floats, "
                     f"got {len(buf)}; skipped."
                 )
@@ -3808,18 +3808,18 @@ class UvUtils(ptk.HelpMixin):
                 # Per object, same contract as the topology rejection above: a
                 # locked or referenced shape costs only itself, never the rest of a
                 # hundreds-of-objects hand-off.
-                print(f"[uv-layout] {shape}: UV write failed ({e}).")
+                cmds.warning(f"[uv-layout] {shape}: UV write failed ({e}).")
                 wrote = False
 
             if not wrote:
-                print(
+                cmds.warning(
                     f"[uv-layout] {shape}: UV write did not reach the scene; skipped."
                 )
                 if created:  # never leave an empty set posing as a lightmap
                     try:
                         cmds.polyUVSet(shape, delete=True, uvSet=name)
                     except Exception as e:  # noqa: BLE001
-                        print(f"[uv-layout] {shape}: could not remove '{name}' ({e}).")
+                        cmds.warning(f"[uv-layout] {shape}: could not remove '{name}' ({e}).")
                 if prev_current in (
                     cmds.polyUVSet(shape, query=True, allUVSets=True) or []
                 ):
@@ -3841,7 +3841,7 @@ class UvUtils(ptk.HelpMixin):
                     try:
                         UvUtils.reorder_uv_sets(shape, order)
                     except Exception as e:
-                        print(f"[uv-layout] {shape}: could not reorder UV sets ({e}).")
+                        cmds.warning(f"[uv-layout] {shape}: could not reorder UV sets ({e}).")
                 if not cmds.attributeQuery(
                     UvDiagnostics.LIGHTMAP_UV_TAG, node=shape, exists=True
                 ):
@@ -3861,7 +3861,7 @@ class UvUtils(ptk.HelpMixin):
 
             applied[obj] = name
             if not quiet:
-                print(f"[uv-layout] {shape}: wrote {loops} UVs into '{name}'.")
+                om.MGlobal.displayInfo(f"[uv-layout] {shape}: wrote {loops} UVs into '{name}'.")
         return applied
 
     @classmethod
@@ -3922,8 +3922,8 @@ class UvUtils(ptk.HelpMixin):
         pct = cls.calculate_uv_padding(map_size, normalize=True) * 100.0
 
         results: dict = {}
-        for obj in NodeUtils.get_transform_node(objects):
-            obj = str(obj)
+        # as_strings: one transform comes back as a bare name, not a list.
+        for obj in CoreUtils.as_strings(NodeUtils.get_transform_node(objects)):
             # The RENDERABLE shape, as a full path. A deformed mesh also carries an
             # orig (intermediate) shape, and ``get_shape_node`` hands back both in
             # hash order -- so which one got the lightmap was a coin flip per
@@ -3965,7 +3965,7 @@ class UvUtils(ptk.HelpMixin):
                         try:
                             cls.reorder_uv_sets(shape, order)
                         except Exception as e:  # noqa: BLE001 - usable where it is
-                            print(
+                            cmds.warning(
                                 f"[lightmap-uv] {shape}: could not move "
                                 f"{existing_lm!r} to index 1 ({e})."
                             )
@@ -4059,7 +4059,7 @@ class UvUtils(ptk.HelpMixin):
                     except Exception as e:
                         # The set is usable even at the wrong index -- keep the tag
                         # and report it rather than dropping the mesh entirely.
-                        print(
+                        cmds.warning(
                             f"[lightmap-uv] {shape}: could not reorder UV sets ({e})."
                         )
 
@@ -4082,7 +4082,7 @@ class UvUtils(ptk.HelpMixin):
                 # restore below: the check makes the set current.
                 bakeable = UvDiagnostics.is_bakeable_lightmap(shape, target)
                 if not bakeable:
-                    print(
+                    cmds.warning(
                         f"[lightmap-uv] {shape}: the generated lightmap UVs still "
                         "overlap or leave the 0-1 square; faces sharing texels mix "
                         "each other's light. Unwrap it by hand (or with "
@@ -4103,9 +4103,11 @@ class UvUtils(ptk.HelpMixin):
                     "bakeable": bakeable,
                 }
                 if not quiet:
-                    print(f"[lightmap-uv] {shape}: {results[shape]}")
+                    import maya.api.OpenMaya as om
+
+                    om.MGlobal.displayInfo(f"[lightmap-uv] {shape}: {results[shape]}")
             except Exception as e:  # loud even when quiet -- a silent skip is worse
-                print(f"[lightmap-uv] {shape}: skipped ({e}).")
+                cmds.warning(f"[lightmap-uv] {shape}: skipped ({e}).")
                 # A half-processed mesh must not be left sitting on the lightmap
                 # set -- whatever reads UVs next (export, texture work) reads the
                 # current one. Best effort: this mesh is already skipped, so a
@@ -4126,7 +4128,9 @@ class UvUtils(ptk.HelpMixin):
             objects (str/obj/list): Polygon objects or components to check for empty UV sets.
             quiet (bool): If True, suppress output messages.
         """
-        objects = NodeUtils.get_transform_node(objects)
+        # as_strings: one transform comes back as a bare name, which the loop
+        # walked character by character.
+        objects = CoreUtils.as_strings(NodeUtils.get_transform_node(objects))
 
         for obj in objects:
             # The RENDERABLE shape: get_shape_node hands back a deformed mesh's
@@ -4177,7 +4181,9 @@ class UvUtils(ptk.HelpMixin):
                 cmds.polyUVSet(shape, currentUVSet=True, uvSet=current)
 
             if deleted and not quiet:
-                print(
+                import maya.api.OpenMaya as om
+
+                om.MGlobal.displayInfo(
                     f"{shape}: removed empty UV sets: {deleted} | remaining: {remaining}"
                 )
 

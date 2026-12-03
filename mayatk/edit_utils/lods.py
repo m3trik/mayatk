@@ -177,7 +177,7 @@ class LodUtils(ptk.HelpMixin):
     @staticmethod
     def _chosen(objects) -> List[str]:
         """The transforms of *objects*, else of the selection; nothing for
-        nothing (``cmds.ls`` of an empty list lists the whole scene)."""
+        nothing."""
         chosen = objects if objects is not None else cmds.ls(selection=True)
         if not chosen:
             return []

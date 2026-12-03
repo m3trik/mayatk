@@ -1007,7 +1007,7 @@ class _PlacementInternal:
         auto = str(order).lower() == "auto"
         index = None if auto else cls._rotate_order_index(order)
         changed = []
-        if not objects:  # cmds.ls(None) lists the whole scene
+        if not objects:
             return changed
         for node in cmds.ls(objects, type="transform", long=True) or []:
             old = cmds.getAttr(f"{node}.rotateOrder")

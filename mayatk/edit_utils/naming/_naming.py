@@ -326,7 +326,6 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
             after a rename moved its path -- a parent's included.
         """
         nodes = cls.scene_objects() if scene else cmds.ls(selection=True, long=True)
-        # ls([]) lists the whole scene: never hand it nothing.
         return list(dict.fromkeys(cmds.ls(nodes, uuid=True) or [])) if nodes else []
 
     @classmethod
