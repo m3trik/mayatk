@@ -54,6 +54,19 @@ jobs:
         run: |
           python tests/test_static_analysis.py
 
+      - name: Lint (ruff, declared rule set)
+        run: |
+          # Pinned exactly, like pythontk/tests.yml: an unpinned ruff turns an
+          # upstream rule addition into a red PR nobody changed.
+          pip install ruff==0.15.17
+          # The rule set pyproject.toml declares (E4/E7/E9/F, E402 ignored),
+          # as every other package's lint runs it. The scope is the package
+          # dir: under tests/ the full set still reports findings.
+          # templates/ is F821-exempt via pyproject (__PLACEHOLDER__ tokens).
+          # push.ps1 reads this command and runs it before a release
+          # (m3trik/scripts/check_lint.py), so it stays one plain line.
+          ruff check mayatk
+
   api-retirements:
     # A retirement past its window fails: a ptk.Deprecation alias or retired
     # keyword whose remove_in this package's __version__ has reached and whose

@@ -19,6 +19,7 @@ here — surfacing them produced an unresolvable conflict the editor re-prompted
 to "free" every session (see :func:`_find_bound_command`).
 """
 
+import functools
 from typing import List, Optional
 
 try:
@@ -404,8 +405,8 @@ class HotkeyCollisions(_HotkeyCollisionsInternal):
         clear = None
         blocked = ""
         if editable:
-            clear = lambda p=dict(parsed): (
-                _HotkeyCollisionsInternal._unbind_maya_hotkey(p)
+            clear = functools.partial(
+                _HotkeyCollisionsInternal._unbind_maya_hotkey, dict(parsed)
             )
         else:
             desc += " — locked set; switch to a custom Maya hotkey set to clear it"
