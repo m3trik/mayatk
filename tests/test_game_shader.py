@@ -2250,6 +2250,25 @@ class GameShaderTest(unittest.TestCase):
         connections = cmds.listConnections(f"{std_node}.normalCamera")
         self.assertIsNotNone(connections)
 
+    def test_an_occlusion_map_with_no_color_map_is_not_multiplied_into_black(self):
+        """Bug: a surface shader has no occlusion input, so the map is
+        multiplied into base color; with no color map there the multiply's
+        other side was left at its default, black, and the material rendered
+        black (measured 2026-12-03: ``multiplyDivide.input1`` (0, 0, 0) into
+        ``baseColor``). It is white, as Blender's twin builds it: the
+        occlusion alone. Fixed: 2026-12-03."""
+        texture_path = os.path.join(self.test_assets, "model_AO.png")
+        for setup, connect in (
+            (self.shader.setup_standard_surface_node, self.shader.connect_standard_surface_nodes),
+            (self.shader.setup_open_pbr_node, self.shader.connect_open_pbr_nodes),
+        ):
+            with self.subTest(setup.__name__):
+                node = setup(f"test_ao_alone_{setup.__name__}", opacity=False)
+                self.assertTrue(connect(texture_path, "Ambient_Occlusion", node))
+                (source,) = cmds.listConnections(f"{node}.baseColor", source=True, destination=False)
+                self.assertEqual(cmds.nodeType(source), "multiplyDivide")
+                self.assertEqual(cmds.getAttr(f"{source}.input1")[0], (1.0, 1.0, 1.0))
+
     def test_connect_standard_surface_msao(self):
         """Test connecting MSAO mask map to Standard Surface (Unity HDRP)."""
         std_node = self.shader.setup_standard_surface_node(

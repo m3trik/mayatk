@@ -1903,6 +1903,10 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
             )
             if existing_conn:
                 cmds.connectAttr(existing_conn[0], f"{mult_node}.input1", force=True)
+            else:
+                # No color map: the occlusion alone, never times the
+                # multiply's default black.
+                cmds.setAttr(f"{mult_node}.input1", 1.0, 1.0, 1.0, type="double3")
             cmds.connectAttr(
                 f"{texture_node}.outColor", f"{mult_node}.input2", force=True
             )
@@ -2165,6 +2169,10 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
             )
             if existing_conn:
                 cmds.connectAttr(existing_conn[0], f"{mult_node}.input1", force=True)
+            else:
+                # No color map: the occlusion alone, never times the
+                # multiply's default black.
+                cmds.setAttr(f"{mult_node}.input1", 1.0, 1.0, 1.0, type="double3")
             cmds.connectAttr(
                 f"{texture_node}.outColor", f"{mult_node}.input2", force=True
             )
