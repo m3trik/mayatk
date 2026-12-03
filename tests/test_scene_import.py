@@ -2411,10 +2411,13 @@ class TestReturnLegVisibility(MayaTkTestCase):
     def test_a_missing_empty_or_malformed_section_is_a_quiet_no_op(self):
         node = cmds.polyCube(name="vis_quiet")[0]
         engine = BlenderSceneImport()
-        for section in ({}, None, "nonsense", {"absent_node": [[1.0, 0.0]]}):
+        for section in ({}, None, "nonsense"):
             with self.subTest(section=section):
                 path = self._manifest(section)
-                self.assertEqual(engine._apply_visibility_manifest(path, [node]), 0)
+                with self.assertNoLogs(engine.logger, level=logging.WARNING):
+                    self.assertEqual(
+                        engine._apply_visibility_manifest(path, [node]), 0
+                    )
         self.assertIsNone(
             cmds.keyframe(f"{node}.visibility", query=True, timeChange=True)
         )
@@ -2424,6 +2427,44 @@ class TestReturnLegVisibility(MayaTkTestCase):
                 self.temp_path("no_such_manifest.json"), [node]
             ),
             0,
+        )
+
+    def test_what_the_replay_cannot_key_is_named_in_one_warning(self):
+        """A show/hide the replay drops is one the scene never plays, so it is named
+        (CODE_STANDARD 8): a name no imported object answers to, one that two
+        clash-renamed objects answer to (a guess could key the wrong one), and an
+        object whose visibility is locked -- where ``setKeyframe`` returns success
+        and sets nothing (measured), so the replay counted it keyed. Each was
+        skipped without a word. Added: 2026-12-03"""
+        found = cmds.polyCube(name="vis_found")[0]
+        twins = [cmds.polyCube(name=f"vis_twin{i}")[0] for i in (1, 2)]
+        locked = cmds.polyCube(name="vis_locked")[0]
+        cmds.setAttr(f"{locked}.visibility", lock=True)
+        path = self._manifest(
+            {
+                "vis_found": [[1.0, 0.0]],
+                "vis_gone": [[1.0, 0.0]],
+                "vis_twin": [[1.0, 0.0]],
+                "vis_locked": [[1.0, 0.0]],
+            }
+        )
+        engine = BlenderSceneImport()
+
+        with self.assertLogs(engine.logger, level=logging.WARNING) as caught:
+            keyed = engine._apply_visibility_manifest(path, [found, *twins, locked])
+
+        self.assertEqual(keyed, 1)
+        self.assertEqual(len(caught.output), 1, caught.output)
+        warning = caught.output[0]
+        for skipped in (
+            "vis_gone (no imported object matches)",
+            "vis_twin (2 imported objects match)",
+            "vis_locked (its visibility is locked or driven)",
+        ):
+            self.assertIn(skipped, warning)
+        self.assertNotIn("vis_found", warning)
+        self.assertEqual(
+            cmds.keyframe(f"{found}.visibility", query=True, timeChange=True), [1.0]
         )
 
 

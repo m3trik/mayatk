@@ -277,6 +277,8 @@ MOVED_NAMES = {
     "UsdUtils.author_lod_variants": ("pythontk.UsdLayers.author_lod_variants", "0.37.0"),
     "UsdUtils.expand_lod_variants": ("pythontk.UsdLayers.expand_lod_variants", "0.37.0"),
     "UsdUtils.skinning_methods": ("pythontk.UsdLayers.skinning_methods", "0.37.0"),
+    # An alias of the manifest's own name that nothing read (2026-12-03).
+    "BlenderSceneImport.SHOTS_SECTION": ("pythontk.HandoffManifest.SHOTS", "0.37.0"),
     # A shader template is a ``ptk.MaterialGraph`` document (2026-12-02): the
     # collector and the restorer are classmethods over it, each in its own
     # module, and the store reads and writes the file.

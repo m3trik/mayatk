@@ -1605,12 +1605,6 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
     # Manifest section carrying the source scene's time setup (see the Blender-side
     # templates' ``scene_settings`` and ``EnvUtils.SCENE_SETTINGS_KEYS``).
     SCENE_SECTION = ptk.HandoffManifest.SCENE
-    # Manifest section carrying the source scene's shot store (the
-    # ``pythontk.ShotTransfer`` codec); every other portable record rides
-    # ``HandoffManifest.RECORDS``. Both are written by blendertk's bridge send and
-    # the Blender-side conversion templates' ``scene_data_sections`` and landed by
-    # :meth:`_apply_scene_data`.
-    SHOTS_SECTION = ptk.HandoffManifest.SHOTS
     # Manifest section carrying the source rig's logic (RigGraph, schema section
     # 15.3): the graph the Blender side extracted, its plan against THIS package's
     # capability, and the world-space samples the build is verified against.
@@ -2717,7 +2711,10 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         sanitizing still matches on the escaped spelling.
 
         Best-effort by contract: a failed replay must never break an import whose
-        geometry and transform animation already landed.
+        geometry and transform animation already landed. What it skips is named in
+        one warning: a name no imported object answers to, one several do, and an
+        object whose visibility is locked or driven (``setKeyframe`` returns success
+        there and sets nothing, measured).
         """
         import json
 
@@ -2741,6 +2738,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             by_short.setdefault(spell(short), []).append(node)
 
         keyed: List[str] = []
+        skipped: List[str] = []
         for name, keys in vis.items():
             want = spell(str(name))
             nodes = by_short.get(want)
@@ -2749,9 +2747,20 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 # scene, or the USD namespace merge -- as the scene-data replay
                 # already tolerates: a UNIQUE hit, never a guess.
                 hits = [k for k in by_short if self._matches_fbx_name(k, want)]
-                nodes = by_short[hits[0]] if len(hits) == 1 else []
+                if len(hits) != 1:
+                    many = ptk.StrUtils.counted(len(hits), "imported object")
+                    skipped.append(
+                        f"{name} ({many} match)"
+                        if hits
+                        else f"{name} (no imported object matches)"
+                    )
+                    continue
+                nodes = by_short[hits[0]]
             for node in nodes:
                 try:
+                    if not cmds.getAttr(f"{node}.visibility", settable=True):
+                        skipped.append(f"{node} (its visibility is locked or driven)")
+                        continue
                     for frame, value in keys:
                         cmds.setKeyframe(
                             node,
@@ -2761,14 +2770,22 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                         )
                     keyed.append(node)
                 except Exception as e:  # noqa: BLE001
-                    self.logger.debug(f"Visibility replay skipped for {node}: {e}")
+                    skipped.append(f"{node} ({e})")
         if keyed:
             # Only the curves this replay just made: a scene-wide sweep would also
             # restep visibility the payload itself carried.
             AnimCurveDiagnostics.repair_visibility_tangents(
                 keyed, recursive=False, quiet=True
             )
-            self.logger.info(f"Replayed visibility onto {len(keyed)} object(s).")
+            self.logger.info(
+                f"Replayed visibility onto {ptk.StrUtils.counted(len(keyed), 'object')}."
+            )
+        if skipped:
+            self.logger.warning(
+                "Visibility not replayed for "
+                f"{ptk.StrUtils.counted(len(skipped), 'object')}: "
+                f"{ptk.StrUtils.listed(skipped)}."
+            )
         return len(keyed)
 
     def _collapse_usd_wrappers(self, imported: List[str]) -> int:
