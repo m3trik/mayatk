@@ -1583,6 +1583,27 @@ class TestShadowRig(_ShadowCase):
         ):
             self.assertAlmostEqual(got, want, places=4)
 
+    def test_a_combined_rig_over_targets_sharing_no_parent_deletes_whole(self):
+        """Targets sharing no parent: the contact hangs in the rig's own
+        group. Bug: the group was a deletion root only while it held the
+        plane alone, and the contact under it was left out of the teardown
+        manifest, so deleting the rig left both behind, and a rebuild took
+        their names with a suffix. Fixed: 2026-12-03"""
+        a = cmds.polyCube(name="Left")[0]
+        b = cmds.polyCube(name="Right")[0]
+        cmds.setAttr(f"{b}.translateX", 4.0)
+        loose = self._combined([a, b], source_name="sun_loc")
+        group, contact = loose.group, loose.contact_locator
+        rebuilt = ShadowRig.rebuild(loose.shadow_plane)
+        self._textures.extend(p for p in (rebuilt.texture_path, rebuilt.horizon_path) if p)
+        leaf = lambda path: path.split("|")[-1]  # noqa: E731
+        self.assertEqual(
+            (leaf(rebuilt.group), leaf(rebuilt.contact_locator)), (leaf(group), leaf(contact))
+        )
+        self.assertEqual(ShadowRig.delete_rigs([rebuilt.shadow_plane]), [rebuilt.shadow_plane])
+        self.assertEqual(cmds.ls("*_shadow_grp", "*_contact_loc"), [])
+        self.assertTrue(cmds.objExists(a) and cmds.objExists(b))
+
     def test_a_target_moved_on_its_own_restales_a_combined_rig_and_refits_it(self):
         """One member of a Combined rig carried away from the others: stale
         (the source's bearing in the contact's frame never moved, so it never

@@ -3622,10 +3622,11 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         """Tear down shadow rig(s) completely — live or baked.
 
         Removes, per plane: the plane and its enclosing ``*_shadow_grp``
-        (when it holds nothing else), the expression and driver nodes, the
-        whole shading network (shader, SG, file/place2d/opacity nodes — via
-        the ``shadowRigMembers`` manifest stamped at create), and the contact
-        locator parented under the target. The targets and the shared
+        (when it holds nothing but the plane and its contact), the expression
+        and driver nodes, the whole shading network (shader, SG,
+        file/place2d/opacity nodes — via the ``shadowRigMembers`` manifest
+        stamped at create), and the contact locator, under the targets'
+        parent or, for targets sharing none, in the group. The targets and the shared
         shadow-source locator are left untouched; the ``shadows``
         channel is republished afterwards.
 
@@ -3673,18 +3674,24 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             # Live rig nodes via connections (covers pre-manifest rigs).
             exprs, drivers = cls._live_rig_nodes(plane)
             doomed |= exprs | drivers
+            # Its contact: a manifest member, unless it hangs in the rig's own
+            # group (targets sharing no parent), a subtree the manifest skips.
+            contact = cls._plane_contact(plane)
+            if contact:
+                doomed.add(contact)
 
             if delete_textures:
                 maps += [cls._plane_texture_path(plane), cls._plane_horizon_path(plane)]
             # An atlased rig leaves its tile behind; the survivors repack below.
             atlased = cls.plane_is_atlased(plane)
             # The enclosing group — only when named like ours and holding
-            # nothing but this plane (never a user's own parent group).
+            # nothing but this plane and its contact (never a user's own
+            # parent group).
             root = plane
             parent = cmds.listRelatives(plane, parent=True, fullPath=True)
             if parent and CoreUtils.leaf_name(parent[0]).endswith("_shadow_grp"):
                 kids = cmds.listRelatives(parent[0], children=True, fullPath=True)
-                if len(kids or []) == 1:
+                if set(kids or []) <= set(cmds.ls(plane, long=True)) | {contact}:
                     root = parent[0]
             for node in [root] + sorted(doomed):
                 if node and cmds.objExists(node):
