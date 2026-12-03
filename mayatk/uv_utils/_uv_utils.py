@@ -163,8 +163,10 @@ class UvUtils(ptk.HelpMixin):
         return len(meshes)
 
     @staticmethod
+    @CoreUtils.undoable
     def move_to_uv_space(objects, u, v, relative=True):
-        """Move objects to the given u and v coordinates.
+        """Move objects to the given u and v coordinates, as one undo step
+        (the pins' lift and restore inside it).
 
         Parameters:
             objects (str/obj/list): The object(s) to move.

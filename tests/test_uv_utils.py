@@ -3843,7 +3843,10 @@ class TestUvShellTools(MayaTkTestCase):
         (Pin and Stack leave them) tore under rotate, mirror, move, gather to
         a UDIM and texel density: its pinned UVs stayed while the rest moved
         (measured). Each lifts the pins for the move and puts them back, as
-        stack and restore already did. Fixed: 2026-12-03"""
+        stack and restore already did, and is one undo step: a single Ctrl+Z
+        hands the shell back, pins and all (Move took three, the first leaving
+        the shell moved and unpinned). Fixed: 2026-12-03"""
+        cmds.undoInfo(state=True, infinity=True)
         ops = {
             "rotate_uvs": lambda p: UvUtils.rotate_uvs(p, 90.0),
             "mirror_uvs": lambda p: UvUtils.mirror_uvs(p),
@@ -3875,6 +3878,9 @@ class TestUvShellTools(MayaTkTestCase):
                 op(pinned)
                 self.assertNotEqual(layout(free), before, "fixture: nothing moved")
                 self.assertEqual(layout(pinned), layout(free), "the pinned shell tore")
+                self.assertEqual(list(UvUtils.get_uv_pin_weights(pins)), [1.0] * 3)
+                cmds.undo()
+                self.assertEqual(layout(pinned), before, "one undo left a part")
                 self.assertEqual(list(UvUtils.get_uv_pin_weights(pins)), [1.0] * 3)
 
     def spread_planes(self, axis, count=3):
