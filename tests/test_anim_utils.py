@@ -6638,6 +6638,31 @@ class TestAuditRegressionFixes(MayaTkTestCase):
         self.assertNotIn("", full)
         self.assertNotIn("", simple)
 
+    # ---- bake ---------------------------------------------------------------
+
+    def test_bake_names_only_what_bakeresults_keyed(self):
+        """``bakeResults`` returns the number of channels it keyed: 0 for an
+        IK chain's solved rotations outside a ``simulation`` bake (measured).
+        Bug: ``bake`` took that return for None and named every object it
+        handed over, so its caller reported the chain baked. Fixed: 2026-12-03"""
+        cmds.select(clear=True)
+        j1 = cmds.joint(position=(0, 0, 0))
+        j2 = cmds.joint(position=(2, 0, 0))
+        j3 = cmds.joint(position=(4, 0, 0))
+        handle = cmds.ikHandle(startJoint=j1, endEffector=j3)[0]
+        cmds.setKeyframe(handle, attribute="translateY", time=1, value=0)
+        cmds.setKeyframe(handle, attribute="translateY", time=10, value=3)
+        rotations = ["rx", "ry", "rz"]
+        self.assertEqual(
+            AnimUtils.bake([j1, j2], attributes=rotations, time_range=(1, 10)), []
+        )
+        self.assertEqual(
+            AnimUtils.bake(
+                [j1, j2], attributes=rotations, time_range=(1, 10), simulation=True
+            ),
+            [j1, j2],
+        )
+
 
 class TestUndoContract(MayaTkTestCase):
     """A key edit is ONE undo step: it reverts exactly, redoes exactly, and leaves

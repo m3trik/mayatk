@@ -1054,8 +1054,8 @@ class BakeSessionStore(_BakeSessionStoreInternal):
                 except RuntimeError as e:
                     result.warnings.append(f"Could not restore '{vis_plug}': {e}")
 
-        # 6. IK handles — bakeResults(disableImplicitControl=True) zeroes
-        # ikBlend even when baking to a layer; put it back.
+        # 6. IK handles -- the bake hands each baked chain to its keys
+        # (ikBlend 0), on a layer as on the base; put it back.
         for entry in session.get("ik_handles", []):
             handle = BakeSessionStore.resolve_ref(entry.get("ref"))
             if not handle:

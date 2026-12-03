@@ -244,7 +244,9 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
                 playback range).
             sample_by: Step size for baking keys.
             preserve_outside_keys: Keep keys outside the bake range.
-            simulation: Perform simulation bake.
+            simulation: Perform simulation bake: step the scene through time.
+                Needed for a plug a solver writes with no wire to follow, such
+                as an IK chain's rotations, which a plain bake leaves unkeyed.
             destination_layer: Target animation layer name.
             remove_baked_attr_from_layer: Remove attributes from source layer.
             bake_on_override_layer: Bake onto the override layer.
@@ -256,7 +258,8 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
             only_keyed: Only bake attributes that already have animation curves.
 
         Returns:
-            List of objects that were baked successfully.
+            The objects of each group ``bakeResults`` keyed a channel in (one
+            group per attribute set). A group it keyed nothing in is left out.
         """
         return cls._bake(
             objects=objects,

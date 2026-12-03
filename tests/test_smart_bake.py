@@ -1297,9 +1297,10 @@ class TestLayerBakeCorrectness(unittest.TestCase):
         Pinned on the two behaviours it reproduces rather than inherits: a
         rotation whose driver winds past 360 degrees is unwrapped exactly as
         ``-minimizeRotation`` does, and an IK-solved joint rotation -- a plug
-        with no incoming connection -- gets no layer curve on either path.
-        Measured first on a production assembly (1,220,658 keys, worst 5.7e-14).
-        Added: 2026-09-12
+        with no incoming connection, which ``bakeResults`` keys only in a
+        simulation bake -- gets the solver's values on both paths (it got no
+        curve on either until 2026-12-03). Measured first on a production
+        assembly (1,220,658 keys, worst 5.7e-14). Added: 2026-09-12
         """
         from maya import cmds
         from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
@@ -1364,10 +1365,11 @@ class TestLayerBakeCorrectness(unittest.TestCase):
         self.assertEqual(set(reference), set(fast))
         keyed = [k for k, v in reference.items() if v is not None]
         self.assertIn(("cube", "ry"), keyed, "fixture: the constraint must bake")
+        self.assertIn(("j0", "rx"), keyed, "the chain's solved rotations are keyed")
         self.assertEqual(
             keyed,
             [k for k, v in fast.items() if v is not None],
-            "the two paths must key the same plugs (none of the IK rotations)",
+            "the two paths must key the same plugs",
         )
         for key in keyed:
             times_a, values_a, in_a, out_a = reference[key]
@@ -1543,47 +1545,64 @@ class TestNondestructiveRestore(unittest.TestCase):
 
     # -- IK (latent-bug regression) ---------------------------------------
 
-    def test_ik_survives_layer_bake_and_restore(self):
-        """IK must work while baked (true per-frame layer curves) and after
-        restore (handle still enabled, chain live).
+    def test_an_ik_chain_bakes_to_its_keys_on_every_path(self):
+        """A solver writes an IK chain's rotations with no wire to follow, and
+        ``bakeResults`` keys such a plug only in a ``simulation`` bake: every
+        path keyed nothing for one (0 channels, measured) and reported it
+        baked -- the layer test passed on the live solver -- so a base-layer
+        bake with ``delete_inputs`` deleted the handle and dropped the chain to
+        its rest pose. Every path keys the chain now, a stretchy joint's own
+        group too, baked after another group of the same chain, and hands it
+        to its keys (``ikBlend`` 0, as ``-disableImplicitControl`` does); the
+        restore hands it back to its solver. Fixed: 2026-12-03"""
+        from unittest import mock
 
-        History: layer bakes originally went through a PRE-REGISTERED layer
-        (create_animation_layer(attributes=...) then bakeResults onto it),
-        which both flattened the baked curves AND left ikBlend zeroed after
-        layer delete — the chain read permanently dead. With bakeResults
-        handed an empty layer, curves are correct and ikBlend stays 1.0; the
-        manifest still records/restores ikBlend as insurance for base-layer
-        bakes, where disableImplicitControl genuinely disables the handle.
-        """
         from maya import cmds
         from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
 
-        j1 = cmds.joint(position=(0, 0, 0))
-        j2 = cmds.joint(position=(2, 0, 0))
-        j3 = cmds.joint(position=(4, 0, 0))
-        handle = cmds.ikHandle(startJoint=j1, endEffector=j3)[0]
-        cmds.setKeyframe(handle, attribute="translateY", time=1, value=0)
-        cmds.setKeyframe(handle, attribute="translateY", time=10, value=3)
+        def pose(joints, frames=(1, 5, 10)):
+            out = []
+            for frame in frames:
+                cmds.currentTime(frame)
+                out.append(
+                    [round(cmds.getAttr(f"{j}.rotate{a}"), 3) for j in joints for a in "XYZ"]
+                )
+            return out
 
-        result = SmartBake(objects=[j1, j2]).execute()
-        self.assertTrue(result.success)
-        # Empty-layer bake path leaves the handle enabled.
-        self.assertEqual(cmds.getAttr(f"{handle}.ikBlend"), 1.0)
-        # Baked layer curves carry real IK motion, not a flat constant.
-        cmds.currentTime(10)
-        baked_rot = abs(cmds.getAttr(f"{j1}.rotateY")) + abs(
-            cmds.getAttr(f"{j1}.rotateZ")
-        )
-        self.assertGreater(baked_rot, 0.1, "baked joint motion is flat")
+        for layer, sampled in ((True, True), (True, False), (False, False)):
+            with self.subTest(layer=layer, sampled=sampled):
+                cmds.file(new=True, force=True)
+                cmds.playbackOptions(minTime=1, maxTime=10)
+                j1 = cmds.joint(position=(0, 0, 0))
+                j2 = cmds.joint(position=(2, 0, 0))
+                j3 = cmds.joint(position=(4, 0, 0))
+                handle = cmds.ikHandle(startJoint=j1, endEffector=j3)[0]
+                cmds.setKeyframe(handle, attribute="translateY", time=1, value=0)
+                cmds.setKeyframe(handle, attribute="translateY", time=10, value=3)
+                # A stretch drives j2's length: tx puts it in a group of its own.
+                stretch = cmds.spaceLocator(name="stretch")[0]
+                cmds.setKeyframe(stretch, attribute="translateX", time=1, value=2.0)
+                cmds.setKeyframe(stretch, attribute="translateX", time=10, value=2.5)
+                cmds.connectAttr(f"{stretch}.translateX", f"{j2}.translateX")
+                live = pose([j1, j2])
 
-        restore = SmartBake.restore()
-        self.assertTrue(restore.success)
-        self.assertEqual(cmds.getAttr(f"{handle}.ikBlend"), 1.0)
-        cmds.currentTime(10)
-        rotation = abs(cmds.getAttr(f"{j1}.rotateY")) + abs(
-            cmds.getAttr(f"{j1}.rotateZ")
-        )
-        self.assertGreater(rotation, 0.1, "IK no longer drives the chain after restore")
+                with mock.patch.object(SmartBake, "SAMPLE_LAYER_BAKE", sampled):
+                    result = SmartBake(objects=[j1, j2], use_override_layer=layer).execute()
+                for joint in (j1, j2):
+                    self.assertLessEqual(
+                        {"rx", "ry", "rz"}, set(result.baked.get(joint, ())), result.describe()
+                    )
+                self.assertEqual(cmds.getAttr(f"{handle}.ikBlend"), 0.0, "handed to its keys")
+                # The keys drive it: moving the handle moves nothing.
+                cmds.setKeyframe(handle, attribute="translateY", time=10, value=1)
+                self.assertEqual(pose([j1, j2]), live, "the keys hold the solved motion")
+
+                self.assertTrue(SmartBake.restore().success)
+                self.assertEqual(cmds.getAttr(f"{handle}.ikBlend"), 1.0)
+                self.assertTrue(cmds.isConnected(f"{stretch}.translateX", f"{j2}.translateX"))
+                self.assertNotEqual(
+                    pose([j1, j2], frames=(10,)), live[-1:], "the solver drives it again"
+                )
 
     # -- driver muting -----------------------------------------------------
 

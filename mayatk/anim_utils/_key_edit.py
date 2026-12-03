@@ -80,7 +80,9 @@ class _KeyEditInternal:
         shape,
         only_keyed,
     ):
-        """Body of :meth:`AnimUtils.bake`."""
+        """Body of :meth:`AnimUtils.bake`. A group is named only when
+        ``bakeResults`` keyed a channel in it; a group keyed in part is named
+        whole, since the command returns one count for all of it."""
         # 1. Normalize objects
         if not objects:
             return []
@@ -174,10 +176,11 @@ class _KeyEditInternal:
                 run_kwargs["attribute"] = list(attr_tuple)
 
             try:
-                cmds.bakeResults(objs_in_group, **run_kwargs)
-                # bakeResults returns None but does not raise on
-                # success.  Record the objects as successfully baked.
-                results.extend([str(o) for o in objs_in_group])
+                # It returns the number of channels it keyed: 0 when it keyed
+                # none -- an IK chain's solved rotations outside a simulation
+                # bake (measured) -- and then the group is not reported baked.
+                if cmds.bakeResults(objs_in_group, **run_kwargs):
+                    results.extend([str(o) for o in objs_in_group])
             except Exception as e:
                 cmds.warning(f"AnimUtils.bake batch failed: {e}")
 

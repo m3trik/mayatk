@@ -2706,13 +2706,46 @@ class SmartBake(_SmartBakeInternal):
         result.optimized = [self._repath(p, moved) for p in result.optimized]
         result._refused = {self._repath(p, moved) for p in result._refused}
 
+    @staticmethod
+    def _hand_chains_to_their_keys(
+        result: BakeResult,
+        analysis: Dict[str, BakeAnalysis],
+        solved: Dict[str, Set[str]],
+    ) -> None:
+        """Disable the IK handle of each chain joint keyed on a solved
+        channel, as ``bakeResults -disableImplicitControl`` does, so the keys
+        drive it: a live solver writes over a base curve and a layer curve
+        alike (measured). Run once every group is baked, so none samples a
+        chain another group already handed over. ``ikBlend`` is set to 0 only
+        where nothing drives it: a keyed blend (an IK/FK switch) is left, as
+        Maya leaves it (measured), and its solver keeps the chain. The session
+        records each blend, and :meth:`restore` puts it back."""
+        handles = [
+            handle
+            for obj, channels in solved.items()
+            if channels.intersection(result.baked.get(obj, ()))
+            for handle in analysis[obj].source_nodes.get("ik", [])
+        ]
+        for handle in dict.fromkeys(handles):
+            plug = f"{handle}.ikBlend"
+            if not cmds.objExists(plug) or cmds.listConnections(
+                plug, source=True, destination=False
+            ):
+                continue
+            try:
+                cmds.setAttr(plug, 0.0)
+            except RuntimeError as error:
+                cmds.warning(f"SmartBake: could not disable '{handle}': {error}")
+
     #: Layer-mode standard bake through :meth:`_sample_layer_channels` (one
     #: om2 timeline pass) rather than one ``bakeResults`` per channel group.
     #: A class switch, so a test can pin the two against each other.
     SAMPLE_LAYER_BAKE: bool = True
 
     def _sample_layer_channels(
-        self, groups: Dict[tuple, List[str]]
+        self,
+        groups: Dict[tuple, List[str]],
+        solved: Optional[Dict[str, Set[str]]] = None,
     ) -> Tuple[List[list], Dict[tuple, List[str]], Dict[str, List[str]]]:
         """Sample the standard-pass channels in ONE timeline pass.
 
@@ -2728,14 +2761,23 @@ class SmartBake(_SmartBakeInternal):
         -- 1,220,658 values, worst 5.7e-14, same ``auto`` tangents -- in 4.8 s
         against 144.8 s.
 
-        Reproduces two ``bakeResults`` behaviours measured on that scene:
-        only a plug with an incoming connection is keyed (262 of 262 connected
-        plugs got a layer curve, 0 of 108 unconnected IK-solved rotations
-        did), and a rotation is unwrapped per channel to sit nearest the
-        previous frame (``-minimizeRotation``).
+        Reproduces the keys of a ``bakeResults`` that keys every driven plug:
+        a plug with an incoming connection (262 of 262 got a layer curve on
+        that scene), and a rotation an IK solver writes with no wire, which
+        ``bakeResults`` keys only in a ``simulation`` bake (0 of 108 got one
+        without it). The read of a solved rotation after each ``currentTime``
+        is the solver's, in DG and parallel evaluation alike (measured). A
+        rotation is unwrapped per channel to sit nearest the previous frame
+        (``-minimizeRotation``).
 
         Runs before any layer write -- see :meth:`_create_override_layer` for
         what registering attributes ahead of ``bakeResults`` does to a layer.
+
+        Parameters:
+            groups: ``{(channels, (low, high), simulate): objects}``.
+            solved: ``{object: channels}`` an IK solver writes
+                (:meth:`_hand_chains_to_their_keys` disables the handles once
+                the keys are written).
 
         Returns:
             ``(rows, leftover, sampled)``: rows for
@@ -2750,12 +2792,15 @@ class SmartBake(_SmartBakeInternal):
 
         if int(self.sample_by) != 1:
             return [], groups, {}
+        solved = solved or {}
         leftover: Dict[tuple, List[str]] = collections.defaultdict(list)
         sampled: Dict[str, List[str]] = {}
         rows: List[list] = []  # [plug name, MPlug, low, high, is_angle, values]
         selection = om2.MSelectionList()
-        for (channels, (low, high)), objects in groups.items():
+        for key, objects in groups.items():
+            channels, (low, high) = key[0], key[1]
             for obj in objects:
+                solves = solved.get(obj, ())
                 resolved: Optional[List[tuple]] = []
                 for channel in channels:
                     name = f"{obj}.{channel}"
@@ -2770,12 +2815,13 @@ class SmartBake(_SmartBakeInternal):
                     if kind is None:
                         resolved = None
                         break
-                    if plug.isDestination:  # bakeResults keys nothing else
+                    if plug.isDestination or channel in solves:
                         resolved.append((name, plug, kind == "angle"))
                 if resolved is None:
-                    leftover[(channels, (low, high))].append(obj)
+                    leftover[key].append(obj)
                     continue
-                sampled[obj] = list(channels)
+                # The channels it keys, never merely the ones it was handed.
+                sampled[obj] = [name.rsplit(".", 1)[1] for name, _plug, _angle in resolved]
                 for name, plug, is_angle in resolved:
                     rows.append(
                         [name, plug, int(low), int(high), is_angle, array.array("d")]
@@ -3122,9 +3168,9 @@ class SmartBake(_SmartBakeInternal):
                 "backup_path": result.backup_path,
             }
 
-            # bakeResults(disableImplicitControl=True) zeroes ikBlend on the
-            # handles EVEN when baking to an override layer — record the
-            # pre-bake state so restore can re-enable IK.
+            # A baked chain is handed to its keys, on a layer as on the base
+            # (ikBlend 0, see _hand_chains_to_their_keys): record each
+            # handle's blend so restore hands it back to its solver.
             if session["restorable"]:
                 seen_handles: Set[str] = set()
                 for obj, data in to_bake.items():
@@ -3338,7 +3384,16 @@ class SmartBake(_SmartBakeInternal):
         # narrowest range it needs.
         grouped_by_channels = collections.defaultdict(
             list
-        )  # (tuple(channels), (start, end)) -> list[objects]
+        )  # (tuple(channels), (start, end), simulate) -> list[objects]
+
+        # A solver writes an IK chain's rotations with no wire to follow, and
+        # bakeResults keys such a plug only in a simulation bake (measured: 0
+        # channels without it), so a chain joint's group simulates.
+        solved: Dict[str, Set[str]] = {
+            obj: set(data.driven_channels["ik"])
+            for obj, data in remaining_to_bake.items()
+            if data.driven_channels.get("ik")
+        }
 
         for obj, data in remaining_to_bake.items():
             channels = data.all_driven_channels
@@ -3349,7 +3404,9 @@ class SmartBake(_SmartBakeInternal):
             # SmartBake logic: explicit channel lists derived from analysis
             obj_range = object_ranges.get(obj, (start, end))
             result.object_time_ranges[obj] = obj_range
-            grouped_by_channels[(tuple(sorted(channels)), obj_range)].append(obj)
+            grouped_by_channels[
+                (tuple(sorted(channels)), obj_range, obj in solved)
+            ].append(obj)
 
         # Base-layer mode is destructive: bakeResults converts SDK curves in
         # place (the original animCurveU node is DELETED and replaced by a
@@ -3412,10 +3469,10 @@ class SmartBake(_SmartBakeInternal):
         sampled: Dict[str, List[str]] = {}
         if self.use_override_layer and override_layer and self.SAMPLE_LAYER_BAKE:
             layer_rows, grouped_by_channels, sampled = self._sample_layer_channels(
-                grouped_by_channels
+                grouped_by_channels, solved
             )
 
-        for (channels, obj_range), objects in grouped_by_channels.items():
+        for (channels, obj_range, simulate), objects in grouped_by_channels.items():
             try:
                 dest_layer = None
                 if self.use_override_layer and override_layer:
@@ -3428,13 +3485,17 @@ class SmartBake(_SmartBakeInternal):
                     time_range=obj_range,
                     sample_by=self.sample_by,
                     preserve_outside_keys=self.preserve_outside_keys,
-                    simulation=False,
+                    simulation=simulate,
                     destination_layer=dest_layer,
                     remove_baked_attr_from_layer=False,
                     bake_on_override_layer=False,
                     sparse_anim_curve_bake=False,
                     minimize_rotation=True,
-                    disable_implicit_control=True,
+                    # A chain stays live for every group that samples it, and
+                    # is handed to its keys once all are baked (it changes
+                    # nothing else: a wired plug's curve replaces its input
+                    # either way, measured).
+                    disable_implicit_control=not simulate,
                     control_points=False,
                     shape=False,
                     only_keyed=False,  # SmartBake analysis already determined driven channels
@@ -3463,11 +3524,18 @@ class SmartBake(_SmartBakeInternal):
             if layer_rows:
                 refused -= self._write_layer_samples(layer_rows, override_layer)
             for obj, channels in sampled.items():
+                if not channels:
+                    if obj not in result.baked:  # its visibility may be
+                        result.skip(obj, "none of its channels has an input to key")
+                    continue
                 if any(f"{obj}.{channel}" in refused for channel in channels):
                     result.skip(obj, "the override layer refused some of its keys")
                     continue
                 prior = result.baked.get(obj, [])
                 result.baked[obj] = sorted(set(prior) | set(channels))
+
+        if solved:
+            self._hand_chains_to_their_keys(result, remaining_to_bake, solved)
 
         # Handle driver node cleanup after all baking is complete. A node the
         # flatten will move counts as keyed: its world is, once it moves.
