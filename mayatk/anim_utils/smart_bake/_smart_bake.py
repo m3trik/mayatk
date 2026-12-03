@@ -216,8 +216,9 @@ class BakeResult:
         and why -- never what merely had nothing to bake: every already-keyed
         object is skipped too, and a count of those buried the refusals; the
         sheared chain nodes flattened; the override layer; the drivers muted or
-        deleted, and each one kept and why; the backup. The session is the caller's to word
-        (:attr:`session_id`, :attr:`restorable`). Twin of blendertk's.
+        deleted, and each one kept and why; the backup. The session is the
+        caller's to word (:attr:`session_id`, :attr:`restorable`). Twin of
+        blendertk's.
 
         Returns:
             List[str]: The lines, in that order.
@@ -959,6 +960,13 @@ class _TimeDependency:
         self._source_cache[src_plug] = found
         return found
 
+    #: Node types read as the driver kind they are (:meth:`driver`).
+    _NODE_TYPE_KINDS: Dict[str, str] = {
+        "expression": "expression",
+        "motionPath": "motion_path",
+        "ikHandle": "ik",
+    }
+
     def _resolve_source(self, src_plug: str) -> Tuple[str, List[float]]:
         node, attr = self._split(src_plug)
         if attr == "message":
@@ -972,12 +980,9 @@ class _TimeDependency:
         if node_type in self._time_curve_types:
             extent = self.curve_extent(node)
             return ("known", extent) if extent is not None else self.UNKNOWN
-        if node_type == "expression":
-            return self.driver("expression", node)
-        if node_type == "motionPath":
-            return self.driver("motion_path", node)
-        if node_type == "ikHandle":
-            return self.driver("ik", node)
+        kind = self._NODE_TYPE_KINDS.get(node_type)
+        if kind:
+            return self.driver(kind, node)
         if node_type == "ikEffector":
             # A solver writes an effector's translation with no wire to
             # follow; the handle above it carries the chain's timing.
@@ -1138,59 +1143,80 @@ class _TimeDependency:
             current = parent[0] if parent else None
         return self.combine(parts)
 
-    def driver(self, source_type: str, node: str) -> Tuple[str, List[float]]:
-        """State of one driver, dispatched on the kind ``analyze()`` gave it."""
-        from mayatk.anim_utils._anim_utils import AnimUtils
-        from mayatk.node_utils._node_utils import NodeUtils
+    #: The reader of each driver kind ``analyze()`` names (its
+    #: ``source_nodes`` key), by method: a new kind lands as a reader and its
+    #: row. A kind named after the node type itself -- a matrix or utility
+    #: network, a measurement node -- is read by what feeds it
+    #: (:meth:`node_output`).
+    _DRIVER_READERS: Dict[str, str] = {
+        "constraint": "constraint",
+        "driven_key": "driven_key",
+        "expression": "expression",
+        "ik": "ik",
+        "motion_path": "motion_path",
+        "inherited_visibility": "inherited_visibility",
+        "inherited_visibility_plugs": "inherited_visibility_plugs",
+    }
 
+    def driver(self, source_type: str, node: str) -> Tuple[str, List[float]]:
+        """State of one driver, read as its kind's row of
+        :attr:`_DRIVER_READERS` says."""
         key = (source_type, node)
         if key in self._driver_cache:
             return self._driver_cache[key]
         self._driver_cache[key] = self.UNKNOWN  # breaks a walk back to itself
-        if not cmds.objExists(node):
-            found = self.UNKNOWN
-        elif source_type == "constraint":
-            found = self.constraint(node)
-        elif source_type == "driven_key":
-            inputs = (
-                cmds.listConnections(
-                    f"{node}.input", source=True, destination=False, plugs=True
-                )
-                or []
-            )
-            found = (
-                self.combine(self.source(p) for p in inputs) if inputs else self.UNKNOWN
-            )
-        elif source_type == "expression":
-            text = cmds.expression(node, query=True, string=True) or ""
-            if self._DYNAMIC_EXPRESSION.search(text):
-                found = self.UNKNOWN
-            else:
-                pairs = NodeUtils.incoming_connections([node])
-                found = self.combine(
-                    self.source(src)
-                    for dest, src in pairs
-                    if dest.split(".")[-1].split("[")[0] != "time"
-                )
-        elif source_type == "ik":
-            found = self.ik(node)
-        elif source_type == "motion_path":
-            # A pure function of its inputs: the uValue, the curve's world
-            # space (its transform and deformers walked too) and an up
-            # object's matrix or a twist -- each moves what rides the path.
-            sources = self._sources(node)
-            found = (
-                self.combine(self.source(s) for s in sources) if sources else self.STATIC
-            )
-        elif source_type.startswith("inherited_visibility"):
-            times = AnimUtils.get_driver_animation_range(node, driver_type=source_type)
-            found = ("known", [min(times), max(times)]) if times else self.UNKNOWN
+        if cmds.objExists(node):
+            reader = self._DRIVER_READERS.get(source_type, "node_output")
+            found = getattr(self, reader)(node)
         else:
-            # A kind named after the node type itself: a matrix or utility
-            # network, a measurement node. Ask what feeds it.
-            found = self.node_output(node)
+            found = self.UNKNOWN
         self._driver_cache[key] = found
         return found
+
+    def driven_key(self, node: str) -> Tuple[str, List[float]]:
+        """A driven key's curve: whatever feeds its input."""
+        inputs = (
+            cmds.listConnections(
+                f"{node}.input", source=True, destination=False, plugs=True
+            )
+            or []
+        )
+        return self.combine(self.source(p) for p in inputs) if inputs else self.UNKNOWN
+
+    def expression(self, node: str) -> Tuple[str, List[float]]:
+        """An expression: unknown when its text reads time or a random source
+        (:attr:`_DYNAMIC_EXPRESSION`), else whatever is wired into it."""
+        from mayatk.node_utils._node_utils import NodeUtils
+
+        text = cmds.expression(node, query=True, string=True) or ""
+        if self._DYNAMIC_EXPRESSION.search(text):
+            return self.UNKNOWN
+        return self.combine(
+            self.source(src)
+            for dest, src in NodeUtils.incoming_connections([node])
+            if dest.split(".")[-1].split("[")[0] != "time"
+        )
+
+    def motion_path(self, node: str) -> Tuple[str, List[float]]:
+        """A pure function of its inputs: the uValue, the curve's world space
+        (its transform and deformers walked too) and an up object's matrix or
+        a twist -- each moves what rides the path."""
+        sources = self._sources(node)
+        return self.combine(self.source(s) for s in sources) if sources else self.STATIC
+
+    def inherited_visibility(self, node: str) -> Tuple[str, List[float]]:
+        """An ancestor's visibility driver: the extent of its keys."""
+        return self._key_extent(node, "inherited_visibility")
+
+    def inherited_visibility_plugs(self, plug: str) -> Tuple[str, List[float]]:
+        """An ancestor's ``.visibility`` plug: the extent of its keys."""
+        return self._key_extent(plug, "inherited_visibility_plugs")
+
+    def _key_extent(self, node: str, driver_type: str) -> Tuple[str, List[float]]:
+        from mayatk.anim_utils._anim_utils import AnimUtils
+
+        times = AnimUtils.get_driver_animation_range(node, driver_type=driver_type)
+        return ("known", [min(times), max(times)]) if times else self.UNKNOWN
 
     def object_state(self, obj: str, data: "BakeAnalysis") -> Tuple[str, List[float]]:
         """Everything one analyzed object's baked channels depend on."""
@@ -2518,7 +2544,9 @@ class SmartBake(_SmartBakeInternal):
                     )
                 else:
                     held = cmds.getAttr(plug)
-                    undo.append(lambda p=plug, m=held: cmds.setAttr(p, m, type="matrix"))
+                    undo.append(
+                        lambda p=plug, m=held: cmds.setAttr(p, m, type="matrix")
+                    )
                 cmds.setAttr(plug, self.IDENTITY_MATRIX, type="matrix")
                 # The folded local is the COMPLETE transform: any channel a
                 # live network keeps driving would stay unfolded beside it.
@@ -2961,7 +2989,9 @@ class SmartBake(_SmartBakeInternal):
                     leftover[key].append(obj)
                     continue
                 # The channels it keys, never merely the ones it was handed.
-                sampled[obj] = [name.rsplit(".", 1)[1] for name, _plug, _angle in resolved]
+                sampled[obj] = [
+                    name.rsplit(".", 1)[1] for name, _plug, _angle in resolved
+                ]
                 for name, plug, is_angle in resolved:
                     rows.append(
                         [name, plug, int(low), int(high), is_angle, array.array("d")]
@@ -3686,7 +3716,8 @@ class SmartBake(_SmartBakeInternal):
                     disable_implicit_control=not simulate,
                     control_points=False,
                     shape=False,
-                    only_keyed=False,  # SmartBake analysis already determined driven channels
+                    # The analysis already found the driven channels.
+                    only_keyed=False,
                 )
 
                 if baked:

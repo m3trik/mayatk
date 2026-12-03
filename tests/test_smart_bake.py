@@ -4828,6 +4828,20 @@ class TestPerObjectBakeRanges(unittest.TestCase):
         self.assertEqual(result.object_time_ranges[cube], (1, 30))
         self.assertEqual(self._keys(cube), 30)
 
+    def test_every_driver_kind_names_a_reader(self):
+        """The driver kinds are a table (``_TimeDependency._DRIVER_READERS``),
+        so a new kind lands as a reader and its row, where it was a branch of
+        an if/elif chain: each row names a reader that exists.
+        Added: 2026-12-03"""
+        from mayatk.anim_utils.smart_bake._smart_bake import _TimeDependency
+
+        missing = [
+            (kind, reader)
+            for kind, reader in _TimeDependency._DRIVER_READERS.items()
+            if not callable(getattr(_TimeDependency, reader, None))
+        ]
+        self.assertEqual(missing, [])
+
     def test_driven_key_range_follows_its_driver(self):
         def build(keyed):
             cmds.file(new=True, force=True)
