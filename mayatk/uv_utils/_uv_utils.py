@@ -759,39 +759,17 @@ class UvUtils(ptk.HelpMixin):
                     else:
                         targets.append((u, center_v - (v - center_v)))
 
-                n = len(uv_list)
-                if n > 350:
-                    cmds.warning(
-                        "Large UV shell detected; direct-mapping flip may take a "
-                        "moment."
-                    )
-
                 if not preserve_position:
                     # Geometric flip: mirrors the UV coordinates about the pivot.
                     for i, (u, v) in enumerate(targets):
                         cmds.polyEditUV(uv_list[i], u=u, v=v, relative=False)
                     continue
 
-                # Footprint-preserving flip:
-                # Solve a one-to-one assignment from flipped targets -> original slots,
-                # then move each UV to the assigned original slot.
-                cost = [[0.0] * n for _ in range(n)]
-                for i in range(n):
-                    tu, tv = targets[i]
-                    row = cost[i]
-                    for j in range(n):
-                        su, sv = orig_slots[j]
-                        du = tu - su
-                        dv = tv - sv
-                        row[j] = du * du + dv * dv
-
-                row_ind, col_ind = ptk.MathUtils.linear_sum_assignment(cost)
-                assignment = {r: c for r, c in zip(row_ind, col_ind)}
-
-                for uv_idx in range(n):
-                    slot_idx = assignment.get(uv_idx)
-                    if slot_idx is None:
-                        continue
+                # Footprint-preserving flip: each UV moves to the original slot
+                # its flipped target matches -- outright where the shell is
+                # symmetric, by the least total distance for the rest.
+                slots = ptk.PointCloud.match_one_to_one(targets, orig_slots, 1e-5)
+                for uv_idx, slot_idx in enumerate(slots):
                     u, v = orig_slots[slot_idx]
                     cmds.polyEditUV(uv_list[uv_idx], u=u, v=v, relative=False)
 

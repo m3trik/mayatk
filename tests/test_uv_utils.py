@@ -1164,11 +1164,38 @@ class TestUvUtils(MayaTkTestCase):
         caller. The call is ``mirror_uvs``."""
         self.assertFalse(hasattr(UvUtils, "flip_uvs"))
 
-    # def test_mirror_uvs_preserve_position(self):
-    #     """Test mirroring UVs with position preservation."""
-    #     # Note: This test requires scipy which might not be available in all Maya environments.
-    #     # It is commented out to prevent crashes in standard test runs.
-    #     pass
+    def test_mirror_uvs_pairs_a_symmetric_shell_without_the_full_assignment(self):
+        """Bug: the footprint-preserving mirror built an n x n cost matrix in
+        Python lists and solved it whole (the build alone: 0.75 s at 2,025 UVs,
+        3.05 s at 4,096, measured). Every UV of a symmetric shell has its mirror
+        partner, so each pairs outright and the solver is never handed the
+        matrix. Added: 2026-12-03"""
+        from unittest import mock
+
+        plane = cmds.polyPlane(width=1, height=1, sx=40, sy=40)[0]
+
+        def footprint():
+            flat = cmds.polyEditUV(f"{plane}.map[*]", query=True)
+            return sorted(
+                (round(u, 5), round(v, 5)) for u, v in zip(flat[0::2], flat[1::2])
+            )
+
+        before = footprint()
+        u0, v0 = cmds.polyEditUV(f"{plane}.map[0]", query=True)
+        sizes = []
+        real = ptk.MathUtils.linear_sum_assignment
+
+        def spy(cost, *args, **kwargs):
+            sizes.append(len(cost))
+            return real(cost, *args, **kwargs)
+
+        with mock.patch.object(ptk.MathUtils, "linear_sum_assignment", side_effect=spy):
+            UvUtils.mirror_uvs(plane, axis="u", preserve_position=True)
+        self.assertEqual(sizes, [], "the solver was handed a cost matrix")
+        self.assertEqual(footprint(), before)
+        u1, v1 = cmds.polyEditUV(f"{plane}.map[0]", query=True)
+        self.assertAlmostEqual(u1, 1.0 - u0, places=5)
+        self.assertAlmostEqual(v1, v0, places=5)
 
     def test_get_uv_shell_sets(self):
         """Test getting UV shell sets."""
