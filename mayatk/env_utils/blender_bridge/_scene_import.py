@@ -76,7 +76,7 @@ _BAKE_TEMPLATE = _TEMPLATE_DIR / "_bake_scene.py"
 #: or the conversion templates. A bake's key is otherwise its SOURCE's identity, so
 #: a package upgrade that changes nothing about bakes keeps every scene's bake (the
 #: engine files' own mtimes, the key before, re-baked every reference on upgrade).
-_BAKE_FORMAT = 1
+_BAKE_FORMAT = 2
 #: The project bake store's name: its slots are ``<project>/cache/bridge/
 #: mtk_bake_cache_<source stem>_<hash8>.ma`` (``CachedArtifact`` prefixes
 #: ``<name>_cache_``), scratch under the temp root. blendertk's is ``btk_bake``.

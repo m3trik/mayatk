@@ -1,6 +1,8 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: an upgrade re-bakes a Blender scene the last release baked (`env_utils/blender_bridge/_scene_import.py` `_BAKE_FORMAT` 1 to 2).** The pull scripts changed what a bake holds for the same source since 0.36.8 (materials built as read, instance sets rebuilt), and the format was not bumped, so a bake made before the upgrade passed for current and kept the old result.
+
 - **2026-12-04 -- Docs: the front page is shorter (`docs/README.md`).** Asides and internals are cut: the editor table, the session-safety section (the `MayaConnection` entry says it), each guide's list of contents, the design note's link (its tool guide carries it). The examples stay. 1,554 words to 918.
 
 - **2026-12-03 -- Tests: the macro editor and Substance plugin modules run in the GUI pass from the start (`tests/run_tests.py` `GUI_REQUIRED`; `tests/mock_tests/test_macro_editor_window.py`'s docstring).** Both build Qt widgets, which mayapy's QGuiApplication cannot host, so every `--all` run crashed a headless chunk on each and relaunched it before the GUI pass ran them (2026-12-03: 2 tests and 83, passing there). The macro editor test's docstring said it skips under the runner; the driver loads `mock_tests`' conftest for that folder's modules, as pytest does, so it runs.
