@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: a Marmoset or Substance script not saved as UTF-8 no longer breaks the script list, and a send names the fix (`mat_utils/substance_bridge/_substance_engine.py`, `mat_utils/marmoset_bridge/_marmoset_engine.py`).** `parse_template` raised `UnicodeDecodeError` out of every listing; a header is ASCII, so it reads past a character that does not decode. A send of such a script (`_preflight`, `render_template`) logs one error that says to save it as UTF-8, where it raised.
+  - Tests: `tests/test_substance_bridge.py` (two cases) and `tests/mock_tests/test_marmoset_bridge.py` (one) failed on the old code (`UnicodeDecodeError`); with `test_toolbag_helpers.py` the three files pass (272).
+
 - **2026-12-04 -- Fixed: a headless Toolbag bake closes Toolbag however its script ends (`mat_utils/marmoset_bridge/templates/bake.py`).** A missing model file, an import that returned nothing, or an error before the bake left a hidden Toolbag open, and Maya waited out the 30 minute timeout; a headless run now logs the error and quits on every path.
   - Tests: `tests/mock_tests/test_toolbag_helpers.py` (three cases failed on the old code: `quit` called 0 times); the file passes (61).
 
