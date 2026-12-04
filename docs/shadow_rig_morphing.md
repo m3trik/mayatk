@@ -370,7 +370,7 @@ later without touching the phases.
 |:--|:--|:--|
 | Representation | Coverage-aware horizon map | `pythontk.ShadowHorizon` |
 | Bins | K = 32 (measured: 16 doubles the error at every tile size), doubled to 64 while the tolerant reference error exceeds 5 % | `ShadowHorizon.DEFAULT_BINS`, `bake_adaptive` |
-| Patch mapping | Log-polar, an eighth of the footprint radius → the reach cap; a 256 × 64 tile (64 radial rows score within half a point of 128; 256 bearing columns keep a 5 cm pole's shadow at 3 m at alpha 0.81 where 128 smear it to 0.30) over a 128-pixel footprint (a 5 cm leg stays 5 cm; 32 pixels made it 13 cm) | `ShadowHorizon.range_for`, `DEFAULT_SIZE`, `DEFAULT_FOOTPRINT`, `HorizonMap.uv` |
+| Patch mapping | Log-polar, an eighth of the footprint radius → the reach cap; a 256 × 64 tile (64 radial rows score within half a point of 128; 256 bearing columns keep a 5 cm pole's shadow at 3 m at alpha 0.81 where 128 smear it to 0.30) over a 128-pixel footprint (a 5 cm leg stays 5 cm; 32 pixels made it 13 cm) | `ShadowHorizon.range_for`, `DEFAULT_SIZE`, `DEFAULT_FOOTPRINT`, `HeightFieldMap.uv` |
 | Mobile texture format | RGBA8 uncompressed, pinned per platform the way the lightmap importer pins its formats; block formats only after the reference test measures them | `ShadowPlaneImporter.OnPreprocessTexture`, `_horizon` stem |
 | Carrier | The `shadows` record by name on the `data_export` carrier, its maps embedded in the FBX; on the GLB route the record verbatim in the root `extras` and each file it names as media (`SceneRecords.GLB_MEDIA`), resolved by name | DCC `export_record`, `ShadowPlaneImporter`, `MeshConvert.apply_glb_shadows`, the viewer's `shadow_rig` |
 | Runtime placement | `followSource` on the plane, default on: the engine places the quad from the source when the record names one and the node exists, else the baked keys play | plane attribute → record `follow_source` |
@@ -450,9 +450,9 @@ Each phase ships on its own and lands behind the previous one's tests.
    R6, R1 — and every existing projected rig follows a runtime light.
 3. **`pythontk.ShadowHorizon`.** `ShadowHorizon.bake(meshes, contact,
    radius, height, *, up=1, bins=16, size=256, mapping="logpolar",
-   max_stretch=None, adaptive=True, threshold=0.02) -> HorizonMap`;
-   `HorizonMap.alpha(points, light=None, *, direction=None, source_size=0.0,
-   source_angle=None)` — the numpy reference; `HorizonMap.to_rgba()` /
+   max_stretch=None, adaptive=True, threshold=0.02) -> HeightFieldMap`;
+   `HeightFieldMap.alpha(points, light=None, *, direction=None, source_size=0.0,
+   source_angle=None)` — the numpy reference; `HeightFieldMap.to_rgba()` /
    `from_rgba(pixels, params)`; `ImgUtils.rasterize_height_fields(meshes,
    size, *, up)` for the top and bottom z-buffers, beside `rasterize_shadow`.
    Tests in `test_shadow_horizon.py`, on box, table, chair and thin-pole
@@ -477,7 +477,7 @@ Each phase ships on its own and lands behind the previous one's tests.
    The controller sets the source, frame, tile rect, bins and mapping per
    frame through a `MaterialPropertyBlock`, instanced for Level 2; the
    viewer gets a `ShaderMaterial` and an `InstancedMesh` for Level 2. Tests:
-   rendered engine pixels against `HorizonMap.alpha` in both engines (the
+   rendered engine pixels against `HeightFieldMap.alpha` in both engines (the
    numbers are under *Engines* below); a fifty-prop atlas at K = 8 and 128²
    at most 26 MB. Meets R2–R5 in the engines.
 6. **Preview shaders; G on demand.** A Maya `.ogsfx` (and a `.fx` for
@@ -896,7 +896,7 @@ differently:
   The bake marches from height 0, while every rig lifts its plane by its own
   `GROUND_OFFSET` — so forming `L` from the fragment measures against a plane
   the map was never baked on. The body replaces the height with the map's
-  `ground`, exactly as `HorizonMap.alpha` does.
+  `ground`, exactly as `HeightFieldMap.alpha` does.
 - **The coverage integral walks the whole three-bin window** (`k − 1`, `k`,
   `k + 1` — 48 sub-bins). The viewer's GLSL inspected three sub-bins, which
   clipped any penumbra wider than that.
@@ -916,7 +916,7 @@ behavior, a different mechanism where the DCCs leave no choice:
 | What it borrows | the plane's shading-group *membership* only -- the real network stays wired and `_plane_shading_groups` reads the snapshot, so the silhouette's file node, the opacity chain and the export record are the same with it on | the plane's viewport visibility only; nothing the record reads |
 | The frame | `O` / `A` / `B` / `Up` driven live by `decomposeMatrix` + `vectorProduct` nodes off the contact's world matrix; up is the contact's `+Y` | the contact's **local** frame (`X`, `Y`, up `Z` -- not the record's exporter-axes `HORIZON_FRAME`) through `matrix_world`, refilled per draw |
 | Export | the `"shadow_preview"` stager (`FbxUtils.register_export_stager`) detaches every preview before any producer runs and re-attaches it after the write; the `shadows` producer publishes the record from the real materials | the same `"shadow_preview"` stager (blendertk's `FbxUtils.register_export_stager`) stands the overlay down for the write and back up after it; the same producer publishes |
-| Verified, drawn | `tests/shadow_preview_device_check.py`: one **fresh** GUI Maya per device via `MAYA_VP2_DEVICE_OVERRIDE`, playblast alpha vs `HorizonMap.alpha` on 8474 pixels -- **DirectX 11 and OpenGL Core Profile: mean \|d\| 0.0000, p98 0.000, 0.00 % over 0.05**, 33 of 33 checks each -- the traversal and the reference agree to the pixel (before the 16-bit texture, OpenGL sRGB-decoded the 8-bit map and drew only part of it) | `tests/shadow_preview_gui_check.py` (windowed): 16132 pixels in display space (overlays blend in linear light, the viewport encodes) -- **mean \|d\| 0.0012, p98 0.004, 0.00 % over 0.05**, umbra 1.016 x the reference's |
+| Verified, drawn | `tests/shadow_preview_device_check.py`: one **fresh** GUI Maya per device via `MAYA_VP2_DEVICE_OVERRIDE`, playblast alpha vs `HeightFieldMap.alpha` on 8474 pixels -- **DirectX 11 and OpenGL Core Profile: mean \|d\| 0.0000, p98 0.000, 0.00 % over 0.05**, 33 of 33 checks each -- the traversal and the reference agree to the pixel (before the 16-bit texture, OpenGL sRGB-decoded the 8-bit map and drew only part of it) | `tests/shadow_preview_gui_check.py` (windowed): 16132 pixels in display space (overlays blend in linear light, the viewport encodes) -- **mean \|d\| 0.0012, p98 0.004, 0.00 % over 0.05**, umbra 1.016 x the reference's |
 | Verified, headless | `tests/test_shadow_preview.py` (19): the device classifier, both effect texts, the accessor guard, the export stager, the 16-bit promotion, delete / rebuild / recalculate carrying a standing preview | `tests/test_shadow_preview.py` (12): the frame math, the uniform block, the refusal, the export stager |
 
 Facts each of these cost a launch to learn: Maya's `texelFetch` / `Load`
@@ -926,11 +926,11 @@ texture is incomplete, a Blender `GPUUniformBuf` must outlive `batch.draw`
 (a freed one samples as zeros -- a running overlay that drew nothing), and a
 Blender overlay is read back through the viewport's display transform.
 
-- **Reference**: `HorizonMap.alpha(points, light, ...)` in pythontk is the
+- **Reference**: `HeightFieldMap.alpha(points, light, ...)` in pythontk is the
   oracle both engine shaders are pinned to — really pinned, as of
   2026-09-03, and by rendered pixels rather than by inspection:
 
-  | Engine | Harness | Measured against `HorizonMap.alpha` |
+  | Engine | Harness | Measured against `HeightFieldMap.alpha` |
   |:--|:--|:--|
   | GLSL, positional | headless Edge through Playwright, the real `viewer.html` (`pythontk/tests/test_shadow_web.py`) | 48 ground points — 22 in shadow, 18 in the penumbra — worst \|shader − reference\| **0.0138** |
   | GLSL, directional | same | 54 points — 34 in shadow, 29 in the penumbra — worst **0.0189** |
@@ -953,7 +953,7 @@ Blender overlay is read back through the viewport's display transform.
   `ShadowPlane.shader` itself, so it pinned the shader to a copy of the
   shader. That transcription is deleted; its *bake* half stays, because a map
   with two runs per bin and a floating disc is a fixture worth having, and it
-  now feeds `HorizonMap.from_rgba`. The viewer's analytic answer stays too,
+  now feeds `HeightFieldMap.from_rgba`. The viewer's analytic answer stays too,
   demoted to a **second** assertion: the reference is checked against the
   closed form in the same pass, so a wrong reference cannot pass by agreement
   alone.
