@@ -80,16 +80,6 @@ Design notes: [Shadow Rig — a source-responsive rig type](shadow_rig_morphing.
 
 A curated subset — the packages table is the map; these are the standouts.
 
-### Auto-instancing
-
-Convert geometrically identical meshes to instances. Duplicates are matched by geometry signature, so rotated and scaled copies are found regardless of transform or name:
-
-```python
-import mayatk as mtk
-
-mtk.AutoInstancer(tolerance=0.001, require_same_material=True).run()
-```
-
 ### Drive Maya from outside
 
 `MayaConnection` launches and remote-controls Maya from any Python process — the backbone of mayatk's own test suite:
@@ -183,6 +173,7 @@ it bootstraps one with a fresh `Switchboard`. The editor window is cached per-ha
 - **[Shot Manifest](shot_manifest.md)** — a build sheet turned into shots and kept in step with the scene: the sheet's columns and template options, behaviors, Assess, Build, Local Edits and Export, then the rules it keeps (it never creates scene objects or removes shots, never writes the sheet; the panel's `?` help links here).
 - **[Scene data nodes](data_nodes.md)** — the `data_internal` / `data_export` carriers every tool keeps scene-wide metadata on: what each record holds, and what an FBX, GLB or USD export carries.
 - **[Shot data in the FBX → Unity](shot_export_unity.md)** — exporting Shots as named Unity AnimationClips plus embedded shot metadata, and side-by-side coexistence with Audio events.
+- **[Scene Exporter](scene_exporter.md)** — batch-export scene objects to FBX, GLB or USD through configurable task pipelines and saved presets.
 - **[Texture Combine](texture_combine.md)** — several materials into one atlas and one material, in place: stack-aware packing, per-material / mesh / island scale overrides, lightmap consolidation, and restore / re-combine from a scene record; plus the UV / texture Transfer mode (the panel's `?` help links here).
 - **[Lightmap Baker](lightmap_baker.md)** — Arnold lighting baked into engine lightmaps: the panel, presets shared with the headless API, the Exclude set, where the maps land, and how the engine binds them.
 - **[Articulated Rig](articulated_rig.md)** — a prop of rigid parts (a lamp, a magnifier arm) rigged from its geometry: the joint types and how they are found, the rig, the `articulation` record the Unity and WebXR runtimes pose, and grab semantics.
