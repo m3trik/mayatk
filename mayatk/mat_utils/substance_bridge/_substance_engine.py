@@ -1363,7 +1363,7 @@ class SubstanceEngine(ptk.HandoffBridge):
         out: Dict[str, Any] = dict(_TEMPLATE_DEFAULTS)
         try:
             tree = ast.parse(template_path.read_text(encoding="utf-8-sig", errors="replace"))
-        except (OSError, SyntaxError) as e:
+        except (OSError, SyntaxError, ValueError) as e:  # ValueError: a null byte (a UTF-16 file), before Python 3.12
             logger.warning("Could not parse script %s: %s", template_path, e)
             return out
         for node in tree.body:

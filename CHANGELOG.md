@@ -13,6 +13,9 @@
   - Tests: `check_docs.py --workspace .` passes.
 
 - **2026-12-04 -- Changed: the game shader's slot-miss row names a refused input too (`mat_utils/game_shader.py`).** A map its shader input refuses (a locked plug) is reported with the slot misses, so the row reads "no slot on the '<graph>' graph, or its input refused the map", and off StingrayPBS "no matching slot, or its input refused the map".
+- **2026-12-04 -- Fixed: a Substance script saved as UTF-16 no longer breaks the script list (`mat_utils/substance_bridge/_substance_engine.py` `parse_template`).** Such a file reads as text full of null bytes, which `ast.parse` raises on as `ValueError` before Python 3.12 (Maya's Python); only `OSError` and `SyntaxError` were caught, so one such script still emptied the list. It lists with the defaults, as any script that does not parse, and a send names the fix.
+  - Tests: `tests/test_substance_bridge.py` `test_a_script_saved_as_utf16_lists_with_the_defaults` failed on the old code (`ValueError`); the file passes (124).
+
   - Tests: `tests/test_game_shader.py` (in the affected run: 2468 tests, 0 failures).
 
 - **2026-12-04 -- Fixed: a hold whose release fails never hides the bake's stop (`anim_utils/smart_bake/_smart_bake.py`).** Where holding the expressions failed part-way, or the bake stopped, the release that hands the expressions back ran as cleanup; when the release raised too, its error replaced the one that stopped the bake, so the artist read "locked" where the hold had been refused. The release now warns instead (`_release_or_warn`), naming the holder and that it still holds the expressions, so its hold inputs must be disconnected before it is deleted, and the first error stands.

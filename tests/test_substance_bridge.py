@@ -177,6 +177,16 @@ class TestParseScriptHeader(unittest.TestCase):
         self.assertEqual((meta["WORKS_ON"], meta["BRIDGE_MODES"]), ("new", (SEND_TO, ROUND_TRIP)))
 
 
+    def test_a_script_saved_as_utf16_lists_with_the_defaults(self):
+        """A UTF-16 file reads as text full of null bytes, which ``ast.parse``
+        raises on as ``ValueError`` before Python 3.12 (the hosts' Python): it
+        lists with the defaults, as any script that does not parse, and never
+        raises out of the list."""
+        path = Path(self.tmpdir) / "u16.py"
+        path.write_bytes('WORKS_ON = "new"\n'.encode("utf-16"))
+        self.assertEqual(SubstanceBridge.parse_template(path), dict(_TEMPLATE_DEFAULTS, BRIDGE_MODES=(SEND_TO,)))
+
+
 class _OwnConnection:
     """A Painter this bridge launched, as its registry holds it."""
 
