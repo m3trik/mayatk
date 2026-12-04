@@ -13,12 +13,11 @@ what sets it apart, at a glance. This page is the complete reference.
 
 ![The Shot Sequencer under the scene it edits](images/shot_sequencer.png)
 *Five shots a [Shot Manifest](shot_manifest.md) built from a service sheet, on
-one timeline: each object's keys a clip in its shot (the door and latch in A01,
-the four screws coming out in turn in B01, the new filter seated in B02), and
-each step's narration on a track of its own.*
+one timeline: each object's keys a clip in its shot, and each step's narration
+on a track of its own.*
 
-[Watch the whole demo](images/shot_sequencer.mp4): the sections below each
-embed their part of it, recorded from the real panel on a five-shot example.
+[Watch the whole demo](images/shot_sequencer.mp4); each section below embeds
+its part.
 
 **Contents:** [Getting started](#getting-started) · [Views](#views) ·
 [Shots](#shots) · [Clips and keys](#clips-and-keys) · [Shot edges and
@@ -59,12 +58,10 @@ Internal Holds* and *Mark Flat Spans*, which dashes the spans that hold one
 value; Graph: see below).
 
 ![Two screws' tracks expanded into attribute rows: keys moved, scaled and stepped, the narration moved, Compact view](images/shot_sequencer_tracks.gif)
-*In B01, SCREW_1 and SCREW_2 expanded into their opacity, rotateZ, translateZ
-and visibility rows. A translateZ key dragged earlier; SCREW_2's rotateZ and
-translateZ keys swept with a box and retimed as one with the Shift scale box;
-the moved key's tangent handle pulled, bending its curve; a rotateZ key set to
-Step from its right-click menu. Then the narration's clip dragged with its waveform, B01 growing to hold
-it, and the same rows in Compact.*
+*In B01, two screws' tracks expanded into attribute rows: a key dragged, keys
+box-selected and retimed as one with the Shift scale box, a tangent pulled, a
+key set to Step. Then the narration's clip dragged, B01 growing to hold it, and
+the same rows in Compact.*
 
 ## Shots
 
@@ -106,20 +103,18 @@ A drag that lands on a frame already carrying keys shows a guide; *Snap to
 Keys* in the header menu also pulls the drag onto it.
 
 ![Clips dragged and scaled, alone and as a group](images/shot_sequencer_clips.gif)
-*In A01, DOOR and LATCH expanded, each clip's curve riding with it. DOOR's clip
-dragged past the end of A01: the shot grows and the later shots ripple; Ctrl+Z
-puts it back. LATCH's edge dragged to scale its keys, then LATCH and DOOR picked
-with Shift+click and scaled as one by an edge drag.*
+*In A01, DOOR's clip dragged past the shot's end: the shot grows and the later
+shots ripple, and Ctrl+Z puts it back. LATCH's edge dragged to scale its keys,
+then both clips scaled as one.*
 
 ## Shot edges and gaps
 
 Dragging a shot's edge changes the shot; only Shift retimes its keys:
 
 ![A shot's edge dragged plain, with Ctrl and with Shift, then the band moved](images/shot_sequencer_ripple.gif)
-*A01's end dragged later: the later shots move as far, with their keys and
-narration. With Ctrl the bound moves alone; with Shift the keys of DOOR and
-LATCH, open in their rows, squeeze into A01's new span and the later shots
-follow. The ruler band moves A01 whole.*
+*A01's end dragged later: the later shots move with their keys and narration.
+With Ctrl the bound moves alone; with Shift the open rows' keys squeeze into the
+new span. The ruler band moves A01 whole.*
 
 | Gesture | Effect |
 |:---|:---|
@@ -182,12 +177,10 @@ Its options (the Options box, or the right-click menu):
   before the release commits it).
 
 ![Graph view: a shot's curves normalized, then a key moved with Live Update, the frame scaled, a key inserted, a tangent broken](images/shot_sequencer_graph.gif)
-*B01's nineteen curves, the filter's and the four screws', then Normalize
-draws each in [-1, 1] so every shape reads side by side. Back in A01, the
-door's rotateY curve picked through the outliner's filter and framed with A;
-with Live Update on, its last key dragged in time and value while the door
-swings with it in the viewport; both keys scaled by the selection frame's edge;
-a key inserted by double-click and its tangent broken with Alt.*
+*B01's nineteen curves normalized to [-1, 1], so every shape reads side by side.
+In A01, the door's rotateY curve filtered and framed; with Live Update on, a key
+dragged while the door swings in the viewport, keys scaled by the selection
+frame, a key inserted by double-click and its tangent broken with Alt.*
 
 ## Ruler, tracks and markers
 

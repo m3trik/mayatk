@@ -1,6 +1,8 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-04 -- Docs: the Shot Sequencer guide's demo captions are shorter (`docs/shot_sequencer.md`).** Each caption says what its recording shows in a sentence or two, where it walked through every attribute and click. 2,307 words to 2,182.
+
 - **2026-12-04 -- Docs: the Scene Exporter guide drops a repeat (`docs/scene_exporter.md`).** The writable-folder rule was stated under the panel and again under Checks; it stays with Override Checks. Three Settings cells and the log paragraph are tightened. The page was already concise, mostly reference tables.
 
 - **2026-12-04 -- Docs: the Shot Manifest guide is shorter (`docs/shot_manifest.md`).** Run-on clauses split, repeats cut (the start-a-sheet command, "as the Unity manifest's" at every control), and the code names the panel's reader never meets dropped; the panel's paragraphs under Assess say the same in fewer words. Every heading the tool guide links to stays. 5,285 words to 4,594.
