@@ -1,6 +1,8 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-04 -- Docs: the Shot Manifest guide is shorter (`docs/shot_manifest.md`).** Run-on clauses split, repeats cut (the start-a-sheet command, "as the Unity manifest's" at every control), and the code names the panel's reader never meets dropped; the panel's paragraphs under Assess say the same in fewer words. Every heading the tool guide links to stays. 5,285 words to 4,594.
+
 - **2026-12-04 -- Fixed: an upgrade re-bakes a Blender scene the last release baked (`env_utils/blender_bridge/_scene_import.py` `_BAKE_FORMAT` 1 to 2).** The pull scripts changed what a bake holds for the same source since 0.36.8 (materials built as read, instance sets rebuilt), and the format was not bumped, so a bake made before the upgrade passed for current and kept the old result.
 
 - **2026-12-04 -- Docs: the front page is shorter (`docs/README.md`).** Asides and internals are cut: the editor table, the session-safety section (the `MayaConnection` entry says it), each guide's list of contents, the design note's link (its tool guide carries it). The examples stay. 1,554 words to 918.
