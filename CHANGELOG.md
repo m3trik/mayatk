@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: a headless Toolbag bake closes Toolbag however its script ends (`mat_utils/marmoset_bridge/templates/bake.py`).** A missing model file, an import that returned nothing, or an error before the bake left a hidden Toolbag open, and Maya waited out the 30 minute timeout; a headless run now logs the error and quits on every path.
+  - Tests: `tests/mock_tests/test_toolbag_helpers.py` (three cases failed on the old code: `quit` called 0 times); the file passes (61).
+
 - **2026-12-04 -- Docs: the shadow rig design names `HeightFieldMap`, not the removed `HorizonMap` (`docs/shadow_rig_morphing.md`).** pythontk 0.28.0 removes the old name; its moved-names row points at `HeightFieldMap`.
 
 - **2026-12-04 -- Docs: the front page and the Shot Manifest guide answer their review (`docs/README.md`, `docs/shot_manifest.md`).** The front page drops a lead-in line and four generic highlight bullets (Exploded View, Image Tracer, the widget inspector, Style Setter), names the uitk editors `MayaUiHandler` opens, and says the WebXR Preview aims the same hand-off at a browser. The Shot Manifest guide names the four words it builds, says the Unity manifest is unitytk's Manifest window, defines a row's eye, and states what it owns in one lead and three bullets: it never keys over an animator's keys, never writes the sheet, and only the panel keeps a shot no step pairs with.

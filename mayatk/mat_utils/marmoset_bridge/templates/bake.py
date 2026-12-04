@@ -659,7 +659,8 @@ def _enable_texture_sets(baker):
     return 0
 
 
-def main():
+def _run():
+    """Import, classify and set up the bake; bake (headless) and save."""
     ToolbagHelpers.begin_log(MANIFEST_FILE or MODEL_FILE)
     if not os.path.isfile(MODEL_FILE):
         ToolbagHelpers.log("ERROR: Model file not found: %s" % MODEL_FILE)
@@ -751,9 +752,21 @@ def main():
         ToolbagHelpers.log("Saving bake scene: %s" % SAVE_PATH)
         mset.saveScene(SAVE_PATH)
 
-    if SHOULD_QUIT:
-        ToolbagHelpers.log("Quitting Toolbag ...")
-        mset.quit()
+
+def main():
+    """:func:`_run`; a headless run quits Toolbag however it ends -- an early
+    return, or an error, logged first -- so the host, which runs it hidden and
+    blocking, never waits out its timeout on a Toolbag left open."""
+    try:
+        _run()
+    except Exception as exc:  # noqa: BLE001
+        if SHOULD_QUIT:  # a hidden Toolbag's console is unseen: the log says it
+            ToolbagHelpers.log("ERROR: bake failed: %s: %s" % (type(exc).__name__, exc))
+        raise
+    finally:
+        if SHOULD_QUIT:
+            ToolbagHelpers.log("Quitting Toolbag ...")
+            mset.quit()
 
 
 if __name__ == "__main__":

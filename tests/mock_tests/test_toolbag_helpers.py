@@ -1057,6 +1057,64 @@ class TestRenderedTemplateExecutes(unittest.TestCase):
         self.assertIs(by_name["body_high"].parent, high_p)
         self.assertIs(by_name["body_low"].parent, low_p)
 
+    # -- a headless bake quits Toolbag however main() ends -------------------
+    # Bug: a missing model file and an import that returned None returned
+    # before the quit, and an exception skipped it: the hidden Toolbag stayed
+    # open and the host waited out its 1800 s timeout. Fixed: 2026-12-04
+
+    def _run_bake_main(self, model_path, should_quit=True):
+        """Render the bake template for *model_path* as the engine does (its
+        ``SHOULD_QUIT`` *should_quit*), run its ``main()``; return the
+        ``mset.quit`` mock."""
+        rendered = self.MarmosetEngine().render_template(
+            template="bake",
+            mode=self.SEND_TO,
+            model_path=model_path,
+            manifest_path=self.manifest_path,
+            output_dir=self._tmpdir,
+            headless=should_quit,
+        )
+        self.assertIn("SHOULD_QUIT = %s" % should_quit, rendered)
+        ns = {"__name__": "__toolbag_template__"}
+        exec(compile(rendered, "<bake>", "exec"), ns)
+        with unittest.mock.patch.object(_fake_mset, "quit") as quit_:
+            ns["main"]()
+        return quit_
+
+    def test_a_headless_bake_quits_toolbag_when_the_model_is_missing(self):
+        missing = os.path.join(self._tmpdir, "missing.fbx")
+        self._run_bake_main(missing).assert_called_once_with()
+        self._run_bake_main(missing, should_quit=False).assert_not_called()
+
+    def test_a_headless_bake_quits_toolbag_when_the_import_returns_nothing(self):
+        with unittest.mock.patch.object(_fake_mset, "importModel", return_value=None):
+            self._run_bake_main(self.fbx_path).assert_called_once_with()
+
+    def test_a_headless_bake_logs_an_error_then_quits_toolbag(self):
+        failing = RuntimeError("the FBX is truncated")
+        with unittest.mock.patch.object(
+            _fake_mset, "importModel", side_effect=failing
+        ), unittest.mock.patch.object(_fake_mset, "quit") as quit_:
+            rendered = self.MarmosetEngine().render_template(
+                template="bake",
+                mode=self.SEND_TO,
+                model_path=self.fbx_path,
+                manifest_path=self.manifest_path,
+                output_dir=self._tmpdir,
+                headless=True,
+            )
+            ns = {"__name__": "__toolbag_template__"}
+            exec(compile(rendered, "<bake>", "exec"), ns)
+            with self.assertRaises(RuntimeError):
+                ns["main"]()
+        quit_.assert_called_once_with()
+        log_path = os.path.join(self._tmpdir, "scene.toolbag.log")
+        with open(log_path, "r", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        error = next(i for i, line in enumerate(lines) if "the FBX is truncated" in line)
+        self.assertTrue(lines[error].startswith("ERROR:"), lines[error])
+        self.assertLess(error, lines.index("Quitting Toolbag ..."), "logged, then quit")
+
 
 if __name__ == "__main__":
     unittest.main()
