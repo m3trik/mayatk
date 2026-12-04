@@ -245,8 +245,14 @@ class MatManifest(ptk.HelpMixin):
         :meth:`reading` states a map for, each file as its file node names it
         (a tile set by the tile the node holds): what a manifest's consumers
         open."""
+        return cls._files_of(cls._channel_file_nodes(mat_name))
+
+    @staticmethod
+    def _files_of(file_nodes: Mapping[str, str]) -> Dict[str, str]:
+        """``{slot: texture path}`` of *file_nodes* (``{slot: file node}``,
+        :meth:`_read`'s second half), each file as its node names it."""
         data: Dict[str, str] = {}
-        for field, file_node in cls._channel_file_nodes(mat_name).items():
+        for field, file_node in file_nodes.items():
             paths = MatUtils._paths_from_file_nodes([file_node], absolute=True)
             if paths:
                 data[field] = paths[0]
@@ -517,6 +523,7 @@ class MatManifest(ptk.HelpMixin):
         attr, declared = slot
         held = ptk.MapRegistry().get(ptk.MapRegistry.resolve_type_from_channel(channel))
         data = held is None or held.color_space != "sRGB"
+        before = cls._map_nodes()
 
         if cls._binds_an_image(node_type, attr):
             alpha_of_color = channel == "opacity" and output == "a" and not inverted
@@ -527,7 +534,7 @@ class MatManifest(ptk.HelpMixin):
                 built = ShaderAttributeMap.select_color_alpha(mat, file_node)
             else:
                 built = ShaderAttributeMap.connect_channel(file_node, channel, mat, shader_type=node_type)
-            return None if built else f"this {node_type} did not take it on '{attr}'{takers}"
+            return None if built else cls._refused(before, f"this {node_type} did not take it on '{attr}'{takers}")
 
         if channel in ShaderAttributeMap.VECTOR_CHANNELS and (output or inverted):
             return "a normal map is read whole, as it is"
@@ -546,7 +553,24 @@ class MatManifest(ptk.HelpMixin):
             # ``_connect_plug`` reconciles the arity: a source of another data
             # (the old retry on ``outColor``) drove opacity with an image's color.
             built = ShaderAttributeMap._connect_plug(source, mat, attr)
-        return None if built else f"'{mat}.{attr}' did not take it"
+        return None if built else cls._refused(before, f"'{mat}.{attr}' did not take it")
+
+    #: The nodes one map's build makes: its file, the file's placement, an
+    #: inversion (a bump cleans up after itself).
+    _MAP_NODE_TYPES = ("file", "place2dTexture", "reverse")
+
+    @classmethod
+    def _map_nodes(cls) -> set:
+        return set(cmds.ls(type=cls._MAP_NODE_TYPES) or ())
+
+    @classmethod
+    def _refused(cls, before: set, reason: str) -> str:
+        """*reason*, with each node made since *before* deleted: a map its
+        input refused leaves nothing behind (:meth:`_wire_map`)."""
+        made = cls._map_nodes() - before
+        if made:
+            cmds.delete(sorted(made))
+        return reason
 
     # ------------------------------------------------------------------
     # Helpers

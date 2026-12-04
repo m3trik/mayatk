@@ -798,6 +798,25 @@ class GameShaderTest(unittest.TestCase):
 
         self.assertTrue(success)
 
+    def test_a_normal_input_that_refuses_the_map_is_a_miss_with_nothing_left(self):
+        """A shader whose normal input refuses the bump (a locked plug) took no
+        map: the wiring said it did, and left the map's file node behind."""
+        for shader_type, connect in (
+            ("standardSurface", self.shader.connect_standard_surface_nodes),
+            ("openPBRSurface", self.shader.connect_open_pbr_nodes),
+        ):
+            with self.subTest(shader_type):
+                try:
+                    node = cmds.shadingNode(shader_type, asShader=True)
+                except RuntimeError:
+                    self.skipTest(f"{shader_type} unavailable in this Maya")
+                plug = "geometryNormal" if cmds.attributeQuery("geometryNormal", node=node, exists=True) else "normalCamera"
+                cmds.setAttr(f"{node}.{plug}", lock=True)
+                files = set(cmds.ls(type="file"))
+                self.assertFalse(connect("model_Normal_OpenGL.png", "Normal_OpenGL", node))
+                self.assertEqual(set(cmds.ls(type="file")), files)
+                self.assertEqual(cmds.ls(type="bump2d"), [])
+
     def test_connect_stingray_emissive(self):
         """Test connecting emissive texture to Stingray node."""
         sr_node = self.shader.setup_stringray_node("test_emissive")

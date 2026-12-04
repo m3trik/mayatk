@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: a map its shader input refuses leaves no nodes behind (`mat_utils/game_shader.py`, `mat_utils/mat_manifest.py` `MatManifest.wire`).** `GameShader` made a normal map's file node before its input took the map, and a refusal left it in the scene unconnected while the map counted as wired; a lobe map's file node was left the same way. The manifest's wiring left the nodes of any refused map. A refused map now deletes what its build made, and `GameShader` counts it as a miss.
+  - Test(s): `tests/test_game_shader.py` new `test_a_normal_input_that_refuses_the_map_is_a_miss_with_nothing_left` and `tests/test_mat_manifest.py` new `test_a_map_the_input_refuses_leaves_nothing_behind` (both red first); `test_game_shader` (129) and `test_mat_manifest` (78) pass; the affected suites pass (29 modules, 3,326 tests).
+
 - **2026-12-04 -- Fixed: Smart Bake's expression hold is all or nothing, and a release that fails never replaces the bake's own stop (`anim_utils/smart_bake/_smart_bake.py` `_hold_expressions`, `_bake`).** A hold refused part-way left the holder node and the holds made before it, which no rollback knew of; deleting the holder deletes the expressions it holds. The holds made are now released and the refusal raised, and the hold is made inside the bake's guard. A release that raised (a locked or referenced expression) replaced the exception in flight, so a stop arrived as a `RuntimeError`; it now warns, naming the holder to disconnect first.
   - Test(s): `tests/test_smart_bake.py` new `test_a_hold_that_fails_part_way_holds_nothing` and `test_a_release_that_fails_never_hides_the_bakes_own_stop` (both red first); `test_smart_bake` passes (193); the affected suites pass (29 modules, 3,326 tests).
 

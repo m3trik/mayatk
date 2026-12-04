@@ -586,6 +586,20 @@ class TestWire(MayaTkTestCase):
         self.assertIn("standardSurface", refused[0])
         self.assertEqual([stated["channel"] for stated in self._read_back(lambert)[0]], ["baseColor"])
 
+    def test_a_map_the_input_refuses_leaves_nothing_behind(self):
+        """Its file, the file's placement and an inversion were made before the
+        input refused the map (a locked plug), and stayed in the scene."""
+        made = ("file", "place2dTexture", "reverse", "bump2d")
+        for channel, read in (("roughness", self.INVERTED), ("baseColor", {}), ("normal", {})):
+            with self.subTest(channel):
+                attr = {"roughness": "specularRoughness", "baseColor": "baseColor", "normal": "normalCamera"}[channel]
+                cmds.setAttr(f"{self.mat}.{attr}", lock=True)
+                before = set(cmds.ls(type=made))
+                refused = MatManifest.wire(self.mat, [self._map(channel, f"{channel}_locked.png", **read)])
+                self.assertEqual(len(refused), 1, refused)
+                self.assertEqual(set(cmds.ls(type=made)), before)
+                cmds.setAttr(f"{self.mat}.{attr}", lock=False)
+
     def test_a_scale_and_bias_that_is_no_inversion_is_said(self):
         refused = MatManifest.wire(self.mat, [self._map("roughness", "rough.png", scale=2.0, bias=0.5)])
         self.assertEqual(len(refused), 1)

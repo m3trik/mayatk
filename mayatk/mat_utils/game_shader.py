@@ -64,7 +64,7 @@ class _GameShaderInternal(object):
                 cmds.disconnectAttr(src, f"{node}.{plug}")
 
     @staticmethod
-    def _connect_tangent_normal(texture: str, shader, attr: str) -> str:
+    def _connect_tangent_normal(texture: str, shader, attr: str) -> Optional[str]:
         """Feed a tangent-space normal map into *shader*.*attr* through bump2d.
 
         The one wiring every normal input on the physically-based surfaces
@@ -77,7 +77,8 @@ class _GameShaderInternal(object):
             attr (str): The vector input, e.g. ``"normalCamera"``.
 
         Returns:
-            str: The created file node.
+            str: The created file node; None, with nothing left behind, where
+            the input refused it.
         """
         texture_node = NodeUtils.create_render_node(
             "file",
@@ -85,8 +86,10 @@ class _GameShaderInternal(object):
             colorSpace="Raw",
             name=ptk.format_path(texture, section="name"),
         )
-        ShaderAttributeMap._connect_tangent_normal(texture_node, str(shader), attr)
-        return texture_node
+        if ShaderAttributeMap._connect_tangent_normal(texture_node, str(shader), attr):
+            return texture_node
+        cmds.delete(texture_node)
+        return None
 
     def _connect_lobe_map(self, texture: str, texture_type: str, shader) -> bool:
         """Wire an OpenPBR lobe map -- coat, sheen, transmission, subsurface,
@@ -113,8 +116,7 @@ class _GameShaderInternal(object):
         if not slot:
             return False
         if channel in ShaderAttributeMap.VECTOR_CHANNELS:
-            self._connect_tangent_normal(texture, shader, slot[0])
-            connected = True
+            connected = self._connect_tangent_normal(texture, shader, slot[0]) is not None
         else:
             srgb = ptk.MapFactory.resolve_color_space(texture) == "sRGB"
             texture_node = NodeUtils.create_render_node(
@@ -126,6 +128,8 @@ class _GameShaderInternal(object):
             connected = ShaderAttributeMap.connect_channel(
                 texture_node, channel, str(shader)
             )
+            if not connected:
+                cmds.delete(texture_node)
         if connected:
             ShaderAttributeMap.open_lobe_gate(str(shader), channel)
         return connected
@@ -1874,7 +1878,8 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
 
         elif texture_type in ptk.MapRegistry.NORMAL_TYPES:
             # Standard Surface uses bump2d for normal maps
-            self._connect_tangent_normal(texture, std_node, "normalCamera")
+            if self._connect_tangent_normal(texture, std_node, "normalCamera") is None:
+                return False
 
         elif texture_type == "Emissive":
             texture_node = NodeUtils.create_render_node(
@@ -2138,7 +2143,8 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
             )
             if not normal_plug:
                 return self._missing_slot(op_node, texture_type, "geometryNormal")
-            self._connect_tangent_normal(texture, op_node, normal_plug)
+            if self._connect_tangent_normal(texture, op_node, normal_plug) is None:
+                return False
 
         elif texture_type == "Emissive":
             texture_node = NodeUtils.create_render_node(
