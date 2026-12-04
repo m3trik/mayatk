@@ -184,6 +184,15 @@ GUI_REQUIRED = {
         "cmds.displayRGBColor queries return None under batch, breaking the "
         "color snapshot/restore harness"
     ),
+    # Qt widgets under mayapy: native crashes in the 2026-12-03 --all run, both
+    # passing in the GUI pass.
+    "test_macro_editor_window": (
+        "builds the Shortcut Editor's widgets (the driver loads mock_tests' "
+        "conftest, so it runs): mayapy's QGuiApplication cannot host one"
+    ),
+    "test_substance_rpc_plugin": (
+        "TestPluginMenu builds Qt menus: mayapy's QGuiApplication cannot host one"
+    ),
 }
 
 # Headless modules that legitimately run past --module-timeout: name ->
