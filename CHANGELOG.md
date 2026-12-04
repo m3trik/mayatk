@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: a Blender bridge push walks each material's network once (`env_utils/blender_bridge/_blender_bridge.py` `_write_manifest`).** It walked each network twice, once for the files its maps name (`MatManifest.build`) and once for its reading; both now come from one walk (`MatManifest._read`). The docstring now says what is dropped: a material with neither an image nor a value.
+  - Test(s): `tests/test_blender_bridge.py` new `test_a_push_reads_each_material_once` (red first: two walks); `test_blender_bridge` passes (202); the affected suites pass (29 modules, 3,326 tests).
+
 - **2026-12-04 -- Fixed: a map its shader input refuses leaves no nodes behind (`mat_utils/game_shader.py`, `mat_utils/mat_manifest.py` `MatManifest.wire`).** `GameShader` made a normal map's file node before its input took the map, and a refusal left it in the scene unconnected while the map counted as wired; a lobe map's file node was left the same way. The manifest's wiring left the nodes of any refused map. A refused map now deletes what its build made, and `GameShader` counts it as a miss.
   - Test(s): `tests/test_game_shader.py` new `test_a_normal_input_that_refuses_the_map_is_a_miss_with_nothing_left` and `tests/test_mat_manifest.py` new `test_a_map_the_input_refuses_leaves_nothing_behind` (both red first); `test_game_shader` (129) and `test_mat_manifest` (78) pass; the affected suites pass (29 modules, 3,326 tests).
 

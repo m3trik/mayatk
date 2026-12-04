@@ -483,11 +483,12 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         A material's entry is its reading and what binds it
         (``ptk.MaterialReading.entry`` over ``MatManifest.reading``, the one
         walk the delivery shares): each map by the channel it drives and how
-        it reaches it, its file as its node holds it (:meth:`MatManifest.build`),
-        and, in ``files``, the network's other images, placed by name on the
-        far side (Maya's bundled lookups left out: a Stingray network's
-        env/BRDF plumbing is no map). A material with no image is dropped: a
-        flat color rides the FBX fine and needs no rebuild.
+        it reaches it, its file as its node holds it (found by the same walk),
+        the values its shader holds, and, in ``files``, the network's other
+        images, placed by name on the far side (Maya's bundled lookups left
+        out: a Stingray network's env/BRDF plumbing is no map). A material
+        with neither an image nor a value is dropped: a Lambert's flat color
+        rides the FBX fine and needs no rebuild.
 
         *include_environment* adds ``world`` -- the scene's sky dome, lit as the
         bake's world (:meth:`_manifest_world`); only the bake asks for it.
@@ -565,8 +566,6 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             )
             return
 
-        slots_by_mat = MatManifest.build(transforms).get("materials", {})
-
         scene_materials: List[str] = []
         objects_by_mat: Dict[str, List[str]] = {}
         nodes_by_name: Dict[str, str] = {}
@@ -581,9 +580,10 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                     members.append(_leaf(transform))
 
         entries: List[Dict[str, Any]] = []
-        for mat_name in dict.fromkeys([*slots_by_mat, *nodes_by_name.values()]):
+        for mat_name in nodes_by_name.values():
             name = _leaf(mat_name)
-            reading = MatManifest.reading(mat_name)
+            # One walk of the network: the reading, and the file node of each map.
+            reading, file_nodes = MatManifest._read(mat_name)
             # Every image of the network, Maya's bundled lookups left out: one
             # the reading could not place (two images mixed into a channel)
             # still crosses, and is placed by its name.
@@ -596,7 +596,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                 continue
             # Each map by the file its node holds (a tile set by that tile), as
             # the manifest names it; the reading keeps a tile set's pattern.
-            on_disk = slots_by_mat.get(mat_name) or {}
+            on_disk = MatManifest._files_of(file_nodes)
             held = {m["file"]: on_disk.get(m["channel"]) for m in reading["maps"]}
             entries.append(
                 ptk.MaterialReading.entry(

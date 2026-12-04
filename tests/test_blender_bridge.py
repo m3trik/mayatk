@@ -652,6 +652,19 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
         cmds.sets(cube, edit=True, forceElement=sg)
         return cube
 
+    def test_a_push_reads_each_material_once(self):
+        """The manifest's entry and the files its maps name come from one walk
+        of the material's network: the push walked each one twice."""
+        from mayatk.mat_utils.mat_manifest import MatManifest
+
+        cube = self._textured_cube()
+        group = cmds.group(cube, name="mfx_group")
+        walks = []
+        read = MatManifest._read
+        with mock.patch.object(MatManifest, "_read", side_effect=lambda mat: walks.append(str(mat)) or read(mat)):
+            BlenderBridge()._write_manifest([group], os.path.join(self.tmp, "payload.fbx"))
+        self.assertEqual(walks, ["mfx_mat"])
+
     def test_manifest_records_the_material_texture(self):
         import json
 
