@@ -1999,7 +1999,7 @@ class TestDetachPlanes(_ShadowCase):
         moved = cmds.xform(self.plane, query=True, worldSpace=True, matrix=True)
         source = self.rig.texture_path
         with Image.open(source) as image:
-            peak = max(image.convert("RGBA").getchannel("A").getdata())
+            peak = max(image.convert("RGBA").getchannel("A").get_flattened_data())
 
         result = ShadowRig.detach_planes([self.plane])
 
@@ -2007,7 +2007,9 @@ class TestDetachPlanes(_ShadowCase):
         path = result[self.plane]
         with Image.open(path) as image:
             alpha = image.convert("RGBA").getchannel("A")
-        self.assertAlmostEqual(max(alpha.getdata()), round(peak * 0.5), delta=1)
+        self.assertAlmostEqual(
+            max(alpha.get_flattened_data()), round(peak * 0.5), delta=1
+        )
         # Nothing of the rig is left on or around it.
         self.assertEqual(ShadowRig.find_shadow_planes(), [])
         self.assertEqual(cmds.ls(type="expression"), [])
@@ -2052,11 +2054,13 @@ class TestDetachPlanes(_ShadowCase):
         )
         self.assertLess(want, 0.8)
         with Image.open(self.rig.texture_path) as image:
-            peak = max(image.convert("RGBA").getchannel("A").getdata())
+            peak = max(image.convert("RGBA").getchannel("A").get_flattened_data())
         path = ShadowRig.detach_planes([self.plane])[self.plane]
         with Image.open(path) as image:
             alpha = image.convert("RGBA").getchannel("A")
-        self.assertAlmostEqual(max(alpha.getdata()), round(peak * want), delta=1)
+        self.assertAlmostEqual(
+            max(alpha.get_flattened_data()), round(peak * want), delta=1
+        )
 
     def test_detach_is_one_undo_step(self):
         was = cmds.undoInfo(query=True, state=True)
