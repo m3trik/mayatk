@@ -631,6 +631,25 @@ class TestPullManifestEntries(unittest.TestCase):
                 si.BlenderSceneImport._cache_key(__file__, {}, "fbx"), before
             )
 
+    def test_pythontks_version_changes_the_conversions_cache_key(self):
+        """The walk, the readers and every other pythontk call a script makes
+        are outside its file, and an upgrade that changes what they write can
+        keep the manifest's shape: it must miss a payload cached before it."""
+        before = si.BlenderSceneImport._cache_key(__file__, {}, "fbx")
+        with mock.patch.object(ptk, "__version__", "999.0.0"):
+            self.assertNotEqual(si.BlenderSceneImport._cache_key(__file__, {}, "fbx"), before)
+
+    def test_a_script_writes_the_manifest_version_pythontk_declares(self):
+        """Each template has the version it writes from the renderer, never as
+        a number of its own: a bump reaches both routes, and no template is
+        left writing the one before."""
+        engine = si.BlenderSceneImport(blender_path="X:/fake/blender.exe")
+        for via, out in (("fbx", "C:/tmp/o.fbx"), ("usd", "C:/tmp/o.usd")):
+            with self.subTest(via=via):
+                self.assertNotRegex(_template_text(si.BlenderSceneImport._template(via)), r'"version": \d')
+                script = engine.render_script(r"C:\s.blend", out, via=via)
+                self.assertIn(f'"version": {ptk.HandoffManifest.VERSION},', script)
+
     def test_the_node_table_names_only_the_walks_kinds(self):
         ns = self._template_ns(self.TEMPLATES[0])
         known = set(ptk.MaterialWalk.KINDS) | {
@@ -4157,6 +4176,17 @@ class TestRebuildMaterialRescue(MayaTkTestCase):
         self.assertEqual(self._read_back(shader), [maps[0]])  # its opacity is a selector, no link
         self.assertEqual(cmds.getAttr(f"{shader}.use_opacity_map"), 1)
 
+    def test_no_file_to_place_by_name_is_no_error(self):
+        """A material of stated maps or values alone has no file for the
+        engine to place by name, so the engine is not asked to: it logged an
+        ERROR for each such material before the bare shader was built."""
+        from mayatk.mat_utils.game_shader import GameShader
+
+        maps = [{"channel": "baseColor", "file": self._image("crate.png")}]
+        for name, stated, props in (("M_maps", maps, None), ("M_values", None, {"metallic": 0.35})):
+            with self.subTest(name), self.assertNoLogs(GameShader.logger, level=logging.ERROR):
+                self.assertTrue(si.BlenderSceneImport._rebuild_material([], name, stated, props=props))
+
     def test_a_stated_component_and_an_inversion_are_built_with_nodes(self):
         path = self._image("pack.png")
         maps = [
@@ -5435,9 +5465,14 @@ class TestUsdInstanceReplayStrict(MayaTkTestCase):
                 text = fh.read()
             found = re.findall(r'"version":\s*(\d+)', text)
             # A producer building through ``HandoffManifest`` writes the class's
-            # own number (``VERSION_KEY: HandoffManifest.VERSION``) -- it cannot
-            # drift, so the spelling counts as writing the version.
-            symbolic = re.search(r"VERSION_KEY\s*:\s*[\w.]*\bVERSION\b", text)
+            # own number (``VERSION_KEY: HandoffManifest.VERSION``), and a
+            # template the number its renderer fills in (``__MANIFEST_VERSION__``):
+            # neither can drift, so the spelling counts as writing the version.
+            symbolic = re.search(
+                r"VERSION_KEY\s*:\s*[\w.]*\bVERSION\b|"
+                r'"version":\s*__MANIFEST_VERSION__',
+                text,
+            )
             self.assertTrue(
                 found or symbolic, f"{os.path.basename(path)} writes no version"
             )
@@ -5555,8 +5590,9 @@ class TestUsdInstanceReplayStrict(MayaTkTestCase):
     def test_export_template_sidecar_contract(self):
         txt = (si._TEMPLATE_DIR / "_import_scene_usd.py").read_text(encoding="utf-8")
         # The manifest is ALWAYS written (empty groups included) so the Maya side
-        # can tell "no instances" from "sidecar lost"...
-        self.assertIn(f'"version": {ptk.HandoffManifest.VERSION}', txt)
+        # can tell "no instances" from "sidecar lost", at the version its
+        # renderer fills in...
+        self.assertIn('"version": __MANIFEST_VERSION__', txt)
         self.assertIn("def _sanitize_prim_name", txt)
         # ...and a failed sidecar withholds the USD -- for any failure, on both
         # routes: see TestAFailedConversionWithholdsItsArtifact.
@@ -5776,6 +5812,7 @@ class TestUsdPullRouteContracts(unittest.TestCase):
         out = os.path.join(self.tmp, "payload.usd")
         write.__globals__.update(
             OUT_USD=out,
+            __MANIFEST_VERSION__=ptk.HandoffManifest.VERSION,  # its renderer's
             collect_instance_groups=lambda bpy: [],
             collect_empties=lambda bpy: {},
         )

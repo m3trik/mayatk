@@ -716,7 +716,7 @@ def write_texture_manifest(
     Maya->Blender direction learned from a live production report).
     """
     data = {
-        "version": 4,
+        "version": __MANIFEST_VERSION__,
         # How the instance members below are spelled; the consumer's replay
         # REQUIRES it and refuses a sidecar written for the other direction.
         "format": "names",

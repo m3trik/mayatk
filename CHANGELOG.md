@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: a Blender scene import's scripts write the manifest version pythontk declares, its cache key carries pythontk's version, and a material with no file to place by name logs no error (`env_utils/blender_bridge/_scene_import.py`, `templates/_import_scene.py`, `templates/_import_scene_usd.py`).** Each template wrote `"version": 4` as its own number, which a bump of `ptk.HandoffManifest.VERSION` would not reach; the renderer now fills it in. The conversion cache keyed the manifest's version but not the pythontk calls a script makes, so an upgrade that changed what they write replayed a payload cached before it. `GameShader.create_network` was asked to place no files for a material of stated maps or values alone, and logged an ERROR each time; it is no longer asked.
+  - Test(s): `tests/test_scene_import.py` new `test_a_script_writes_the_manifest_version_pythontk_declares`, `test_pythontks_version_changes_the_conversions_cache_key` and `test_no_file_to_place_by_name_is_no_error` (all red first); three older tests read the raw templates for a literal version and now expect the placeholder; `test_scene_import` passes (297), and the affected suites (29 modules, 3,326 tests).
+
 - **2026-12-04 -- Fixed: a Blender bridge push walks each material's network once (`env_utils/blender_bridge/_blender_bridge.py` `_write_manifest`).** It walked each network twice, once for the files its maps name (`MatManifest.build`) and once for its reading; both now come from one walk (`MatManifest._read`). The docstring now says what is dropped: a material with neither an image nor a value.
   - Test(s): `tests/test_blender_bridge.py` new `test_a_push_reads_each_material_once` (red first: two walks); `test_blender_bridge` passes (202); the affected suites pass (29 modules, 3,326 tests).
 

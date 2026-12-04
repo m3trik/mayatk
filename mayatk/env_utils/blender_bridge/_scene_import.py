@@ -127,8 +127,9 @@ _CACHE_MAX_AGE_DAYS = 7
 BAKE_SOURCE_EXTENSIONS = (".blend", ".fbx")
 
 # The sidecar a bake made before 2026-10-13 carried beside it, naming the scene it came
-# from (its own fileInfo does now: BAKE_INFO_SOURCE). Read for one release, so a scene
-# that references an old temp bake still maps it back to its row (and re-homes it).
+# from (its own fileInfo does now: BAKE_INFO_SOURCE). Read until the notice in
+# ptk.BakeCache.source_of ends it, so a scene that references an old temp bake still
+# maps it back to its row (and re-homes it).
 BAKE_SOURCE_SUFFIX = ".source.json"
 
 # USD sources short-circuit the whole pipeline: both DCCs speak USD natively,
@@ -597,6 +598,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             ),
             "RIG_MODE": repr(rig_mode),
             "RIG_CAPABILITY": repr(capability),
+            # The manifest's version is pythontk's: no template states its own.
+            "MANIFEST_VERSION": repr(ptk.HandoffManifest.VERSION),
         }
         if via == "usd":
             context["OUT_USD"] = str(out_path).replace("\\", "/")
@@ -744,12 +747,13 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         mtime + size), the Blender-side options that shape the artifact, the
         conversion template's own identity (per *via*, with the texts it
         shares) -- a template fix must invalidate stale cached payloads, or a
-        retry after an upgrade replays the old bug -- and the manifest's
-        version: the walk the script's readers call is pythontk's, outside the
-        script's file, and the version is raised whenever what it writes
-        changes shape."""
+        retry after an upgrade replays the old bug -- and pythontk's version:
+        the walk, the readers and every other pythontk call the script makes
+        are outside its file, and an upgrade can change what they write while
+        the manifest keeps its shape."""
         return ptk.CachedArtifact.key(
             sorted(script_opts.items()),
+            ptk.__version__,
             ptk.HandoffManifest.VERSION,
             files=[src, cls._template(via), *_SHARED_TEXTS.values()],
         )
@@ -3808,7 +3812,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
 
         engine = GameShader(log_level="WARNING")
         try:
-            node = engine.create_network(files, name=safe, **kwargs)
+            # No file to place by name (stated maps or values alone): the
+            # engine is not asked, which it answers with an ERROR.
+            node = engine.create_network(files, name=safe, **kwargs) if files else None
         except RuntimeError as error:
             # openPBRSurface needs a recent Maya 2025+; StingrayPBS needs the
             # ShaderFX plugin. Probed by ATTEMPT rather than by capability query
