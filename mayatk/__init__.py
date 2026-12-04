@@ -4,7 +4,7 @@ from pythontk.core_utils.module_resolver import bootstrap_package
 
 
 __package__ = "mayatk"
-__version__ = "0.36.8"
+__version__ = "0.37.0"
 
 """Dynamic Attribute Resolver for Module-based Packages
 
