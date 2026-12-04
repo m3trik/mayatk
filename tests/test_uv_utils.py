@@ -145,30 +145,55 @@ class TestLightmapUvs(MayaTkTestCase):
         """Regenerated because the old set failed the check -- and the new one
         can fail it too (a 9544-face production door kept 375 overlapping
         faces, 2026-10-08): faces sharing texels mix each other's light. The
-        result says so, and the log names the mesh, quiet or not."""
-        import contextlib
-        import io
+        result says so, and a warning names the mesh, quiet or not."""
         from unittest import mock
 
         cube = cmds.polyCube(name="lmCubeOverlap")[0]
         shape = self._shape(cube)
-        out = io.StringIO()
         with (
             mock.patch.object(
                 UvDiagnostics, "is_bakeable_lightmap", return_value=False
             ),
-            contextlib.redirect_stdout(out),
+            mock.patch.object(cmds, "warning") as warn,
         ):
             res = UvUtils.create_lightmap_uvs([cube], map_size=256, quiet=True)
+        said = " ".join(str(c.args[0]) for c in warn.call_args_list)
         self.assertTrue(res[shape]["created"])
         self.assertIs(res[shape]["bakeable"], False)
-        self.assertIn("overlap", out.getvalue())
-        self.assertIn("lmCubeOverlap", out.getvalue())
+        self.assertIn("overlap", said)
+        self.assertIn("lmCubeOverlap", said)
 
         clean = UvUtils.create_lightmap_uvs(
             [cmds.polyCube(name="lmCubeClean")[0]], map_size=256
         )
         self.assertIs(next(iter(clean.values()))["bakeable"], True)
+
+    def test_a_mesh_skipped_mid_way_keeps_no_set_made_for_it(self):
+        """A projection Maya refuses skips the mesh, which is left as it was
+        found. Bug: the set made for it stayed, empty under the lightmap's
+        name, and the bake that followed resolved it as the mesh's lightmap
+        and baked into it. Fixed: 2026-12-03"""
+        from unittest import mock
+
+        cube = cmds.polyCube(name="lmCubeRefused")[0]
+        shape = self._shape(cube)
+        before = cmds.polyUVSet(shape, query=True, allUVSets=True)
+        with (
+            mock.patch.object(
+                cmds, "polyAutoProjection", side_effect=RuntimeError("refused")
+            ),
+            mock.patch.object(cmds, "warning") as warn,
+        ):
+            res = UvUtils.create_lightmap_uvs([cube], map_size=256)
+        said = " ".join(str(c.args[0]) for c in warn.call_args_list)
+        self.assertNotIn(shape, res)
+        self.assertIn("skipped", said)
+        self.assertEqual(cmds.polyUVSet(shape, query=True, allUVSets=True), before)
+        self.assertIsNone(UvDiagnostics.find_lightmap_uv_set(shape))
+        self.assertEqual(
+            (cmds.polyUVSet(shape, query=True, currentUVSet=True) or [None])[0],
+            "map1",
+        )
 
     def test_generated_lightmap_survives_cleanup(self):
         # Phase 0a + 1b integration: the tag makes cleanup protect it.
@@ -254,7 +279,7 @@ class TestLightmapUvs(MayaTkTestCase):
         """The two bake paths must overwrite each other, not accumulate sets.
 
         blendertk spells its default "Lightmap" and mayatk "lightmap"; Maya UV set
-        names are case-sensitive, so honouring the incoming name blindly left the
+        names are case-sensitive, so honoring the incoming name blindly left the
         Arnold bake's set orphaned at channel 2 -- still in every export.
         """
         cube = cmds.polyCube(name="lmRoundTripA")[0]
@@ -647,7 +672,7 @@ class TestApplyUvLayout(MayaTkTestCase):
     def test_survives_live_construction_history(self):
         """The write must reach the SCENE on a mesh that still has history.
 
-        Production geometry arrives with a live chain (creator + modelling ops), and
+        Production geometry arrives with a live chain (creator + modeling ops), and
         a mesh shape driven through ``inMesh`` rebuilds its output from that chain on
         every evaluation -- so a UV write made straight into the shape's mesh data is
         discarded the moment the DG ticks. Measured in mayapy 2025: 24 UVs readable
@@ -656,7 +681,7 @@ class TestApplyUvLayout(MayaTkTestCase):
         the Blender round trip, with a marker and an EXR committed against it.
 
         And the history itself must survive: deleting it to make the write stick would
-        take the artist's modelling stack with it.
+        take the artist's modeling stack with it.
         """
         cube = cmds.polyCube(name="layoutHistory")[0]
         cmds.polyExtrudeFacet(f"{cube}.f[0]", localTranslateZ=0.3)
@@ -874,8 +899,8 @@ class TestUvUtils(MayaTkTestCase):
     def _empty_scene(self):
         """Start from an empty scene.
 
-        The neighbour pool is scene-wide, so this class's second fixture cube
-        would otherwise count as a neighbour and blur what each case proves.
+        The neighbor pool is scene-wide, so this class's second fixture cube
+        would otherwise count as a neighbor and blur what each case proves.
         """
         cmds.file(new=True, force=True)
 
@@ -908,7 +933,7 @@ class TestUvUtils(MayaTkTestCase):
         self.assertEqual(UvUtils.get_neighbor_shell_bounds(plane), [])
 
     def test_get_neighbor_shell_bounds_is_scoped_to_the_uv_set(self):
-        """A mesh whose current UV set has a different name is not a neighbour —
+        """A mesh whose current UV set has a different name is not a neighbor —
         it does not share the UV space even where its UVs occupy the same numbers.
         """
         self._empty_scene()
@@ -953,7 +978,7 @@ class TestUvUtils(MayaTkTestCase):
 
         An instanced shape has one DAG path per instance and `cmds.ls` reports
         only the first, so keying the exclusion on the path string leaked the
-        input's own shell back as its own neighbour — shell snap would then park
+        input's own shell back as its own neighbor — shell snap would then park
         a shell against itself.
         """
         self._empty_scene()
@@ -961,7 +986,7 @@ class TestUvUtils(MayaTkTestCase):
         instance = cmds.instance(plane)[0]
         cmds.move(3, 0, 0, instance)  # moved in 3D; the UVs are shared
 
-        # Both instances resolve to the same shape, so neither has a neighbour.
+        # Both instances resolve to the same shape, so neither has a neighbor.
         self.assertEqual(UvUtils.get_neighbor_shell_bounds(plane), [])
         self.assertEqual(UvUtils.get_neighbor_shell_bounds(instance), [])
 
@@ -1139,11 +1164,38 @@ class TestUvUtils(MayaTkTestCase):
         caller. The call is ``mirror_uvs``."""
         self.assertFalse(hasattr(UvUtils, "flip_uvs"))
 
-    # def test_mirror_uvs_preserve_position(self):
-    #     """Test mirroring UVs with position preservation."""
-    #     # Note: This test requires scipy which might not be available in all Maya environments.
-    #     # It is commented out to prevent crashes in standard test runs.
-    #     pass
+    def test_mirror_uvs_pairs_a_symmetric_shell_without_the_full_assignment(self):
+        """Bug: the footprint-preserving mirror built an n x n cost matrix in
+        Python lists and solved it whole (the build alone: 0.75 s at 2,025 UVs,
+        3.05 s at 4,096, measured). Every UV of a symmetric shell has its mirror
+        partner, so each pairs outright and the solver is never handed the
+        matrix. Added: 2026-12-03"""
+        from unittest import mock
+
+        plane = cmds.polyPlane(width=1, height=1, sx=40, sy=40)[0]
+
+        def footprint():
+            flat = cmds.polyEditUV(f"{plane}.map[*]", query=True)
+            return sorted(
+                (round(u, 5), round(v, 5)) for u, v in zip(flat[0::2], flat[1::2])
+            )
+
+        before = footprint()
+        u0, v0 = cmds.polyEditUV(f"{plane}.map[0]", query=True)
+        sizes = []
+        real = ptk.MathUtils.linear_sum_assignment
+
+        def spy(cost, *args, **kwargs):
+            sizes.append(len(cost))
+            return real(cost, *args, **kwargs)
+
+        with mock.patch.object(ptk.MathUtils, "linear_sum_assignment", side_effect=spy):
+            UvUtils.mirror_uvs(plane, axis="u", preserve_position=True)
+        self.assertEqual(sizes, [], "the solver was handed a cost matrix")
+        self.assertEqual(footprint(), before)
+        u1, v1 = cmds.polyEditUV(f"{plane}.map[0]", query=True)
+        self.assertAlmostEqual(u1, 1.0 - u0, places=5)
+        self.assertAlmostEqual(v1, v0, places=5)
 
     def test_get_uv_shell_sets(self):
         """Test getting UV shell sets."""
@@ -1860,6 +1912,31 @@ class TestUvCylinderUnwrap(MayaTkTestCase):
             self.assertEqual(degen, 0)
             self.assertTrue(inside)
 
+    def test_a_mesh_whose_unfold_fails_keeps_the_uvs_its_seams_left(self):
+        """A mesh whose unfold or pack raised was warned "unfold skipped" but
+        kept the seed and the unfold written before the raise: half an
+        unwrap, neither packed nor as its seams left it. Its UVs are put
+        back. Fixed: 2026-12-03"""
+        from unittest import mock
+
+        cmds.loadPlugin("Unfold3D", quiet=True)
+        if not cmds.pluginInfo("Unfold3D", query=True, loaded=True):
+            self.skipTest("Unfold3D plugin unavailable")
+        cut = cmds.polyCylinder(r=1, h=4, sx=12, name="unfold_cut")[0]
+        failed = cmds.polyCylinder(r=1, h=4, sx=12, name="unfold_failed")[0]
+        UvUtils.unwrap_cylinder(cut, unfold=False)
+        refused = RuntimeError("refused")
+        with mock.patch.object(UvUtils, "_pack_shells", side_effect=refused):
+            UvUtils.unwrap_cylinder(failed, unfold=True)
+
+        def layout(mesh):
+            return [
+                tuple(round(c, 5) for c in uv)
+                for uv in UvUtils.get_uv_coords(mesh).values()
+            ]
+
+        self.assertEqual(layout(failed), layout(cut))
+
 
 def _uv_shells(mesh):
     return cmds.polyEvaluate(mesh, uvShell=True)
@@ -2191,7 +2268,7 @@ class TestCylinderSeamRules(MayaTkTestCase):
         self.assertEqual(_uv_shells(chamfer), 4)  # cap, cyl, ring, cap
 
     def test_trim_ratio_is_the_fillet_size_preference(self):
-        """``trim_ratio`` sets how small a band must be to ride a neighbour:
+        """``trim_ratio`` sets how small a band must be to ride a neighbor:
         the bead of :meth:`test_bead_ring_stays_a_ring` (4.5% of the radius)
         is trim at the default 12% but a wall of its own at 2%, and then
         carries its own lengthwise cut."""
@@ -2204,7 +2281,7 @@ class TestCylinderSeamRules(MayaTkTestCase):
 
     def test_hard_ring_inside_a_wall_splits_it(self):
         """An authored hard ring between two wall bands is a seam (the
-        modeller's intent) even though the bend is far below ``angle``,
+        modeler's intent) even though the bend is far below ``angle``,
         splitting the strip in two. A coplanar hard ring carries no crease and
         would be ignored, so the upper band is a slight taper (~6 degrees)."""
         cyl = _turned_profile("hard_ring", 1, 2, [(-0.2, 2)])  # cyl | slight cone
@@ -2881,7 +2958,7 @@ class TestPackUvs(MayaTkTestCase):
         self.assertLessEqual(v1, 1.0)
 
     def test_a_pinned_shell_moves_whole_and_keeps_its_pins(self):
-        # polyEditUV honours pin weights: a pinned UV refuses to move, so the
+        # polyEditUV honors pin weights: a pinned UV refuses to move, so the
         # write-back tore a shell carrying pins (Pin / Stack leave them) -- its
         # pinned UVs stayed out of the tile while the rest were packed.
         plane = cmds.polyPlane(name="pk_pinned", sx=2, sy=2, ch=False)[0]
@@ -3124,7 +3201,7 @@ class TestPackUvs(MayaTkTestCase):
 
     def test_uv_shell_scope_packs_only_that_shell(self):
         """A UV-shell selection (the Pack tool's other component case) packs the
-        shell into the target tile without disturbing its neighbours."""
+        shell into the target tile without disturbing its neighbors."""
         cyl = cmds.polyCylinder(name="pk_shell", ch=False)[0]
         cmds.polyAutoProjection(cyl, layoutMethod=0, layout=2, planes=6, ch=False)
         shells = UvUtils.get_uv_shell_sets(cyl, returned_type="shell")
@@ -3277,7 +3354,7 @@ class TestPackUvsU3d(MayaTkTestCase):
         self.assertLessEqual(u1, 10.0)
 
     def test_a_mesh_u3dlayout_leaves_overlapping_is_packed_by_xatlas_instead(self):
-        """u3dLayout misjudges a folded shell's footprint and packs neighbours
+        """u3dLayout misjudges a folded shell's footprint and packs neighbors
         onto it (a production door: 1,982 texels where two surface points meet,
         from none). Any pack that adds overlap is caught (the overlap guard) and
         that mesh packed by xatlas instead, said in ``fallbacks``. Stood in for
@@ -3392,7 +3469,7 @@ class TestPackUvsU3d(MayaTkTestCase):
         self.assertEqual(result.failed[0][1], "non-manifold vertices")
 
     def test_grid_distribution_moves_pinned_shells_whole(self):
-        """polyEditUV honours pin weights, so the whole-tile moves that deal
+        """polyEditUV honors pin weights, so the whole-tile moves that deal
         shells to a Tiles U/V grid left a shell's pinned UVs where they were:
         the shell torn across tiles before u3dLayout ever packed it (the Pack
         panel's Pin and Stack buttons leave pins behind). Pins are lifted for
@@ -3461,6 +3538,24 @@ class TestUvUtilsEdgeCases(MayaTkTestCase):
         # Passing empty list should warn and return 0
         density = UvUtils.get_texel_density([], 1024)
         self.assertEqual(density, 0)
+
+    def test_one_object_by_name_is_one_object(self):
+        """A bare name is one object. Bug: ``get_transform_node`` hands one
+        transform back as a bare name, and the loop walked it character by
+        character ("No object matches name: ['t']").
+        Added: 2026-12-02
+        """
+        cmds.polyUVSet(self.cube, create=True, uvSet="empty_set")
+        UvUtils.remove_empty_uv_sets(self.cube, quiet=True)
+        self.assertNotIn(
+            "empty_set", cmds.polyUVSet(self.cube, query=True, allUVSets=True)
+        )
+        results = UvUtils.create_lightmap_uvs(self.cube)
+        self.assertEqual(len(results), 1)
+        shape = next(iter(results))
+        self.assertIn(
+            results[shape]["uv_set"], cmds.polyUVSet(shape, query=True, allUVSets=True)
+        )
 
 
 class TestTransferUvsPreservesDeformers(MayaTkTestCase):
@@ -3747,6 +3842,51 @@ class TestUvShellTools(MayaTkTestCase):
     def test_rotate_with_nothing_is_nothing(self):
         self.assertEqual(UvUtils.rotate_uvs([], 45.0), 0)
 
+    def test_every_shell_tool_moves_a_pinned_shell_whole(self):
+        """``polyEditUV`` will not move a pinned UV, so a shell carrying pins
+        (Pin and Stack leave them) tore under rotate, mirror, move, gather to
+        a UDIM and texel density: its pinned UVs stayed while the rest moved
+        (measured). Each lifts the pins for the move and puts them back, as
+        stack and restore already did, and is one undo step: a single Ctrl+Z
+        hands the shell back, pins and all (Move took three, the first leaving
+        the shell moved and unpinned). Fixed: 2026-12-03"""
+        cmds.undoInfo(state=True, infinity=True)
+        ops = {
+            "rotate_uvs": lambda p: UvUtils.rotate_uvs(p, 90.0),
+            "mirror_uvs": lambda p: UvUtils.mirror_uvs(p),
+            "move_to_uv_space": lambda p: UvUtils.move_to_uv_space(p, 0.25, 0.5),
+            "gather_to_udim": lambda p: UvUtils.gather_to_udim(p, udim=1001),
+            "set_texel_density": lambda p: UvUtils.set_texel_density(
+                p, density=3.0, map_size=1024
+            ),
+        }
+
+        def layout(plane):
+            return [
+                tuple(round(c, 4) for c in cmds.polyEditUV(uv, query=True))
+                for uv in cmds.ls(f"{plane}.map[*]", flatten=True)
+            ]
+
+        for name, op in ops.items():
+            with self.subTest(op=name):
+                cmds.file(new=True, force=True)
+                free = cmds.polyPlane(width=1, height=1, sx=2, sy=2)[0]
+                pinned = cmds.polyPlane(width=1, height=1, sx=2, sy=2)[0]
+                if name == "gather_to_udim":  # off its tile, so there is a move
+                    for plane in (free, pinned):
+                        UvUtils.move_to_uv_space(plane, 2.0, 1.0)
+                pins = cmds.ls(f"{pinned}.map[0:2]", flatten=True)
+                cmds.polyPinUV(pins, value=1.0)
+                before = layout(free)
+                op(free)
+                op(pinned)
+                self.assertNotEqual(layout(free), before, "fixture: nothing moved")
+                self.assertEqual(layout(pinned), layout(free), "the pinned shell tore")
+                self.assertEqual(list(UvUtils.get_uv_pin_weights(pins)), [1.0] * 3)
+                cmds.undo()
+                self.assertEqual(layout(pinned), before, "one undo left a part")
+                self.assertEqual(list(UvUtils.get_uv_pin_weights(pins)), [1.0] * 3)
+
     def spread_planes(self, axis, count=3):
         """*count* separated 1x1 UV shells strung out along *axis*, as faces."""
         planes = [
@@ -3768,7 +3908,7 @@ class TestUvShellTools(MayaTkTestCase):
     def assert_gaps(self, axis, spacing):
         """Distribute along *axis*; every resulting gap is *spacing*.
 
-        A hardcoded 0 butted every shell against its neighbour, so the row
+        A hardcoded 0 butted every shell against its neighbor, so the row
         bled across its own seams at render time.
         """
         planes, faces = self.spread_planes(axis)
@@ -3906,6 +4046,32 @@ class TestUvPanelOperations(MayaTkTestCase):
             self.assertAlmostEqual(got[1], want[1], places=5)
         weights = UvUtils.get_uv_pin_weights(cmds.ls(f"{plane}.map[*]", flatten=True))
         self.assertEqual(weights, [1.0, 0.0, 0.0, 0.0])
+
+    def test_a_snapshot_reads_each_mesh_in_one_call(self):
+        """A snapshot was read UV by UV, a ``polyEditUV`` query each: thousands
+        of calls on every mesh ``unwrap_cylinder`` unfolds, to cover a rare
+        failure. Read mesh by mesh now, the same positions, a component's scope
+        kept, a deformed mesh read through its visible shape. Fixed: 2026-12-03"""
+        from unittest import mock
+
+        cyl = cmds.polyCylinder(subdivisionsAxis=12, subdivisionsHeight=3)[0]
+        cmds.polyEditUV(f"{cyl}.map[*]", u=0.25, v=0.5, relative=True)
+        cmds.cluster(cyl)  # an intermediate (Orig) shape under the transform
+        uvs = cmds.ls(f"{cyl}.map[*]", flatten=True)
+        want = {uv: tuple(cmds.polyEditUV(uv, query=True)[:2]) for uv in uvs}
+        face = f"{cyl}.f[0]"
+        in_face = cmds.ls(cmds.polyListComponentConversion(face, toUV=True), fl=True)
+
+        with mock.patch.object(cmds, "polyEditUV", wraps=cmds.polyEditUV) as asked:
+            got = UvUtils.get_uv_coords(cyl)
+            scoped = UvUtils.get_uv_coords(face)
+
+        self.assertEqual(asked.call_count, 0)
+        self.assertEqual(set(got), set(want))
+        for uv, (u, v) in want.items():
+            self.assertAlmostEqual(got[uv][0], u, places=5)
+            self.assertAlmostEqual(got[uv][1], v, places=5)
+        self.assertEqual(sorted(scoped), sorted(in_face))
 
     def test_stack_similar_overlaps_the_twins_and_pins_them(self):
         a, b = self.twins()

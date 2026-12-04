@@ -462,7 +462,10 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         ``blendertk/env_utils/maya_bridge/templates/_import_scene.py`` (kept in
         step by hand -- that copy is dependency-free by template contract and
         runs the whole scene; this one is in-process and scoped to the exported
-        set): one entry per material with its resolved image files, plus
+        set): one entry per material that states something -- its maps, its
+        image files, or the values its shader holds (a surface shader's or a
+        StingrayPBS's, ``MatManifest.reading``; a Lambert's flat color is
+        FBX's own model and rides the carrier) -- plus
         ``scene_materials`` naming EVERY material on the set so the Blender
         side's rename-on-clash matching can't claim an untextured sibling, plus
         ``transforms`` -- ``{leaf name: "locator" | "group"}`` for the shapeless
@@ -477,12 +480,15 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         group send must carry its descendant meshes' materials and its nested
         groups/locators.
 
-        Texture resolution reuses :meth:`MatManifest.build`, which reads each
-        shader's DECLARED slots through the ``ShaderAttributeMap`` SSoT instead
-        of walking history -- history drags a Stingray network's env/BRDF
-        plumbing in alongside the real maps. A material that resolves no
-        textures is dropped: a flat color rides the FBX fine and needs no
-        rebuild.
+        A material's entry is its reading and what binds it
+        (``ptk.MaterialReading.entry`` over ``MatManifest.reading``, the one
+        walk the delivery shares): each map by the channel it drives and how
+        it reaches it, its file as its node holds it (found by the same walk),
+        the values its shader holds, and, in ``files``, the network's other
+        images, placed by name on the far side (Maya's bundled lookups left
+        out: a Stingray network's env/BRDF plumbing is no map). A material
+        with neither an image nor a value is dropped: a Lambert's flat color
+        rides the FBX fine and needs no rebuild.
 
         *include_environment* adds ``world`` -- the scene's sky dome, lit as the
         bake's world (:meth:`_manifest_world`); only the bake asks for it.
@@ -509,6 +515,8 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         switched on (:meth:`_contributing_lights`): the bake's Include Hidden
         Lights.
         """
+        import maya.cmds as cmds
+
         from mayatk.mat_utils._mat_utils import MatUtils
         from mayatk.mat_utils.mat_manifest import MatManifest
         from mayatk.node_utils.data_nodes import DataNodes
@@ -558,13 +566,13 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             )
             return
 
-        slots_by_mat = MatManifest.build(transforms).get("materials", {})
-
         scene_materials: List[str] = []
         objects_by_mat: Dict[str, List[str]] = {}
+        nodes_by_name: Dict[str, str] = {}
         for transform in transforms:
             for mat in MatUtils.get_mats([transform]) or []:
                 name = _leaf(mat)
+                nodes_by_name.setdefault(name, str(mat))
                 if name not in scene_materials:
                     scene_materials.append(name)
                 members = objects_by_mat.setdefault(name, [])
@@ -572,27 +580,32 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                     members.append(_leaf(transform))
 
         entries: List[Dict[str, Any]] = []
-        for mat_name, slots in slots_by_mat.items():
+        for mat_name in nodes_by_name.values():
             name = _leaf(mat_name)
-            # dict.fromkeys de-dupes while preserving slot order (one file can
-            # feed several slots, e.g. a packed ORM).
-            files = [p for p in dict.fromkeys((slots or {}).values()) if p]
+            # One walk of the network: the reading, and the file node of each map.
+            reading, file_nodes = MatManifest._read(mat_name)
+            # Every image of the network, Maya's bundled lookups left out: one
+            # the reading could not place (two images mixed into a channel)
+            # still crosses, and is placed by its name.
+            files = MatUtils.get_texture_paths(
+                materials=[mat_name], absolute=True, exclude_bundled=True
+            )
+            if not reading["maps"] and not files and not reading.get("props"):
+                # Nothing to state (a Lambert's flat color is FBX's own model,
+                # and rides the carrier); a surface shader's values are an entry.
+                continue
+            # Each map by the file its node holds (a tile set by that tile), as
+            # the manifest names it; the reading keeps a tile set's pattern.
+            on_disk = MatManifest._files_of(file_nodes)
+            held = {m["file"]: on_disk.get(m["channel"]) for m in reading["maps"]}
             entries.append(
-                {
-                    "name": name,
-                    "shader_type": "maya",
-                    "fbx_material": name,
-                    "objects": objects_by_mat.get(name, []),
-                    "files": files,
-                    # The logical channel each file was read from, kept ALONGSIDE
-                    # (not instead of) the flat list. The Blender side classifies
-                    # by filename first -- only a filename reveals packing like
-                    # MSAO/ORM -- and consults this for files that classify to
-                    # nothing, e.g. a plain color map named after a product
-                    # ("Agilent_PNA.png"), which would otherwise be unrebuildable
-                    # even though Maya knew it was the baseColor.
-                    "slots": {ch: p for ch, p in (slots or {}).items() if p},
-                }
+                ptk.MaterialReading.entry(
+                    dict(reading, name=name),
+                    files=files,
+                    spell=held.get,
+                    objects=objects_by_mat.get(name, []),
+                    shader_type=cmds.nodeType(mat_name),
+                )
             )
         self._dump_manifest(
             fbx_path,
@@ -774,7 +787,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
     #: irradiance are both "1.0 = full", so that one maps 1:1. And a NON-normalized
     #: area light, whose intensity is radiance (W/m2/sr) -- converted exactly by
     #: ``energy = radiance * pi * area``, on the Blender side where the area is
-    #: known in metres (see ``_manifest_lights``).
+    #: known in meters (see ``_manifest_lights``).
     WATTS_PER_INTENSITY: float = 1000.0
 
     #: The bake round trip's template. Named here because two code paths have to
@@ -965,7 +978,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         all (measured on 5.1.2). Its *transform* does still ship as a null, though
         (probe-measured), so the FBX keeps doing the placement it is good at --
         including the Y-up/cm to Z-up/m conversion -- and this carries only what FBX
-        drops. That is the same division of labour the material section already uses.
+        drops. That is the same division of labor the material section already uses.
 
         It also buys what FBX could never do: ``aiAreaLight`` is a plugin node type
         FBX cannot represent at all, and it is read here like any other.
@@ -980,7 +993,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         radiance). Only the second needs the lamp's real size, which is why it is
         finished on the far side rather than here.
 
-        Scoped BY ITS ARGUMENT, and honours it: every light under *transforms* is
+        Scoped BY ITS ARGUMENT, and honors it: every light under *transforms* is
         recorded, exactly like meshes. The send passes the artist's sent roots,
         and a bake with Include Scene Lighting (its default) the scene's other
         lights besides, each named after the null it rides
@@ -1101,7 +1114,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                     # office rig into 5.4e8 W per fixture and a lightmap pinned at the
                     # half-float ceiling. Radiance is a per-unit-area quantity that
                     # survives the crossing untouched, so it is what travels, and the
-                    # side that knows the lamp's real metres finishes the conversion.
+                    # side that knows the lamp's real meters finishes the conversion.
                     normalized = cmds.attributeQuery(
                         "aiNormalize", node=shape, exists=True
                     ) and bool(cmds.getAttr(f"{shape}.aiNormalize"))
@@ -1172,7 +1185,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
           minutes into the bake. Untextured, the flat ``color`` travels instead.
         - ``strength``: ``intensity * 2**aiExposure``. A world is radiance on both
           sides, so it maps 1:1, with no wattage anchor.
-        - ``center``: the world direction the image's centre (latlong u = 0.5)
+        - ``center``: the world direction the image's center (latlong u = 0.5)
           faces, in Maya axes (``axis_up``) -- the dome's local +Z, measured with
           kick against a u-ramp. A direction rather than a rotation, so the side
           that owns Blender's panorama convention converts it.
@@ -1224,7 +1237,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         matrix = cmds.xform(transform, query=True, matrix=True, worldSpace=True)
         length = math.sqrt(sum(v * v for v in matrix[8:11])) or 1.0
         center = [v / length for v in matrix[8:11]]
-        # Read off the dome's UP axis: the record carries only where the centre
+        # Read off the dome's UP axis: the record carries only where the center
         # faces, so a roll about that direction keeps ``center`` level while
         # Arnold renders the horizon tilted, and an upside-down dome keeps it
         # level with its sky rendered below.
@@ -1323,7 +1336,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             scene_data.get(manifest_cls.RECORDS) or {}
         )
         self.logger.info(
-            f"Manifest: {len(entries)} textured material(s), "
+            f"Manifest: {len(entries)} material(s), "
             f"{len(node_types)} group/locator transform(s), "
             f"{len(lights)} light(s)"
             + (f", sky dome {world['name']} as the world" if world else "")
@@ -1390,7 +1403,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         written over a file another object in this scene still reads.
 
         Cycles rather than mayatk's Arnold ``LightmapBaker``: it bakes white-card
-        irradiance natively, needs no licence, denoises, and runs on the GPU. Pick one
+        irradiance natively, needs no license, denoises, and runs on the GPU. Pick one
         per project -- the two will not match visually.
 
         **Lighting: every scene light is used by default** -- the Lightmap Baker
@@ -1817,7 +1830,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         anchors, anchors that do not agree on a single scale, a candidate that
         is not clearly closest, or a genuine tie (two duplicates stacked at the
         same point). In every such case the caller reports them as ambiguous,
-        which is the behaviour this replaced.
+        which is the behavior this replaced.
 
         Returns:
             ``{returned name: Maya node}`` for the matches it is willing to make.
@@ -1919,7 +1932,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         another -- wrong in a way that reads as a bad bake. When the manifest carries
         each object's location, :meth:`_disambiguate_by_position` settles those on
         geometry; whatever it declines is returned for the caller to report and skipped,
-        which is the behaviour a manifest without locations still gets.
+        which is the behavior a manifest without locations still gets.
 
         Parameters:
             locations: ``{returned name: world position}`` from the manifest, in
@@ -2435,7 +2448,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         The declarations ride the same reader as ``BRIDGE_MODES`` (which takes the field
         name as a parameter), so a template stays the one place its own contract is
         written down -- no per-template branching in the bridge or the panel. The RAW
-        reader, deliberately: the mode-flavoured one folds legacy spellings, which has
+        reader, deliberately: the mode-flavored one folds legacy spellings, which has
         no business touching an extension or a timeout.
         """
         declared = ptk.ScriptTemplate.declared_values(template_path, field)

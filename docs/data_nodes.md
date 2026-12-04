@@ -126,7 +126,7 @@ deliverable's fields, in the FBX and the GLB:
 | `data_export\|<material>__emission` | each animated material's emission weight (an emissive group's copy, keyed by the group's weight) on a curve proxy's `scale.x`, the proxy named by the material's leaf -- staged for the write, removed after |
 | embedded media | every file a record names: material maps, lightmaps, the reflection probe and its highlight copies, shadow maps, each audio cue's sound file |
 
-Never carried: `data_internal` (a `network` node never serialises into an
+Never carried: `data_internal` (a `network` node never serializes into an
 FBX). The Scene Exporter and hand-offs narrow the `export_scoped` records
 (`materials`, `lightmaps`, `shadows`) to the nodes the write carries; the
 scene keeps its whole copy.

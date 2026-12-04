@@ -599,7 +599,7 @@ class AudioClips(ptk.LoggingMixin):
             trim_silence: Trim the copy's leading and trailing silence.
 
         Returns:
-            ``(destination, trimmed)``; ``(None, False)`` when cancelled.
+            ``(destination, trimmed)``; ``(None, False)`` when canceled.
 
         Raises:
             ValueError: Nothing keyed to mix, or the mix is missing on disk --
@@ -654,7 +654,7 @@ class AudioClips(ptk.LoggingMixin):
 
         Returns:
             ``(files written, track ids whose source is missing, folder)``;
-            ``(0, [], None)`` when cancelled.
+            ``(0, [], None)`` when canceled.
 
         Raises:
             ValueError: No tracks, or none keyed under *keyed_only* -- worded

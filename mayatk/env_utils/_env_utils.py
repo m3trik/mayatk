@@ -756,7 +756,7 @@ class EnvUtils(ptk.HelpMixin):
 
     @staticmethod
     def scene_status() -> Dict[str, Any]:
-        """The scene's modelling and session state as plain values: what a
+        """The scene's modeling and session state as plain values: what a
         status readout (tentacle's HUD) shows and warns on. Twin of blendertk's
         ``EnvUtils.scene_status``; a fact a host has no answer for is ``None``.
 
@@ -830,7 +830,10 @@ class EnvUtils(ptk.HelpMixin):
         (FBX, mayaUsd) has already placed keys seconds-correct in the unit the scene
         had, so a key at 0.333 s must read frame 10 at ntsc, not stay at film's 8 —
         measured. Ranges are applied after the unit, outer-first (ast/aet, then
-        min/max), so Maya's clamping never trims the inner range.
+        min/max), so Maya's clamping never trims the inner range, and a record
+        naming one range sets the other to it: the importer's range, remapped
+        by the unit change, would otherwise stay (a 30 fps USD stage from frame
+        1 kept a playback start of 1.25).
         """
         import logging
 
@@ -856,6 +859,7 @@ class EnvUtils(ptk.HelpMixin):
 
         playback = _frames("frame_start", "frame_end")
         anim = _frames("anim_start", "anim_end") or playback
+        playback = playback or anim
         if anim:
             cmds.playbackOptions(animationStartTime=anim[0], animationEndTime=anim[1])
             applied += ["anim_start", "anim_end"]
@@ -986,7 +990,7 @@ class EnvUtils(ptk.HelpMixin):
         Exists because several consumers resolve a map by BASENAME against a
         recorded authoring directory — most visibly the GLB lightmap applier,
         whose manifest stores the folder the bake was committed from. That
-        record is history, not a contract: reorganise the project (measured — a
+        record is history, not a contract: reorganize the project (measured — a
         room whose maps moved from ``production/maya/sourceimages`` to
         ``production/sourceimages``) and every lookup misses, so the deliverable
         ships unlit while the EXRs sit one folder away. The host knows where its

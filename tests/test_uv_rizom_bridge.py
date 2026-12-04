@@ -696,7 +696,7 @@ class TestRizomBridgeLogic(MayaTkTestCase):
         ``rizom_headless_probe.py`` recipe), on three projection-UV spheres
         whose incoming UV area is 0.8100 inside the 0-1 tile:
 
-        - ``KeepMetric=true`` rescales the optimised result to the 3D metric:
+        - ``KeepMetric=true`` rescales the optimized result to the 3D metric:
           area 0.8100 -> 29.0800 spanning u[0.004,5.686] v[0.004,6.835], i.e.
           ~6x7 UDIM tiles (84x / ~9x9 tiles through the Maya path). It is a
           PURE GLOBAL SCALE -- per-face UV/3D area spread lands at a
@@ -1070,7 +1070,7 @@ class TestRizomBridgeLogic(MayaTkTestCase):
             self.assertLess(script.rindex(literal, 0, block), block)
             self.assertIn("Properties={Pack={Stacked=true}}", script)
             self.assertLess(block, script.index("ZomPack("))
-            # The per-island shrink that isolates real stacks (shared centre)
+            # The per-island shrink that isolates real stacks (shared center)
             # from mere overlaps brackets the grouping: MultiCOG deform before
             # AND after it, inverse factors.
             shrink = script.index('CenterMode="MultiCOG"')

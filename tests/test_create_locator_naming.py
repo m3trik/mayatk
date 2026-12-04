@@ -121,7 +121,7 @@ class TestCreateLocatorTypeAffix(MayaTkTestCase):
         self.assertTrue(cmds.objExists("USER_POS_GRP|USER_POS_LOC|USER_POS_XYZ"))
 
     def test_an_explicit_affix_is_placed_as_the_picker_says(self):
-        """The panel offers Auto/Suffix/Prefix, so the engine has to honour them."""
+        """The panel offers Auto/Suffix/Prefix, so the engine has to honor them."""
         cam = cmds.rename(cmds.camera()[0], "USER_POS")
         RigUtils.create_locator_at_object(
             cam, obj_suffix="XYZ_", obj_affix_mode="prefix"

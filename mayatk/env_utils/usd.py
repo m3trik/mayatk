@@ -1057,168 +1057,6 @@ class UsdUtils(ptk.HelpMixin):
         merged.update(options or {})
         return {"type": cls.IMPORT_TRANSLATOR, "options": cls.options_string(merged)}
 
-    @staticmethod
-    def author_lod_variants(usd_path: str, plan: List[Dict[str, Any]]) -> List[str]:
-        """State each LOD group of *plan* as a variant set ``LOD`` in the layer
-        at *usd_path*, in place: variants ``LOD0..n`` (the convention engines'
-        USD importers read), each holding its one level, LOD0 selected -- what
-        a reader without LOD support composes. *plan* is
-        ``ptk.LodChain.variant_plan``.
-
-        A group is found by name among the layer's prims, its levels among its
-        children (each host's writer re-roots or sanitizes its paths its own
-        way); a group found nowhere is left out of the return, for the caller
-        to say. A layer this session already holds is read again from disk
-        first (the writer just replaced it), and a group whose levels the
-        layer cannot move is left as written. Identical in mayatk and
-        blendertk (``check_dcc_twins.py``): pure pxr.
-
-        Returns:
-            The groups stated, by prim path.
-        """
-        from pxr import Sdf
-
-        layer = Sdf.Layer.Find(str(usd_path))
-        if layer is not None:
-            layer.Reload(True)  # forced: an unforced reload trusts the file's time stamp
-        else:
-            layer = Sdf.Layer.FindOrOpen(str(usd_path))
-        if layer is None:
-            return []
-        prims: List[Any] = []
-        layer.Traverse(
-            Sdf.Path.absoluteRootPath,
-            lambda path: prims.append(path)
-            if path.IsPrimPath() and not path.ContainsPrimVariantSelection()
-            else None,
-        )
-        def children(p):
-            spec = layer.GetPrimAtPath(p)
-            return set(spec.nameChildren.keys()) if spec is not None else set()
-
-        # Every group found before any is edited, then the deepest first: an
-        # outer group's edit moves the inner one's prims into its variant, so
-        # read after it they were gone (2026-11-10 review: nested groups raised).
-        found = []
-        for entry in plan:
-            levels = list(entry["levels"])
-            path = next((p for p in prims if p.name == entry["group"] and set(levels) <= children(p)), None)
-            if path is not None:
-                found.append((path, entry, levels))
-        found.sort(key=lambda item: -item[0].pathElementCount)
-        stated = []
-        for path, entry, levels in found:
-            spec = layer.GetPrimAtPath(path)
-            if spec is None or "LOD" in spec.variantSets:
-                continue
-            edit = Sdf.BatchNamespaceEdit()
-            for level in levels:
-                edit.Add(path.AppendChild(level), Sdf.Path.emptyPath)
-            if not layer.CanApply(edit):
-                continue
-            variant_set = Sdf.VariantSetSpec(spec, "LOD")
-            for variant, level in zip(entry["variants"], levels):
-                Sdf.VariantSpec(variant_set, variant)
-                Sdf.CopySpec(
-                    layer,
-                    path.AppendChild(level),
-                    layer,
-                    path.AppendVariantSelection("LOD", variant).AppendChild(level),
-                )
-            spec.variantSetNameList.Prepend("LOD")
-            layer.Apply(edit)
-            spec.variantSelections["LOD"] = entry["variants"][0]
-            stated.append(str(path))
-        if stated:
-            layer.Save()
-        return stated
-
-    @staticmethod
-    def expand_lod_variants(usd_path: str, dst: Optional[str] = None) -> Optional[str]:
-        """A copy of the layer at *usd_path* with every ``LOD`` variant set
-        expanded into its levels as plain children, for a host import that
-        would otherwise read the selected variant alone.
-
-        A set is expanded only when every variant is named ``LOD<n>`` within
-        ``ptk.LodChain.MAX_LEVELS`` (any other set called ``LOD`` is no level
-        set, and stays). A variant holding one prim gives it the level's name,
-        ``<group>_LOD<n>``; one holding several keeps their names, each name
-        another variant already took getting ``_LOD<n>`` -- so no level
-        overwrites another. Read off the layer's own specs (no stage is
-        composed), written to *dst* (default a ``ptk.TempArtifacts`` file),
-        its asset paths made absolute so the copy reads the source's textures
-        and sublayers from anywhere. Identical in mayatk and blendertk
-        (``check_dcc_twins.py``): pure pxr.
-
-        Returns:
-            The expanded copy's path, or None when the layer states no LOD
-            variant set (import the source as it is).
-        """
-        import os
-        import re
-
-        from pxr import Sdf
-        from pxr import UsdUtils as PxrUsdUtils
-
-        layer = Sdf.Layer.FindOrOpen(str(usd_path))
-        if layer is None:
-            return None
-        named = re.compile(r"^LOD(\d+)$")
-
-        def levels_of(spec) -> Optional[List[Tuple[int, Any]]]:
-            if spec is None or "LOD" not in spec.variantSets:
-                return None
-            variants = spec.variantSets["LOD"].variants
-            indices = {name: named.match(name) for name in variants.keys()}
-            if not indices or not all(indices.values()):
-                return None
-            levels = sorted((int(m.group(1)), variants[name]) for name, m in indices.items())
-            return levels if levels[-1][0] < ptk.LodChain.MAX_LEVELS else None
-
-        found: List[Any] = []
-        layer.Traverse(
-            Sdf.Path.absoluteRootPath,
-            lambda path: found.append(path)
-            if path.IsPrimPath()
-            and not path.ContainsPrimVariantSelection()
-            and levels_of(layer.GetPrimAtPath(path))
-            else None,
-        )
-        if not found:
-            return None
-        copy = Sdf.Layer.CreateAnonymous(".usda")
-        copy.TransferContent(layer)
-        for path in found:
-            spec = copy.GetPrimAtPath(path)
-            taken = set(spec.nameChildren.keys())
-            for index, variant in levels_of(spec):
-                children = list(variant.primSpec.nameChildren.values())
-                for child in children:
-                    if len(children) == 1:
-                        target = ptk.LodChain.level_name(path.name, index)
-                    else:
-                        target = child.name if child.name not in taken else f"{child.name}_LOD{index}"
-                    if target in taken:
-                        continue  # a direct child of that name stays as authored
-                    taken.add(target)
-                    Sdf.CopySpec(copy, child.path, copy, path.AppendChild(target))
-            del spec.variantSets["LOD"]
-            if "LOD" in spec.variantSelections:
-                del spec.variantSelections["LOD"]
-            names = spec.variantSetNameList
-            for items in (names.explicitItems, names.prependedItems, names.appendedItems):
-                if "LOD" in items:
-                    items.remove("LOD")
-        PxrUsdUtils.ModifyAssetPaths(
-            copy,
-            lambda asset: layer.ComputeAbsolutePath(asset)
-            if asset and not os.path.isabs(asset)
-            else asset,
-        )
-        dst = dst or ptk.TempArtifacts("usd_lods").path(extension=".usda")
-        copy.Export(dst)
-        return dst
-
     @classmethod
     def single_root(cls, usd_path: str, name: Optional[str] = None) -> Optional[str]:
         """Put every root prim of the layer at *usd_path* under ONE root prim,
@@ -1358,32 +1196,6 @@ class UsdUtils(ptk.HelpMixin):
         layer.Save()
         return f"/{name}"
 
-    @staticmethod
-    def skinning_methods(usd_path: str) -> Dict[str, str]:
-        """``{prim path: skinning method}`` for every prim of the stage that authors
-        one -- ``"dualQuaternion"`` or ``"classicLinear"`` (``UsdSkelBindingAPI``'s
-        ``skinningMethod``). ``{}`` when the stage opens to nothing; a layer pxr
-        cannot read raises its ``Tf.ErrorException`` (a ``RuntimeError``) --
-        measured on damaged, truncated and empty layers alike.
-
-        The mirror of ``btk.UsdUtils.skinning_methods``, and the pull side of the
-        same contract: mayaUsd WRITES this attribute for a dual-quaternion
-        skinCluster but does not read it back, so an incoming skin binds linear
-        whatever the layer says. :meth:`BlenderSceneImport._apply_skinning_methods`
-        is what closes that.
-        """
-        from pxr import Usd, UsdSkel
-
-        stage = Usd.Stage.Open(str(usd_path))
-        if stage is None:
-            return {}
-        out: Dict[str, str] = {}
-        for prim in stage.Traverse():
-            attr = UsdSkel.BindingAPI(prim).GetSkinningMethodAttr()
-            if attr and attr.HasAuthoredValue():
-                out[str(prim.GetPath())] = str(attr.Get())
-        return out
-
     #: The ``skinningMethod`` value mayaUsd 0.30's importer CRASHES on -- see
     #: :meth:`dq_safe_source`. Maya segfaults; there is no exception to catch.
     _CRASHING_SKINNING_METHOD = "dualQuaternion"
@@ -1410,9 +1222,9 @@ class UsdUtils(ptk.HelpMixin):
             The prim paths, sorted; ``[]`` when there are none.
 
         Raises:
-            RuntimeError: pxr cannot read the layer (:meth:`skinning_methods`).
+            RuntimeError: pxr cannot read the layer (``ptk.UsdLayers.skinning_methods``).
         """
-        return cls._crashing_prims(cls.skinning_methods(usd_path))
+        return cls._crashing_prims(ptk.UsdLayers.skinning_methods(usd_path))
 
     @classmethod
     def live_read_options(
@@ -1500,7 +1312,7 @@ class UsdUtils(ptk.HelpMixin):
         A stage authoring no dangerous value is returned unchanged, so the common
         path allocates nothing.
         """
-        methods = cls.skinning_methods(usd_path)
+        methods = ptk.UsdLayers.skinning_methods(usd_path)
         risky = cls._crashing_prims(methods)
         if not risky:
             return usd_path, methods
@@ -1595,17 +1407,17 @@ class UsdUtils(ptk.HelpMixin):
         linear unit and up axis, or ``None`` when it already matches.
 
         mayaUsd 0.30 converts neither when it reads a layer -- its importer has
-        no unit or up-axis option (checked 2026-09-23) -- so a metre / Z-up
+        no unit or up-axis option (checked 2026-09-23) -- so a meter / Z-up
         layer, which is Blender's default USD export, lands 100x small and
         lying on its side, through Maya's own File > Create Reference too.
-        *scale* is the stage's metres-per-unit over Maya's INTERNAL unit, the
-        centimetre, whatever unit the scene works in: the reader writes every
+        *scale* is the stage's meters-per-unit over Maya's INTERNAL unit, the
+        centimeter, whatever unit the scene works in: the reader writes every
         distance in it ("All distance values will be imported in Maya's
         internal distance unit" -- mayaUsd 0.30), so a Maya-authored layer
-        needs nothing in a metre scene either, and a metre layer needs 100x in
+        needs nothing in a meter scene either, and a meter layer needs 100x in
         every scene. *rotate_x* turns the stage's up axis onto the scene's (-90
         for a Z-up stage in a Y-up scene, +90 the other way). An unauthored
-        value reads as USD's own fallback (centimetres, Y-up), i.e. as a
+        value reads as USD's own fallback (centimeters, Y-up), i.e. as a
         Maya-authored layer.
 
         Parameters:
@@ -1622,7 +1434,7 @@ class UsdUtils(ptk.HelpMixin):
             return None
         stage_mpu = UsdGeom.GetStageMetersPerUnit(stage) or 0.01
         # mayaUsd writes every distance it reads in Maya's INTERNAL unit, the
-        # centimetre, whatever unit the scene works in.
+        # centimeter, whatever unit the scene works in.
         scale = stage_mpu / Units.INTERNAL_M
         stage_up = str(UsdGeom.GetStageUpAxis(stage)).upper()
         scene_up = str(cmds.upAxis(query=True, axis=True)).upper()
@@ -1754,7 +1566,7 @@ class UsdUtils(ptk.HelpMixin):
         Returns:
             ``{old name: new name}`` for every node renamed.
         """
-        if not nodes:  # `cmds.ls([])` lists the whole scene
+        if not nodes:
             return {}
         fresh = set(nodes)
         renamed: Dict[str, str] = {}
@@ -1804,7 +1616,7 @@ class UsdUtils(ptk.HelpMixin):
         options: Optional[Dict[str, Any]] = None,
         return_new_nodes: bool = True,
         read_animation: bool = True,
-        conform: bool = False,
+        conform: bool = True,
         material_names: str = "shader",
     ) -> List[str]:
         """Import a USD file, optionally isolated into a namespace.
@@ -1817,6 +1629,11 @@ class UsdUtils(ptk.HelpMixin):
         :meth:`FbxUtils.import_scene`. Keys are read with linear tangents, as
         USD interpolates between its samples (:meth:`_linear_key_defaults`);
         the session's default tangents are put back.
+
+        Not undoable, as Maya's own import is not: the import clears the undo
+        queue, so nothing after it is recorded either (the shader names, the
+        skinning methods, the conform). Recorded, each was a Ctrl+Z that
+        unpicked the import.
 
         Parameters:
             file_path: Source USD file (``$VAR``/``~`` expanded).
@@ -1834,8 +1651,11 @@ class UsdUtils(ptk.HelpMixin):
                 wins over this flag.
             conform: Parent the imported roots under a group that brings a
                 stage in another unit or up axis into this scene's
-                (:meth:`stage_conform`, :meth:`conform_roots`) -- for a foreign
-                layer. Off for a layer the bridge wrote for this scene.
+                (:meth:`stage_conform`, :meth:`conform_roots`); default on, so
+                a stage lands at the size and orientation it states (mayaUsd
+                converts neither). A stage in Maya's own frame (centimeters,
+                +Y up) needs none and gets no group. Off only for a layer
+                written for this scene in another frame on purpose.
             material_names: What carries an imported material's name --
                 ``"shader"`` (default): the surface shader takes the Material
                 prim's name and its group ``<name>SG``, Maya's own spelling and
@@ -1874,63 +1694,66 @@ class UsdUtils(ptk.HelpMixin):
         # test_usd_leg_cleans_namespace_when_import_itself_fails.
         # A layer stating LOD groups as variant sets (Unreal's, this exporter's)
         # imports one variant alone; expand them so every level arrives.
-        expanded = cls.expand_lod_variants(usd_path)
+        expanded = ptk.UsdLayers.expand_lod_variants(usd_path)
         if expanded:
             usd_path = expanded.replace("\\", "/")
         source, skin_methods = cls.dq_safe_source(usd_path)
 
-        restore_ns = None
-        if namespace:
-            if not cmds.namespace(exists=namespace):
-                cmds.namespace(add=namespace)
-            restore_ns = cmds.namespaceInfo(currentNamespace=True, absoluteName=True)
-            cmds.namespace(setNamespace=namespace)
-        try:
-            with cls._linear_key_defaults():
-                new_nodes = cmds.file(
-                    source,
-                    i=True,
-                    returnNewNodes=return_new_nodes,
-                    ignoreVersion=True,
-                    **read,
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        with CoreUtils.undo_disabled():
+            restore_ns = None
+            if namespace:
+                if not cmds.namespace(exists=namespace):
+                    cmds.namespace(add=namespace)
+                restore_ns = cmds.namespaceInfo(
+                    currentNamespace=True, absoluteName=True
                 )
-        finally:
-            if restore_ns is not None:
-                cmds.namespace(setNamespace=restore_ns)
+                cmds.namespace(setNamespace=namespace)
+            try:
+                with cls._linear_key_defaults():
+                    new_nodes = cmds.file(
+                        source,
+                        i=True,
+                        returnNewNodes=return_new_nodes,
+                        ignoreVersion=True,
+                        **read,
+                    )
+            finally:
+                if restore_ns is not None:
+                    cmds.namespace(setNamespace=restore_ns)
 
-        logger.info(
-            f"Imported USD: {usd_path}"
-            + (f" into namespace '{namespace}'" if namespace else "")
-        )
-        # cmds.file returns the new-node list only with returnNewNodes; without
-        # it the return is the filename string — honor the List[str] contract.
-        new_nodes = new_nodes if isinstance(new_nodes, list) else []
-        if material_names == "shader" and new_nodes:
-            renamed = cls.name_shaders_after_materials(new_nodes, source)
-            new_nodes = [renamed.get(node, node) for node in new_nodes]
-        if skin_methods and not new_nodes:
-            # Nothing to apply the method TO. Scanning the scene instead would
-            # touch skins this import did not create, so say so rather than
-            # guess -- a silently linear skin is the defect this restores.
-            logger.warning(
-                f"{len(skin_methods)} skinning method(s) could not be restored: "
-                "the import returned no node list (return_new_nodes=False). The "
-                "skins bind classicLinear."
+            logger.info(
+                f"Imported USD: {usd_path}"
+                + (f" into namespace '{namespace}'" if namespace else "")
             )
-        cls.apply_skinning_methods(new_nodes, skin_methods)
-        to_conform = cls.stage_conform(usd_path) if conform and new_nodes else None
-        if to_conform:
-            from mayatk.core_utils._core_utils import CoreUtils
-
-            # Taken before the group re-parents the roots: the DAG paths the
-            # import returned name nothing once the roots sit under it.
-            handles = CoreUtils.node_handles(new_nodes)
-            stem = os.path.splitext(os.path.basename(usd_path))[0]
-            group = cls.conform_roots(
-                cls.top_transforms(new_nodes),
-                to_conform,
-                f"{namespace or stem}_conform",
-            )
-            if group:
-                new_nodes = CoreUtils.resolve_handles(handles) + [group]
-        return new_nodes
+            # cmds.file returns the new-node list only with returnNewNodes; without
+            # it the return is the filename string — honor the List[str] contract.
+            new_nodes = new_nodes if isinstance(new_nodes, list) else []
+            if material_names == "shader" and new_nodes:
+                renamed = cls.name_shaders_after_materials(new_nodes, source)
+                new_nodes = [renamed.get(node, node) for node in new_nodes]
+            if skin_methods and not new_nodes:
+                # Nothing to apply the method TO. Scanning the scene instead would
+                # touch skins this import did not create, so say so rather than
+                # guess -- a silently linear skin is the defect this restores.
+                logger.warning(
+                    f"{len(skin_methods)} skinning method(s) could not be restored: "
+                    "the import returned no node list (return_new_nodes=False). The "
+                    "skins bind classicLinear."
+                )
+            cls.apply_skinning_methods(new_nodes, skin_methods)
+            to_conform = cls.stage_conform(usd_path) if conform and new_nodes else None
+            if to_conform:
+                # Taken before the group re-parents the roots: the DAG paths the
+                # import returned name nothing once the roots sit under it.
+                handles = CoreUtils.node_handles(new_nodes)
+                stem = os.path.splitext(os.path.basename(usd_path))[0]
+                group = cls.conform_roots(
+                    cls.top_transforms(new_nodes),
+                    to_conform,
+                    f"{namespace or stem}_conform",
+                )
+                if group:
+                    new_nodes = CoreUtils.resolve_handles(handles) + [group]
+            return new_nodes

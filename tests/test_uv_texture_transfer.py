@@ -178,7 +178,7 @@ class TestTextureTransfer(MayaTkTestCase):
 
     def test_consolidation_uses_constant_for_unmapped_source(self):
         # Two source materials on one mesh: left column textured, right column
-        # a plain colour. Target has ONE material -> one atlas, the right half
+        # a plain color. Target has ONE material -> one atlas, the right half
         # filled with the constant.
         plane = self._plane("consol", 2, 1)
         m0, sg0 = self._lambert("texMat", texture=self.checker_path)
@@ -381,7 +381,7 @@ class TestTextureTransfer(MayaTkTestCase):
             assign=True,
         )
         self.assertTrue(cmds.objExists("hero_default"))
-        # Same shader type as the default it was modelled on, and that default
+        # Same shader type as the default it was modeled on, and that default
         # is left alone (it is the scene's, not this run's, to modify).
         self.assertEqual(cmds.nodeType("hero_default"), cmds.nodeType(default_mat))
         self.assertTrue(cmds.objExists(default_mat))
@@ -938,7 +938,7 @@ class TestTextureTransfer(MayaTkTestCase):
         ``transmissionScatter``): the stand-in for a StingrayPBS's IBL cubes,
         which no transfer writes and the assigned copy must keep. (Not
         ``coatColor``: the coat is an OpenPBR lobe channel, re-baked onto the
-        new layout like the base colour.)"""
+        new layout like the base color.)"""
         mat = cmds.shadingNode("standardSurface", asShader=True, name=name)
         sg = cmds.sets(
             name=f"{name}SG", renderable=True, noSurfaceShader=True, empty=True
@@ -1355,7 +1355,7 @@ class TestTextureTransfer(MayaTkTestCase):
         return src, tgt
 
     def _target_map(self, name="ipTgt_diffuse.tga"):
-        """An existing grey map in its own folder, in a non-PNG format."""
+        """An existing gray map in its own folder, in a non-PNG format."""
         folder = os.path.join(self.tmp, "tgt_textures")
         os.makedirs(folder, exist_ok=True)
         path = os.path.join(folder, name).replace("\\", "/")
@@ -1376,7 +1376,7 @@ class TestTextureTransfer(MayaTkTestCase):
         return TextureTransfer().transfer(tgt, src, **kwargs)
 
     def _color_map(self, mat):
-        """``(file node, normalized path)`` driving *mat*'s colour, or None."""
+        """``(file node, normalized path)`` driving *mat*'s color, or None."""
         files = cmds.listConnections(f"{mat}.color", type="file") or []
         if not files:
             return None
@@ -1655,7 +1655,7 @@ class TestLightmapTransfer(MayaTkTestCase):
 
     The remap itself is pinned in pythontk (``TestRemapLightmap``); these pin
     the adapter: the marker read through ``LightmapRecords.lightmap_info``,
-    rebind vs resample, the rect travelling, and the commit on the target.
+    rebind vs resample, the rect traveling, and the commit on the target.
     """
 
     def setUp(self):

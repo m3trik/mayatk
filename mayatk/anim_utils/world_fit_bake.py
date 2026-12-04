@@ -22,10 +22,14 @@ chain's parent structure, so a post-reparent evaluation answers a different rig
 import math
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+import pythontk as ptk
+
 try:
     import maya.cmds as cmds
 except ImportError:  # pragma: no cover - Maya environment required
     cmds = None
+
+from mayatk.core_utils._core_utils import CoreUtils
 
 
 class WorldFitBake:
@@ -108,7 +112,7 @@ class WorldFitBake:
 
         *orient* turns a node's FRAME without moving it: ``{node: 16 row-major
         floats}``, pre-multiplied onto its world matrix so the keys describe
-        ``R * world`` -- the node's axes relabelled, its position and the shape of
+        ``R * world`` -- the node's axes relabeled, its position and the shape of
         its motion untouched. Only a caller that also re-bases whatever reads the
         node's world matrix may use it (``SkinUtils.flatten_influences`` moves each
         skinCluster's ``bindPreMatrix`` by ``R^-1``); an AXIS-ALIGNED rotation
@@ -147,9 +151,9 @@ class WorldFitBake:
             selection.add(node)
             dag_paths[node] = selection.getDagPath(0)
         held: Dict[Tuple[str, str], "om2.MMatrix"] = {}
-        restore_time = cmds.currentTime(query=True)
-        try:
+        with CoreUtils.preserved_frame():
             for frame in frames:
+                ptk.CancelScope.check()  # Esc on a panel's armed scope
                 cmds.currentTime(frame)
                 inverses = {t: dag_paths[t].inclusiveMatrixInverse() for t in targets}
                 for path, _, target, _ in plan:
@@ -186,8 +190,6 @@ class WorldFitBake:
                     out[(path, target)].append(
                         [t3.x, t3.y, t3.z, cur[0], cur[1], cur[2], *s3]
                     )
-        finally:
-            cmds.currentTime(restore_time)
         return out
 
     @classmethod
@@ -202,7 +204,7 @@ class WorldFitBake:
     ) -> dict:
         """Reparent *node* under *target* and key the pre-sampled locals *rows*.
 
-        Neutralises everything that would fight the keys: TRS driver connections
+        Neutralizes everything that would fight the keys: TRS driver connections
         are cut (recorded), offsetParentMatrix is reset to identity (source /
         value recorded), a node that ignores its parent (``inheritsTransform``
         off -- the ``Matrices.pin_world_matrix`` idiom) is made to inherit
@@ -270,7 +272,7 @@ class WorldFitBake:
         # The driver BEHIND any unitConversion, with its factor: the cut orphans
         # the conversion node, so its name would dangle by restore time, and a
         # re-inserted conversion is sized from the working unit at connect
-        # time (metres during an export) -- the session store's answer.
+        # time (meters during an export) -- the session store's answer.
         from mayatk.anim_utils.smart_bake.bake_session import BakeSessionStore
 
         for attr, _ in cls.CHANNELS:
@@ -375,7 +377,7 @@ class WorldFitBake:
                 # values 30 cm off on a fixture, 78.4 on production looms).
                 keys, frames, rows = True, list(frames)[:1], list(rows)[:1]
             if not keys:
-                # Internal units, as sampled: centimetres and radians.
+                # Internal units, as sampled: centimeters and radians.
                 modifier = om2.MDGModifier()
                 for (attr, kind), value in zip(cls.CHANNELS, rows[0]):
                     plug = dep.findPlug(attr, False)
@@ -529,23 +531,18 @@ class WorldFitBake:
             for node, parent in still.items():
                 for frame in moving[parent]:
                     judged_at.setdefault(frame, []).append(node)
-            restore = cmds.currentTime(query=True)
-            moved = False
-            try:
+            with CoreUtils.preserved_frame():
                 for frame in frames:  # the caller's order
                     judged = [n for n in judged_at.pop(frame, ()) if n not in placed]
                     if not judged:
                         continue
+                    ptk.CancelScope.check()  # Esc on a panel's armed scope
                     cmds.currentTime(frame, edit=True)
-                    moved = True
                     for node in judged:
                         if off_origin(parents[node]):
                             placed[node] = parents[node]
                     if len(placed) == len(parents):
                         break
-            finally:
-                if moved:
-                    cmds.currentTime(restore, edit=True)
         return {node: placed[node] for node in sorted(placed)}
 
     @staticmethod
@@ -633,10 +630,10 @@ class WorldFitBake:
             except RuntimeError:
                 verdict[candidate] = False
 
-        restore_time = cmds.currentTime(query=True)
-        try:
+        with CoreUtils.preserved_frame():
             for frame in list(frames) if frames else [None]:
                 if frame is not None:
+                    ptk.CancelScope.check()  # Esc on a panel's armed scope
                     cmds.currentTime(frame)
                 for candidate, ok in verdict.items():
                     if not ok:
@@ -658,8 +655,6 @@ class WorldFitBake:
                         continue
                     if TransformDiagnostics._matrix_skew(m) > tolerance:
                         verdict[candidate] = False
-        finally:
-            cmds.currentTime(restore_time)
         return verdict
 
     @staticmethod
@@ -928,7 +923,7 @@ class WorldFitBake:
     def restore_node(record: dict) -> bool:
         """Reverse one :meth:`bake_node` (or ``ikblend``) record: delete the
         fitted curves, reparent back, and put the joint orients, values and
-        wiring the bake neutralised back. True when the node was found."""
+        wiring the bake neutralized back. True when the node was found."""
 
         def _resolve(uuid):
             return (cmds.ls(uuid, long=True) or [None])[0] if uuid else None

@@ -16,7 +16,7 @@ any op yet, so every entry grades ``approximate`` and the planner attaches
 measures each one against the source's sampled points through
 :meth:`sample_world` and demotes a miss through :meth:`remove`.
 
-Identity is the payload's prim path, spelled the way the DAG sanitises: every
+Identity is the payload's prim path, spelled the way the DAG sanitizes: every
 segment through ``UsdUtils.sanitize_prim_name``, namespaces included. On the
 FBX route only the leaf survives, so ids fall back to a leaf lookup scored by
 how many of the id's ancestor segments the node's parents match; joints are
@@ -44,6 +44,8 @@ except ImportError:
 
 import pythontk as ptk
 
+from mayatk.core_utils._core_utils import CoreUtils
+
 
 class _RigGraphBuilderInternal:
     """Resolution and the per-op builders."""
@@ -69,8 +71,8 @@ class _RigGraphBuilderInternal:
     # is rig logic of its own and stays.
     _TIME_CURVES = ("animCurveTL", "animCurveTA", "animCurveTU", "animCurveTT")
     # Maya's FBX importer spells an illegal character as ``FBXASC`` + its ASCII
-    # code (``dotted.001`` -> ``dottedFBXASC046001``); the ids are prim-sanitised
-    # Blender names, so a segment is decoded before it is sanitised.
+    # code (``dotted.001`` -> ``dottedFBXASC046001``); the ids are prim-sanitized
+    # Blender names, so a segment is decoded before it is sanitized.
     _FBX_ESCAPE = re.compile(r"FBXASC(\d{3})")
     _SOLVERS: Dict[str, str] = {
         "rotate_plane": "ikRPsolver",
@@ -98,7 +100,7 @@ class _RigGraphBuilderInternal:
     @classmethod
     def _spell(cls, segment: str) -> str:
         """A DAG path segment as the payload's id spells it: namespace dropped,
-        the FBX importer's escapes decoded, then prim-sanitised."""
+        the FBX importer's escapes decoded, then prim-sanitized."""
         from mayatk.env_utils.usd import UsdUtils
 
         bare = segment.rsplit(":", 1)[-1]
@@ -106,7 +108,7 @@ class _RigGraphBuilderInternal:
         return UsdUtils.sanitize_prim_name(decoded)
 
     def _node(self, node_id: str) -> Optional[str]:
-        """The DAG path a node id names: the full sanitised path, else the leaf
+        """The DAG path a node id names: the full sanitized path, else the leaf
         -- and among several nodes sharing a leaf, the one whose ancestors match
         the id's best."""
         found = self._by_path.get(node_id)
@@ -491,11 +493,8 @@ class RigGraphBuilder(_RigGraphBuilderInternal, ptk.HelpMixin):
         scene for no reason. Maya evaluates a hidden node, so unlike Blender's
         there is nothing else to arrange here (schema 15.5).
         """
-        current = cmds.currentTime(query=True)
-        try:
+        with CoreUtils.preserved_frame():
             yield
-        finally:
-            cmds.currentTime(current)
 
     @staticmethod
     def linear_unit() -> str:

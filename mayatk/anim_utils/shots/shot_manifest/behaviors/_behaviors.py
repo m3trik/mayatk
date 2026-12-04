@@ -336,7 +336,7 @@ class Behaviors(_PyBehaviors, _BehaviorsInternal):
                             outTangentType="step",
                         )
                         # Belt-and-suspenders: cmds.setKeyframe may not
-                        # honour stepnext on creation — force via keyTangent.
+                        # honor stepnext on creation — force via keyTangent.
                         cmds.keyTangent(
                             vis_plug,
                             edit=True,

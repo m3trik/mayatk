@@ -51,7 +51,7 @@ def _placed(path: str) -> str:
 
 
 class BaseStemTest(unittest.TestCase):
-    """VERSION_SUFFIX_RE + base_stem behaviour."""
+    """VERSION_SUFFIX_RE + base_stem behavior."""
 
     def test_plain_name_unchanged(self):
         self.assertEqual(SceneDataSidecar.base_stem("shot.fbx"), "shot")

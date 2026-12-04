@@ -77,7 +77,7 @@ class _ShaderConverterInternal(object):
         ``blinn.normalCamera`` is driven by a ``bump2d``, never by the file
         directly, so a naive one-hop read finds a utility node and gives up.
         A ``bump2d`` passes its file through only as Tangent Space Normals
-        (``bumpInterp`` 1): in Bump mode the file is a greyscale height, which
+        (``bumpInterp`` 1): in Bump mode the file is a grayscale height, which
         a target's normal slot would read as a normal map.
         """
         node = plug.split(".")[0]
@@ -380,7 +380,7 @@ class ShaderConverter(ptk.LoggingMixin, _ShaderConverterInternal):
                 elif verbose:
                     cls.logger.info(f"  {logical}: could not drive {slot[0]}.")
             elif (
-                cls._set_constant(
+                ShaderAttributeMap.set_constant(
                     shader,
                     ShaderAttributeMap.constant_attr(node_type, logical),
                     source["value"],
@@ -390,7 +390,12 @@ class ShaderConverter(ptk.LoggingMixin, _ShaderConverterInternal):
                 cls.logger.info(f"  {logical} = {source['value']}")
         emission = channels.get("emission")
         if emission and ("emission" in connected or cls._is_lit(emission.get("value"))):
-            cls._open_emission(shader, node_type)
+            # The target's separate weight defaults to 0, so the color alone
+            # renders black. It opens at a weight of 1: a carried constant
+            # already holds the source's weight in its color
+            # (`ShaderAttributeMap.read_constant`), and a mapped emission
+            # plays at full weight.
+            ShaderAttributeMap.open_emission_gate(shader, node_type)
         return connected
 
     @staticmethod
@@ -400,52 +405,6 @@ class ShaderConverter(ptk.LoggingMixin, _ShaderConverterInternal):
             return False
         values = value if isinstance(value, (tuple, list)) else (value,)
         return any(float(v) > 0.0 for v in values)
-
-    @staticmethod
-    def _open_emission(shader: str, node_type: str) -> None:
-        """Open the target's separate emission weight once an emission landed
-        on its colour: standardSurface / aiStandardSurface default the weight
-        to 0 and openPBR its luminance, so the colour alone renders black.
-        A ``multiply`` weight opens at 1.0 -- a carried constant already holds
-        the source's weight in its colour (:meth:`ShaderAttributeMap.read_constant`);
-        a mapped emission plays at full weight -- and a ``gate`` opens at 1000
-        nits, as ``GameShader`` wires it. A weight the target already has is
-        left as it is."""
-        entry = ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.get(node_type)
-        if entry is None:
-            return
-        attr, mode = entry
-        if not cmds.attributeQuery(attr, node=shader, exists=True):
-            return
-        try:
-            if not cmds.getAttr(f"{shader}.{attr}"):
-                cmds.setAttr(f"{shader}.{attr}", 1.0 if mode == "multiply" else 1000.0)
-        except (RuntimeError, ValueError):
-            pass
-
-    @staticmethod
-    def _set_constant(shader: str, attr: Optional[str], value: Any) -> bool:
-        """Copy a literal onto *attr* (the target's
-        :meth:`ShaderAttributeMap.constant_attr` -- a StingrayPBS uniform, not
-        its sampler), tolerating an arity mismatch: a colour into a scalar
-        slot is averaged, a scalar into a colour slot fills every channel
-        (Stingray's transparent ``opacity`` is a scalar, standardSurface's a
-        float3)."""
-        if value is None or not attr:
-            return False
-        if not cmds.attributeQuery(attr, node=shader, exists=True):
-            return False
-        values = tuple(value) if isinstance(value, (tuple, list)) else (value,)
-        try:
-            if cmds.getAttr(f"{shader}.{attr}", type=True) in ("float3", "double3"):
-                if len(values) != 3:
-                    values = (sum(values) / len(values),) * 3
-                cmds.setAttr(f"{shader}.{attr}", *values, type="double3")
-            else:
-                cmds.setAttr(f"{shader}.{attr}", sum(values) / len(values))
-            return True
-        except (RuntimeError, ValueError):
-            return False
 
     @staticmethod
     def _transfer_assignments(source: str, target: str) -> int:

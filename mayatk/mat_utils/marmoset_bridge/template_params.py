@@ -63,7 +63,7 @@ DEFAULTS: Dict[str, Any] = {
     # Size the cage per bake group from the geometry (bake.py's
     # _auto_cage_offset) rather than using CAGE_OFFSET verbatim. Default ON:
     # CAGE_OFFSET is a distance in SCENE UNITS, so any fixed default is wrong
-    # by 100x between a centimetre and a metre scene, and source geometry
+    # by 100x between a centimeter and a meter scene, and source geometry
     # standing further off the target than it allows is silently not baked.
     "AUTO_CAGE": True,
     # Host-measured input for AUTO_CAGE, filled in per send by the DCC bridge

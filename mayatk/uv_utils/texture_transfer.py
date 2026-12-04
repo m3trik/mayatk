@@ -186,7 +186,7 @@ class _TextureTransferInternal:
 
         Triangulates the TARGET once (``MFnMesh.getTriangleOffsets`` -- Maya's
         own triangulation, indexed by face-vertex slot, so it is purely
-        topological) and reads both layouts through it: seams are honoured
+        topological) and reads both layouts through it: seams are honored
         because UVs are read per face-vertex, and the same triangulation is
         applied to both meshes so the two arrays correspond row for row.
 
@@ -490,7 +490,7 @@ class _TextureTransferInternal:
 
     @staticmethod
     def new_material_from(material: str) -> str:
-        """A fresh, editable shader modelled on *material*.
+        """A fresh, editable shader modeled on *material*.
 
         A copy, so the new shader keeps *material*'s look for every channel
         the transfer does not write -- its values AND the inputs no texture
@@ -1126,7 +1126,7 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
         if suffix is None:
             suffix = "" if stem else "_TRANSFER"
         if stem and len(jobs) > 1:
-            # A layout is labelled by its target material, which on a re-run
+            # A layout is labeled by its target material, which on a re-run
             # is this run's own previous result: name by what it was derived
             # from, or every run stacks another `<stem>_`.
             relabel = ptk.UvTransfer.output_labels(

@@ -146,5 +146,5 @@ class Nodes(_NodesInternal):
 
 
 # ---------------------------------------------------------------------------
-# Marker attr (managed-node signalling)
+# Marker attr (managed-node signaling)
 # ---------------------------------------------------------------------------

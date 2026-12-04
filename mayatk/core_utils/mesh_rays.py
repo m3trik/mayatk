@@ -6,7 +6,7 @@ What any tool asks of the scene's geometry by sight -- a lightmap bake's
 reflection probe (``ProbePlacement``), a helper's first pose
 (``ptk.SpotPlacement``, the Shot Manifest) -- through ``MFnMesh.closestIntersection``
 with each mesh's own acceleration grid, the shapes under each node it is given.
-Everything is in Maya's internal unit (centimetres), whatever the scene's.
+Everything is in Maya's internal unit (centimeters), whatever the scene's.
 """
 
 from typing import Sequence, Tuple

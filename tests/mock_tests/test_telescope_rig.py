@@ -29,7 +29,7 @@ except ImportError as e:
 
 
 # Skip when the real Maya runtime is loaded — these tests configure MagicMock
-# return values that real Maya would never honour.
+# return values that real Maya would never honor.
 _REAL_MAYA_LOADED = _REAL_MAYA_AVAILABLE
 _CMDS_IS_MOCKED = not _REAL_MAYA_LOADED
 
@@ -117,6 +117,8 @@ class TestTelescopeRig(unittest.TestCase):
                 return True
             if kwargs.get("lock"):
                 return False
+            if plug.endswith(".distance"):
+                return 10.0  # the driver's reading at the build pose
             return 1.0  # build-pose scale
 
         mock_cmds.getAttr.side_effect = getattr_side_effect
@@ -607,7 +609,7 @@ class TestTelescopeRigSelectionRoles(unittest.TestCase):
 
 
 # unittest.makeSuite does not invoke setUpModule; apply the skip post hoc
-# to every TestCase in this module so ad-hoc loaders honour it.
+# to every TestCase in this module so ad-hoc loaders honor it.
 if _REAL_MAYA_LOADED:
     _skip = unittest.skipIf(
         True, "Mock-based suite — skipped when real Maya is loaded."

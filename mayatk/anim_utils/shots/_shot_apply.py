@@ -79,7 +79,7 @@ class _ShotApplyInternal(object):
         flags: contiguous shots share a sample, and it belongs to the
         PRECEDING shot (``hi_closed`` on that shot, ``lo_open`` on the next).
         With a gap both bounds deflate, which is the old half-open
-        ``[env_start, env_end)`` behaviour.  Adjacent shots always set the
+        ``[env_start, env_end)`` behavior.  Adjacent shots always set the
         flags consistently, so no sample is queried by two envelopes and
         none falls between them.
 
@@ -309,7 +309,7 @@ class _ShotApplyInternal(object):
         follows the fencepost flags: contiguous shots share a sample and it
         belongs to the preceding shot, so that shot inflates its upper
         bound to keep it and the next shot inflates its lower bound to
-        decline it.  With a gap both bounds deflate, the old behaviour.
+        decline it.  With a gap both bounds deflate, the old behavior.
         """
         if abs(delta) < 1e-6:
             return []
@@ -336,7 +336,7 @@ class ShotApply(_ShotApplyInternal):
         The precondition that makes a multi-shot move safe. A shot's content is
         only its own while a key sits on each end of it: without that, the
         segment spanning a boundary is shared with whatever is on the other
-        side, and moving that neighbour retimes the shared segment -- reaching
+        side, and moving that neighbor retimes the shared segment -- reaching
         back into frames that never moved, and further still through auto
         tangents. Measured on a 12-shot production assembly, a respace changed
         42 of the 109 frames of a shot whose position did not change at all.
@@ -384,7 +384,7 @@ class ShotApply(_ShotApplyInternal):
         * **Shrinking gaps, BEFORE the moves.** The content compresses toward
           the gap's left edge, so it lands inside the gap it is already in.
         * **Growing gaps, AFTER the moves.** By then the gap's content has
-          travelled with the preceding shot and the following shot has opened
+          traveled with the preceding shot and the following shot has opened
           the room, so the wider target is empty. Doing this one first would
           push content into the following shot's still-unmoved content.
 
@@ -404,7 +404,7 @@ class ShotApply(_ShotApplyInternal):
         retimed key carried with it.  A gap's seam key is routinely one the
         system stepped as its hold, and left behind the claim was released
         by the next hold pass while the key kept the step: a hold nothing
-        could take back any more.  ``None`` (the old behaviour) skips it.
+        could take back any more.  ``None`` (the old behavior) skips it.
 
         Returns the number of curves moved.
         """

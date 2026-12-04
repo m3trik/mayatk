@@ -370,7 +370,7 @@ class PlacingHelpersTest(MayaTkTestCase):
         cmds.currentUnit(time="film")
         ShotStore._active = None
         self.store = ShotStore()
-        # A delivery: a cabinet 2 m tall on the floor, a latch on its front (+Z), 1.1 m up; centimetres, Y up.
+        # A delivery: a cabinet 2 m tall on the floor, a latch on its front (+Z), 1.1 m up; centimeters, Y up.
         self.root = cmds.group(empty=True, name="DELIVERY")
         body = cmds.polyCube(name="BODY", width=100, height=200, depth=60)[0]
         cmds.xform(body, translation=(0, 100, 0))
@@ -483,7 +483,7 @@ class PlacingHelpersTest(MayaTkTestCase):
     def test_a_picture_stands_where_its_part_is_seen_never_behind_what_hides_it(self):
         # Dials on the back of a panel behind a door, the delivery reaching out behind them: by bounds alone the outer
         # side for the dials is the door's, where the panel and the door hide them -- the real task's dials camera stood
-        # just there. In a metre scene as in a centimetre one (Maya's rays answer in centimetres).
+        # just there. In a meter scene as in a centimeter one (Maya's rays answer in centimeters).
         for linear, scale in (("cm", 1.0), ("m", 0.01)):
             with self.subTest(linear):
                 cmds.file(new=True, force=True)
@@ -531,7 +531,7 @@ class PlacingHelpersTest(MayaTkTestCase):
 
     def test_a_locator_is_drawn_a_tenth_of_a_metre_in_any_unit(self):
         """A locator's ``localScale`` is a distance (``doubleLinear``): set in the
-        scene's unit, it draws 10 cm in a centimetre scene and in a metre one."""
+        scene's unit, it draws 10 cm in a centimeter scene and in a meter one."""
         for linear, size in (("cm", 10.0), ("m", 0.1)):
             with self.subTest(linear):
                 cmds.currentUnit(linear=linear)

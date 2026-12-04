@@ -329,6 +329,31 @@ class TestReadConstant(MayaTkTestCase):
         self.assertAlmostEqual(ShaderAttributeMap.emission_weight(mat), 0.3, places=5)
 
 
+class TestSetConstant(MayaTkTestCase):
+    """set_constant -- a literal onto an attribute, in the attribute's arity."""
+
+    def test_a_literal_is_set_in_the_attributes_own_arity(self):
+        shader = cmds.shadingNode("standardSurface", asShader=True, name="set_constant_ss")
+        self.assertTrue(ShaderAttributeMap.set_constant(shader, "metalness", 0.35))
+        self.assertAlmostEqual(cmds.getAttr(f"{shader}.metalness"), 0.35, places=6)
+        # A color into a number is its mean; a number into a color fills it.
+        self.assertTrue(ShaderAttributeMap.set_constant(shader, "metalness", (0.2, 0.4, 0.6)))
+        self.assertAlmostEqual(cmds.getAttr(f"{shader}.metalness"), 0.4, places=6)
+        self.assertTrue(ShaderAttributeMap.set_constant(shader, "baseColor", 0.25))
+        for got in cmds.getAttr(f"{shader}.baseColor")[0]:
+            self.assertAlmostEqual(got, 0.25, places=6)
+        self.assertTrue(ShaderAttributeMap.set_constant(shader, "baseColor", [0.1, 0.2, 0.3]))
+        for got, want in zip(cmds.getAttr(f"{shader}.baseColor")[0], (0.1, 0.2, 0.3)):
+            self.assertAlmostEqual(got, want, places=6)
+
+    def test_what_is_not_there_to_set_is_refused(self):
+        shader = cmds.shadingNode("standardSurface", asShader=True, name="set_constant_none")
+        for attr, value in ((None, 1.0), ("no_such_attribute", 1.0), ("metalness", None)):
+            with self.subTest(attr=attr, value=value):
+                self.assertFalse(ShaderAttributeMap.set_constant(shader, attr, value))
+        self.assertAlmostEqual(cmds.getAttr(f"{shader}.metalness"), 0.0, places=6)
+
+
 class TestConnectChannel(MayaTkTestCase):
     """connect_channel — apply a declaration against a REAL attribute.
 
@@ -480,7 +505,7 @@ class TestConnectChannel(MayaTkTestCase):
         the map connected and disconnected are byte-identical), and the
         ``use_opacity_map`` selector routes past it anyway. The declaration
         stays readable for conversion, but the connector must refuse to write
-        it -- the per-pixel route on that graph is the colour map's alpha.
+        it -- the per-pixel route on that graph is the color map's alpha.
         """
         shader = self._stingray(opacity=True)
         self.assertFalse(
@@ -503,7 +528,7 @@ class TestConnectChannel(MayaTkTestCase):
 
     def test_mask_map_toggle_selects_the_mask_map(self):
         """``use_opacity_map`` is a SOURCE SELECTOR on the ShaderFX graphs, not
-        an enable: 1 reads the colour map's alpha, 0 the mask map's red channel.
+        an enable: 1 reads the color map's alpha, 0 the mask map's red channel.
         The shared rule has to carry the value, or every route that "enables"
         a just-connected ``TEX_mask_map`` points the graph away from it."""
         self.assertEqual(
@@ -679,8 +704,11 @@ class TestOpenPBRLobes(MayaTkTestCase):
         self.assertFalse(ShaderAttributeMap.open_lobe_gate(shader, "coatRoughness"))
 
     def test_an_emission_weight_opens_only_from_its_default(self):
-        """Only a ``multiply`` weight at 0 opens; an authored one, a driven one
-        and OpenPBR's luminance (in nits, no neutral 1.0) are left alone."""
+        """Only a weight at 0 opens; an authored one and a driven one are left
+        alone. OpenPBR's luminance, in nits, opens at the number a hand-off
+        states as a weight of 1 (``VALUE_SCALES``): the one statement of what
+        "full" is there (``GameShader`` and ``ShaderConverter`` each wrote
+        their own 1000). Changed: 2026-12-03."""
         shader = self._shader("standardSurface", "emit_ss")
         self.assertTrue(ShaderAttributeMap.open_emission_gate(shader))
         self.assertEqual(cmds.getAttr(f"{shader}.emission"), 1.0)
@@ -694,8 +722,14 @@ class TestOpenPBRLobes(MayaTkTestCase):
         self.assertFalse(ShaderAttributeMap.open_emission_gate(driven))
 
         opbr = self._shader("openPBRSurface", "emit_opbr")
+        self.assertTrue(ShaderAttributeMap.open_emission_gate(opbr))
+        luminance = cmds.getAttr(f"{opbr}.emissionLuminance")
+        self.assertAlmostEqual(luminance, 1000.0, places=3)
+        scale = ShaderAttributeMap.VALUE_SCALES["openPBRSurface"]["emission_weight"]
+        self.assertAlmostEqual(luminance * scale, 1.0, places=6)
+        cmds.setAttr(f"{opbr}.emissionLuminance", 250.0)
         self.assertFalse(ShaderAttributeMap.open_emission_gate(opbr))
-        self.assertEqual(cmds.getAttr(f"{opbr}.emissionLuminance"), 0.0)
+        self.assertAlmostEqual(cmds.getAttr(f"{opbr}.emissionLuminance"), 250.0, places=3)
 
     def test_thin_walled_is_spelled_per_type(self):
         """OpenPBR's switch is ``geometryThinWalled``; probing ``thinWalled``
@@ -720,6 +754,95 @@ class TestOpenPBRLobes(MayaTkTestCase):
         self.assertIn("geometryCoatNormal", attrs)
         self.assertEqual(len(attrs), len(set(attrs)))
         self.assertEqual(ShaderAttributeMap.slot_attrs("bogus"), ())
+
+
+class TestValueAttrs(QuickTestCase):
+    """value_attrs -- the attribute that holds each value of the ``pbr``
+    family a hand-off carries, from the tables that already name it."""
+
+    def test_a_standard_surface_holds_every_value(self):
+        self.assertEqual(
+            ShaderAttributeMap.value_attrs("standardSurface"),
+            {
+                "baseColor": "base_color",
+                "base": "base_weight",
+                "metalness": "metallic",
+                "specularRoughness": "roughness",
+                "emissionColor": "emission_color",
+                "emission": "emission_weight",
+                "opacity": "opacity",
+                "transmission": "transmission",
+                "specular": "specular_weight",
+                "specularColor": "specular_color",
+                "specularIOR": "specular_ior",
+                "coat": "coat_weight",
+                "coatColor": "coat_color",
+                "coatRoughness": "coat_roughness",
+                "coatIOR": "coat_ior",
+            },
+        )
+
+    def test_arnolds_surface_shares_its_names(self):
+        self.assertEqual(
+            ShaderAttributeMap.value_attrs("aiStandardSurface"),
+            ShaderAttributeMap.value_attrs("standardSurface"),
+        )
+
+    def test_openpbr_holds_them_under_the_specs_names(self):
+        held = ShaderAttributeMap.value_attrs("openPBRSurface")
+        for attr, value in (
+            ("baseWeight", "base_weight"),
+            ("baseMetalness", "metallic"),
+            ("geometryOpacity", "opacity"),
+            ("transmissionWeight", "transmission"),
+            ("specularWeight", "specular_weight"),
+            ("coatWeight", "coat_weight"),
+            ("specularIOR", "specular_ior"),
+            ("coatIOR", "coat_ior"),
+            # The luminance, in nits: VALUE_SCALES states what it is as a weight.
+            ("emissionLuminance", "emission_weight"),
+        ):
+            with self.subTest(attr):
+                self.assertEqual(held[attr], value)
+        self.assertEqual(len(held), 15)
+
+    def test_a_stingray_holds_its_uniforms_never_a_sampler(self):
+        self.assertEqual(
+            ShaderAttributeMap.value_attrs("StingrayPBS"),
+            {
+                "base_color": "base_color",
+                "metallic": "metallic",
+                "roughness": "roughness",
+                "emissive": "emission_color",
+                "emissive_intensity": "emission_weight",
+                "opacity": "opacity",
+            },
+        )
+
+    def test_the_models_fbx_states_itself_hold_none(self):
+        # A Lambert, a Phong or a Blinn is FBX's own model: the carrier holds its values.
+        for shader_type in ("lambert", "blinn", "phong", "phongE", "surfaceShader", "bogus"):
+            with self.subTest(shader_type):
+                self.assertEqual(ShaderAttributeMap.value_attrs(shader_type), {})
+
+    def test_a_scale_is_of_a_value_its_shader_holds(self):
+        """A value a shader keeps in another unit states its scale: OpenPBR's
+        luminance, in nits, a thousand of them a weight of 1."""
+        self.assertEqual(ShaderAttributeMap.VALUE_SCALES["openPBRSurface"], {"emission_weight": 0.001})
+        for shader_type, scales in ShaderAttributeMap.VALUE_SCALES.items():
+            with self.subTest(shader_type):
+                self.assertLessEqual(
+                    set(scales), set(ShaderAttributeMap.value_attrs(shader_type).values())
+                )
+
+    def test_every_value_is_one_the_family_carries(self):
+        import pythontk as ptk
+
+        carried = set(ptk.MaterialFamilies.VALUE_CHANNELS["pbr"])
+        for shader_type in ShaderAttributeMap.VALUE_TYPES:
+            held = ShaderAttributeMap.value_attrs(shader_type)
+            self.assertLessEqual(set(held.values()), carried, shader_type)
+            self.assertEqual(len(set(held.values())), len(held), shader_type)
 
 
 if __name__ == "__main__":

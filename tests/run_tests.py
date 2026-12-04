@@ -47,7 +47,7 @@ Notes:
     --reuse runs each headless chunk as a call in a mayapy this tooling
     launched and keeps (pythontk's SessionOperationHost; one per --jobs slot,
     per checkout): the first run starts it, later runs reuse it, and it ends
-    by itself KEEP_SECONDS after the last chunk, freeing its licence seat. It
+    by itself KEEP_SECONDS after the last chunk, freeing its license seat. It
     imports mayatk and the tests afresh for every chunk, and restarts when
     other code it loaded (pythontk, uitk) changes. A chunk that crashes or
     hangs stops it, and the rest resume in a fresh one. Chunks share one
@@ -176,9 +176,22 @@ GUI_REQUIRED = {
         "by design) and rides out dead-port retries headlessly (376s)"
     ),
     "test_native_menu_window": "wraps Maya's GUI menu bar (no menus in batch)",
+    "test_devtools": (
+        "TestDumpActions builds Qt widgets: mayapy's QGuiApplication cannot "
+        "host one, and headless they skip"
+    ),
     "test_style_setter": (
         "cmds.displayRGBColor queries return None under batch, breaking the "
         "color snapshot/restore harness"
+    ),
+    # Qt widgets under mayapy: native crashes in the 2026-12-03 --all run, both
+    # passing in the GUI pass.
+    "test_macro_editor_window": (
+        "builds the Shortcut Editor's widgets (the driver loads mock_tests' "
+        "conftest, so it runs): mayapy's QGuiApplication cannot host one"
+    ),
+    "test_substance_rpc_plugin": (
+        "TestPluginMenu builds Qt menus: mayapy's QGuiApplication cannot host one"
     ),
 }
 
@@ -883,9 +896,9 @@ except Exception as e:
     #: Seconds a killed chunk gets to exit before it is abandoned (:meth:`_reap`).
     REAP_TIMEOUT = 30
     #: Seconds a kept mayapy (--reuse) waits for the next chunk before it ends
-    #: by itself, freeing its licence seat.
+    #: by itself, freeing its license seat.
     KEEP_SECONDS = 900
-    #: Seconds a kept mayapy has to stop a cancelled chunk before it is killed:
+    #: Seconds a kept mayapy has to stop a canceled chunk before it is killed:
     #: the driver never looks at a cancel, so this is how long a kill waits.
     KEEP_GRACE = 5
     #: Kept mayapys a run may look past while other runs on this checkout hold
@@ -927,7 +940,7 @@ except Exception as e:
             index += 1
             if not session.claim():  # another run on this checkout is using it
                 continue
-            # The runner's licence trap decides a stalled start, not the session.
+            # The runner's license trap decides a stalled start, not the session.
             session.START_TIMEOUT = self.init_timeout + self.init_grace + 60
             self._free_slots.put(len(sessions))
             sessions.append(session)
@@ -955,7 +968,7 @@ except Exception as e:
     def _reap(self, proc, tag: str) -> bool:
         """Kill a chunk's mayapy and wait for it; False when it will not exit.
 
-        A killed mayapy can outlive the wait -- held by its licence checkout,
+        A killed mayapy can outlive the wait -- held by its license checkout,
         or stuck in a driver call -- and ``proc.wait`` then raised
         ``TimeoutExpired`` through the run, which ended in a traceback instead
         of recording the module. The chunk is abandoned either way: its module

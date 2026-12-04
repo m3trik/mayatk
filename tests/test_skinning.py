@@ -1291,7 +1291,7 @@ class TestFlattenInfluences(MayaTkTestCase):
 
     @staticmethod
     def _axis_along(parent, child, axis=1):
-        """``parent``'s local *axis*, world-normalised, dotted with the direction to
+        """``parent``'s local *axis*, world-normalized, dotted with the direction to
         ``child`` -- 1.0 when that axis runs straight down the bone."""
         matrix = cmds.xform(parent, query=True, worldSpace=True, matrix=True)
         row = matrix[axis * 4 : axis * 4 + 3]
@@ -1330,7 +1330,7 @@ class TestFlattenInfluences(MayaTkTestCase):
         self.assertLess(worst, 1e-4, f"the deformed mesh moved by {worst}")
 
     def test_orient_bones_reframes_onto_y_without_moving_the_skin(self):
-        """``orient_bones``: the influences' AXES are relabelled so +Y runs down the
+        """``orient_bones``: the influences' AXES are relabeled so +Y runs down the
         chain -- the axis FBX and USD carriers draw a bone along, where a Maya
         chain is X-down-bone -- and each skinCluster's bindPreMatrix moves by the
         inverse, so not one deformed point shifts."""
@@ -1399,7 +1399,7 @@ class TestFlattenInfluences(MayaTkTestCase):
         """The synthetic root influences nothing, so mayaUsd gives it NO bind and
         writes IDENTITY -- which is only true while it sits where its SkelRoot does.
         Moving it to the middle of the chain (to stop it arriving as a lone bone
-        metres from its own skin) is free inside Maya but makes the payload lie:
+        meters from its own skin) is free inside Maya but makes the payload lie:
         measured 380 mm of error on a production pull, against 0.31 mm with it left
         alone. The bone is placed importer-side instead, where nothing is weighted
         to it and it provably cannot move a skin."""
@@ -1496,7 +1496,7 @@ class TestFlattenInfluences(MayaTkTestCase):
         bone of an armature into the skin's deformer set, so the root comes back
         from a round trip bound as influence 0
         (``connectAttr "|..._skeleton_GRP|..._skeleton.wm" "skinCluster1.ma[0]"``,
-        measured on the module). Recognising a wrapper by "is it in the influence
+        measured on the module). Recognizing a wrapper by "is it in the influence
         list" therefore fails on exactly the scenes this exists for -- it has to
         ask whether the joint carries WEIGHT.
         """

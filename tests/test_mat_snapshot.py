@@ -123,7 +123,7 @@ class TestMatSnapshotNetwork(MayaTkTestCase):
         cmds.connectAttr(f"{self.tex}.outColor", f"{self.mat}.color")
 
     def _rewire_like_a_conversion(self):
-        """New node into an EMPTY slot + swap the colour source + repoint."""
+        """New node into an EMPTY slot + swap the color source + repoint."""
         packed = cmds.shadingNode("file", asTexture=True, name="net_packed")
         cmds.connectAttr(f"{packed}.outAlpha", f"{self.mat}.diffuse")
         swapped = cmds.shadingNode("file", asTexture=True, name="net_swapped")
@@ -345,7 +345,7 @@ class TestMatSnapshotConnectionArity(MayaTkTestCase):
         self.extra = self._file_node("arity_extra")
         self.split = self._file_node("arity_split")
         cmds.connectAttr(f"{self.color}.outColor", f"{self.mat}.color")
-        # A slot OUTSIDE the manifest's authored channels -- the analogue of a
+        # A slot OUTSIDE the manifest's authored channels -- the analog of a
         # StingrayPBS preset's own ``TEX_global_*_cube`` / ``TEX_brdf_lut``
         # inputs, in a shader every Maya has.
         cmds.connectAttr(f"{self.extra}.outAlpha", f"{self.mat}.reflectivity")
@@ -440,7 +440,7 @@ class TestMatSnapshotStingrayGraphSwap(MayaTkTestCase):
     the node's inputs, and the restore used to re-AUTHOR the material from the
     five manifest channels -- so the preset's own IBL inputs
     (``TEX_global_diffuse_cube`` / ``TEX_global_specular_cube`` /
-    ``TEX_brdf_lut``) were left dangling, and the greyscale maps came back per
+    ``TEX_brdf_lut``) were left dangling, and the grayscale maps came back per
     child (``...X/Y/Z <- outColorR``) where they went in on the compound
     (``<- outColor``).
 

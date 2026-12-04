@@ -753,7 +753,7 @@ class TestMayaConnectionMocked(unittest.TestCase):
         mock_close_instance.assert_not_called()
 
     def test_shutdown_standalone_mode(self):
-        """shutdown() in standalone mode should uninitialise Maya."""
+        """shutdown() in standalone mode should uninitialize Maya."""
         conn = MayaConnection()
         conn.is_connected = True
         conn.mode = "standalone"

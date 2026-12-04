@@ -2,7 +2,7 @@
 """Maya shots host — the DCC layer under ``pythontk``'s one shot store.
 
 All of the shot *model* (:class:`ShotBlock`, :class:`ShotStore` CRUD/observer/
-serialisation, typed store events, clip-spec resolution, the hand-off transfer)
+serialization, typed store events, clip-spec resolution, the hand-off transfer)
 lives once in ``pythontk.core_utils.engines.shots`` (the DCC-agnostic engine
 shared with blendertk); ``mtk.ShotStore`` IS ``ptk.ShotStore``.  This module is
 the thin Maya **acquisition + persistence** layer it is injected with:
@@ -112,7 +112,7 @@ class MayaScenePersistence:
     The store rides the shared :class:`DataNodes` internal carrier (the same
     node SmartBake uses for its session manifests) so it persists with the
     scene but never exports — ``data_internal`` is a ``network`` node and
-    can't serialise into an FBX.  Scenes written before the consolidation
+    can't serialize into an FBX.  Scenes written before the consolidation
     used a dedicated ``shotStore`` network node; that carrier is folded into
     ``data_internal`` transparently on first load.
 
@@ -321,8 +321,11 @@ class MayaScenePersistence:
         # scene's carrier node.
         if ScriptJobManager.is_reading_file():
             return
+        # An empty store takes the new rate too, without a write
+        # (``ShotStore.rescale_to_fps``): left at the old one, the shots typed
+        # next were saved under it and every reopen stretched them.
         store = self.store_cls._active
-        if store is None or store.is_empty():
+        if store is None:
             return
         new_fps = _MayaShotsHostInternal._get_scene_fps()
         old_fps = store.scene_fps
@@ -472,7 +475,7 @@ class MayaShotsHost(_MayaShotsHostInternal):
     _QSETTINGS_PREFIX = "ShotStore"
 
     #: Monotonic source for unique chunk names — the marker that lets
-    #: :meth:`undo_step` recognise its own entry on Maya's queue.
+    #: :meth:`undo_step` recognize its own entry on Maya's queue.
     _chunk_seq = itertools.count(1)
 
     #: ``{on_step: (ScriptJobManager, tokens)}``: the Undo / Redo
@@ -698,7 +701,7 @@ class MayaShotsHost(_MayaShotsHostInternal):
                 if cmds.ls(name) or cmds.ls(store.leaf_name(name), type="transform"):
                     continue  # it answers by name: nothing to follow
                 found = cmds.ls(uid, long=True) or []
-            except Exception:  # an unparseable name or id: today's behaviour
+            except Exception:  # an unparseable name or id: today's behavior
                 continue
             if len(found) == 1 and found[0] != name:
                 out[name] = found[0]

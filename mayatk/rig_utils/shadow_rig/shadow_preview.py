@@ -319,7 +319,7 @@ class _ShadowPreviewInternal:
     #: The texture the preview binds: the map promoted to 16 bits, in
     #: :meth:`preview_dir` under the map's own stem.
     #: VP2's OpenGL path sRGB-decodes any 8-bit texture a ``GLSLShader``
-    #: samples -- whatever the file node's colour space, colour management on
+    #: samples -- whatever the file node's color space, color management on
     #: or off, ``MayaGammaCorrection`` either way (measured: R came back as
     #: the piecewise sRGB decode of its byte, A untouched, and the floating
     #: layer's ``[G, R]`` band fell under every source elevation). sRGB is an
@@ -850,7 +850,7 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
 
     @classmethod
     def _axis(cls, base: str, role: str, contact: str, local) -> str:
-        """A normalised ``vectorProduct`` rotating the contact-local axis
+        """A normalized ``vectorProduct`` rotating the contact-local axis
         *local* into world space -- the rig's own ``_make_world_direction``
         idiom, for the frame's two horizontal axes."""
         vp = cls._node("vectorProduct", f"{base}{cls.INFIX}{role}_vp")

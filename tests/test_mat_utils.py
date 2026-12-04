@@ -1404,7 +1404,7 @@ class TestConnectToChannels(MayaTkTestCase):
 
 
 class TestViewportOpacity(MayaTkTestCase):
-    """Wiring an opacity map into the slot the viewport honours."""
+    """Wiring an opacity map into the slot the viewport honors."""
 
     def setUp(self):
         super().setUp()
@@ -2781,7 +2781,7 @@ class TestNamedMaterialOperations(MayaTkTestCase):
 
     def test_the_swatch_color_is_the_materials_base_color(self):
         """A plain value the panel paints (the library builds no QIcon): the
-        colour's value in 0..1, ``None`` when there is none to read."""
+        color's value in 0..1, ``None`` when there is none to read."""
         cmds.setAttr("old_mat.color", 0.25, 0.5, 1.0, type="double3")
         color = MatUtils.get_mat_swatch_color("old_mat")
         self.assertEqual(len(color), 3)

@@ -4,7 +4,7 @@ from pythontk.core_utils.module_resolver import bootstrap_package
 
 
 __package__ = "mayatk"
-__version__ = "0.36.8"
+__version__ = "0.37.0"
 
 """Dynamic Attribute Resolver for Module-based Packages
 
@@ -272,6 +272,30 @@ DEFAULT_INCLUDE = {
 #: read raises MovedNameError naming the new home. ``{name: (new home, version)}``;
 #: a move adds its names here in the same change set.
 MOVED_NAMES = {
+    # Pure pxr, identical in mayatk and blendertk: written once in pythontk,
+    # over the host's own USD (2026-12-02).
+    "UsdUtils.author_lod_variants": ("pythontk.UsdLayers.author_lod_variants", "0.37.0"),
+    "UsdUtils.expand_lod_variants": ("pythontk.UsdLayers.expand_lod_variants", "0.37.0"),
+    "UsdUtils.skinning_methods": ("pythontk.UsdLayers.skinning_methods", "0.37.0"),
+    # An alias of the manifest's own name that nothing read (2026-12-03).
+    "BlenderSceneImport.SHOTS_SECTION": ("pythontk.HandoffManifest.SHOTS", "0.37.0"),
+    # A shader template is a ``ptk.MaterialGraph`` document (2026-12-02): the
+    # collector and the restorer are classmethods over it, each in its own
+    # module, and the store reads and writes the file.
+    "GraphSaver": ("mayatk.ShaderTemplates.save_template", "0.37.0"),
+    "GraphCollector.collect_graph": (
+        "mayatk.mat_utils.shader_templates.graph_collector.GraphCollector.collect",
+        "0.37.0",
+    ),
+    "GraphRestorer.load_yaml": ("mayatk.ShaderTemplates.load_template", "0.37.0"),
+    "GraphRestorer.restore_graph": (
+        "mayatk.mat_utils.shader_templates.graph_restorer.GraphRestorer.restore",
+        "0.37.0",
+    ),
+    "GraphRestorer.restore_connections": (
+        "mayatk.mat_utils.shader_templates.graph_restorer.GraphRestorer.restore",
+        "0.37.0",
+    ),
     # The Scene Exporter's informational LOD listing retired with its row
     # (2026-11-10): every export reads the LOD groups, and the LODs row
     # decides what ships.
@@ -776,7 +800,7 @@ MOVED_NAMES = {
         "tentacle.slots.tools._app_bridge.host_bridge.HostBridge",
         "0.30.0",
     ),
-    # The library answers the colour; the Materials panel paints the icon.
+    # The library answers the color; the Materials panel paints the icon.
     "get_mat_swatch_icon": ("mayatk.MatUtils.get_mat_swatch_color", "0.30.0"),
     # The render-effect channel resolver became its class's own classmethod.
     "spec_for": (
@@ -855,6 +879,9 @@ MOVED_NAMES = {
     # Each effect is declared once, in pythontk's recipe (2026-11-28): the
     # channel it keys is ``EffectRecipe.channel_of``.
     "RenderEffects.EFFECT_CHANNELS": ("pythontk.EffectRecipe.channel_of", "0.36.0"),
+    # Removed with no caller left (2026-12-03): a wrapper that named and
+    # parented the locator ``RigUtils.create_pole_vector`` makes.
+    "TubeRig.create_pole_vector": ("mayatk.RigUtils.create_pole_vector", "0.37.0"),
 }
 
 bootstrap_package(

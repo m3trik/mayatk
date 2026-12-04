@@ -85,6 +85,32 @@ class _ShaderAttributeMapInternal(object):
             return MatUtils.connect_to_channels(src_plug, node, attr)
 
     @staticmethod
+    def _connect_tangent_normal(file_node: str, shader: str, attr: str) -> bool:
+        """Feed *file_node*, a tangent-space normal map, into ``shader.attr``
+        through a ``bump2d`` in tangent-space mode.
+
+        The one wiring every normal input on the surface shaders shares (the
+        base normal, the coat normal), whoever builds it: the ``GameShader``
+        network and a stated map (``MatManifest.wire``). The node's
+        ``outAlpha`` drives ``bumpValue``, as Maya's own setup has it: in this
+        mode the bump reads the image's color through that link.
+
+        Returns:
+            bool: False, with nothing left behind, where the input refused it.
+        """
+        import maya.cmds as cmds
+
+        bump = cmds.shadingNode("bump2d", asUtility=True)
+        try:
+            cmds.setAttr(f"{bump}.bumpInterp", 1)  # tangent-space normals
+            cmds.connectAttr(f"{file_node}.outAlpha", f"{bump}.bumpValue", force=True)
+            cmds.connectAttr(f"{bump}.outNormal", f"{shader}.{attr}", force=True)
+        except RuntimeError:
+            cmds.delete(bump)
+            return False
+        return True
+
+    @staticmethod
     def _apply_gain(file_node: str, gain: float) -> None:
         """Scale what *file_node* outputs by *gain* -- colour and alpha alike.
 
@@ -208,7 +234,7 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
             ambientOcclusion=None,
         ),
         # The PBR trio reads its scalar maps off ``outColorR``, never the alpha:
-        # a grey map carries its value in every channel, and a PACKED one keeps
+        # a gray map carries its value in every channel, and a PACKED one keeps
         # the scalar in RGB and something else in A -- Unity's
         # MetallicSmoothness puts smoothness there, so ``outAlpha`` turned a
         # non-metal ~78% metal (a transferred table rendered at a third of its
@@ -219,7 +245,7 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
         # film's weight. ``subsurfaceRadius`` is OpenPBR's SCALAR radius, which
         # is Standard Surface's ``subsurfaceScale``; its float3
         # ``subsurfaceRadius`` is OpenPBR's ``subsurfaceRadiusScale``. Thin film
-        # stays undeclared: Standard Surface measures it in nanometres with no
+        # stays undeclared: Standard Surface measures it in nanometers with no
         # weight (thickness 0 is off), so OpenPBR's default 0.5 um film -- off
         # only by its weight -- would arrive switched on.
         "aiStandardSurface": ShaderAttrs(
@@ -494,8 +520,9 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
         return cls._open_weight(f"{shader}.{slot[0]}")
 
     @staticmethod
-    def _open_weight(plug: str) -> bool:
-        """Set an undriven weight *plug* sitting at 0 to 1.0; True when it did.
+    def _open_weight(plug: str, value: float = 1.0) -> bool:
+        """Set an undriven weight *plug* sitting at 0 to *value*; True when it
+        did.
 
         The one rule both gate openers share: a map on the weight or a value
         above 0 is the user's, never a default to overwrite.
@@ -509,7 +536,7 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
                 return False
             if cmds.getAttr(plug):
                 return False
-            cmds.setAttr(plug, 1.0)
+            cmds.setAttr(plug, value)
             return True
         except (RuntimeError, ValueError):
             return False
@@ -679,13 +706,14 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
     def open_emission_gate(cls, shader: str, shader_type: Optional[str] = None) -> bool:
         """Switch on the emission weight of a shader that was just given a map.
 
-        The emission twin of :meth:`open_lobe_gate`: a ``multiply`` weight in
+        The emission twin of :meth:`open_lobe_gate`: a weight in
         :attr:`EMISSION_WEIGHT_ATTRS` defaults to 0 (Stingray PBS's
-        ``emissive_intensity`` included), so a wired emissive map renders --
-        and exports -- as no emission. Opens it at 1.0 unless a map drives it
-        or it is already above 0 (an authored weight is the user's). A
-        ``gate`` weight is in physical units (OpenPBR nits) with no neutral
-        1.0, so it is the caller's to choose.
+        ``emissive_intensity`` and OpenPBR's luminance included), so a wired
+        emissive map renders -- and exports -- as no emission. Opens it at a
+        weight of 1 unless a map drives it or it is already above 0 (an
+        authored weight is the user's). A weight of 1 is the number 1.0 but
+        where the shader keeps another unit (:attr:`VALUE_SCALES`): OpenPBR's
+        luminance opens at the 1000 nits that state it.
 
         Parameters:
             shader (str): The live shader node.
@@ -700,10 +728,11 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
             shader_type = shader_type or cmds.nodeType(shader)
         except RuntimeError:
             return False
-        attr, mode = cls.EMISSION_WEIGHT_ATTRS.get(shader_type, (None, None))
-        if mode != "multiply":
+        attr, _ = cls.EMISSION_WEIGHT_ATTRS.get(shader_type, (None, None))
+        if not attr:
             return False
-        return cls._open_weight(f"{shader}.{attr}")
+        scale = cls.VALUE_SCALES.get(shader_type, {}).get("emission_weight", 1.0)
+        return cls._open_weight(f"{shader}.{attr}", 1.0 / scale)
 
     #: Shaders whose base colour is scaled by a SEPARATE weight --
     #: ``{node_type: attribute}``: the diffuse albedo is weight x colour.
@@ -749,6 +778,68 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
             return float(cmds.getAttr(plug))
         except (RuntimeError, ValueError, TypeError):
             return 1.0
+
+    #: The shader types a reading states the values of, in the ``pbr``
+    #: family's vocabulary (``ptk.MaterialFamilies.VALUE_CHANNELS``): the
+    #: surface shaders, and a StingrayPBS by its graph's uniforms. A Lambert,
+    #: a Phong or a Blinn is FBX's own model, whose values the carrier holds
+    #: as they are; the unlit model holds none of the family's.
+    VALUE_TYPES = ("standardSurface", "aiStandardSurface", "openPBRSurface", "StingrayPBS")
+
+    #: ``{shader type: {attribute: value}}`` for the values no channel's slot
+    #: and no weight table holds: the indices of refraction.
+    INDEX_ATTRS: Dict[str, Dict[str, str]] = {
+        shader_type: {"specularIOR": "specular_ior", "coatIOR": "coat_ior"}
+        for shader_type in ("standardSurface", "aiStandardSurface", "openPBRSurface")
+    }
+
+    #: ``{shader type: {value: scale}}``: a value the shader keeps in another
+    #: unit than the family's, by what its number is multiplied by to state
+    #: it. OpenPBR's emission luminance is in nits, and Arnold renders 1000 of
+    #: them as a Standard Surface's emission weight of 1 (measured 2026-12-03,
+    #: mtoa 5.4.5, a white emitter baked to a texture: 0.979 at luminance 1000
+    #: and at weight 1, 0.00098 at luminance 1). MaterialX's translation
+    #: between the two copies the number as it is, which Arnold does not
+    #: render alike; what the artist sees is what crosses.
+    VALUE_SCALES: Dict[str, Dict[str, float]] = {"openPBRSurface": {"emission_weight": 0.001}}
+
+    @classmethod
+    def value_attrs(cls, shader_type: str) -> Dict[str, str]:
+        """The attribute of a *shader_type* that holds each value a hand-off
+        carries: ``{attribute: value}``, the value by its name in the ``pbr``
+        family (``ptk.MaterialFamilies.VALUE_CHANNELS``).
+
+        Nothing here is named twice: a value with a channel is on that
+        channel's :meth:`constant_attr`, the weights on
+        :attr:`BASE_WEIGHT_ATTRS` and :attr:`EMISSION_WEIGHT_ATTRS`, and the
+        indices on :attr:`INDEX_ATTRS`. Each is the number as the attribute
+        holds it, which is OpenPBR's (MaterialX's own translation between
+        Standard Surface and OpenPBR copies each of them across), but one a
+        shader keeps in another unit, which :attr:`VALUE_SCALES` states: an
+        OpenPBR surface's emission luminance (a delivery reads that
+        luminance as a gate, :meth:`emission_weight`).
+
+        Parameters:
+            shader_type (str): Maya node type.
+
+        Returns:
+            dict: Empty for a type outside :attr:`VALUE_TYPES`.
+        """
+        if shader_type not in cls.VALUE_TYPES:
+            return {}
+        held: Dict[str, str] = {}
+        for value, channel in ptk.MaterialFamilies.VALUE_CHANNELS["pbr"].items():
+            attr = cls.constant_attr(shader_type, channel) if channel else None
+            if attr:
+                held[attr] = value
+        base = cls.BASE_WEIGHT_ATTRS.get(shader_type)
+        if base:
+            held[base] = "base_weight"
+        emission = cls.EMISSION_WEIGHT_ATTRS.get(shader_type)
+        if emission:
+            held[emission[0]] = "emission_weight"
+        held.update(cls.INDEX_ATTRS.get(shader_type, {}))
+        return held
 
     @classmethod
     def read_constant(
@@ -822,6 +913,43 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
             if entry:
                 values = tuple(v / entry[1] for v in values)
         return values
+
+    @staticmethod
+    def set_constant(shader: str, attr: Optional[str], value: Any) -> bool:
+        """Set the literal *value* on *shader*'s *attr*, in the attribute's
+        own arity: a color into a number is its mean, and a number into a
+        color fills every component (Stingray's transparent ``opacity`` is a
+        number, standardSurface's a float3).
+
+        Parameters:
+            shader (str): The live shader node.
+            attr (str, optional): The attribute that holds the value
+                (:meth:`constant_attr` for a channel's, a
+                :meth:`value_attrs` name): a StingrayPBS uniform, never its
+                sampler.
+            value: A number, or a sequence of them.
+
+        Returns:
+            bool: True when it was set; False where there is no value, no
+                such attribute, or Maya refuses it (a locked or driven plug).
+        """
+        import maya.cmds as cmds
+
+        if value is None or not attr:
+            return False
+        if not cmds.attributeQuery(attr, node=shader, exists=True):
+            return False
+        values = tuple(value) if isinstance(value, (tuple, list)) else (value,)
+        try:
+            if cmds.getAttr(f"{shader}.{attr}", type=True) in ("float3", "double3"):
+                if len(values) != 3:
+                    values = (sum(values) / len(values),) * 3
+                cmds.setAttr(f"{shader}.{attr}", *values, type="double3")
+            else:
+                cmds.setAttr(f"{shader}.{attr}", sum(values) / len(values))
+            return True
+        except (RuntimeError, ValueError):
+            return False
 
     @classmethod
     def get_mapping(

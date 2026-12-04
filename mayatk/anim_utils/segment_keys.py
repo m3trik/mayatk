@@ -1138,7 +1138,7 @@ class SegmentKeys(SegmentKeysInfo):
             motion_rate: Per-frame rate threshold used when *motion_only* is
                 ``True``.  An interval is considered motion only when
                 ``abs(v2 - v1) / max(t2 - t1, 1) > motion_rate``.  This
-                normalises by interval duration so sparse/baked keys that
+                normalizes by interval duration so sparse/baked keys that
                 drift slowly are correctly classified as static.
             time_range: Optional ``(start, end)`` used to pre-filter stepped
                 intervals.  Intervals whose boundary keys are both outside
@@ -1371,7 +1371,7 @@ class SegmentKeys(SegmentKeysInfo):
                     )
                     if not dest_vals or len(dest_vals) != len(dest_keys):
                         continue
-                    # Remove keys whose value matches their neighbours (flat)
+                    # Remove keys whose value matches their neighbors (flat)
                     for kt, kv in zip(dest_keys, dest_vals):
                         # Skip keys that are also in the source range (being moved)
                         if src_start - eps <= kt <= src_end + eps:

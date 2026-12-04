@@ -203,7 +203,7 @@ class TestRigGraphBuilderMaya(MayaTkTestCase):
 
     def test_fbx_spelled_names_resolve_by_decoded_id(self):
         # Maya's FBX importer spells "dotted.001" as "dottedFBXASC046001"; the
-        # payload's ids are prim-sanitised Blender names ("dotted_001").
+        # payload's ids are prim-sanitized Blender names ("dotted_001").
         grp = cmds.createNode("transform", name="dottedFBXASC046001")
         leaf = cmds.createNode("transform", name="childFBXASC046space", parent=grp)
         self.builder._index(cmds.ls(long=True, type="transform"))

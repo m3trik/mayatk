@@ -21,18 +21,12 @@ from unittest.mock import patch
 
 # Initialize QApplication before importing mayatk to handle UI widgets created at module level
 try:
-    from PySide6.QtWidgets import QApplication
+    from qtpy.QtWidgets import QApplication
 
     if not QApplication.instance():
         app = QApplication([])
 except ImportError:
-    try:
-        from PySide2.QtWidgets import QApplication
-
-        if not QApplication.instance():
-            app = QApplication([])
-    except ImportError:
-        pass
+    pass
 
 import maya.cmds as cmds
 import mayatk as mtk
@@ -323,7 +317,7 @@ class TestAnimUtils(MayaTkTestCase):
         tangent stays auto and re-eases where it lands.  Writing the type
         first and the angle second forced every moved key to ``fixed``, so
         each retime through ``scale_keys`` or the shot sequencer's clip motion
-        fossilised the animator's adaptive tangents a little more (measured
+        fossilized the animator's adaptive tangents a little more (measured
         2026-08-31: auto/auto came back fixed/fixed).  ``set_tangent_info``
         already had the right order (angles first, types last)."""
         for t, v in ((21, 0), (25, 3), (30, 1)):
@@ -1546,7 +1540,7 @@ class TestAnimUtils(MayaTkTestCase):
         """Every in-scope interior goes; only the RUN's own boundaries stand.
 
         The window's edges are removable like any other interior: a key whose
-        neighbours hold the same value cannot move the curve by leaving, so
+        neighbors hold the same value cannot move the curve by leaving, so
         keeping it would just preserve a useless key.
         """
         crv = self._hold("translateZ", [0, 10, 20, 30, 40, 50])
@@ -1636,7 +1630,7 @@ class TestAnimUtils(MayaTkTestCase):
         self.assertEqual(len(self._key_times("rotateZ")), 21)
 
     def test_remove_intermediate_keys_unscoped_still_strips_every_attribute(self):
-        """No attributes and no Channel Box highlight — the old behaviour."""
+        """No attributes and no Channel Box highlight — the old behavior."""
         self._ramp("translateZ")
         self._ramp("rotateZ")
 
@@ -1927,7 +1921,7 @@ class TestAnimUtils(MayaTkTestCase):
         Regression: only tangent *angles* were carried across, so every key
         came back "fixed" — the holds became smooth ramps.  A hold is stored
         on the OUT tangent of the key that precedes the segment, so mirroring
-        has to migrate it to the neighbour as its opposite (step <-> stepnext),
+        has to migrate it to the neighbor as its opposite (step <-> stepnext),
         not swap it onto the in side (which Maya rejects/ignores).
         """
         cmds.setKeyframe(self.cube, attribute="translateX", time=5, value=5)
@@ -4722,7 +4716,7 @@ class TestAnimUtils(MayaTkTestCase):
 
     @staticmethod
     def _auto_tangents_facing_gaps(curve):
-        """``(time, side)`` of every 'auto' tangent facing a neighbour more
+        """``(time, side)`` of every 'auto' tangent facing a neighbor more
         than one frame away -- what FBX's eTangentAuto re-solves and
         overshoots.  One frame away, no tangent algorithm can move a frame."""
         times = cmds.keyframe(curve, q=True, timeChange=True) or []
@@ -4827,7 +4821,7 @@ class TestAnimUtils(MayaTkTestCase):
 
         # No 'auto' tangent may face a gap wider than one frame: FBX exports
         # it as eTangentAuto, whose own algorithm overshoots across the
-        # vanished run (the incident).  A survivor with a neighbour one frame
+        # vanished run (the incident).  A survivor with a neighbor one frame
         # away on each side keeps its 'auto': no algorithm can move a frame
         # there, so the per-frame-dense curve is not frozen whole (measured
         # 2026-09-19 at production scale: the same keys, the same drift in
@@ -6643,6 +6637,54 @@ class TestAuditRegressionFixes(MayaTkTestCase):
         # Whitespace-only / empty patterns must not produce a bogus "" entry.
         self.assertNotIn("", full)
         self.assertNotIn("", simple)
+
+    # ---- bake ---------------------------------------------------------------
+
+    def test_bake_names_only_what_bakeresults_keyed(self):
+        """``bakeResults`` returns the number of channels it keyed: 0 for an
+        IK chain's solved rotations outside a ``simulation`` bake (measured).
+        Bug: ``bake`` took that return for None and named every object it
+        handed over, so its caller reported the chain baked. Fixed: 2026-12-03"""
+        cmds.select(clear=True)
+        j1 = cmds.joint(position=(0, 0, 0))
+        j2 = cmds.joint(position=(2, 0, 0))
+        j3 = cmds.joint(position=(4, 0, 0))
+        handle = cmds.ikHandle(startJoint=j1, endEffector=j3)[0]
+        cmds.setKeyframe(handle, attribute="translateY", time=1, value=0)
+        cmds.setKeyframe(handle, attribute="translateY", time=10, value=3)
+        rotations = ["rx", "ry", "rz"]
+        self.assertEqual(
+            AnimUtils.bake([j1, j2], attributes=rotations, time_range=(1, 10)), []
+        )
+        self.assertEqual(
+            AnimUtils.bake(
+                [j1, j2], attributes=rotations, time_range=(1, 10), simulation=True
+            ),
+            [j1, j2],
+        )
+
+    def test_bake_keys_a_still_motion_path_where_the_path_holds_it(self):
+        """A plain ``bakeResults`` reads each plug at its frames in a time
+        context, where a network nothing animates and the scene never
+        evaluated answers its unset value: a still motion path, whose
+        translate loops back through ``transMinusRotatePivot``. Bug: the rider
+        the path holds at x 5 was keyed at 0, every frame, with or without
+        attributes named. Fixed: 2026-12-03"""
+        for attributes in (["tx"], None):
+            with self.subTest(attributes=attributes):
+                cmds.file(new=True, force=True)
+                curve = cmds.curve(degree=1, point=[(0, 0, 0), (10, 0, 0)])
+                rider = cmds.polyCube(name="rider")[0]
+                path = cmds.pathAnimation(
+                    rider, curve, fractionMode=True, startTimeU=1, endTimeU=10
+                )
+                cmds.cutKey(path, attribute="uValue")
+                cmds.setAttr(f"{path}.uValue", 0.5)
+                AnimUtils.bake([rider], attributes=attributes, time_range=(1, 3))
+                self.assertEqual(
+                    cmds.keyframe(f"{rider}.tx", query=True, valueChange=True),
+                    [5.0, 5.0, 5.0],
+                )
 
 
 class TestUndoContract(MayaTkTestCase):

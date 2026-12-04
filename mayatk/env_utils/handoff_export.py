@@ -155,7 +155,7 @@ class MayaExportMixin:
         """Where Maya's map files live now (:class:`pythontk.PreviewBridge` hook).
 
         Answers the question the FBX's lightmap manifest cannot: it records the
-        folder the bake was COMMITTED from, and a project reorganised since (or
+        folder the bake was COMMITTED from, and a project reorganized since (or
         opened on another machine) leaves every EXR lookup missing -- which
         previews as an unlit push and reads as a broken bake. Supplied here, on
         the mixin every Maya-originating bridge already carries, so it is one
@@ -936,7 +936,7 @@ class BridgeHost:
 
         Mesh shapes and transforms come back as they are; the engines'
         :class:`MayaExportMixin` coerces them to transforms. ``"selected"`` is the
-        default AND the fallback for an unknown word: an unrecognised scope must
+        default AND the fallback for an unknown word: an unrecognized scope must
         never silently widen a send to the whole scene. The precedence is
         :class:`pythontk.HandoffScope`'s; this supplies Maya's scene reads.
 

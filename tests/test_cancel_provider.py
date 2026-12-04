@@ -4,7 +4,7 @@
 
 The rollback guard is the load-bearing part: ``cmds.undo()`` pops whatever is
 on top of the queue, so a cancelled slot that recorded nothing would otherwise
-undo the user's *previous* action. These tests pin that behaviour against a
+undo the user's *previous* action. These tests pin that behavior against a
 real scene.
 """
 
@@ -118,7 +118,7 @@ class TestUndoTransaction(CancelProviderTestCase):
         cmds.polyCube(name="userPrevious")
         scope = self.CancelManager.new_scope("job")
         token = self.provider.begin(scope, "job", rollback=True)
-        # Cancelled before touching the scene.
+        # Canceled before touching the scene.
         self.provider.end(token, cancelled=True, rollback=True)
 
         self.assertTrue(cmds.objExists("userPrevious"))

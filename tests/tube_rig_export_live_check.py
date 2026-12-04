@@ -13,7 +13,7 @@ WHY IT EXISTS. A tube rig's bind joints follow their tweak through a CONNECTED
 ``TRS x OPM`` onto the plugs, which is TRS-representable only while the OPM is a
 similarity. The stretch system makes it one that is not, so essentially every
 posed tube rig routes into ``flatten_sheared_chains``: a world-fitted bake that
-REPARENTS joints and neutralises OPM / segmentScaleCompensate / joint orients to
+REPARENTS joints and neutralizes OPM / segmentScaleCompensate / joint orients to
 write TRS keys, then restores all of it. That restore is the thing to distrust,
 and this measures both halves:
 
@@ -91,7 +91,7 @@ def worlds(nodes, frames):
 
 
 def rig_state(nodes):
-    """Exactly what the flatten neutralises -- an incomplete restore shows here."""
+    """Exactly what the flatten neutralizes -- an incomplete restore shows here."""
     state = {}
     for n in nodes:
         if not cmds.objExists(n):

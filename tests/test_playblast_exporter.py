@@ -26,12 +26,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 try:
-    from PySide2.QtWidgets import QApplication
+    from qtpy.QtWidgets import QApplication
 except ImportError:
-    try:
-        from PySide6.QtWidgets import QApplication
-    except ImportError:
-        QApplication = None
+    QApplication = None
 
 # Ensure QApplication exists before any Maya imports that might need it
 if QApplication and not QApplication.instance():
@@ -543,7 +540,7 @@ class TestPlayblastExporter(MayaTkTestCase):
         self.assertGreater(os.path.getsize(out), 0)
 
     def test_export_honours_an_ambient_cancel(self):
-        """A cancelled CancelScope (the Cancelable slot machinery) stops the
+        """A canceled CancelScope (the Cancelable slot machinery) stops the
         plan at its next step and the intermediate frames are still cleaned."""
         exporter = PlayblastExporter()
         exporter.capture_sequence = _fake_capture()

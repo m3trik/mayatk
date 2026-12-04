@@ -2,9 +2,9 @@
 # coding=utf-8
 """Test Suite for env_utils.devtools.
 
-Covers DevTools (file/MEL search and inspection). WidgetInspector is
-GUI-dependent and not covered here — those tests require an interactive
-Maya session with widgets present.
+Covers DevTools (file/MEL search and inspection), and the parts of
+WidgetInspector a plain Qt widget can exercise; the rest needs Maya's own
+widgets, in an interactive session.
 """
 
 import os
@@ -233,6 +233,95 @@ class TestListMelGlobals(MayaTkTestCase):
         all_globals = DevTools.list_mel_globals()
         filtered = DevTools.list_mel_globals(pattern="^.{0,5}$")  # short names only
         self.assertLessEqual(len(filtered), len(all_globals))
+
+
+class TestDumpActions(QuickTestCase):
+    """``WidgetInspector.dump_actions`` lists a widget's actions and its menus'.
+
+    It returned nothing behind a note that listing them hard-crashed Maya 2025;
+    a hidden GUI Maya 2025 read the channel box's menus, filled and rebuilt,
+    without a crash (2026-12-03).
+    """
+
+    def setUp(self):
+        super().setUp()
+        from qtpy import QtWidgets
+
+        # mayapy's application is a QGuiApplication: a widget there aborts the
+        # process (measured), so the guard asks for a QApplication by type.
+        if not isinstance(QtWidgets.QApplication.instance(), QtWidgets.QApplication):
+            self.skipTest("needs a QApplication")
+        self.widget = QtWidgets.QWidget()
+        self.addCleanup(self.widget.deleteLater)
+
+    def test_lists_the_widgets_actions_and_its_menus(self):
+        from qtpy import QtGui, QtWidgets
+        from mayatk.env_utils.devtools import WidgetInspector
+
+        own = QtGui.QAction("Own", self.widget)
+        own.setCheckable(True)
+        own.setChecked(True)
+        self.widget.addAction(own)
+        menu = QtWidgets.QMenu(self.widget)
+        menu.setObjectName("context")
+        menu.addAction("Item").setEnabled(False)
+
+        found = WidgetInspector.dump_actions(self.widget)
+
+        self.assertEqual(
+            [(e["text"], e.get("menu"), e["checked"], e["enabled"]) for e in found],
+            [("Own", None, True, True), ("Item", "context", False, False)],
+        )
+
+    def test_populate_fills_a_menu_built_as_it_opens(self):
+        """A Maya menu is built by its postMenuCommand as it opens (Qt's
+        ``aboutToShow``): empty at rest, it lists its items once filled, and
+        a submenu the fill makes is filled in turn."""
+        from qtpy import QtWidgets
+        from mayatk.env_utils.devtools import WidgetInspector
+
+        menu = QtWidgets.QMenu(self.widget)
+        menu.setObjectName("lazy")
+
+        def fill():
+            menu.addAction("Item")
+            sub = menu.addMenu("More")
+            sub.setObjectName("more")
+            sub.aboutToShow.connect(lambda: sub.addAction("Deep"))
+
+        menu.aboutToShow.connect(fill)
+
+        self.assertEqual(WidgetInspector.dump_actions(self.widget), [], "at rest")
+        found = WidgetInspector.dump_actions(self.widget, populate=True)
+        self.assertEqual(
+            [(e.get("menu"), e["text"]) for e in found],
+            [("lazy", "Item"), ("lazy", "More"), ("more", "Deep")],
+        )
+
+    def test_populate_passes_over_a_menu_another_fill_deleted(self):
+        """A Maya menu's postMenuCommand can rebuild a menu filled after it, so a
+        menu in the round can be gone by its turn. Bug: its ``aboutToShow``
+        raised "already deleted" out of the fill, and the dump was lost; the
+        read loops already pass over a deleted menu. Fixed: 2026-12-03"""
+        from qtpy import QtWidgets, shiboken
+        from mayatk.env_utils.devtools import WidgetInspector
+
+        first = QtWidgets.QMenu(self.widget)
+        first.setObjectName("first")
+        doomed = QtWidgets.QMenu(self.widget)
+        doomed.setObjectName("doomed")
+        doomed.addAction("Gone")
+
+        def rebuild():
+            first.addAction("Item")
+            shiboken.delete(doomed)
+
+        first.aboutToShow.connect(rebuild)
+
+        found = WidgetInspector.dump_actions(self.widget, populate=True)
+        self.assertEqual(
+            [(e.get("menu"), e["text"]) for e in found], [("first", "Item")]
+        )
 
 
 if __name__ == "__main__":

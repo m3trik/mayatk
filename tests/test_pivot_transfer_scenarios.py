@@ -186,7 +186,7 @@ class TestPivotTransferScenarios(MayaTkTestCase):
 
         The rotate pass used to zero the rotate channel and then write the
         INVERSE orientation into rotateAxis.  ``xform -ra`` compensates the
-        rotate channel to hold the world orientation, so the two cancelled and
+        rotate channel to hold the world orientation, so the two canceled and
         the target's frame came out identity — the operation did nothing.
         """
         s = cmds.polyCube(n="source")[0]
@@ -198,7 +198,7 @@ class TestPivotTransferScenarios(MayaTkTestCase):
 
         frame = self._pivot_frame(t)
         self._assert_frames_close(frame, self._frame_from_euler(45, 45, 0))
-        # Explicitly reject the identity that the cancelling writes produced.
+        # Explicitly reject the identity that the canceling writes produced.
         identity = om.MMatrix()
         self.assertFalse(
             all(abs(frame[i] - identity[i]) < self.thresh for i in range(16)),

@@ -385,7 +385,7 @@ class Attributes(ptk.HelpMixin):
 
         ``addAttr -at float3`` creates only the PARENT; the children are added
         with ``-parent``, and a list default can only be applied afterwards
-        with a typed ``setAttr`` (``defaultValue`` takes one float). Colour
+        with a typed ``setAttr`` (``defaultValue`` takes one float). Color
         compounds (``used_as_color``) get ``R``/``G``/``B`` children and a
         swatch in the Attribute Editor; others get ``X``/``Y``/``Z``.
         """
@@ -1310,10 +1310,6 @@ class Attributes(ptk.HelpMixin):
         :meth:`temporarily_unlock` does).
         """
 
-        # cmds.ls reads an EMPTY list as 'everything', not 'nothing'. Unguarded,
-        # an empty input expands to every transform in the scene -- and these
-        # functions WRITE lock state, so that means rewriting locks the caller
-        # never named, one reference edit per plug on any referenced rig.
         if not CoreUtils.as_strings(objects):
             return {}
 
@@ -1396,10 +1392,6 @@ class Attributes(ptk.HelpMixin):
             **kwargs: Individual attribute locks (e.g. ``tx=True``).
         """
 
-        # cmds.ls reads an EMPTY list as 'everything', not 'nothing'. Unguarded,
-        # an empty input expands to every transform in the scene -- and these
-        # functions WRITE lock state, so that means rewriting locks the caller
-        # never named, one reference edit per plug on any referenced rig.
         if not CoreUtils.as_strings(objects):
             return
 

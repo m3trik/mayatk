@@ -112,7 +112,10 @@ class BakeResult:
     """Source nodes deleted (if delete_inputs=True)."""
 
     optimized: List[str] = field(default_factory=list)
-    """Objects that had keys optimized (if optimize_keys=True)."""
+    """Objects whose baked curves went through ``AnimUtils.optimize_keys()``
+    (when ``optimize_keys`` names a level). A visibility the bake merged into
+    the artist's own curve is not reduced, so an object baked for it alone
+    is not here."""
 
     override_layer: Optional[str] = None
     """Name of override layer created (if use_override_layer=True)."""
@@ -136,7 +139,16 @@ class BakeResult:
     """Path to backup file saved (if backup_file was used)."""
 
     muted_drivers: List[str] = field(default_factory=list)
-    """Driver nodes that were muted (if mute_drivers=True)."""
+    """Driver nodes that were muted (if mute_drivers=True), and on the base
+    layer each expression the bake took every output of
+    (:meth:`SmartBake._hold_expressions`)."""
+
+    kept_drivers: Dict[str, str] = field(default_factory=dict)
+    """Drivers ``mute_drivers`` or ``delete_inputs`` left as they were,
+    ``{node: reason}``: one that also drives something this bake did not key
+    (muting or deleting it would freeze that), a scene object the trace
+    reports as a driver (a keyed locator at the head of a utility chain), and
+    one that refused (a locked node or ``nodeState``, a referenced node)."""
 
     flattened: Dict[str, str] = field(default_factory=dict)
     """Nodes world-fitted under an ancestor instead of baked in place,
@@ -206,8 +218,9 @@ class BakeResult:
         and why -- never what merely had nothing to bake: every already-keyed
         object is skipped too, and a count of those buried the refusals; the
         sheared chain nodes flattened; the override layer; the drivers muted or
-        deleted; the backup. The session is the caller's to word
-        (:attr:`session_id`, :attr:`restorable`). Twin of blendertk's.
+        deleted, and each one kept and why; the backup. The session is the
+        caller's to word (:attr:`session_id`, :attr:`restorable`). Twin of
+        blendertk's.
 
         Returns:
             List[str]: The lines, in that order.
@@ -229,6 +242,9 @@ class BakeResult:
             lines.append(f"Muted {len(self.muted_drivers)} driver(s).")
         if self.deleted:
             lines.append(f"Deleted {len(self.deleted)} driver node(s).")
+        lines.extend(
+            f"Kept {node}: {reason}" for node, reason in self.kept_drivers.items()
+        )
         if self.backup_path:
             lines.append(f"Backup saved: {self.backup_path}")
         return lines
@@ -236,6 +252,126 @@ class BakeResult:
 
 class _SmartBakeInternal:
     """Internal helpers for SmartBake."""
+
+    #: The most nodes :meth:`_unkeyed_consumers` walks from one driver before
+    #: it stops trying to prove the driver is the bake's alone.
+    CONSUMER_WALK_LIMIT: int = 2000
+
+    @classmethod
+    def _keep_reason(cls, node: str, keyed: Set[str]) -> Optional[str]:
+        """Why muting or deleting the driver *node* would reach past the bake,
+        or None when it is the bake's alone to mute or delete.
+
+        A DAG node other than a constraint or an IK handle is a scene object
+        the trace reached through a passthrough (a keyed locator feeding a
+        multiplyDivide), never a driver node. Any other node is the bake's
+        when everything it drives is keyed (*keyed*: long names, see
+        :meth:`_unkeyed_consumers`).
+        """
+        if cmds.objectType(node, isAType="dagNode") and not any(
+            cmds.objectType(node, isAType=kind) for kind in ("constraint", "ikHandle")
+        ):
+            return "a scene object, not a driver node"
+        outside = cls._unkeyed_consumers(node, keyed)
+        if outside is None:
+            return (
+                f"it feeds more than {cls.CONSUMER_WALK_LIMIT} nodes, too many "
+                "to prove this bake keyed everything it drives"
+            )
+        if not outside:
+            return None
+        names = cmds.ls(outside) or outside
+        more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+        shown = ", ".join(names[:3])
+        return f"it also drives {shown}{more}, which this bake did not key"
+
+    @classmethod
+    def _unkeyed_consumers(cls, node: str, keyed: Set[str]) -> Optional[List[str]]:
+        """The DAG nodes *node* drives that are not in *keyed*.
+
+        Follows *node*'s outgoing wires through DG nodes and constraints until
+        each branch ends at a keyed node or at another DAG node; a message
+        link carries no value and is not followed. *keyed* holds long names
+        (a DG node, a blendShape, by its name).
+
+        Returns:
+            The unkeyed DAG nodes reached (long names), or None past
+            :attr:`CONSUMER_WALK_LIMIT` nodes.
+        """
+        seen = {node}
+        frontier = [node]
+        outside: List[str] = []
+        while frontier:
+            pairs = (
+                cmds.listConnections(
+                    frontier,
+                    source=False,
+                    destination=True,
+                    connections=True,
+                    plugs=True,
+                    skipConversionNodes=False,
+                    fullNodeName=True,
+                )
+                or []
+            )
+            reached = [
+                dst.split(".", 1)[0]
+                for src, dst in zip(pairs[0::2], pairs[1::2])
+                if src.rsplit(".", 1)[-1] != "message"
+            ]
+            reached = [n for n in dict.fromkeys(reached) if n not in seen]
+            if not reached:
+                break
+            seen.update(reached)
+            if len(seen) > cls.CONSUMER_WALK_LIMIT:
+                return None
+            # The objects a branch ends at: DAG nodes, but a constraint is
+            # walked through like the DG nodes.
+            ends = set(cmds.ls(reached, type="dagNode", long=True) or [])
+            if ends:
+                ends -= set(cmds.ls(list(ends), type="constraint", long=True) or [])
+            frontier = []
+            for n in reached:
+                if n in keyed:
+                    continue
+                if n in ends:
+                    outside.append(n)
+                else:
+                    frontier.append(n)
+        return outside
+
+    @staticmethod
+    def _baked_curves(
+        baked: Dict[str, List[str]],
+        layer: Optional[str] = None,
+        skip_visibility: Iterable[str] = (),
+    ) -> Dict[str, Set[str]]:
+        """``{object: the curves keying its baked channels}``, for each
+        object with any.
+
+        A plug the override *layer* holds keeps its curve behind the layer's
+        blend node, which a direct connection query does not see; every other
+        baked plug (a base-layer bake, the matrix pass, which no layer can
+        hold, the inherited-visibility keys) is keyed directly. The visibility
+        of an object in *skip_visibility* is the artist's curve the bake
+        merged into, not the bake's.
+        """
+        layer = layer if layer and cmds.objExists(layer) else None
+        skip_visibility = set(skip_visibility)
+        found: Dict[str, Set[str]] = {}
+        for obj, channels in baked.items():
+            for ch in channels:
+                if ch == "v" and obj in skip_visibility:
+                    continue
+                plug = f"{obj}.{ch}"
+                curves = cmds.listConnections(
+                    plug, type="animCurve", source=True, destination=False
+                )
+                if not curves and layer:
+                    curves = cmds.animLayer(layer, query=True, findCurveForPlug=plug)
+                if curves:
+                    found.setdefault(obj, set()).update(curves)
+        return found
 
     @staticmethod
     def _long_names(names: List[str]) -> Dict[str, str]:
@@ -294,8 +430,11 @@ class _SmartBakeInternal:
 
     @staticmethod
     def _blend_shapes_of(objects: List[str]) -> Set[str]:
-        """blendShape deformers feeding the shapes under *objects* -- one
-        ``listRelatives`` and one ``listConnections`` over the batch."""
+        """blendShape deformers in the deformer chains of the shapes under
+        *objects* -- one ``listRelatives`` and one ``findDeformers`` over the
+        batch. A face's blend shape sits in front of its skinCluster, feeding
+        the skinCluster rather than the shape, so the chain is read, not the
+        shape's own inputs."""
         try:
             shapes = (
                 cmds.listRelatives(
@@ -318,12 +457,8 @@ class _SmartBakeInternal:
                     continue
         if not shapes:
             return set()
-        return set(
-            cmds.listConnections(
-                shapes, type="blendShape", source=True, destination=False
-            )
-            or []
-        )
+        deformers = cmds.findDeformers(shapes) or []
+        return set(cmds.ls(deformers, type="blendShape") or [])
 
     @staticmethod
     def _layer_sample_kind(plug) -> Optional[str]:
@@ -333,7 +468,7 @@ class _SmartBakeInternal:
         -minimizeRotation``), ``"linear"`` (a doubleLinear) or ``"scalar"``
         (a plain double/float). Everything else -- bool, enum, int, time,
         compound, array, a locked plug, or a child whose COMPOUND parent is the
-        connected one -- keeps the ``bakeResults`` path, whose behaviour on
+        connected one -- keeps the ``bakeResults`` path, whose behavior on
         those was never measured against this one.
         """
         import maya.api.OpenMaya as om2
@@ -415,7 +550,7 @@ class _SmartBakeInternal:
         the sampled matrix and that partial one. The node's ``matrix`` plug
         must then reproduce the sample exactly, every frame, or nothing is
         written and the caller takes the cmds path (a locked plug refuses
-        the set the same way; shear is not modelled, so a sheared sample
+        the set the same way; shear is not modeled, so a sheared sample
         fails the check by construction). Keys land through one
         ``MFnAnimCurve.addKeys`` per channel: no ``currentTime``, ``xform``
         or ``setKeyframe`` in the loop -- measured 11-14x the cmds pair,
@@ -827,6 +962,13 @@ class _TimeDependency:
         self._source_cache[src_plug] = found
         return found
 
+    #: Node types read as the driver kind they are (:meth:`driver`).
+    _NODE_TYPE_KINDS: Dict[str, str] = {
+        "expression": "expression",
+        "motionPath": "motion_path",
+        "ikHandle": "ik",
+    }
+
     def _resolve_source(self, src_plug: str) -> Tuple[str, List[float]]:
         node, attr = self._split(src_plug)
         if attr == "message":
@@ -840,12 +982,9 @@ class _TimeDependency:
         if node_type in self._time_curve_types:
             extent = self.curve_extent(node)
             return ("known", extent) if extent is not None else self.UNKNOWN
-        if node_type == "expression":
-            return self.driver("expression", node)
-        if node_type == "motionPath":
-            return self.driver("motion_path", node)
-        if node_type == "ikHandle":
-            return self.driver("ik", node)
+        kind = self._NODE_TYPE_KINDS.get(node_type)
+        if kind:
+            return self.driver(kind, node)
         if node_type == "ikEffector":
             # A solver writes an effector's translation with no wire to
             # follow; the handle above it carries the chain's timing.
@@ -1006,65 +1145,83 @@ class _TimeDependency:
             current = parent[0] if parent else None
         return self.combine(parts)
 
-    def driver(self, source_type: str, node: str) -> Tuple[str, List[float]]:
-        """State of one driver, dispatched on the kind ``analyze()`` gave it."""
-        from mayatk.anim_utils._anim_utils import AnimUtils
-        from mayatk.node_utils._node_utils import NodeUtils
+    #: The reader of each driver kind ``analyze()`` names (its
+    #: ``source_nodes`` key), by method: a new kind lands as a reader and its
+    #: row. A kind named after the node type itself -- a matrix or utility
+    #: network, a measurement node -- is read by what feeds it
+    #: (:meth:`node_output`).
+    _DRIVER_READERS: Dict[str, str] = {
+        "constraint": "constraint",
+        "driven_key": "driven_key",
+        "expression": "expression",
+        "ik": "ik",
+        "motion_path": "motion_path",
+        "inherited_visibility": "inherited_visibility",
+        "inherited_visibility_plugs": "inherited_visibility_plugs",
+    }
 
+    def driver(self, source_type: str, node: str) -> Tuple[str, List[float]]:
+        """State of one driver, read as its kind's row of
+        :attr:`_DRIVER_READERS` says."""
         key = (source_type, node)
         if key in self._driver_cache:
             return self._driver_cache[key]
         self._driver_cache[key] = self.UNKNOWN  # breaks a walk back to itself
-        if not cmds.objExists(node):
-            found = self.UNKNOWN
-        elif source_type == "constraint":
-            found = self.constraint(node)
-        elif source_type == "driven_key":
-            inputs = (
-                cmds.listConnections(
-                    f"{node}.input", source=True, destination=False, plugs=True
-                )
-                or []
-            )
-            found = (
-                self.combine(self.source(p) for p in inputs) if inputs else self.UNKNOWN
-            )
-        elif source_type == "expression":
-            text = cmds.expression(node, query=True, string=True) or ""
-            if self._DYNAMIC_EXPRESSION.search(text):
-                found = self.UNKNOWN
-            else:
-                pairs = NodeUtils.incoming_connections([node])
-                found = self.combine(
-                    self.source(src)
-                    for dest, src in pairs
-                    if dest.split(".")[-1].split("[")[0] != "time"
-                )
-        elif source_type == "ik":
-            found = self.ik(node)
-        elif source_type == "motion_path":
-            path_nodes = (
-                cmds.listConnections(
-                    f"{node}.geometryPath", source=True, destination=False
-                )
-                or []
-            )
-            shape_live = any(NodeUtils.incoming_connections([p]) for p in path_nodes)
-            found = self.UNKNOWN if shape_live else self.plug(f"{node}.uValue")
-            if found[0] == "static":
-                found = self.UNKNOWN  # an unkeyed uValue still sits ON the path
-        elif source_type.startswith("inherited_visibility"):
-            times = AnimUtils.get_driver_animation_range(node, driver_type=source_type)
-            found = ("known", [min(times), max(times)]) if times else self.UNKNOWN
+        if cmds.objExists(node):
+            reader = self._DRIVER_READERS.get(source_type, "node_output")
+            found = getattr(self, reader)(node)
         else:
-            # A kind named after the node type itself: a matrix or utility
-            # network, a measurement node. Ask what feeds it.
-            found = self.node_output(node)
+            found = self.UNKNOWN
         self._driver_cache[key] = found
         return found
 
+    def driven_key(self, node: str) -> Tuple[str, List[float]]:
+        """A driven key's curve: whatever feeds its input."""
+        inputs = (
+            cmds.listConnections(
+                f"{node}.input", source=True, destination=False, plugs=True
+            )
+            or []
+        )
+        return self.combine(self.source(p) for p in inputs) if inputs else self.UNKNOWN
+
+    def expression(self, node: str) -> Tuple[str, List[float]]:
+        """An expression: unknown when its text reads time or a random source
+        (:attr:`_DYNAMIC_EXPRESSION`), else whatever is wired into it."""
+        from mayatk.node_utils._node_utils import NodeUtils
+
+        text = cmds.expression(node, query=True, string=True) or ""
+        if self._DYNAMIC_EXPRESSION.search(text):
+            return self.UNKNOWN
+        return self.combine(
+            self.source(src)
+            for dest, src in NodeUtils.incoming_connections([node])
+            if dest.split(".")[-1].split("[")[0] != "time"
+        )
+
+    def motion_path(self, node: str) -> Tuple[str, List[float]]:
+        """A pure function of its inputs: the uValue, the curve's world space
+        (its transform and deformers walked too) and an up object's matrix or
+        a twist -- each moves what rides the path."""
+        sources = self._sources(node)
+        return self.combine(self.source(s) for s in sources) if sources else self.STATIC
+
+    def inherited_visibility(self, node: str) -> Tuple[str, List[float]]:
+        """An ancestor's visibility driver: the extent of its keys."""
+        return self._key_extent(node, "inherited_visibility")
+
+    def inherited_visibility_plugs(self, plug: str) -> Tuple[str, List[float]]:
+        """An ancestor's ``.visibility`` plug: the extent of its keys."""
+        return self._key_extent(plug, "inherited_visibility_plugs")
+
+    def _key_extent(self, node: str, driver_type: str) -> Tuple[str, List[float]]:
+        from mayatk.anim_utils._anim_utils import AnimUtils
+
+        times = AnimUtils.get_driver_animation_range(node, driver_type=driver_type)
+        return ("known", [min(times), max(times)]) if times else self.UNKNOWN
+
     def object_state(self, obj: str, data: "BakeAnalysis") -> Tuple[str, List[float]]:
-        """Everything one analysed object's baked channels depend on."""
+        """Everything one analyzed object's baked channels depend on."""
         parts = [
             self.driver(source_type, node)
             for source_type, nodes in data.source_nodes.items()
@@ -1095,7 +1252,7 @@ class SmartBake(_SmartBakeInternal):
 
     # Attributes considered for baking (override in subclass to extend).
     # Extends the shared per-axis constant with compound names so that
-    # compound plugs like ".translate" are also recognised.
+    # compound plugs like ".translate" are also recognized.
     TRANSFORM_ATTRS: Set[str] = set(STANDARD_TRANSFORM_ATTRS) | {
         "translate",
         "rotate",
@@ -1128,7 +1285,7 @@ class SmartBake(_SmartBakeInternal):
     #: exact, while every dropped shear compounds down a chain.
     SHEAR_TOLERANCE: float = 1e-4
 
-    #: Neutralises a baked-away ``offsetParentMatrix``.
+    #: Neutralizes a baked-away ``offsetParentMatrix``.
     IDENTITY_MATRIX: List[float] = [
         1.0,
         0.0,
@@ -1177,6 +1334,10 @@ class SmartBake(_SmartBakeInternal):
                 drivers, so the session is marked non-restorable and a scene
                 backup is saved by default (see backup_file).
                 Ignored when use_override_layer=True (use mute_drivers instead).
+                A driver that also drives something this bake did not key,
+                and a scene object the trace reports as a driver (a keyed
+                locator feeding a utility node), stay: see
+                ``BakeResult.kept_drivers``.
             optimize_keys: Optimization level for the baked output, run
                 through ``AnimUtils.optimize_keys()``. A key of
                 ``AnimUtils.OPTIMIZE_LEVELS`` (``"static"``, ``"flat"``,
@@ -1229,11 +1390,14 @@ class SmartBake(_SmartBakeInternal):
                 FBXExportBakeComplexAnimation=True. Base-layer mode
                 (use_override_layer=False) converts SDK curves in place and
                 disconnects drivers — recoverable only via the restore
-                manifest (restorable=True) or a backup.
+                manifest (restorable=True) or a backup. An expression it
+                takes every output of is kept, muted, where Maya's
+                ``bakeResults`` would delete it.
             mute_drivers: Mute (disable) driver nodes after baking instead of
                 deleting them. Useful with use_override_layer for better playback
                 performance while keeping drivers recoverable. Sets nodeState=2;
-                prior states are recorded in the restore manifest.
+                prior states are recorded in the restore manifest. The drivers
+                ``delete_inputs`` keeps run on too.
             backup_file: Save scene backup before any destructive operations.
                 - None (default): auto — backup only when delete_inputs=True
                   in base-layer mode (the one non-restorable path).
@@ -1427,7 +1591,7 @@ class SmartBake(_SmartBakeInternal):
 
         Parameters:
             objects: The list of export objects (typically mesh transforms).
-            existing_results: Already-analysed results from ``_analyze_object``.
+            existing_results: Already-analyzed results from ``_analyze_object``.
 
         Returns:
             Dict of *new* ``BakeAnalysis`` entries for objects that need
@@ -1675,11 +1839,11 @@ class SmartBake(_SmartBakeInternal):
                 # carries a key it is a CONSTANT, and baking it writes a flat value
                 # across the whole range onto controls that never export.
                 #
-                # Deliberately narrow: it does NOT generalise to constraints. A
+                # Deliberately narrow: it does NOT generalize to constraints. A
                 # constraint whose targets own no curves can still move, because
                 # the targets are driven by animated PARENTS -- measured on a
                 # production scene, 217 constraint drivers reported no animation
-                # while the rig they drive travelled tens of units. "Driver owns no
+                # while the rig they drive traveled tens of units. "Driver owns no
                 # animCurve" is not a proxy for "produces no motion" anywhere but
                 # this direct-connect case.
                 if (
@@ -1905,7 +2069,8 @@ class SmartBake(_SmartBakeInternal):
         """
         merged: Set[str] = set()
 
-        for obj, data in objects.items():
+        for i, (obj, data) in enumerate(objects.items()):
+            self._step(i, len(objects), f"Keying inherited visibility: {obj}")
             # Reuse plugs from analysis; fall back to source_nodes curves.
             ancestor_plugs: List[str] = data.source_nodes.get(
                 "inherited_visibility_plugs", []
@@ -2105,6 +2270,7 @@ class SmartBake(_SmartBakeInternal):
             writable.append(channel)
         return writable
 
+    @CoreUtils.preserved_frame()
     def _bake_matrix_drivers(
         self,
         objects: Dict[str, BakeAnalysis],
@@ -2143,6 +2309,9 @@ class SmartBake(_SmartBakeInternal):
         ships FROZEN motion whenever the matrix upstream does not translate
         to FBX -- BakeComplexAnimation then samples the plug once at the
         export-time frame (``TestFbxMatrixOpmExport`` pins this).
+
+        The frame it walks comes back when it returns or raises
+        (:meth:`CoreUtils.preserved_frame`).
 
         Parameters:
             objects: ``{object: BakeAnalysis}`` carrying a "matrix" drive.
@@ -2262,8 +2431,6 @@ class SmartBake(_SmartBakeInternal):
                         cmds.getAttr(f"{obj}.offsetParentMatrix")
                     )
 
-        restore_time = cmds.currentTime(query=True)
-
         # Sample with the TIMELINE outermost: one scene evaluation per frame
         # for the whole set, not one per object per frame. Every currentTime
         # forces a full DG evaluation, so the object-outer form cost
@@ -2284,11 +2451,16 @@ class SmartBake(_SmartBakeInternal):
             obj: {} for obj, _, _, _ in targets
         }
         windows = {obj: window(obj) for obj, _, _, _ in targets}
+        # Each window's own ends join the one walk: a grid laid from the
+        # bake's start steps over them, so a window between two samples had no
+        # frame to key (the bake raised) and a wider one lost its ends.
+        frames = sorted(set(frames).union(*windows.values()))
         object_frames = {
             obj: [f for f in frames if low <= f <= high]
             for obj, (low, high) in windows.items()
         }
-        for frame in frames:
+        for i, frame in enumerate(frames):
+            self._step(i, len(frames), f"Sampling matrix drivers: frame {frame}")
             cmds.currentTime(frame)
             for obj, _, _, _ in targets:
                 low, high = windows[obj]
@@ -2325,9 +2497,9 @@ class SmartBake(_SmartBakeInternal):
         # Relative to a shear-free ancestor every orthogonal world is exact
         # TRS, so those drives are world-fitted there instead. The fit is
         # SAMPLED here, from the untouched scene, before anything below
-        # neutralises a drive; the nodes MOVE only once every other pass is
+        # neutralizes a drive; the nodes MOVE only once every other pass is
         # done (``bake`` -> ``_apply_flatten``), so each pass works on the
-        # hierarchy it analysed. What has no exact fit falls through to the
+        # hierarchy it analyzed. What has no exact fit falls through to the
         # in-place bake and its warning.
         if fold and sheared:
             # A write's fold never moves a node: a sheared local has no t/r/s
@@ -2348,7 +2520,7 @@ class SmartBake(_SmartBakeInternal):
             targets = [e for e in targets if e[0] not in flatten["objects"]]
             sheared = [obj for obj in sheared if obj not in flatten["objects"]]
 
-        # Neutralise every drive before writing any keys -- a half-disconnected
+        # Neutralize every drive before writing any keys -- a half-disconnected
         # set would sample-and-write against a moving target.
         surviving: List[Tuple[str, str, str, List[str]]] = []
         for obj, plug, source_plug, channels in targets:
@@ -2365,9 +2537,21 @@ class SmartBake(_SmartBakeInternal):
                 # object's turn (the sampling, the flatten's plan).
                 for curve in joined.pop("_to_stash", []):
                     joined["stashes"].append(BakeSessionStore.stash_curve(curve))
+            # What this object's turn cuts, newest last: a refusal below puts
+            # it back, since its record then leaves the session and neither
+            # the rollback nor a restore would.
+            undo: List[Callable[[], None]] = []
             try:
                 if source_plug is not None:
                     cmds.disconnectAttr(source_plug, plug)
+                    undo.append(
+                        lambda s=source_plug, p=plug: cmds.connectAttr(s, p, force=True)
+                    )
+                else:
+                    held = cmds.getAttr(plug)
+                    undo.append(
+                        lambda p=plug, m=held: cmds.setAttr(p, m, type="matrix")
+                    )
                 cmds.setAttr(plug, self.IDENTITY_MATRIX, type="matrix")
                 # The folded local is the COMPLETE transform: any channel a
                 # live network keeps driving would stay unfolded beside it.
@@ -2410,10 +2594,15 @@ class SmartBake(_SmartBakeInternal):
                             try:
                                 cmds.disconnectAttr(src, dst)
                                 cut_pairs.add((dst, src))
+                                undo.append(
+                                    lambda s=src, d=dst: cmds.connectAttr(
+                                        s, d, force=True
+                                    )
+                                )
                             except RuntimeError:
                                 pass  # locked/refused: setKeyframe will skip it
                 # segmentScaleCompensate is part of the drive being
-                # neutralised: with SSC live, xform(matrix=) folds the
+                # neutralized: with SSC live, xform(matrix=) folds the
                 # inverseScale compensation into the SHEAR channel -- which
                 # is never keyed, so the last-written value sticks and
                 # shears the local at every other frame (0.10-0.35 residue
@@ -2425,6 +2614,11 @@ class SmartBake(_SmartBakeInternal):
                     prior_ssc = cmds.getAttr(f"{obj}.segmentScaleCompensate")
                     if prior_ssc:
                         cmds.setAttr(f"{obj}.segmentScaleCompensate", False)
+                        undo.append(
+                            lambda o=obj, v=prior_ssc: cmds.setAttr(
+                                f"{o}.segmentScaleCompensate", v
+                            )
+                        )
                         record = pending.get(obj)
                         if record is not None:
                             record["ssc"] = int(prior_ssc)
@@ -2436,6 +2630,13 @@ class SmartBake(_SmartBakeInternal):
                             record["shear_was"] = list(prior_shear)
                 surviving.append((obj, plug, source_plug, channels))
             except RuntimeError as e:
+                for step in reversed(undo):
+                    try:
+                        step()
+                    except RuntimeError as error:
+                        cmds.warning(
+                            f"SmartBake: could not put back a cut on '{obj}': {error}"
+                        )
                 cmds.warning(f"SmartBake: could not neutralise '{plug}': {e}")
                 if joined is not None:  # the last joined, nothing since
                     del session["matrix"][-1]
@@ -2460,7 +2661,8 @@ class SmartBake(_SmartBakeInternal):
                 through_cmds.append(entry)
         # xform -matrix parks a pivoted node's compensation in the pivot
         # translates, which are not keyed: only the last frame's value would
-        # survive (as with shear below). Put the pre-bake values back.
+        # survive (as with shear below). Put the pre-bake values back, after
+        # a stop inside the loop too: no session record holds them.
         pivot_translates = {
             obj: (
                 cmds.getAttr(f"{obj}.rotatePivotTranslate")[0],
@@ -2468,25 +2670,28 @@ class SmartBake(_SmartBakeInternal):
             )
             for obj, _, _, _ in through_cmds
         }
-        for frame in frames if through_cmds else []:
-            cmds.currentTime(frame)
-            for obj, _, _, channels in through_cmds:
-                low, high = windows[obj]
-                if not low <= frame <= high:
-                    continue
-                # xform applies the whole matrix (jointOrient/rotateAxis
-                # included -- probe-verified identity on orient-carrying
-                # joints). A LOCKED channel still refuses and keeps its
-                # value.
-                cmds.xform(obj, matrix=list(sampled[obj][frame]))
-                if obj not in static:
-                    cmds.setKeyframe(obj, attribute=channels, time=frame)
-        for obj, (rpt, spt) in pivot_translates.items():
-            try:
-                cmds.setAttr(f"{obj}.rotatePivotTranslate", *rpt)
-                cmds.setAttr(f"{obj}.scalePivotTranslate", *spt)
-            except RuntimeError:
-                pass  # locked/connected: keeps whatever it holds
+        try:
+            for i, frame in enumerate(frames if through_cmds else []):
+                self._step(i, len(frames), f"Keying matrix drivers: frame {frame}")
+                cmds.currentTime(frame)
+                for obj, _, _, channels in through_cmds:
+                    low, high = windows[obj]
+                    if not low <= frame <= high:
+                        continue
+                    # xform applies the whole matrix (jointOrient/rotateAxis
+                    # included -- probe-verified identity on orient-carrying
+                    # joints). A LOCKED channel still refuses and keeps its
+                    # value.
+                    cmds.xform(obj, matrix=list(sampled[obj][frame]))
+                    if obj not in static:
+                        cmds.setKeyframe(obj, attribute=channels, time=frame)
+        finally:
+            for obj, (rpt, spt) in pivot_translates.items():
+                try:
+                    cmds.setAttr(f"{obj}.rotatePivotTranslate", *rpt)
+                    cmds.setAttr(f"{obj}.scalePivotTranslate", *spt)
+                except RuntimeError:
+                    pass  # locked/connected: keeps whatever it holds
 
         for obj, _, _, channels in surviving:
             prior = result.baked.get(obj, [])
@@ -2514,7 +2719,6 @@ class SmartBake(_SmartBakeInternal):
                 "drift, and the drift compounds down a chain. First: "
                 f"{', '.join(sheared[:3])}"
             )
-        cmds.currentTime(restore_time)
         return flatten
 
     def _prepare_flatten(
@@ -2593,7 +2797,7 @@ class SmartBake(_SmartBakeInternal):
         session: Optional[dict],
     ) -> Dict[str, str]:
         """Move and key the nodes :meth:`_prepare_flatten` sampled, LAST: every
-        other pass has run on the hierarchy it analysed.
+        other pass has run on the hierarchy it analyzed.
 
         The records join the session, so :meth:`restore` (Unbake) and
         :meth:`session` put the hierarchy, drives and values back. The moved
@@ -2641,7 +2845,11 @@ class SmartBake(_SmartBakeInternal):
             AnimUtils.optimize_keys(
                 curves, recursive=False, quiet=True, **self._optimize_kwargs
             )
-            result.optimized.extend(moved.values())
+            # A moved node the standard pass also optimized (its visibility,
+            # say) is already listed, under the path it has now.
+            result.optimized.extend(
+                now for now in moved.values() if now not in result.optimized
+            )
         return moved
 
     @staticmethod
@@ -2674,13 +2882,46 @@ class SmartBake(_SmartBakeInternal):
         result.optimized = [self._repath(p, moved) for p in result.optimized]
         result._refused = {self._repath(p, moved) for p in result._refused}
 
+    @staticmethod
+    def _hand_chains_to_their_keys(
+        result: BakeResult,
+        analysis: Dict[str, BakeAnalysis],
+        solved: Dict[str, Set[str]],
+    ) -> None:
+        """Disable the IK handle of each chain joint keyed on a solved
+        channel, as ``bakeResults -disableImplicitControl`` does, so the keys
+        drive it: a live solver writes over a base curve and a layer curve
+        alike (measured). Run once every group is baked, so none samples a
+        chain another group already handed over. ``ikBlend`` is set to 0 only
+        where nothing drives it: a keyed blend (an IK/FK switch) is left, as
+        Maya leaves it (measured), and its solver keeps the chain. The session
+        records each blend, and :meth:`restore` puts it back."""
+        handles = [
+            handle
+            for obj, channels in solved.items()
+            if channels.intersection(result.baked.get(obj, ()))
+            for handle in analysis[obj].source_nodes.get("ik", [])
+        ]
+        for handle in dict.fromkeys(handles):
+            plug = f"{handle}.ikBlend"
+            if not cmds.objExists(plug) or cmds.listConnections(
+                plug, source=True, destination=False
+            ):
+                continue
+            try:
+                cmds.setAttr(plug, 0.0)
+            except RuntimeError as error:
+                cmds.warning(f"SmartBake: could not disable '{handle}': {error}")
+
     #: Layer-mode standard bake through :meth:`_sample_layer_channels` (one
     #: om2 timeline pass) rather than one ``bakeResults`` per channel group.
     #: A class switch, so a test can pin the two against each other.
     SAMPLE_LAYER_BAKE: bool = True
 
     def _sample_layer_channels(
-        self, groups: Dict[tuple, List[str]]
+        self,
+        groups: Dict[tuple, List[str]],
+        solved: Optional[Dict[str, Set[str]]] = None,
     ) -> Tuple[List[list], Dict[tuple, List[str]], Dict[str, List[str]]]:
         """Sample the standard-pass channels in ONE timeline pass.
 
@@ -2696,14 +2937,23 @@ class SmartBake(_SmartBakeInternal):
         -- 1,220,658 values, worst 5.7e-14, same ``auto`` tangents -- in 4.8 s
         against 144.8 s.
 
-        Reproduces two ``bakeResults`` behaviours measured on that scene:
-        only a plug with an incoming connection is keyed (262 of 262 connected
-        plugs got a layer curve, 0 of 108 unconnected IK-solved rotations
-        did), and a rotation is unwrapped per channel to sit nearest the
-        previous frame (``-minimizeRotation``).
+        Reproduces the keys of a ``bakeResults`` that keys every driven plug:
+        a plug with an incoming connection (262 of 262 got a layer curve on
+        that scene), and a rotation an IK solver writes with no wire, which
+        ``bakeResults`` keys only in a ``simulation`` bake (0 of 108 got one
+        without it). The read of a solved rotation after each ``currentTime``
+        is the solver's, in DG and parallel evaluation alike (measured). A
+        rotation is unwrapped per channel to sit nearest the previous frame
+        (``-minimizeRotation``).
 
         Runs before any layer write -- see :meth:`_create_override_layer` for
         what registering attributes ahead of ``bakeResults`` does to a layer.
+
+        Parameters:
+            groups: ``{(channels, (low, high), simulate): objects}``.
+            solved: ``{object: channels}`` an IK solver writes
+                (:meth:`_hand_chains_to_their_keys` disables the handles once
+                the keys are written).
 
         Returns:
             ``(rows, leftover, sampled)``: rows for
@@ -2718,12 +2968,15 @@ class SmartBake(_SmartBakeInternal):
 
         if int(self.sample_by) != 1:
             return [], groups, {}
+        solved = solved or {}
         leftover: Dict[tuple, List[str]] = collections.defaultdict(list)
         sampled: Dict[str, List[str]] = {}
         rows: List[list] = []  # [plug name, MPlug, low, high, is_angle, values]
         selection = om2.MSelectionList()
-        for (channels, (low, high)), objects in groups.items():
+        for key, objects in groups.items():
+            channels, (low, high) = key[0], key[1]
             for obj in objects:
+                solves = solved.get(obj, ())
                 resolved: Optional[List[tuple]] = []
                 for channel in channels:
                     name = f"{obj}.{channel}"
@@ -2738,12 +2991,15 @@ class SmartBake(_SmartBakeInternal):
                     if kind is None:
                         resolved = None
                         break
-                    if plug.isDestination:  # bakeResults keys nothing else
+                    if plug.isDestination or channel in solves:
                         resolved.append((name, plug, kind == "angle"))
                 if resolved is None:
-                    leftover[(channels, (low, high))].append(obj)
+                    leftover[key].append(obj)
                     continue
-                sampled[obj] = list(channels)
+                # The channels it keys, never merely the ones it was handed.
+                sampled[obj] = [
+                    name.rsplit(".", 1)[1] for name, _plug, _angle in resolved
+                ]
                 for name, plug, is_angle in resolved:
                     rows.append(
                         [name, plug, int(low), int(high), is_angle, array.array("d")]
@@ -2757,9 +3013,11 @@ class SmartBake(_SmartBakeInternal):
         first = min(low for low, _ in windows)
         last = max(high for _, high in windows)
         turn = 2.0 * math.pi
-        restore_time = cmds.currentTime(query=True)
-        try:
+        with CoreUtils.preserved_frame():
             for frame in range(first, last + 1):
+                self._step(
+                    frame - first, last - first + 1, f"Sampling channels: frame {frame}"
+                )
                 cmds.currentTime(frame)
                 for (low, high), members in windows.items():
                     if not low <= frame <= high:
@@ -2770,8 +3028,6 @@ class SmartBake(_SmartBakeInternal):
                         if row[4] and values:
                             value += turn * round((values[-1] - value) / turn)
                         values.append(value)
-        finally:
-            cmds.currentTime(restore_time)
         return rows, dict(leftover), sampled
 
     def _write_layer_samples(self, rows: List[list], layer: str) -> Set[str]:
@@ -2878,26 +3134,158 @@ class SmartBake(_SmartBakeInternal):
         AnimUtils._mark_made_root(had_root)
         return layer
 
+    #: The node that holds expressions through a base-layer bake
+    #: (:meth:`_hold_expressions`).
+    _EXPRESSION_HOLDER: str = "smartBakeExpressionHold"
+
+    @classmethod
+    def _hold_expressions(cls, to_bake: Dict[str, BakeAnalysis]) -> Optional[str]:
+        """Hold each expression driving *to_bake* through a base-layer bake.
+
+        ``bakeResults`` deletes an expression whose every output it bakes
+        (measured, whatever ``disableImplicitControl`` says), and nothing
+        rebuilds it: a restorable bake lost it for good. One output it does
+        not bake keeps it, so each is given one more output, into a holder
+        node, until :meth:`_release_expressions`.
+
+        All or nothing: a hold refused part-way releases the ones made
+        (:meth:`_release_or_warn`), and the refusal is raised.
+
+        Returns:
+            The holder node, or ``None`` when no expression drives *to_bake*.
+        """
+        expressions = sorted(
+            {
+                node
+                for data in to_bake.values()
+                for node in data.source_nodes.get("expression", ())
+                if cmds.objExists(node) and cmds.nodeType(node) == "expression"
+            }
+        )
+        if not expressions:
+            return None
+        holder = cmds.createNode(
+            "network", name=cls._EXPRESSION_HOLDER, skipSelect=True
+        )
+        try:
+            cmds.addAttr(holder, longName="hold", attributeType="double", multi=True)
+            for i, node in enumerate(expressions):
+                used = cmds.getAttr(f"{node}.output", multiIndices=True) or []
+                cmds.connectAttr(
+                    f"{node}.output[{max(used) + 1 if used else 0}]",
+                    f"{holder}.hold[{i}]",
+                )
+        except Exception:
+            cls._release_or_warn(holder)
+            raise
+        return holder
+
+    @staticmethod
+    def _release_expressions(holder: Optional[str]) -> List[str]:
+        """End :meth:`_hold_expressions`: each hold is disconnected and its
+        output removed before the holder goes, since deleting the holder with a
+        hold in place deletes the expression too (measured).
+
+        Returns:
+            The expressions released.
+        """
+        if not holder or not cmds.objExists(holder):
+            return []
+        pairs = (
+            cmds.listConnections(
+                f"{holder}.hold",
+                source=True,
+                destination=False,
+                plugs=True,
+                connections=True,
+            )
+            or []
+        )
+        released: List[str] = []
+        for dst, src in zip(pairs[::2], pairs[1::2]):
+            cmds.disconnectAttr(src, dst)
+            cmds.removeMultiInstance(src, b=True)
+            released.append(src.partition(".")[0])
+        cmds.delete(holder)
+        return released
+
+    @classmethod
+    def _release_or_warn(cls, holder: Optional[str]) -> List[str]:
+        """:meth:`_release_expressions` while another outcome is in flight (the
+        bake's own error or stop, a hold's refusal): a release that fails warns
+        what it left, and never raises over that outcome.
+
+        Returns:
+            The expressions released; none when the release failed.
+        """
+        try:
+            return cls._release_expressions(holder)
+        except Exception as error:  # noqa: BLE001 -- never masks the outcome in flight
+            cmds.warning(
+                f"SmartBake: the expressions held through the bake could not be "
+                f"released ({error}); '{holder}' still holds them, so disconnect "
+                f"its hold inputs before deleting it, or it deletes them."
+            )
+            return []
+
+    @staticmethod
+    def _mute_spent_expressions(
+        expressions: Iterable[str],
+    ) -> Tuple[List[Tuple[str, int]], Dict[str, str]]:
+        """Mute each of *expressions* the bake left driving nothing.
+
+        Running on, it would only cost time each frame or repeat its side
+        effects; muted, it is the driver a restore reconnects and unmutes.
+
+        Returns:
+            ``(muted, kept)``: ``(node, prior_nodeState)`` tuples for the
+            restore manifest, and ``{node: reason}`` for one left running.
+        """
+        muted: List[Tuple[str, int]] = []
+        kept: Dict[str, str] = {}
+        for node in expressions:
+            if not cmds.objExists(node) or cmds.listConnections(
+                f"{node}.output", source=False, destination=True
+            ):
+                continue  # gone, or still driving what this bake did not key
+            try:
+                prior = cmds.getAttr(f"{node}.nodeState")
+                cmds.setAttr(f"{node}.nodeState", 2)  # Blocking
+                muted.append((node, int(prior)))
+            except RuntimeError as error:  # a locked nodeState
+                kept[node] = f"could not mute it ({str(error).strip()})"
+        return muted, kept
+
     def _mute_driver_nodes(
-        self, to_bake: Dict[str, BakeAnalysis], live: Iterable[str] = ()
-    ) -> List[Tuple[str, int]]:
+        self,
+        to_bake: Dict[str, BakeAnalysis],
+        live: Iterable[str] = (),
+        keyed: Iterable[str] = (),
+    ) -> Tuple[List[Tuple[str, int]], Dict[str, str]]:
         """Mute driver nodes by setting nodeState=2 (Blocking).
 
         A blocked driver freezes everything it drives -- evaluated by stepping
         time, as playback and an export do, a skipped object held one value
         until restore (measured) -- so a *live* object's drivers keep running,
-        and so does any driver one shares with a baked object.
+        and so does any driver that also drives something this bake did not
+        key, or that is a scene object (:meth:`_keep_reason`).
 
         Parameters:
             to_bake: Dict of {object: BakeAnalysis} for objects being baked.
             live: Objects that still move by their drivers: the ones the bake
                 skipped or did not key.
+            keyed: The objects this bake keyed.
 
         Returns:
-            List of ``(node, prior_nodeState)`` tuples for the restore manifest.
+            ``(muted, kept)``: ``(node, prior_nodeState)`` tuples for the
+            restore manifest, and ``{node: reason}`` for each driver left
+            running.
         """
         live = set(live)
+        keyed = list(keyed)
+        keyed_long = set(self._long_names(keyed).values()) if keyed else set()
         muted: List[Tuple[str, int]] = []
+        kept: Dict[str, str] = {}
         # Seeded with every live object's driver nodes, so none is muted.
         seen: Set[str] = {
             node
@@ -2922,25 +3310,47 @@ class SmartBake(_SmartBakeInternal):
                     if node in seen or not cmds.objExists(node):
                         continue
                     seen.add(node)
+                    reason = self._keep_reason(node, keyed_long)
+                    if reason:
+                        kept[node] = reason
+                        continue
                     try:
                         if cmds.attributeQuery("nodeState", node=node, exists=True):
                             prior = cmds.getAttr(f"{node}.nodeState")
                             cmds.setAttr(f"{node}.nodeState", 2)  # Blocking
                             muted.append((node, int(prior)))
-                    except RuntimeError:
-                        pass
-        return muted
+                    except RuntimeError as error:  # a locked nodeState
+                        kept[node] = f"could not mute it ({str(error).strip()})"
+        return muted, kept
 
     #: The bake in progress, ``(result, session)``, from the moment its manifest
     #: exists until :meth:`bake` returns: what :meth:`_roll_back` reverses when a
     #: phase raises.
     _in_flight: Optional[Tuple[BakeResult, Optional[dict]]] = None
 
-    @CoreUtils.undoable
+    #: The ``progress_callback`` :meth:`bake` was given, for :meth:`_step`.
+    _progress_callback: Optional[Callable[..., object]] = None
+
+    #: The most progress reports one pass makes: each pumps the panel's
+    #: events, so a pass of thousands of frames reports every
+    #: ``total // _PROGRESS_REPORTS``-th step and only checks the rest.
+    _PROGRESS_REPORTS: int = 100
+
+    def _step(self, done: int, total: int, text: str) -> None:
+        """A checkpoint of the bake (``ptk.CancelScope.report``): Esc, or a
+        ``False`` from the caller's ``progress_callback``, stops it here, and
+        :meth:`bake` rolls it back."""
+        if done % max(1, total // self._PROGRESS_REPORTS):
+            ptk.CancelScope.check()
+        else:
+            ptk.CancelScope.report(self._progress_callback, done, total, text)
+
+    @CoreUtils.undoable(suspend_refresh=True)
     def bake(
         self,
         analysis: Optional[Dict[str, BakeAnalysis]] = None,
         time_range: Optional[Tuple[int, int]] = None,
+        progress_callback: Optional[Callable[..., object]] = None,
     ) -> BakeResult:
         """Execute baking on analyzed objects.
 
@@ -2950,12 +3360,20 @@ class SmartBake(_SmartBakeInternal):
         is handed back as the bake found it, override layer or Scene Keys.
         That takes a restorable bake (the default): with ``restorable=False``
         or ``delete_inputs`` nothing is recorded to reverse, so only the
-        override layer goes (a saved backup is the way back). A bake that keys
-        nothing removes its own override layer.
+        override layer goes, and a base-layer bake stopped part-way says so,
+        naming what it baked and the ways back (Ctrl+Z, a saved backup). A
+        bake that keys nothing removes its own override layer.
+
+        The viewport holds still while it runs (``suspend_refresh``): each of
+        its frame changes would otherwise redraw an interactive Maya.
 
         Parameters:
             analysis: Pre-computed analysis. If None, runs analyze().
             time_range: Custom time range. If None, auto-detects from drivers.
+            progress_callback: Called ``(current, total, message)`` at each
+                step: a frame sampled or keyed, a group of channels baked, the
+                curves optimized. Its ``False`` cancels the bake there, as Esc
+                does in a panel's armed ``ptk.CancelScope``.
 
         Returns:
             BakeResult dataclass with baked, skipped, time_range, deleted,
@@ -2963,9 +3381,12 @@ class SmartBake(_SmartBakeInternal):
             muted_drivers.
 
         Raises:
+            ptk.OperationCancelled: The callback returned ``False``, or the
+                ambient scope was canceled; after the rollback.
             Whatever a phase raised, after the rollback.
         """
         self._in_flight = None
+        self._progress_callback = progress_callback
         try:
             return self._bake(analysis, time_range)
         except BaseException:
@@ -2974,6 +3395,7 @@ class SmartBake(_SmartBakeInternal):
             raise
         finally:
             self._in_flight = None
+            self._progress_callback = None
 
     @staticmethod
     def _roll_back(result: BakeResult, session: Optional[dict]) -> None:
@@ -2982,8 +3404,10 @@ class SmartBake(_SmartBakeInternal):
         Every phase records its change before making it, so the session holds
         whatever ran, and :meth:`BakeSessionStore.restore_session` reverses it
         under whatever working unit is live (it re-pins the recorded conversion
-        factors -- the exporter's metres made a bare layer delete a cf=100).
-        Without a restorable session only the override layer is removed.
+        factors -- the exporter's meters made a bare layer delete a cf=100).
+        Without a restorable session only the override layer is removed; on
+        the base layer nothing is, and a warning names what was baked and the
+        ways back.
 
         Never raises: the caller re-raises the bake's own error, which a
         rollback failure must not mask. A session it could not reverse is
@@ -2999,6 +3423,16 @@ class SmartBake(_SmartBakeInternal):
             elif result.override_layer:
                 BakeSessionStore.remove_override_layer(
                     session or {}, layer=result.override_layer
+                )
+            else:  # the base layer, with nothing recorded to reverse it from
+                ways = "Ctrl+Z reverts it"
+                if result.backup_path:
+                    ways += f", or open the backup saved before it: {result.backup_path}"
+                cmds.warning(
+                    "SmartBake: the bake stopped part-way and was not rolled back "
+                    "-- it recorded no restorable session (restorable=False or "
+                    f"delete_inputs). Baked so far: {sorted(result.baked) or 'nothing'}"
+                    f"; {ways}."
                 )
         except Exception as error:  # noqa: BLE001 -- never masks the bake's error
             if session is None:
@@ -3093,9 +3527,9 @@ class SmartBake(_SmartBakeInternal):
                 "backup_path": result.backup_path,
             }
 
-            # bakeResults(disableImplicitControl=True) zeroes ikBlend on the
-            # handles EVEN when baking to an override layer — record the
-            # pre-bake state so restore can re-enable IK.
+            # A baked chain is handed to its keys, on a layer as on the base
+            # (ikBlend 0, see _hand_chains_to_their_keys): record each
+            # handle's blend so restore hands it back to its solver.
             if session["restorable"]:
                 seen_handles: Set[str] = set()
                 for obj, data in to_bake.items():
@@ -3159,7 +3593,7 @@ class SmartBake(_SmartBakeInternal):
         # identity -- it would write nine channels of zeros and the motion
         # would vanish the moment the matrix network was disconnected. Only an
         # explicit effective-local-matrix sample can bake these, and that
-        # requires neutralising offsetParentMatrix (see _bake_matrix_drivers).
+        # requires neutralizing offsetParentMatrix (see _bake_matrix_drivers).
         matrix_objects: Dict[str, BakeAnalysis] = {}
         for obj in list(remaining_to_bake):
             data = remaining_to_bake[obj]
@@ -3246,7 +3680,7 @@ class SmartBake(_SmartBakeInternal):
         #
         # Baked DIRECTLY (base level) in BOTH modes. An animation layer
         # blends keyable scalars -- Maya has no matrix blend node -- so a
-        # layer can never neutralise a matrix plug. And leaving the network
+        # layer can never neutralize a matrix plug. And leaving the network
         # live for FBX does NOT work: FBXExportBakeComplexAnimation samples
         # the t/r/s plugs per frame but evaluates a CONNECTED
         # offsetParentMatrix only when its whole upstream translates to FBX.
@@ -3309,7 +3743,16 @@ class SmartBake(_SmartBakeInternal):
         # narrowest range it needs.
         grouped_by_channels = collections.defaultdict(
             list
-        )  # (tuple(channels), (start, end)) -> list[objects]
+        )  # (tuple(channels), (start, end), simulate) -> list[objects]
+
+        # A solver writes an IK chain's rotations with no wire to follow, and
+        # bakeResults keys such a plug only in a simulation bake (measured: 0
+        # channels without it), so a chain joint's group simulates.
+        solved: Dict[str, Set[str]] = {
+            obj: set(data.driven_channels["ik"])
+            for obj, data in remaining_to_bake.items()
+            if data.driven_channels.get("ik")
+        }
 
         for obj, data in remaining_to_bake.items():
             channels = data.all_driven_channels
@@ -3320,7 +3763,9 @@ class SmartBake(_SmartBakeInternal):
             # SmartBake logic: explicit channel lists derived from analysis
             obj_range = object_ranges.get(obj, (start, end))
             result.object_time_ranges[obj] = obj_range
-            grouped_by_channels[(tuple(sorted(channels)), obj_range)].append(obj)
+            grouped_by_channels[
+                (tuple(sorted(channels)), obj_range, obj in solved)
+            ].append(obj)
 
         # Base-layer mode is destructive: bakeResults converts SDK curves in
         # place (the original animCurveU node is DELETED and replaced by a
@@ -3332,7 +3777,7 @@ class SmartBake(_SmartBakeInternal):
         # blend node, so there is nothing to reconnect — but DELETING that layer
         # makes Maya rebuild the direct link itself and re-derive any implicit
         # unitConversion from the working unit in force at that moment. The
-        # exporter's is metres while the scene authored them in centimetres, so
+        # exporter's is meters while the scene authored them in centimeters, so
         # record each plug's factor for restore_session to re-pin (this is what
         # scaled the wire-loom auto-bend channels by 100).
         if session is not None and session["restorable"] and self.use_override_layer:
@@ -3383,48 +3828,63 @@ class SmartBake(_SmartBakeInternal):
         sampled: Dict[str, List[str]] = {}
         if self.use_override_layer and override_layer and self.SAMPLE_LAYER_BAKE:
             layer_rows, grouped_by_channels, sampled = self._sample_layer_channels(
-                grouped_by_channels
+                grouped_by_channels, solved
             )
 
-        for (channels, obj_range), objects in grouped_by_channels.items():
-            try:
-                dest_layer = None
-                if self.use_override_layer and override_layer:
-                    dest_layer = override_layer
+        # bakeResults deletes an expression whose every output it bakes: on
+        # the base layer each is held through it (_hold_expressions).
+        holder, held = None, []
+        try:
+            if not self.use_override_layer:
+                holder = self._hold_expressions(remaining_to_bake)
+            batches = list(grouped_by_channels.items())
+            for k, ((channels, obj_range, simulate), objects) in enumerate(batches):
+                self._step(k, len(batches), f"Baking {len(objects)} object(s)")
+                try:
+                    dest_layer = None
+                    if self.use_override_layer and override_layer:
+                        dest_layer = override_layer
 
-                # Using the unified bake command
-                baked = AnimUtils.bake(
-                    objects,
-                    attributes=list(channels),
-                    time_range=obj_range,
-                    sample_by=self.sample_by,
-                    preserve_outside_keys=self.preserve_outside_keys,
-                    simulation=False,
-                    destination_layer=dest_layer,
-                    remove_baked_attr_from_layer=False,
-                    bake_on_override_layer=False,
-                    sparse_anim_curve_bake=False,
-                    minimize_rotation=True,
-                    disable_implicit_control=True,
-                    control_points=False,
-                    shape=False,
-                    only_keyed=False,  # SmartBake analysis already determined driven channels
-                )
+                    # Using the unified bake command
+                    baked = AnimUtils.bake(
+                        objects,
+                        attributes=list(channels),
+                        time_range=obj_range,
+                        sample_by=self.sample_by,
+                        preserve_outside_keys=self.preserve_outside_keys,
+                        simulation=simulate,
+                        destination_layer=dest_layer,
+                        remove_baked_attr_from_layer=False,
+                        bake_on_override_layer=False,
+                        sparse_anim_curve_bake=False,
+                        minimize_rotation=True,
+                        # A chain stays live for every group that samples it, and
+                        # is handed to its keys once all are baked (it changes
+                        # nothing else: a wired plug's curve replaces its input
+                        # either way, measured).
+                        disable_implicit_control=not simulate,
+                        control_points=False,
+                        shape=False,
+                        # The analysis already found the driven channels.
+                        only_keyed=False,
+                    )
 
-                if baked:
+                    if baked:
+                        for obj in objects:
+                            # Merge, don't assign: the inherited-visibility pass
+                            # may already have recorded ["v"] for this object.
+                            prior = result.baked.get(obj, [])
+                            result.baked[obj] = sorted(set(prior) | set(channels))
+                    else:
+                        for obj in objects:
+                            result.skip(obj, "bakeResults keyed nothing")
+
+                except Exception as e:
                     for obj in objects:
-                        # Merge, don't assign: the inherited-visibility pass
-                        # may already have recorded ["v"] for this object.
-                        prior = result.baked.get(obj, [])
-                        result.baked[obj] = sorted(set(prior) | set(channels))
-                else:
-                    for obj in objects:
-                        result.skip(obj, "bakeResults keyed nothing")
-
-            except Exception as e:
-                for obj in objects:
-                    result.skip(obj, f"bakeResults failed ({e})")
-                cmds.warning(f"SmartBake: Failed to batch bake {channels}: {e}")
+                        result.skip(obj, f"bakeResults failed ({e})")
+                    cmds.warning(f"SmartBake: Failed to batch bake {channels}: {e}")
+        finally:
+            held = self._release_or_warn(holder)
 
         if sampled:
             # Reported from what the write KEYED, not from what was sampled: a
@@ -3434,11 +3894,18 @@ class SmartBake(_SmartBakeInternal):
             if layer_rows:
                 refused -= self._write_layer_samples(layer_rows, override_layer)
             for obj, channels in sampled.items():
+                if not channels:
+                    if obj not in result.baked:  # its visibility may be
+                        result.skip(obj, "none of its channels has an input to key")
+                    continue
                 if any(f"{obj}.{channel}" in refused for channel in channels):
                     result.skip(obj, "the override layer refused some of its keys")
                     continue
                 prior = result.baked.get(obj, [])
                 result.baked[obj] = sorted(set(prior) | set(channels))
+
+        if solved:
+            self._hand_chains_to_their_keys(result, remaining_to_bake, solved)
 
         # Handle driver node cleanup after all baking is complete. A node the
         # flatten will move counts as keyed: its world is, once it moves.
@@ -3454,9 +3921,10 @@ class SmartBake(_SmartBakeInternal):
                 # Mute drivers (set nodeState=2) - keeps them recoverable. Only
                 # a keyed object's: a skipped one moves by its drivers alone.
                 skipped = set(result.skipped)
-                muted_with_states = self._mute_driver_nodes(
+                muted_with_states, result.kept_drivers = self._mute_driver_nodes(
                     to_bake,
                     live=[o for o in to_bake if o in skipped or o not in keyed],
+                    keyed=keyed,
                 )
                 result.muted_drivers = [node for node, _ in muted_with_states]
                 if session is not None:
@@ -3473,6 +3941,10 @@ class SmartBake(_SmartBakeInternal):
                 # in-place to time-based curves (animCurveT*), reusing the
                 # same node.  We must NOT delete nodes that are now the
                 # baked result.  Check the current nodeType before deleting.
+                # A driver that also drives what this bake did not key, or
+                # that is a scene object, stays (_keep_reason).
+                keyed_long = set(self._long_names(list(keyed)).values())
+                checked: Set[str] = set()
                 for obj, data in to_bake.items():
                     if obj not in keyed:
                         continue
@@ -3488,8 +3960,9 @@ class SmartBake(_SmartBakeInternal):
                         if source_type == "matrix":
                             continue
                         for node in nodes:
-                            if not cmds.objExists(node):
+                            if node in checked or not cmds.objExists(node):
                                 continue
+                            checked.add(node)
                             # Skip SDK curves that bakeResults converted
                             # in-place from animCurveU* to animCurveT*.
                             if source_type == "driven_key":
@@ -3498,60 +3971,57 @@ class SmartBake(_SmartBakeInternal):
                                     # bakeResults converted this SDK
                                     # curve — it's now the baked result.
                                     continue
+                            reason = self._keep_reason(node, keyed_long)
+                            if reason:
+                                result.kept_drivers[node] = reason
+                                continue
                             try:
                                 cmds.delete(node)
                                 result.deleted.append(node)
-                            except RuntimeError:
-                                pass  # Node already deleted or protected
+                            except RuntimeError as error:  # locked, referenced
+                                result.kept_drivers[node] = (
+                                    f"could not delete it ({str(error).strip()})"
+                                )
+            elif not self.use_override_layer:
+                # Base layer, nothing muted or deleted: an expression the bake
+                # took every output of is kept (_hold_expressions), muted.
+                spent, kept = self._mute_spent_expressions(held)
+                result.muted_drivers = [node for node, _ in spent]
+                result.kept_drivers.update(kept)
+                if session is not None:
+                    session["muted_drivers"] = [
+                        {
+                            "ref": bake_session.BakeSessionStore.node_ref(node),
+                            "prior_state": prior,
+                        }
+                        for node, prior in spent
+                    ]
 
-        # Optimize keys if requested — only on baked channels, not the
-        # entire object.  Passing whole objects would let optimize_keys
-        # delete pre-existing curves (e.g. stepped keys the user placed
-        # manually) that happen to be constant-valued.
+        # Optimize keys if requested -- on every curve this bake wrote, read
+        # plug by plug from the channels it baked, never the whole object:
+        # that would let optimize_keys delete pre-existing curves (e.g.
+        # stepped keys the user placed manually) that happen to be
+        # constant-valued.
         if self._optimize_kwargs and result.baked:
-            baked_curves = []
-            # When an override layer exists, query its curves directly.
-            # listConnections(plug) won't traverse animBlendNodes.
-            if override_layer and cmds.objExists(override_layer):
-                layer_curves = (
-                    cmds.animLayer(override_layer, query=True, animCurves=True) or []
-                )
-                baked_curves = list(set(layer_curves))
-
-            # Also include base-layer visibility curves.
-            if result.visibility_curves:
-                baked_curves.extend(result.visibility_curves.values())
-                baked_curves = list(set(baked_curves))
-
-            if not baked_curves:
-                for obj, channels in result.baked.items():
-                    for ch in channels:
-                        if ch == "v" and obj in merged_vis_objects:
-                            # The artist's own curve, merged into — optimizing
-                            # it would delete keys this bake never wrote.
-                            continue
-                        plug = f"{obj}.{ch}"
-                        curves = cmds.listConnections(
-                            plug,
-                            type="animCurve",
-                            source=True,
-                            destination=False,
-                        )
-                        if curves:
-                            baked_curves.extend(curves)
-                baked_curves = list(set(baked_curves))
-
+            optimizing = self._baked_curves(
+                result.baked, override_layer, skip_visibility=merged_vis_objects
+            )
+            baked_curves = sorted(set().union(*optimizing.values()))
             if baked_curves:
+                # The callback is not handed on: optimize_keys ignores its
+                # False, and a cancel the bar consumed there would be reported
+                # for a bake that went on to finish.
+                self._step(0, 1, f"Optimizing {len(baked_curves)} baked curve(s)")
                 AnimUtils.optimize_keys(
                     baked_curves,
                     recursive=False,
                     quiet=True,
                     **self._optimize_kwargs,
                 )
-            result.optimized = list(result.baked.keys())
+            result.optimized = list(optimizing)
 
         # The flatten moves its nodes LAST, once every pass above has run on
-        # the hierarchy it analysed (see _prepare_flatten); the result's
+        # the hierarchy it analyzed (see _prepare_flatten); the result's
         # per-object paths follow the moves.
         moved = self._apply_flatten(
             flatten, result, session if session and session["restorable"] else None
@@ -3578,7 +4048,7 @@ class SmartBake(_SmartBakeInternal):
             # A bake that keyed nothing leaves no layer: the calls that failed
             # may have wired plugs into it, and a caller holding only its name
             # could delete it only under its own working unit -- the exporter's
-            # metres rebuilt the auto-bend link at cf=100. The recorded factors
+            # meters rebuilt the auto-bend link at cf=100. The recorded factors
             # are re-pinned here instead.
             bake_session.BakeSessionStore.remove_override_layer(
                 session or {}, layer=override_layer
@@ -3597,7 +4067,7 @@ class SmartBake(_SmartBakeInternal):
     def _account_for_unbaked(
         result: BakeResult, analysis: Dict[str, BakeAnalysis]
     ) -> None:
-        """Skip, with a reason, every analysed object no phase baked or skipped.
+        """Skip, with a reason, every analyzed object no phase baked or skipped.
 
         ``analysis`` also carries objects that need NO bake (their channels are
         keyed or undriven); when anything else did bake they used to leave in
@@ -3617,14 +4087,19 @@ class SmartBake(_SmartBakeInternal):
             else:
                 result.skip(obj, "nothing to bake: no driven channel", declined=False)
 
-    def execute(self) -> BakeResult:
+    def execute(
+        self, progress_callback: Optional[Callable[..., object]] = None
+    ) -> BakeResult:
         """High-level entry point: analyze and bake in one call.
+
+        Parameters:
+            progress_callback: Hears the bake's steps (see :meth:`bake`).
 
         Returns:
             BakeResult dataclass with bake operation results.
         """
         analysis = self.analyze()
-        return self.bake(analysis)
+        return self.bake(analysis, progress_callback=progress_callback)
 
     # -------------------------------------------------------------------------
     # Restore
@@ -3648,8 +4123,9 @@ class SmartBake(_SmartBakeInternal):
 
         - Deletes the override animation layer (drivers resume).
         - Unmutes drivers to their recorded nodeState values.
-        - Re-enables IK handles (``disableImplicitControl`` zeroes ikBlend
-          even when baking to a layer).
+        - Re-enables IK handles: puts back each ``ikBlend`` the bake set to 0
+          to hand a chain to its keys (:meth:`_hand_chains_to_their_keys`, on
+          a layer too).
         - Restores visibility: deletes baked curves, reconnects the stashed
           original curve or resets the recorded static value.
         - Base-layer bakes: deletes the baked curves and rebuilds the driver
@@ -3979,7 +4455,6 @@ class SmartBake(_SmartBakeInternal):
                 )
         except BaseException:
             restore()
-            cmds.currentTime(frame)  # the pass puts it back only when it ends
             raise
         for node in list(result.baked):
             anchored = node in result.flattened

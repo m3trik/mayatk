@@ -315,7 +315,7 @@ def _paint_from_mesh_map(layer, channel, resource, as_data: bool) -> None:
             occlusion of 0.5 read as a picture darkens the colour to about a
             fifth (0.5 decoded) where the light reaching it is a half; read as
             data it darkens it by that half. An overlay wants the picture
-            reading: mid grey is then the value that changes nothing.
+            reading: mid gray is then the value that changes nothing.
     """
     layer.active_channels = {channel}
     source = layer.set_source(channel, resource)

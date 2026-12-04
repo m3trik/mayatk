@@ -118,7 +118,7 @@ class TestRecordUnits(MayaTkTestCase):
     unit the scene's tools ran in; a record in glTF's frame (articulation v2)
     ships metres.
 
-    A value read in one unit and labelled with another shipped a metre
+    A value read in one unit and labeled with another shipped a meter
     export's lights 100x too far (2026-10-17). Each measured producer's
     fixture builds one physical scene, runs its tool under (cm, deg) and under
     (m, rad), and produces the record under both: each record's
@@ -429,30 +429,35 @@ class TestRecordUnits(MayaTkTestCase):
         cmds.setAttr(f"{spot}.intensity", 2.0)
         shape = cmds.listRelatives(spot, shapes=True, fullPath=True)[0]
         if cmds.attributeQuery("aiRadius", node=shape, exists=True):
-            cmds.setAttr(f"{shape}.aiRadius", 5.0)  # a plain float: centimetres
+            cmds.setAttr(f"{shape}.aiRadius", 5.0)  # a plain float: centimeters
         area = cmds.shadingNode("areaLight", asLight=True)
         cmds.xform(area, worldSpace=True, translation=self._here((0.1, 1.2, 2.5)))
         cmds.xform(area, scale=(125, 8, 1))
         cmds.setAttr(f"{area}.intensity", 3.0)
 
     def _shadows(self, units):
-        """A shadow rig on a box, lit from above and to the side."""
+        """A shadow rig on a box, lit from above and to the side. The last
+        build's maps go first: its scene is gone, and to this one they are
+        another scene's, which a rig never writes over
+        (``ShadowRig._free_path``) -- a ``_1`` name, a record unlike the last."""
         from mayatk.rig_utils.shadow_rig import ShadowRig
 
+        for path in getattr(self, "_shadow_maps", ()):
+            if os.path.exists(path):
+                os.remove(path)
         box = cmds.polyCube(name="Box", width=40, height=60, depth=30)[0]
         cmds.move(0, 30, 0, box)
         self._set_units(units)
         rig = ShadowRig.create(
             [box], light_pos=self._here((0.6, 2.0, 0.4)), texture_res=64
         )
-        if rig.texture_path:
-            self.addCleanup(
-                lambda p=rig.texture_path: os.path.exists(p) and os.remove(p)
-            )
+        self._shadow_maps = [p for p in (rig.texture_path, rig.horizon_path) if p]
+        for path in self._shadow_maps:
+            self.addCleanup(lambda p=path: os.path.exists(p) and os.remove(p))
 
     def _articulation(self, units):
         """The test arm, rigged: a turn and a slide limit typed in (the plan's
-        degrees and centimetres, as the panel passes them), then each taken
+        degrees and centimeters, as the panel passes them), then each taken
         from a pose the user made in the scene's own units."""
         from test_articulated_rig import build_arm
         from mayatk.core_utils.units import Units
@@ -1556,6 +1561,32 @@ class TestImportSceneKeepsAMergedImportsFiles(_TakeFilesCase):
         expected = os.path.join(src, "textured.fbm", os.path.basename(self.TEXTURE))
         self.assertEqual(self._texture_paths(), [os.path.normcase(expected)])
         self.assertTrue(os.path.isfile(expected))
+
+    def test_ctrl_z_after_the_import_finds_nothing_to_unpick(self):
+        """Maya's FBX import clears the undo queue and cannot be undone, so the
+        repointing recorded after it was a Ctrl+Z that sent each texture back to
+        the deleted copy's folder."""
+        cube = self._textured_cube(self.TEXTURE)
+        src = os.path.join(self.folder, "src")
+        os.makedirs(src)
+        path = self._write(
+            "textured",
+            [cube],
+            self.EARLY_LATE,
+            folder=src,
+            FBXExportEmbeddedTextures=True,
+        )
+        cmds.file(new=True, force=True)
+        prior = cmds.undoInfo(q=True, state=True)
+        cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=prior)
+
+        FbxUtils.import_scene(path)
+        landed = self._texture_paths()
+
+        with self.assertRaises(RuntimeError):  # There are no more commands to undo.
+            cmds.undo()
+        self.assertEqual(self._texture_paths(), landed)
 
     def test_media_that_cannot_land_beside_the_source_goes_to_the_project(self):
         """A read-only delivery folder: the media went to a temp folder the

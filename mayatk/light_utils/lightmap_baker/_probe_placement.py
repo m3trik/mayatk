@@ -17,7 +17,7 @@ blendertk's twin. This module hands it Maya's scene, as its host adapter
   (:attr:`MayaProbeHost.SKY_LIGHTS`) as the sky, a placeless one
   (:attr:`MayaProbeHost.PLACELESS_LIGHTS`) as nothing, an ``aiMeshLight`` by
   its own mesh, the rest by their world position.
-* **The units**: everything inside is in Maya's internal unit (centimetres)
+* **The units**: everything inside is in Maya's internal unit (centimeters)
   whatever the scene's; positions cross the boundary in scene units. Y is up.
 
 :class:`ProbePlacement` is the shared class bound to it: configuration only.
@@ -50,7 +50,7 @@ class MayaProbeHost(MeshRays):
     (:class:`pythontk.ProbeMesh`): the shapes under each node, through
     ``MFnMesh.closestIntersection`` with their own acceleration grid."""
 
-    #: Maya's internal linear unit, centimetres, in metres -- whatever the
+    #: Maya's internal linear unit, centimeters, in meters -- whatever the
     #: scene's UI unit.
     internal_m: float = Units.INTERNAL_M
     #: The up axis, as an index: Y. A probe's deliverables read it in Y-up

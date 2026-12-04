@@ -18,6 +18,7 @@ except ImportError:  # the surface must import without Maya (registry, docs tool
 import pythontk as ptk
 
 # From this package:
+from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.core_utils.diagnostics.scene_diag import SceneDiagnostics
 from mayatk.core_utils.plugins._plugins import Plugins
 from mayatk.anim_utils._anim_utils import AnimUtils
@@ -340,7 +341,7 @@ class _SceneTasksMixin(_TaskDataMixin):
         planned node's world matrix is sampled per frame from the UNTOUCHED
         scene first, then the node is reparented under its target with
         fitted TRS keys written and its offsetParentMatrix, TRS drivers,
-        segmentScaleCompensate and joint orients neutralised (all recorded).
+        segmentScaleCompensate and joint orients neutralized (all recorded).
         Two disproven alternatives, both shipped and measured on the production
         wire looms: leaving the live offsetParentMatrix rewrap for FBX
         freezes it whenever its upstream does not translate to FBX; and
@@ -1109,8 +1110,7 @@ class _SceneTasksMixin(_TaskDataMixin):
                     scale_plugs[parent] = [
                         dep.findPlug(a, False) for a in ("scaleX", "scaleY", "scaleZ")
                     ]
-                restore = cmds.currentTime(query=True)
-                try:
+                with CoreUtils.preserved_frame():
                     for frame in frames:
                         cmds.currentTime(frame, edit=True)
                         for parent, children in driven.items():
@@ -1123,8 +1123,6 @@ class _SceneTasksMixin(_TaskDataMixin):
                             for node in children:
                                 if worst > out.get(node, 0.0):
                                     out[node] = worst
-                finally:
-                    cmds.currentTime(restore, edit=True)
         return out
 
     def _sheared_offenders(self, tolerance: float) -> Dict[str, float]:
@@ -1316,8 +1314,7 @@ class _SceneTasksMixin(_TaskDataMixin):
                 continue
             opm_plugs[node] = dep.findPlug("offsetParentMatrix", False)
         out: Dict[str, float] = {}
-        restore = cmds.currentTime(query=True)
-        try:
+        with CoreUtils.preserved_frame():
             for frame in frames:
                 cmds.currentTime(frame, edit=True)
                 cum: Dict[str, float] = {}
@@ -1345,8 +1342,6 @@ class _SceneTasksMixin(_TaskDataMixin):
                     cum[node] = total
                     if total > tolerance and total > out.get(node, 0.0):
                         out[node] = total
-        finally:
-            cmds.currentTime(restore, edit=True)
         return out
 
     def _expand_chain_offenders(self, offenders: Dict[str, float]) -> Dict[str, float]:

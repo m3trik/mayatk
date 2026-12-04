@@ -338,9 +338,9 @@ class ImageToPlane(ptk.LoggingMixin):
         stingray_opacity_mode="transparent",
         mask_threshold=0.5,
     ):
-        """Wire the file node colour output (and alpha if requested) to the shader."""
+        """Wire the file node color output (and alpha if requested) to the shader."""
         if mat_type == "stingray":
-            # Colour: every Stingray preset exposes TEX_color_map + use_color_map.
+            # Color: every Stingray preset exposes TEX_color_map + use_color_map.
             cmds.connectAttr(
                 f"{file_node}.outColor", f"{shader}.TEX_color_map", force=True
             )

@@ -143,9 +143,9 @@ def write_cylinder_obj(path: Path, segments: int = 24, rows: int = 4) -> None:
 def write_stacked_obj(path: Path, stacked: int = 3) -> None:
     """Four unique quad islands + ``stacked`` IDENTICAL coincident quads (a
     host-side stack), then the traps a keep-stacked step must NOT weld:
-    a quad half-overlapping the stack, a wide+tall pair sharing only a centre
+    a quad half-overlapping the stack, a wide+tall pair sharing only a center
     (a Center-mode stack of different shapes -- MUST stay together), and an
-    identical twin offset by 30% (overlap, different centre -- must unstack).
+    identical twin offset by 30% (overlap, different center -- must unstack).
     Face order: 0-3 unique, 4..4+stacked-1 the stack, then half-overlap,
     wide, tall, twin, twin-offset. 3D size == UV size (consistent density)."""
     verts, vts, faces = [], [], []
@@ -166,7 +166,7 @@ def write_stacked_obj(path: Path, stacked: int = 3) -> None:
         quad(0, 3 + i * 2, 0.8, 0.8, 0.0, 0.5, 0.08, 0.08)
     y = 3 + stacked * 2
     quad(0, y, 0.8, 0.8, 0.04, 0.5, 0.08, 0.08)  # half-overlaps the stack
-    quad(0, y + 2, 3.0, 1.0, 0.30, 0.60, 0.30, 0.10)  # wide  ) share a centre
+    quad(0, y + 2, 3.0, 1.0, 0.30, 0.60, 0.30, 0.10)  # wide  ) share a center
     quad(0, y + 4, 1.0, 3.0, 0.40, 0.50, 0.10, 0.30)  # tall  ) (0.45, 0.65)
     quad(0, y + 8, 0.8, 0.8, 0.70, 0.60, 0.08, 0.08)  # twin
     quad(0, y + 10, 0.8, 0.8, 0.724, 0.624, 0.08, 0.08)  # twin, 30% offset
@@ -518,8 +518,8 @@ def check_keep_stacked(stacked: int = 3, expect=True, tol: float = 1e-3):
     """Case checker for :func:`write_stacked_obj` after a pack.
 
     ``expect=True`` (Keep Stacked on): the coincident stack is still coincident,
-    the wide+tall centre-sharing pair still shares a centre, AND the half-overlap
-    + offset twin were unstacked (packed away from their neighbours).
+    the wide+tall center-sharing pair still shares a center, AND the half-overlap
+    + offset twin were unstacked (packed away from their neighbors).
     ``expect=False`` (off): the stack itself was scattered."""
 
     def _dist(a, b):
@@ -792,10 +792,10 @@ ZomUnfold({PrimType="Edge", MinAngle=1e-05, Mix=1, Iterations=10, PreIterations=
 #     are the forbidden area and stay put -- ONLY with LayoutScalingMode=0
 #     (any other value rescales them too; PostLayoutScalingProcessIslandSelection
 #     fits the subset over them instead) and a membership-only tile filing:
-#     DistributeInTilesEvenly/ByBBox re-centre every island in its tile unless
+#     DistributeInTilesEvenly/ByBBox re-center every island in its tile unless
 #     FreezeIslands=true. Filing: Evenly+Freeze puts EVERY island under the
 #     tile (fixed islands beside it then squeezed the subset into a strip);
-#     ByBBox+Freeze files by bounds centre; OBJ load files by position; a pack
+#     ByBBox+Freeze files by bounds center; OBJ load files by position; a pack
 #     that overflows drops the overflow out of the tile, where the next pack
 #     skips it -- hence gather + ByBBox before each refit in pack_block.lua.
 #     Coverage of a partial region by fitting to it degenerates into a strip
@@ -806,7 +806,7 @@ ZomUnfold({PrimType="Edge", MinAngle=1e-05, Mix=1, Iterations=10, PreIterations=
 #     IslandGroupMode="Group", All=true) -- selected member islands alone left
 #     a keep-stacked stack in place on top of fixed islands -- and treats a
 #     fixed island INSIDE a group as no obstacle; DefineGroupsByOverlapness
-#     honours WorkingSet="Visible&Selected" (groups only the subset), which is
+#     honors WorkingSet="Visible&Selected" (groups only the subset), which is
 #     how keep_stacked_block.lua keeps fixed islands ungrouped
 #     (case pack_subset_keep_stacked).
 #   ZomPack Scaling.Mode 4 (subset) . SAFE and REAL (probed 2026-09-27): in a
@@ -849,10 +849,10 @@ ZomUnfold({PrimType="Edge", MinAngle=1e-05, Mix=1, Iterations=10, PreIterations=
 #     one frozen clump -- the 2026-08-16 "no packing took place" report);
 #     islands that only touch along an edge are not grouped.
 #   ZomDeform CenterMode="MultiCOG" ... SAFE and REAL: scales/rotates each
-#     island about its OWN centre; x0.001 then x1000 round-trips to 1.4e-14.
+#     island about its OWN center; x0.001 then x1000 round-trips to 1.4e-14.
 #     Shipped as the keep-stacked isolator: shrink -> group-by-overlap ->
-#     unshrink groups only islands that share a centre (exact stacks AND a
-#     wide+tall pair sharing a centre stay together; a half-overlap and a
+#     unshrink groups only islands that share a center (exact stacks AND a
+#     wide+tall pair sharing a center stay together; a half-overlap and a
 #     30%-offset twin are unstacked). Both pack.lua and optimize.lua verified.
 #   ZomIslandGroups DefineGroup IslandByPolygonIDs + Pack.Stacked  SAFE and
 #     REAL (host-driven alternative, polygon IDs = OBJ face order) -- not

@@ -1720,7 +1720,7 @@ class MatUtils(_MatUtilsInternal):
     def get_mat_swatch_color(
         mat: Union[str, object],
     ) -> Optional[Tuple[float, float, float]]:
-        """The material's base colour as ``(r, g, b)`` in 0..1: what its swatch
+        """The material's base color as ``(r, g, b)`` in 0..1: what its swatch
         shows (a panel paints the icon), or ``None`` when there is none to read.
 
         Parameters:

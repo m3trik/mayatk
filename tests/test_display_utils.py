@@ -626,7 +626,7 @@ class TestColorIdChannelScope(MayaTkTestCase):
         self._reset([self.cube], reset_wireframe=True)  # only the wireframe channel
 
         self.assertFalse(cmds.getAttr(f"{self.cube}.overrideEnabled"))
-        # material kept (a reset would have swapped in lambert1's grey)
+        # material kept (a reset would have swapped in lambert1's gray)
         mat_color = self.ColorId.get_material_color(self.cube)
         self.assertIsNotNone(mat_color)
         self.assertLess(self.ColorId.get_color_difference(mat_color, self.RED), 0.05)

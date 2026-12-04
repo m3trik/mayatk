@@ -314,8 +314,8 @@ PARAMS: "dict[str, AttributeSpec]" = {
         kind="float",
         default=0.02,
         minimum=0.0,
-        # In SCENE UNITS, so the ceiling has to clear a centimetre scene (Maya's
-        # default): a 1.0 cap is a metres-scale assumption, and under it a bake
+        # In SCENE UNITS, so the ceiling has to clear a centimeter scene (Maya's
+        # default): a 1.0 cap is a meters-scale assumption, and under it a bake
         # source sitting 5 cm off its target could not be reached at ANY
         # setting -- the geometry silently missing from the bake, with the one
         # control that looks responsible pinned at its useless maximum.
@@ -341,7 +341,7 @@ PARAMS: "dict[str, AttributeSpec]" = {
         kind="bool",
         # On by default: the alternative is a fixed distance in scene units,
         # which is wrong by two orders of magnitude the moment the scene is
-        # centimetres instead of metres.
+        # centimeters instead of meters.
         default=True,
         inline=True,
         tooltip=(
@@ -391,7 +391,7 @@ PARAMS: "dict[str, AttributeSpec]" = {
 }
 
 
-#: ``(trigger, governed, reason)`` rows the bridge-slots base greys out while
+#: ``(trigger, governed, reason)`` rows the bridge-slots base grays out while
 #: the trigger is on. Declared with the registry rather than on a panel class
 #: because "Auto takes over these controls" is a property of the parameter set
 #: — so the Maya and Blender panels, which share this registry, behave the same

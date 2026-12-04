@@ -7,7 +7,7 @@ string attribute on one of two nodes, and nothing else about a record --
 its key, version, encoding, clear semantics -- is decided in this module:
 
 - ``data_internal`` (:attr:`ptk.Scope.PRIVATE`), a ``network`` node.  A
-  network node never serialises into an FBX, so what lives here persists
+  network node never serializes into an FBX, so what lives here persists
   with the scene and cannot leak into a deliverable.
 - ``data_export`` (:attr:`ptk.Scope.DELIVERABLE`), a locked, hidden
   transform.  Its attrs ride into the FBX as user properties -- the one

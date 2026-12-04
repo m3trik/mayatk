@@ -322,7 +322,7 @@ def _apply_mesh_maps(manifest_path):
     and Painter names each texture set after the FBX material -- so the
     match is by name. A texture set with no entry is left alone, which is
     what makes this safe to run against a project the user has already
-    reorganised.
+    reorganized.
 
     Returns ``{texture_set: [usage, ...]}`` for what was actually assigned.
     """

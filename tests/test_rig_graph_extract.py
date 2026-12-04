@@ -269,7 +269,7 @@ def _humanik(cmds):
     as the character's SOURCE, which is what wires the solver into the joints.
 
     Maya's OWN bundled character system, generated headless in under a second --
-    real-world rig complexity with no asset to download, no licence to carry and
+    real-world rig complexity with no asset to download, no license to carry and
     no drift from a vendored binary. Returns the character node, or None when
     this Maya cannot provide HumanIK.
     """
@@ -476,7 +476,7 @@ class TestMachinery(MayaTkTestCase):
     def test_a_short_name_a_survivor_shares_is_kept(self):
         """A carrier keeps names and loses paths, so the consumer matches by
         leaf -- and a mirrored rig repeats short names. Ambiguity resolves where
-        the paths still exist, in favour of keeping."""
+        the paths still exist, in favor of keeping."""
         keep = cmds.group(empty=True, name="keepme")
         cmds.parent(cmds.spaceLocator(name="up_loc")[0], keep)
         kinds, kept = self.extractor.machinery()

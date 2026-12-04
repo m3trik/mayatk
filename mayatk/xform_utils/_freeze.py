@@ -588,7 +588,7 @@ class _FreezeInternal:
 
             if not any_channel_flag:
                 # No explicit channels → freeze all (matches Maya's default
-                # ``makeIdentity -apply true`` behaviour).
+                # ``makeIdentity -apply true`` behavior).
                 axes_to_freeze.update(
                     ["tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz"]
                 )

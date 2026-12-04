@@ -38,10 +38,10 @@ A light may also be spelled the way the look-match tool writes it -- ``type``
 ``radius``, ``gobo`` ... (:attr:`LightRig.FRIENDLY`); :meth:`LightRig.normalize`
 turns that into the form above.
 
-A payload's lengths are centimetres and its angles degrees, whatever units the
+A payload's lengths are centimeters and its angles degrees, whatever units the
 scene works in (``ptk.LightRigPayload``): capture, apply, compare and save run
-under ``Units.working_as()``, so a rig saved in a metre scene lands in a
-centimetre one where it was. A driver an override took over is reconnected in
+under ``Units.working_as()``, so a rig saved in a meter scene lands in a
+centimeter one where it was. A driver an override took over is reconnected in
 the scene's own units, which size the unit conversion Maya inserts.
 
 Applying a rig never deletes a light it does not own. Its overrides win: one
@@ -117,7 +117,7 @@ class _MayaLightRigHostInternal(object):
 
         Read from a throwaway node made the way a rig makes one (a light through
         ``shadingNode -asLight``), outside the undo queue: a capture is a query.
-        Read in centimetres and degrees, the payload's units, whatever the
+        Read in centimeters and degrees, the payload's units, whatever the
         scene's: the cache outlives a switch of them.
         """
         if kind not in cls._structure:
@@ -507,7 +507,7 @@ class MayaLightRigHost(_MayaLightRigHostInternal):
     package = "mayatk"
 
     def payload_units(self) -> ContextManager:
-        """Centimetres and degrees, whatever the scene works in."""
+        """Centimeters and degrees, whatever the scene works in."""
         return Units.working_as()
 
     def scene_units(self) -> Tuple[str, str]:
@@ -594,7 +594,7 @@ class MayaLightRigHost(_MayaLightRigHostInternal):
         return self._build_light(light)
 
     def gobo_filter(self, path: str, rotate: Optional[float]) -> Dict[str, Any]:
-        """An ``aiGobo`` with *path* on its slide map (raw colour)."""
+        """An ``aiGobo`` with *path* on its slide map (raw color)."""
         gobo = {
             "type": "aiGobo",
             "attrs": {},

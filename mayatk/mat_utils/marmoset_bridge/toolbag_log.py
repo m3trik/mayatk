@@ -87,7 +87,7 @@ class ToolbagLog:
         *level* is one of ``"info"``, ``"warning"``, ``"error"``. Returns
         *None* for lines that should be suppressed (Toolbag's preload spam).
 
-        The rules favour false-positive "warning"/"error" over silence -- a
+        The rules favor false-positive "warning"/"error" over silence -- a
         misclassified info line shown in yellow is less harmful than a real
         failure shown in white.
         """

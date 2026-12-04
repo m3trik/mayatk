@@ -17,12 +17,9 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 try:
-    from PySide2.QtWidgets import QApplication
+    from qtpy.QtWidgets import QApplication
 except ImportError:
-    try:
-        from PySide6.QtWidgets import QApplication
-    except ImportError:
-        QApplication = None
+    QApplication = None
 
 # Ensure QApplication exists before any Maya imports that might need it
 if QApplication and not QApplication.instance():

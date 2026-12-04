@@ -1877,7 +1877,7 @@ class SkinUtils(ptk.HelpMixin):
                 only a caller that knows its target's bone convention should ask. A Maya chain is typically
                 X-down-bone, and nothing in FBX or USD records that, so the bones
                 otherwise arrive drawn ACROSS the chain rather than along it. The
-                joints do not move: only their axes are relabelled (a constant
+                joints do not move: only their axes are relabeled (a constant
                 ``R`` folded into the fitted keys), and each skinCluster's
                 ``bindPreMatrix`` moves by ``R^-1`` so the deformation is
                 untouched. Axis-aligned by construction, which permutes a diagonal
@@ -2153,7 +2153,7 @@ class SkinUtils(ptk.HelpMixin):
         converged 1617 -> 1610 and bones 189 -> 182 while the skinClusters still
         went 7 -> 4 (that one is Blender's importer; BACKLOG 2026-09-20).
 
-        Recognised STRUCTURALLY, not by name or by a tag: after a flatten every
+        Recognized STRUCTURALLY, not by name or by a tag: after a flatten every
         influence is a direct child of one joint that is not itself an influence,
         which is precisely this shape. A name would be the wrong key (the wrapper
         is named for the mesh's SHORT name, which Maya does not require to be
@@ -2239,7 +2239,7 @@ class SkinUtils(ptk.HelpMixin):
         the root under itself.
 
         It sits ON that parent's origin, and deliberately. Moving it to the middle
-        of the chain -- so it does not arrive as a lone bone metres from its own
+        of the chain -- so it does not arrive as a lone bone meters from its own
         skin -- is free INSIDE Maya (the fitted keys are taken relative to this
         root whatever its offset: measured 0.000000 cm across 7 production looms)
         but not in the carrier. mayaUsd derives a skeleton's ``bindTransforms``

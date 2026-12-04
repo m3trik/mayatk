@@ -22,7 +22,7 @@ the scene is never saved:
 
 A job: ``{"layers": {name: rig payload}, "output": folder, "base": {"existing":
 ..., "materials": ...}, "objects": [...], "settings": {LightLayerBaker kwargs}}``;
-``"white": false`` bakes each payload as it is (a whole rig, its colours kept).
+``"white": false`` bakes each payload as it is (a whole rig, its colors kept).
 Each layer lands in ``<output>/<name>/``: the maps, the probe, and
 ``layer.json`` (its kind, spec, gain, timing and lights -- the lightmap record's
 form, ``LightUtils.specular_lights``, which a capture draws in as highlights
@@ -120,7 +120,7 @@ class LightLayerBaker(ptk.LoggingMixin):
     ) -> Dict[str, Any]:
         """The rig that lights the scene with *payload*'s lights alone, as a layer.
 
-        Its lights are white (no colour, no colour temperature: a mix tints a
+        Its lights are white (no color, no color temperature: a mix tints a
         layer) and *gain* times as strong; every other light is off; *base*'s
         overrides (``existing``, ``materials``: say, the panels' emission off
         for a light layer) and then the payload's own apply on top.
@@ -130,7 +130,7 @@ class LightLayerBaker(ptk.LoggingMixin):
             base: Overrides every layer of a job shares.
             others: The light shapes to switch off (default: every light in
                 the scene -- ``LightUtils.all_lights``).
-            white: False bakes the payload as it is -- its colours and
+            white: False bakes the payload as it is -- its colors and
                 strengths, no gain: a whole rig (look-match's ``to_rig``
                 carries the gain already), to hold the sum of its layers to.
         """
@@ -362,7 +362,7 @@ class LightLayerBaker(ptk.LoggingMixin):
     ) -> Dict[str, Optional[str]]:
         """The room under *rig*, seen from each point: equirectangular HDRs.
 
-        The rig goes in as it is (a look, not a layer: its colours and levels,
+        The rig goes in as it is (a look, not a layer: its colors and levels,
         the bake gain included) and swaps back out after. Each panorama is what
         a reflection probe at that point holds (``TextureBaker.render_panorama``:
         every light visible to camera rays), so it tells what a probe placed

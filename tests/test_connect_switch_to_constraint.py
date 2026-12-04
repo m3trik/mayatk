@@ -2,7 +2,7 @@
 # coding=utf-8
 """``RigUtils.connect_switch_to_constraint`` — success signal + anchor wiring.
 
-Two behaviours are pinned here:
+Two behaviors are pinned here:
 
 * The tentacle ``rigging.tb001`` slot decides success by
   ``result.get("switch_attr")`` (the one key every success path sets and no

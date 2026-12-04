@@ -105,7 +105,7 @@ class TextureBaker(ptk.LoggingMixin):
         self.resolution = resolution
         self.samples = samples
         self.file_format = file_format
-        # The colour space an Arnold map is written in. Arnold renders -- and
+        # The color space an Arnold map is written in. Arnold renders -- and
         # RTT writes -- in the scene's RENDERING space (ACEScg by default),
         # while everything that reads a baked map (game engines, glTF, the
         # WebXR preview) reads linear Rec.709: measured, a pure-red sRGB
@@ -113,12 +113,12 @@ class TextureBaker(ptk.LoggingMixin):
         # lightmap shipped its lighting tint ~30% under-saturated (mtoa 5.5,
         # 2026-10-02). Each map is converted as it lands
         # (:meth:`_to_output_space`). ``None`` keeps the rendering space's
-        # values -- for a DATA bake (normals, positions), which no colour
+        # values -- for a DATA bake (normals, positions), which no color
         # space describes.
         self.output_space = output_space
         self._warned_spaces: set = set()
         # Which device Arnold renders on: "GPU", "CPU", "AUTO", or None to
-        # leave the scene's own setting alone (the historical behaviour, and
+        # leave the scene's own setting alone (the historical behavior, and
         # still the default -- a bake must not silently change renderer).
         # See :meth:`_device_settings` for what each means and what AUTO
         # measured.
@@ -138,7 +138,7 @@ class TextureBaker(ptk.LoggingMixin):
         # own default) is RIGHT for a bake and box 1.0 is measurably worse,
         # which is the opposite of the usual "a bake is a texture, use box"
         # intuition -- so it is pinned, and measured. At an island border the
-        # neighbouring texels are the edge-extension region, whose shading
+        # neighboring texels are the edge-extension region, whose shading
         # belongs to a different place on the model (past a wall panel's top
         # edge is the brighter wall above it). A gaussian is CENTER-weighted,
         # so a border texel stays mostly its own content; a box takes
@@ -226,7 +226,7 @@ class TextureBaker(ptk.LoggingMixin):
 
     @staticmethod
     def _rendering_space() -> Optional[str]:
-        """The colour space Arnold renders, and RTT writes, in; ``None`` with colour management off."""
+        """The color space Arnold renders, and RTT writes, in; ``None`` with color management off."""
         if cmds is None:
             return None
         try:
@@ -241,7 +241,7 @@ class TextureBaker(ptk.LoggingMixin):
     def _to_output_space(self, path: str) -> Optional[str]:
         """The RTT map at *path* re-expressed in :attr:`output_space`, staged beside it.
 
-        ``None`` when there is nothing to convert: no output space, colour
+        ``None`` when there is nothing to convert: no output space, color
         management off, or the scene already renders in it. Otherwise the
         converted map is written to a stage file beside *path* (an unpromoted
         ``FileUtils.atomic_write`` stage, swept by a later write if stranded)
@@ -298,7 +298,7 @@ class TextureBaker(ptk.LoggingMixin):
     def _in_output_space(self, img):
         """*img* (float BGR[A], as Arnold rendered it) in :attr:`output_space`.
 
-        *img* itself when there is nothing to convert (no output space, colour
+        *img* itself when there is nothing to convert (no output space, color
         management off, or the scene already renders in it) or the rendering
         space has no known conversion (warned once per space). Light outside
         the target gamut clips at zero (radiance is never negative).
@@ -348,7 +348,7 @@ class TextureBaker(ptk.LoggingMixin):
         The EXR (half float) is in :attr:`output_space`, its alpha the share of
         each texel that hit geometry, laid out as three.js reads an equirect
         -- ``u = 0.5 + atan2(z, x) / 2pi``, ``v = 0.5 + asin(y) / pi``, top row
-        +Y: Arnold's spherical camera centres -Z, so its render is turned a
+        +Y: Arnold's spherical camera centers -Z, so its render is turned a
         quarter (measured against the geometry the probe sees, 2026-10-03).
 
         Parameters:
@@ -1205,8 +1205,8 @@ class TextureBaker(ptk.LoggingMixin):
         :meth:`_forced_shader`), and the owner cannot be identified up front:
         ``instObjGroups`` connections are reported relative to whatever DAG
         path you query through, so every instance claims ownership. Carding the
-        whole batch up front is no answer either -- it kills the neighbour
-        colour bleed the override exists to keep. The batch used to keep
+        whole batch up front is no answer either -- it kills the neighbor
+        color bleed the override exists to keep. The batch used to keep
         instances and re-bake afterwards the tiles whose MEAN strayed from
         their instance group's median; measured on a production room (46
         instanced targets, mobile) against an all-per-object reference, that
@@ -1482,7 +1482,7 @@ class TextureBaker(ptk.LoggingMixin):
         override keeps it (the material's open groups take that override for
         the bake); teardown undoes only what was added here. An untextured
         game material bridges to the ``aiStandardSurface`` defaults -- neutral
-        grey bounce, which is the point (not-magenta), not albedo fidelity.
+        gray bounce, which is the point (not-magenta), not albedo fidelity.
 
         The stand-in leaves AO maps unwired (``ArnoldBridge(ambient_occlusion=
         False)``): the bake traces the occlusion an AO map approximates, so
@@ -1620,7 +1620,7 @@ class TextureBaker(ptk.LoggingMixin):
         ONE object, deliberately: in batch mode Arnold applies the flag per
         shape *as it renders each one*, which is what preserves the neighbor
         bleed between co-selected objects (pinned by the lightmap suite's GI
-        colour-bleed test). Carding a whole batch up front would destroy
+        color-bleed test). Carding a whole batch up front would destroy
         exactly that, so :meth:`bake` keeps the batch un-carded and routes
         every INSTANCED target -- the only kind that can lose the flag --
         through this guarantee, one per call, instead of the batch.
@@ -1917,7 +1917,7 @@ class TextureBaker(ptk.LoggingMixin):
         it was made -- auto-TX stamps a ``.tx`` with its source's time, to the
         second, so a current one is never more than a second older. The
         ``.tx`` names are the ones Arnold reads in a texture's place: its
-        stem's, its full name's, and the colour-managed one auto-TX writes,
+        stem's, its full name's, and the color-managed one auto-TX writes,
         ``<stem>_<colour space>_<rendering space><ext>.tx``. Token paths (UDIM,
         frame) are left out: their tiles are separate files.
         """
@@ -1962,7 +1962,7 @@ class TextureBaker(ptk.LoggingMixin):
         the day before's ``.tx`` beside a production table's rewritten maps
         (measured: a red map with a green ``.tx`` baked green). Such a node
         (:meth:`_stale_tx_textures`) reads a copy of its texture, set aside
-        where no ``.tx`` is, until the bake ends -- colour-space file rules
+        where no ``.tx`` is, until the bake ends -- color-space file rules
         held off so the repoint never retypes it -- and is named, so its
         ``.tx`` can be re-converted.
         """
@@ -2066,7 +2066,7 @@ class TextureBaker(ptk.LoggingMixin):
         0.25% and plain AA 4's 1.06%. A ceiling of AA 32 bought 0.19% for
         2.3x the time; a floor of AA 8, lit 0.39% for 1.9x.
 
-        Anywhere else -- the CPU, which honours the GI samples on its own, or
+        Anywhere else -- the CPU, which honors the GI samples on its own, or
         :attr:`adaptive` off -- adaptive sampling is pinned OFF. Read off the
         render options IN FORCE, so call it inside the first pin.
         """

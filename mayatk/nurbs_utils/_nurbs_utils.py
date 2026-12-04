@@ -333,8 +333,6 @@ class NurbsUtils(ptk.HelpMixin):
 
         p4 = ptk.move_point_relative(p3, min_dist, max_vect)
         # cmds.spaceLocator(position=p4)
-        p5 = ptk.get_center_of_two_points(p4, p1)
-        # cmds.spaceLocator(position=p5)
 
         # add weighting to the curve points.
         p1w, p3w, p4w, p2w = [

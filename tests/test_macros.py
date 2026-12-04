@@ -817,7 +817,7 @@ class TestMacroRegistration(MayaTkTestCase):
 
 
 class TestKeyFormatConversion(QuickTestCase):
-    """Pure Maya<->Qt key-token conversion + canonicalisation."""
+    """Pure Maya<->Qt key-token conversion + canonicalization."""
 
     def test_qt_to_maya_modifiers(self):
         self.assertEqual(Macros.qt_sequence_to_maya_key("Ctrl+Shift+I"), "ctl+sht+i")
@@ -1476,7 +1476,7 @@ class TestEditorGlue(QuickTestCase):
     state is patched so these are pure logic tests (no hotkey mutation)."""
 
     # m_grid: bound; m_group: unbound at its default category;
-    # m_wireframe: unbound but re-categorised (a preset-carried override).
+    # m_wireframe: unbound but re-categorized (a preset-carried override).
     _LIVE = {
         "m_grid": {"key": "ctl+g", "cat": "Display"},
         "m_group": {"key": "", "cat": "Edit"},
@@ -1502,7 +1502,7 @@ class TestEditorGlue(QuickTestCase):
             entries = {e["method"]: e for e in Macros.get_editor_registry("Display")}
         self.assertIn("m_grid", entries)
         self.assertNotIn("m_group", entries)  # Edit category
-        self.assertNotIn("m_wireframe", entries)  # re-categorised away
+        self.assertNotIn("m_wireframe", entries)  # re-categorized away
         entry = entries["m_grid"]
         self.assertEqual(entry["name"], "Grid")
         self.assertEqual(entry["current"], "Ctrl+G")  # converted to Qt form
@@ -1536,7 +1536,7 @@ class TestEditorGlue(QuickTestCase):
     def test_export_bindings_captures_bound_and_category_overrides_only(self):
         """Bound macros + category overrides are saved; unbound macros at their
         mixin-default category are omitted (regression carried over from the
-        retired panel: only-bound exports dropped re-categorisations)."""
+        retired panel: only-bound exports dropped re-categorizations)."""
         with patch.object(
             Macros, "get_current_bindings", side_effect=self._patched_live
         ):
@@ -1818,7 +1818,7 @@ class TestFrameMacro(MayaTkTestCase):
         """Bound to F, the key must behave like F: after the user has tumbled and
         worked for a while, pressing it re-frames the selection. It must NOT
         restore the view from before the first frame — that teleported the
-        user to a stale view whose centre of interest was nowhere near the
+        user to a stale view whose center of interest was nowhere near the
         selection, so tumbling then orbited nothing they were looking at."""
         import pythontk as ptk
 

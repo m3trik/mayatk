@@ -86,7 +86,7 @@ class _AssignmentInternal:
 
         Delegates the proximity flood-fill to the DCC-agnostic
         ``ptk.PointCloud.cluster_by_distance`` (shared with the Blender port);
-        this only supplies each object's bounding-box centre and maps the
+        this only supplies each object's bounding-box center and maps the
         returned index-clusters back to objects.
         """
         obj_list = list(objects)

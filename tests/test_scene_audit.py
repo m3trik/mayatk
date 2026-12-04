@@ -9,18 +9,12 @@ from unittest import mock
 # Try to initialize QApplication to avoid "Cannot create a QWidget without QApplication" error
 # which might be triggered by mayatk imports via userSetup
 try:
-    from PySide2.QtWidgets import QApplication
+    from qtpy.QtWidgets import QApplication
 
     if not QApplication.instance():
         app = QApplication([])
 except ImportError:
-    try:
-        from PySide6.QtWidgets import QApplication
-
-        if not QApplication.instance():
-            app = QApplication([])
-    except ImportError:
-        pass
+    pass
 
 import maya.cmds as cmds
 import pythontk as ptk
@@ -178,11 +172,11 @@ class TestSceneDiagnostics(_AuditCase):
 
 
 class TestColorSpaceFromRegistry(_AuditCase):
-    """The colour-space fix reads the map registry's ``color_space``.
+    """The color-space fix reads the map registry's ``color_space``.
 
-    It kept its own list of colour map types, which had drifted: it called
-    ``Sheen`` (a weight) colour data and knew none of the OpenPBR lobe tints,
-    so a sheen colour map was "fixed" to Raw.
+    It kept its own list of color map types, which had drifted: it called
+    ``Sheen`` (a weight) color data and knew none of the OpenPBR lobe tints,
+    so a sheen color map was "fixed" to Raw.
     """
 
     def _detect(self, filename):
@@ -357,7 +351,7 @@ class TestAuditUvSets(_AuditCase):
 
 class TestAuditBudget(_AuditCase):
     def test_adaptive_budget_uses_world_size_in_cm(self):
-        """A prop modelled small and scaled up is budgeted at the size it
+        """A prop modeled small and scaled up is budgeted at the size it
         renders, and the UI unit changes nothing (polyEvaluate's object-space,
         UI-unit box shrank every budget 100x in a meter scene)."""
         cube = cmds.polyCube(name="scaled", width=1, height=1, depth=1)[0]
@@ -400,7 +394,8 @@ class TestAuditTextures(_AuditCase):
         """``_slot_map_types`` read the DECLARED slot: openPBR declares its normal
         on ``geometryNormal`` (Maya 2025's node has ``normalCamera``), and a
         masked Stingray keeps opacity on ``TEX_mask_map``; a tokenless map on
-        either went untyped. Fixed: 2026-10-04 (``resolve_live_slot``)."""
+        either went untyped. Fixed: 2026-10-04 (``resolve_live_slot``; the
+        reading's table now names each slot a node may carry)."""
         from mayatk.mat_utils._mat_utils import MatUtils
 
         path = _write_png_header(os.path.join(self._dir, "panel.png"), 128, 128)
@@ -417,12 +412,12 @@ class TestAuditTextures(_AuditCase):
         )
         normal = _texture(opbr, slot, path)
         self.assertEqual(
-            SceneAnalyzer._slot_map_types(opbr, "openPBRSurface"), {normal: "Normal"}
+            SceneAnalyzer._slot_map_types(opbr), {normal: "Normal"}
         )
         masked = MatUtils.create_stingray_shader("auditMasked", opacity_mode="masked")
         mask = _texture(masked, "TEX_mask_map", path)
         self.assertEqual(
-            SceneAnalyzer._slot_map_types(masked, "StingrayPBS"), {mask: "Opacity"}
+            SceneAnalyzer._slot_map_types(masked), {mask: "Opacity"}
         )
 
     def test_non_surface_maps_are_listed_not_counted(self):
@@ -575,8 +570,8 @@ class TestAuditTextures(_AuditCase):
         )
 
     def test_a_tokenless_map_behind_utility_nodes_is_typed_by_its_slot(self):
-        """Traced upstream from the slot (``MatUtils.get_texture_file_node``), not
-        one hop down from the file: two utility nodes in between left it untyped."""
+        """Read upstream from the slot (the material's reading), not one hop down
+        from the file: two utility nodes in between left it untyped."""
         path = _write_png_header(os.path.join(self._dir, "wood.png"), 128, 128)
         cube = cmds.polyCube()[0]
         mat, _ = _assign(cube, "hopMat")
@@ -590,6 +585,34 @@ class TestAuditTextures(_AuditCase):
 
         (tex,) = self.audit([cube]).textures.heaviest
         self.assertEqual(tex.map_type, "Base_Color")
+
+    def test_a_tokenless_map_is_typed_as_the_materials_reading_states_it(self):
+        """The audit types a file by the channel the material's reading states it
+        on (``MatManifest.reading``, the one walk), never by a trace of its own:
+        a height map behind a ``bump2d`` in bump mode was typed a normal map, and
+        an image tinted through a multiply was not typed at all."""
+        height = _write_png_header(os.path.join(self._dir, "wood.png"), 128, 128)
+        tinted = _write_png_header(os.path.join(self._dir, "panel.png"), 128, 128)
+        cube = cmds.polyCube()[0]
+        mat, _ = _assign(cube, "readMat")
+        height_file = cmds.shadingNode("file", asTexture=True)
+        cmds.setAttr(f"{height_file}.fileTextureName", height, type="string")
+        cmds.setAttr(f"{height_file}.alphaIsLuminance", True)
+        bump = cmds.shadingNode("bump2d", asUtility=True)
+        cmds.setAttr(f"{bump}.bumpInterp", 0)
+        cmds.connectAttr(f"{height_file}.outAlpha", f"{bump}.bumpValue", force=True)
+        cmds.connectAttr(f"{bump}.outNormal", f"{mat}.normalCamera", force=True)
+        tinted_file = cmds.shadingNode("file", asTexture=True)
+        cmds.setAttr(f"{tinted_file}.fileTextureName", tinted, type="string")
+        tint = cmds.shadingNode("multiplyDivide", asUtility=True)
+        cmds.connectAttr(f"{tinted_file}.outColor", f"{tint}.input1", force=True)
+        cmds.connectAttr(f"{tint}.output", f"{mat}.color", force=True)
+
+        typed = {
+            os.path.basename(t.path): t.map_type
+            for t in self.audit([cube]).textures.heaviest
+        }
+        self.assertEqual(typed, {"wood.png": "Bump", "panel.png": "Base_Color"})
 
 
 class TestAuditMaterials(_AuditCase):

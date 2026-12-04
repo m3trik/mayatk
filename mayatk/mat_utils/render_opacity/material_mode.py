@@ -89,7 +89,7 @@ class OpacityMaterialMode(ptk.LoggingMixin):
     def _disconnect_inputs(cls, plug: str, source_node: Optional[str] = None) -> None:
         """Break every input into *plug* -- the plug ITSELF and its children.
 
-        A colour was bound at the parent (``highlightColor -> emissive``) while
+        A color was bound at the parent (``highlightColor -> emissive``) while
         a fan-out bound the children (``opacity -> opacityR/G/B``); walking only
         one level leaves the other connected, and a still-connected plug is
         not settable. *source_node* limits the break to connections from it.

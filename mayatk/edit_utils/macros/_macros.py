@@ -666,8 +666,8 @@ class MacroManager(ptk.HelpMixin):
         collision checker treat same-key macros in *different* categories as
         the genuine conflicts they are. ``default`` comes from the shipped
         ``default`` preset (usually unbound), so the editor's modified
-        colouring and per-row reset reproduce the old panel's
-        reset-to-default behaviour.
+        coloring and per-row reset reproduce the old panel's
+        reset-to-default behavior.
         """
         bindings = cls.get_current_bindings()
         defaults = cls._default_bindings()
@@ -715,7 +715,7 @@ class MacroManager(ptk.HelpMixin):
     def export_bindings(cls) -> Dict[str, dict]:
         """The persist-worthy subset of the live bindings — every macro with a
         hotkey, plus any whose category differs from its mixin-derived default
-        (so a re-categorisation survives save/load even while unbound). The
+        (so a re-categorization survives save/load even while unbound). The
         preset ``value_provider``; exactly the shape a preset file stores.
         """
         out: Dict[str, dict] = {}

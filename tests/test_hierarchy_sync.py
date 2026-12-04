@@ -601,7 +601,7 @@ class TestHierarchySync(MayaTkTestCase):
         # Node is locked.
         self.assertTrue(cmds.lockNode(node, query=True, lock=True)[0])
 
-        # Outliner colour is set.
+        # Outliner color is set.
         self.assertTrue(cmds.getAttr(f"{node}.useOutlinerColor"))
 
     def test_create_stubs_intermediate_parents_are_tagged(self):
@@ -3185,7 +3185,7 @@ class TestBatchPyMELOptimizations(MayaTkTestCase):
     """Tests for Phase 2 optimizations: batch pm.ls in build_path_map,
     cmds-based traversal in build_path_map_from_nodes/build_hierarchy_structure.
 
-    These verify identical behaviour after replacing per-node
+    These verify identical behavior after replacing per-node
     with batch cmds.ls() and PyMEL traversal with cmds equivalents.
     Added: 2026-03-08
     """
@@ -5193,7 +5193,7 @@ class TestAnimationSafety(MayaTkTestCase):
         self.assertGreater(len(cls["constraints"]), 0)
         self.assertGreater(len(cls["curves"]), 0)
 
-    # -- merge behaviour with various constraint types --
+    # -- merge behavior with various constraint types --
 
     def test_safe_merge_delete_preserves_orient_constrained(self):
         """orientConstraint prevents merge-delete."""

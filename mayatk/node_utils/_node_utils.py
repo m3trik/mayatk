@@ -485,7 +485,7 @@ class NodeUtils(ptk.HelpMixin):
                 # filtered with ``ls -shapes`` -- NOT with a surface-type list,
                 # which would silently drop a shaded non-surface (a fluidShape
                 # takes a shading engine; measured) that the direct-child branch
-                # above accepts. ``noIntermediate`` IS honoured here (measured
+                # above accepts. ``noIntermediate`` IS honored here (measured
                 # on a deformed mesh's orig shape).
                 descendants = (
                     cmds.listRelatives(
@@ -725,7 +725,7 @@ class NodeUtils(ptk.HelpMixin):
                     if connected_transforms:
                         result.extend(connected_transforms)
             except Exception as e:
-                print(f"Error processing node '{node}': {e}")
+                cmds.warning(f"get_transform_node: skipped '{node}': {e}")
                 continue
 
         result = list(set(result))
@@ -829,7 +829,7 @@ class NodeUtils(ptk.HelpMixin):
                     if h:
                         history = [h[-1]]
                 except Exception as error:
-                    print(f"{__file__} in get_history_node\n\t# Error: {error} #")
+                    cmds.warning(f"get_history_node: skipped '{node}': {error}")
                     continue
             result.extend(history)
 
@@ -1437,7 +1437,7 @@ class NodeUtils(ptk.HelpMixin):
                     Attributes.set_attributes(node_name, quiet=False, **attributes)
                 return node_name
             except Exception as e:
-                print(f"Failed to create node of type '{node_type}'. Error: {e}")
+                cmds.warning(f"Failed to create a node of type '{node_type}': {e}")
                 return None
 
     @staticmethod
@@ -2153,9 +2153,11 @@ class NodeUtils(ptk.HelpMixin):
         # makeIdentity so a shared orig shape no longer blocks a freeze. Only
         # a fully independent datablock needs delete_history.
         if not quiet:
+            import maya.api.OpenMaya as om
+
             # Caller-neutral wording: this runs under uninstance AND under
             # preserve_instancing, and naming one of them misreports the other.
-            print(
+            om.MGlobal.displayInfo(
                 f"instance fork: '{CoreUtils.short_name(obj)}' keeps a shared "
                 "intermediate (history) shape — forking it would empty the other "
                 "instances. Pass delete_history=True for a fully independent copy."

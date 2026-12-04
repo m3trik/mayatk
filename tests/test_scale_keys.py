@@ -16,18 +16,12 @@ import unittest
 
 # Initialize QApplication before importing mayatk to handle UI widgets created at module level
 try:
-    from PySide6.QtWidgets import QApplication
+    from qtpy.QtWidgets import QApplication
 
     if not QApplication.instance():
         app = QApplication([])
 except ImportError:
-    try:
-        from PySide2.QtWidgets import QApplication
-
-        if not QApplication.instance():
-            app = QApplication([])
-    except ImportError:
-        pass
+    pass
 
 from mayatk.anim_utils.scale_keys import ScaleKeys
 
@@ -1610,18 +1604,4 @@ class TestScaleKeysClaimHooks(MayaTkTestCase):
 
 
 if __name__ == "__main__":
-    try:
-        from PySide6.QtWidgets import QApplication
-
-        if not QApplication.instance():
-            app = QApplication([])
-    except ImportError:
-        try:
-            from PySide2.QtWidgets import QApplication
-
-            if not QApplication.instance():
-                app = QApplication([])
-        except ImportError:
-            pass
-
     unittest.main(verbosity=2)

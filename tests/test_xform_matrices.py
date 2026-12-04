@@ -453,7 +453,7 @@ class TestReparentPreservingWorld(MayaTkTestCase):
             # SSC injects the parent's inverse scale BETWEEN rotate and
             # translate, which shears this fixture's WORLD matrices too --
             # then no reparent can help (garbage in). The production rig's
-            # SSC-on behaviour is covered by the helper's inverseScale
+            # SSC-on behavior is covered by the helper's inverseScale
             # handling; the representability claim needs orthogonal worlds.
             cmds.setAttr(f"{j}.segmentScaleCompensate", 0)
             for axis, a, b in (("X", 1.0, 1.5), ("Y", 1.0, 0.8), ("Z", 1.0, 0.8)):

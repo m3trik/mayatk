@@ -100,7 +100,7 @@ _HOP_TO_BLEND = (
     + """
 import shutil, traceback
 SRC, DST = sys.argv[sys.argv.index("--") + 1:][:2]
-from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
+from blendertk import MayaSceneImport
 try:
     got = MayaSceneImport(log_level="INFO").bake_scene(SRC, via=__VIA__, use_cache=False)
     shutil.copy2(got, DST)
@@ -146,7 +146,7 @@ SRC, OUT = sys.argv[sys.argv.index("--") + 1:][:2]
 bpy.ops.wm.open_mainfile(filepath=SRC)
 bpy.context.view_layer.update()
 d, sc = bpy.data, bpy.context.scene
-from blendertk.anim_utils._anim_utils import AnimUtils
+from blendertk import AnimUtils
 
 # Each object's OWN curves, through the engine's slot-aware reader. An assigned
 # action is not animation: a 2026-09-21 USD run kept 83 objects' actions while
@@ -321,7 +321,7 @@ def _write(text, work, name, via="fbx"):
 
 #: Executable discovery, through the primitive the bridges themselves use
 #: (``$ENV -> find_app -> install-dir scan``, newest install wins) rather than a
-#: fourth hand-rolled copy of it. ``MAYATK_MAYAPY`` is honoured first so this
+#: fourth hand-rolled copy of it. ``MAYATK_MAYAPY`` is honored first so this
 #: agrees with ``run_tests.py`` about which Maya the suite means.
 _APPS = {
     "blender": dict(

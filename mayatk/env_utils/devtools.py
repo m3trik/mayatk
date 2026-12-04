@@ -198,14 +198,14 @@ class DevTools(CoreUtils):
         elif isinstance(root_paths, str):
             root_paths = [root_paths]
 
-        # Normalise ext to a list
+        # Normalize ext to a list
         if isinstance(ext, str):
             ext = [ext]
 
         pattern = re.compile(query, re.IGNORECASE) if regex else None
         results = []
 
-        # Normalise ext list to bare extensions (e.g. '.mel')
+        # Normalize ext list to bare extensions (e.g. '.mel')
         ext_list = []
         for e in ext:
             e = e.lstrip("*")
@@ -745,7 +745,7 @@ class WidgetInspector(CoreUtils):
                 name = prop.name()
                 try:
                     val = w.property(name)
-                    # Only keep JSON-serialisable types
+                    # Only keep JSON-serializable types
                     if isinstance(val, (str, int, float, bool, type(None))):
                         props[name] = val
                 except Exception:
@@ -894,66 +894,71 @@ class WidgetInspector(CoreUtils):
 
         return connected
 
+    #: Most rounds of :meth:`dump_actions`' fill: each fills the submenus the
+    #: last one made, so this bounds a menu that makes a new submenu each time.
+    MENU_FILL_ROUNDS: int = 8
+
     @classmethod
-    def dump_actions(cls, widget):
-        """List all QAction items attached to a widget (menus, context menus).
+    def dump_actions(cls, widget, populate: bool = False):
+        """List the QActions on a widget and in its menus (context menus too).
 
         Parameters:
             widget (QWidget): Widget to inspect.
+            populate (bool): Fill each menu first, as opening it does: emit its
+                ``aboutToShow``, which builds a menu made as it opens (a Maya
+                menu's postMenuCommand) -- at rest such a menu is empty. A
+                submenu the fill makes is filled in turn.
 
         Returns:
-            list[dict]: ``{'text', 'shortcut', 'enabled', 'checkable', 'checked', 'objectName'}``
+            list[dict]: ``{'text', 'shortcut', 'enabled', 'checkable',
+            'checked', 'objectName'}``, and ``'menu'`` (the menu's name) for
+            an action found in a menu.
         """
-        results = []
-        # BLOCKED: Causes hard crash in Maya 2025
-        return results
 
+        def describe(action, menu=None):
+            entry = {
+                "text": action.text(),
+                "shortcut": action.shortcut().toString(),
+                "enabled": action.isEnabled(),
+                "checkable": action.isCheckable(),
+                "checked": action.isChecked(),
+                "objectName": action.objectName(),
+            }
+            if menu is not None:
+                entry["menu"] = menu
+            return entry
+
+        if populate:
+            filled = set()
+            for _ in range(cls.MENU_FILL_ROUNDS):
+                menus = [
+                    m for m in widget.findChildren(QtWidgets.QMenu) if m not in filled
+                ]
+                if not menus:
+                    break
+                for menu in menus:
+                    filled.add(menu)
+                    try:
+                        menu.aboutToShow.emit()
+                    except RuntimeError:  # deleted by a menu filled before it
+                        continue
+
+        results = []
         try:
             actions = widget.actions()
-        except RuntimeError:
+        except RuntimeError:  # the C++ widget is gone
             actions = []
-
         for action in actions:
             try:
-                results.append(
-                    {
-                        "text": action.text(),
-                        "shortcut": (
-                            action.shortcut().toString() if action.shortcut() else ""
-                        ),
-                        "enabled": action.isEnabled(),
-                        "checkable": action.isCheckable(),
-                        "checked": action.isChecked(),
-                        "objectName": action.objectName(),
-                    }
-                )
+                results.append(describe(action))
             except RuntimeError:
-                pass
-
-        # Also search QMenu children
-        # BLOCKED: Causes hard crash in Maya 2025
-        # for menu in widget.findChildren(QtWidgets.QMenu):
-        #     try:
-        #         menu_name = menu.objectName() or type(menu).__name__
-        #         for action in menu.actions():
-        #             results.append(
-        #                 {
-        #                     "text": action.text(),
-        #                     "shortcut": (
-        #                         action.shortcut().toString()
-        #                         if action.shortcut()
-        #                         else ""
-        #                     ),
-        #                     "enabled": action.isEnabled(),
-        #                     "checkable": action.isCheckable(),
-        #                     "checked": action.isChecked(),
-        #                     "objectName": action.objectName(),
-        #                     "menu": menu_name,
-        #                 }
-        #             )
-        #     except RuntimeError:
-        #         continue
-
+                continue
+        for menu in widget.findChildren(QtWidgets.QMenu):
+            try:
+                name = menu.objectName() or type(menu).__name__
+                results.extend(describe(action, name) for action in menu.actions())
+            except RuntimeError:
+                continue
         return results
 
     # ------------------------------------------------------------------

@@ -227,7 +227,7 @@ class _EditUtilsInternal(object):
         - ``None`` / ``"auto"`` — derive it from the pivot: a pivot in
           :attr:`OBJECT_FRAME_PIVOTS` brings its own frame, anything else is
           world (a tuple included, unless *tuple_is_object* — see below). This
-          is the historical behaviour.
+          is the historical behavior.
         - ``"world"`` — force world axes.
         - any other frame name — force THAT frame whatever the pivot is. This
           is the case the old boolean could not express, and the one
@@ -319,7 +319,7 @@ class _EditUtilsInternal(object):
 
         Axis-aligned only on purpose — a tilted plane is expressed by
         conjugating this with its frame (:meth:`_mirror_reflection`) rather
-        than by a general normal, so the reflection is the exact analogue of
+        than by a general normal, so the reflection is the exact analog of
         ``polyMirrorFace``'s local mirror.
         """
         vals = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
@@ -3105,7 +3105,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         # dict-equality inside are_similar — an unchecked metric silently
         # required every stat to match exactly, overriding tolerance. Drop
         # falsy flags; with none left, compare the default metric set (the
-        # documented behaviour). boundingBox stays out of the defaults because
+        # documented behavior). boundingBox stays out of the defaults because
         # worldArea already covers scale, and dimensions additionally demand
         # the same proportions.
         kwargs = {k: v for k, v in kwargs.items() if v} or {
@@ -3162,7 +3162,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
     @staticmethod
     def get_similar_topo(obj, inc_orig=False, **kwargs):
         """Find similar geometry objects using the polyCompare command.
-        Default behaviour is to compare all flags.
+        Default behavior is to compare all flags.
 
         Parameters:
             obj (str/obj/list): The object to find similar for.

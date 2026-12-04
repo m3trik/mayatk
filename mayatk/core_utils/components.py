@@ -403,13 +403,9 @@ class _ComponentsInternal(object):
         # ("unwrap what I have selected" routinely arrives as faces or UVs);
         # neither query below matches a ``.f[0]``-style string, so without it
         # a component selection resolves to nothing at all.
-        # cmds.ls reads an EMPTY list as 'everything', not 'nothing', so both
-        # queries below need an explicit gate. Without them a caller whose names
-        # do not resolve -- a deleted node, a stale name from a list built before
-        # an op consumed part of it, a material with no members -- gets EVERY mesh
-        # transform in the scene. Every consumer here treats the answer as an
-        # export or measure set (the RizomUV bridge writes UVs back onto it), so
-        # the wrong answer is the whole scene rather than an error.
+        # Names that resolve to nothing (a deleted node, a stale name, a material
+        # with no members) answer nothing: the RizomUV bridge writes UVs back
+        # onto this set, so it never widens past what was named.
         names = CoreUtils.as_strings(objects)
         if not names:
             return []
@@ -440,7 +436,6 @@ class _ComponentsInternal(object):
         # COMPONENT is the exception: its ``objectsOnly`` answer is the one
         # instance path it was picked on (faces selected on instance 2 are
         # instance 2's), so it keeps that path's own parent.
-        # (Every ``ls`` here is gated: an empty list reads as "everything".)
         picked: Set[str] = set()
         components = [n for n in names if "." in n]
         owners = cmds.ls(components, objectsOnly=True, long=True) if components else []

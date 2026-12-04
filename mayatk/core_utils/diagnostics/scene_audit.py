@@ -1477,7 +1477,7 @@ class SceneAnalyzer(ptk.LoggingMixin):
             map_type = info["map_type"]
             if not map_type:
                 if slot_types is None:
-                    slot_types = self._slot_map_types(mat_node, mat_type)
+                    slot_types = self._slot_map_types(mat_node)
                 map_type = slot_types.get(fn)
             if map_type and not info["map_type"]:
                 info["map_type"] = map_type
@@ -1596,34 +1596,25 @@ class SceneAnalyzer(ptk.LoggingMixin):
         return (width, height) if width and height else None
 
     @staticmethod
-    def _slot_map_types(material: str, material_type: str) -> Dict[str, str]:
-        """``{file node: map type}`` for the files *material*'s surface slots read.
+    def _slot_map_types(material: str) -> Dict[str, str]:
+        """``{file node: map type}`` for the files *material*'s reading places.
 
-        For a file whose NAME carries no map-type token. Each slot
-        ``ShaderAttributeMap`` resolves on this node
-        (``resolve_live_slot`` -- the slot the node HAS: openPBR's normal on
-        Maya 2025's ``normalCamera``, a masked Stingray's opacity on
-        ``TEX_mask_map``) is traced UPSTREAM to its file node by
-        ``MatUtils.get_texture_file_node`` (through bump / normal-map /
-        colour-correct nodes, and a packed map's per-channel wiring), and the
-        slot's logical channel resolves through ``ptk.MapRegistry`` -- never
-        overriding a filename classification (see its
-        ``LOGICAL_CHANNEL_TYPES`` note). A file no slot reaches (Stingray's
-        ``TEX_global_*`` IBL inputs) is absent.
+        For a file whose NAME carries no map-type token: the channel the
+        material's reading states it on (``MatManifest.reading``, the one walk
+        every reader of a network shares -- through a correction, a component
+        plug, a bump or a tint, on the slot the node HAS) resolves through
+        ``ptk.MapRegistry``, never overriding a filename classification (see
+        its ``LOGICAL_CHANNEL_TYPES`` note). A file on several channels takes
+        the first the reading states; one the reading places on none
+        (Stingray's ``TEX_global_*`` IBL inputs, one of two mixed images) is
+        absent.
         """
-        from mayatk.mat_utils._mat_utils import MatUtils
-        from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
+        from mayatk.mat_utils.mat_manifest import MatManifest
 
-        if material_type not in ShaderAttributeMap.SHADER_ATTRS:
-            return {}
         found: Dict[str, str] = {}
-        for channel in ShaderAttributeMap.logical_channels():
-            slot = ShaderAttributeMap.resolve_live_slot(
-                material, channel, material_type
-            )
-            node = MatUtils.get_texture_file_node(material, slot[0]) if slot else None
+        for channel, node in MatManifest._channel_file_nodes(material).items():
             map_type = ptk.MapRegistry.resolve_type_from_channel(channel)
-            if node and map_type and node not in found:
+            if map_type and node not in found:
                 found[node] = map_type
         return found
 
@@ -1694,7 +1685,7 @@ class SceneAnalyzer(ptk.LoggingMixin):
 
         The API answers in Maya's internal unit (cm) whatever the UI unit is,
         and the box is transformed by the instance's own world matrix -- so a
-        prop modelled small and scaled up is measured at the size it renders.
+        prop modeled small and scaled up is measured at the size it renders.
         ``polyEvaluate -boundingBox`` is object-space and in UI units, which in
         a meter scene shrank every budget 100x.
         """

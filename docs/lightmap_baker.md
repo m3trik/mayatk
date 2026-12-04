@@ -34,7 +34,7 @@ button sits below both. The Bake page, from top to bottom:
 | **Packing** | **Atlas by Material** (the default): one shared map per material group. **Per-Object**: one map per object at the full Resolution. See [Packing](#packing). Its **camera** button is *Reflection Probe*: on (the default), the bake also captures the room it lit as an HDR, for what a lightmap cannot hold. See [Reflection probe](#reflection-probe). |
 | **Processor** | Which one Arnold renders the bake on. **Auto** uses the GPU wherever Arnold has one, else the CPU; **GPU** and **CPU** force it. A machine setting, so it sits above the Quality group and no preset stores it. |
 | **Resolution** | Map size in pixels (256–4096). It also sets the gutter width. Its **filter** button is *Denoise*: each map is cleaned at the size it ships — the object's own map, or its atlas cell. |
-| **Samples** | Arnold camera (AA) samples per texel, squared. Its button is *Adaptive Sampling*: on a GPU bake the extra samples go only where the map is noisy. It greys out when the Processor is CPU. See [Sampling](#sampling). |
+| **Samples** | Arnold camera (AA) samples per texel, squared. Its button is *Adaptive Sampling*: on a GPU bake the extra samples go only where the map is noisy. It grays out when the Processor is CPU. See [Sampling](#sampling). |
 | **GI Samples** | Indirect diffuse samples, squared. See [Sampling](#sampling). |
 | **Bounces** | Arnold's GI Diffuse Depth. 0 is direct light only; 2–3 light a room's corners and ceiling. |
 | **Output Directory** | Where maps are written. Empty writes to *sourceimages/lightmaps*. A relative path resolves under *sourceimages*; an absolute path is used as-is. The **image** toggle beside the field saves each map [beside its material's textures](#where-the-maps-land); the **open** button opens the folder the maps went to: where the last bake wrote, else this field's folder, else *sourceimages*. |
@@ -99,7 +99,7 @@ renders at the Bake page's Quality.
 | | **Revert…** | Removes the selected objects' lightmap wiring, once confirmed. See [Revert](#revert). |
 | | **Open Folder** | Opens the highlighted map's folder. |
 | Footer | **Select** | Highlights the maps in a state -- Changed, Split, Untracked, Missing, All -- and selects their objects, for the right-click menu. It clears the selection first, so a state with no maps leaves nothing selected. *Changed* selects exactly what a re-bake would redo, not every reader of their maps. |
-| | **Fix All** | Once confirmed, leaves no row needing a fix: reverts a missing map no re-bake renders (its objects hidden or excluded), combines each split, starts tracking the untracked as they stand -- confirming vouches for those maps; Cancel and **Re-Bake** them if they may be out of date -- then re-bakes what changed, a missing map among it. A split whose group has a changed member re-packs with the re-bake instead. The render runs last: cancelling it keeps the rest. |
+| | **Fix All** | Once confirmed, leaves no row needing a fix: reverts a missing map no re-bake renders (its objects hidden or excluded), combines each split, starts tracking the untracked as they stand -- confirming vouches for those maps; Cancel and **Re-Bake** them if they may be out of date -- then re-bakes what changed, a missing map among it. A split whose group has a changed member re-packs with the re-bake instead. The render runs last: canceling it keeps the rest. |
 | Header | **Bake Report** | Opens the full [Bake Report](#bake-report): the whole scene, not a row. |
 
 ### Duplicate materials
@@ -193,8 +193,8 @@ same steps:
    migrated first. Its squeezed lightmap UVs are restored and the rect moves
    into its engine binding, so it still reads its own cell of the old atlas.
 4. Bake white-card irradiance with Arnold: a true-white Lambert rides each
-   shape as Arnold's `-shader` override. Its neighbours keep their real
-   materials, so bounce light and colour bleed are correct. Only a mesh's
+   shape as Arnold's `-shader` override. Its neighbors keep their real
+   materials, so bounce light and color bleed are correct. Only a mesh's
    light onto itself is bounced off white.
 5. Dilate the seams from the texels the UV layout covers, denoise, and write
    each map as a half-float EXR.
@@ -213,7 +213,7 @@ same steps:
    (`LightmapBaker.bake_probe`), unless its switch is off.
 
 Nothing is reverted first. An object keeps its lightmap until its new map is
-written. So objects the bake doesn't finish (cancelled, or failed) keep the
+written. So objects the bake doesn't finish (canceled, or failed) keep the
 map they had, and the footer says how many there are. Excluded objects are
 never touched.
 
@@ -267,11 +267,11 @@ The atlas layout is planned before any ray is traced, and it is **packed**
   group's density (a 30 m corridor wall) folds toward square at its own area,
   so it alone gives up its shape, not everyone's density.
 - **A gutter at every resolution.** Every cell keeps the gutter (2 px, or
-  Resolution / 256) from every neighbour and from the atlas edge, and no cell
+  Resolution / 256) from every neighbor and from the atlas edge, and no cell
   is under 4 px. Every padded cell lies on whole 4 × 4 blocks, the blocks
   BC6H (Unity's HDR lightmaps) and UASTC / ASTC (the web deliverable's KTX2)
   encode, so no block mixes two objects. The tiled layout's gutter shrank with
-  its cell: at 256 px neighbours met at 3 px and a cell under a texel vanished.
+  its cell: at 256 px neighbors met at 3 px and a cell under a texel vanished.
 - **Copies in name order.** Copies of one mesh take equal cells in name
   order, every bake. Maya measures their areas in single precision, and the
   tiled layout ordered cells by that noise, so the same room's baseboards
@@ -289,7 +289,7 @@ The atlas layout is planned before any ray is traced, and it is **packed**
   (`ptk.UvPack.cell_box`) -- narrower than the gutter between objects, and
   clear of bleed through the first mip), and the atlas is planned again from the layouts
   as they now are. A re-lay that would not make its object denser is put
-  back, and so is one whose render is cancelled or fails: that object keeps
+  back, and so is one whose render is canceled or fails: that object keeps
   the map it had, and the layout it was baked on. Measured on the production module: the cabinet's density +24% (its
   body and red door re-laid), the tools +5%. An object of a few thousand
   small parts (the gray door, 2,115 shells) spends most of its cell on those
@@ -392,7 +392,7 @@ To capture it again without re-baking, run
 `LightmapBaker.from_preset("desktop").bake_probe()` and save. Reverting the
 last bake drops it.
 
-A cancelled bake captures no probe, and a probe that fails is logged without
+A canceled bake captures no probe, and a probe that fails is logged without
 losing the bake, which is committed by then. A `<scene>_Probe.exr` held open
 (a viewer, a sync client) costs its name, not the render: the probe lands
 beside it as `<scene>_Probe_1.exr`. A re-bake into another folder sets the old
@@ -414,7 +414,7 @@ camera samples instead:
   This gives the cleanest map and the slowest bake.
 
 So a preset gives the same shadow quality on either processor. The switch
-greys out while the Processor is CPU, which spends its samples the other way.
+grays out while the Processor is CPU, which spends its samples the other way.
 
 **Denoise** (the button on the Resolution field) removes grain (texel-to-texel
 noise). It cannot remove blotches several texels wide; only more samples fix
@@ -558,16 +558,16 @@ the changes would redo, read from it (`LightmapBaker.stale_report`), and
 highlights their maps; **Re-Bake** (right-click a map) then redoes exactly
 that, and **Fix All** does both. Scripted, `LightmapBaker.rebake_changed()`. What counts:
 
-- **Changed objects**: moved, deformed, remodelled, lightmap UVs re-laid,
+- **Changed objects**: moved, deformed, remodeled, lightmap UVs re-laid,
   material regrouped, shown or hidden, or the map missing.
-- **Neighbours**: every baked object near enough to be shaded by a change --
+- **Neighbors**: every baked object near enough to be shaded by a change --
   a changed object, or a static one that arrived, left or changed (the
   Exclude set's included). Near enough is the changed object's own size, at
   least 1% and at most 25% of the room's. An Isolate member's changes reach
   only the Isolate members it carries (the small door in it), at any
   distance.
 - **The lighting**: each map's lights are read again by the rule its bake
-  recorded, so a light moved, re-coloured, dimmed, switched, renamed or
+  recorded, so a light moved, re-colored, dimmed, switched, renamed or
   deleted, one added where the rule reaches (anywhere with Include Scene
   Lighting on), the HDRI or the Bounces stales everything that light lit --
   the whole room when every light lit it. A bake recorded before rules were
@@ -866,7 +866,7 @@ the legacy migration, and `LightmapRecords`. It returns the same
 
 The differences are the renderer's. Cycles has no GI Samples (the panel hides
 that dial): one sample count covers every ray. Its adaptive sampling works on the CPU and the GPU alike, so
-the switch is never greyed out, and it stops a clean texel early instead of
+the switch is never grayed out, and it stops a clean texel early instead of
 adding samples to a noisy one. A hidden mesh bakes (it is shown for its own
 bake) instead of being skipped. Blender's preflight refuses a scene whose
 lights are all hidden from the render or at zero energy, unless the world

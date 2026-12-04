@@ -323,17 +323,22 @@ try:
             face_members,
         )
 
-    # e2e_gone: named warning, no rebuilt network
+    # e2e_gone: named warning; its shader is built from the values it holds,
+    # with no file network (2026-12-03: it kept the carrier's material, and
+    # its metal and roughness with it).
     check(
         "missing-texture material warns BY NAME",
-        any("e2e_gone" in m and "stays untextured" in m for m in records),
+        any(
+            "e2e_gone" in m and "not there to open" in m and "built from its values alone" in m
+            for m in records
+        ),
         [m for m in records if "e2e_gone" in m],
     )
+    gone = [n for n in cmds.ls(type="standardSurface") or [] if n.startswith("e2e_gone")]
+    check("the file-less material is built from its values", len(gone) == 1, gone)
     check(
-        "no ghost network for the file-less material",
-        not [
-            n for n in cmds.ls(type="standardSurface") or [] if n.startswith("e2e_gone")
-        ],
+        "no ghost file network for the file-less material",
+        not [n for g in gone for n in cmds.listHistory(g) or [] if cmds.nodeType(n) == "file"],
     )
 
     # temp hygiene: conversion scratch gone; only the promoted cache remains

@@ -527,6 +527,40 @@ class TestCoreUtils(MayaTkTestCase):
                     pass
         self.assertIn("selection", " ".join(captured.output).lower())
 
+    def test_preserved_frame_puts_the_frame_back_raise_or_not(self):
+        """A block that walks the timeline, or raises part-way, or is a
+        decorated function called twice, leaves the user's frame. Added:
+        2026-12-03
+        """
+        cmds.currentTime(3)
+        with CoreUtils.preserved_frame() as frame:
+            cmds.currentTime(9)
+        self.assertEqual((frame, cmds.currentTime(query=True)), (3, 3))
+        with self.assertRaises(ValueError):
+            with CoreUtils.preserved_frame():
+                cmds.currentTime(12)
+                raise ValueError("mid-walk")
+        self.assertEqual(cmds.currentTime(query=True), 3)
+
+        @CoreUtils.preserved_frame()
+        def walk(to):
+            cmds.currentTime(to)
+
+        walk(5)
+        walk(7)
+        self.assertEqual(cmds.currentTime(query=True), 3)
+
+    def test_preserved_frame_sets_no_frame_it_never_left(self):
+        """Every ``currentTime`` is a whole-scene evaluation: a block that
+        stayed on the frame costs none. Added: 2026-12-03
+        """
+        cmds.currentTime(3)
+        real = cmds.currentTime
+        with patch("mayatk.core_utils._core_utils.cmds.currentTime", wraps=real) as spy:
+            with CoreUtils.preserved_frame():
+                pass
+        self.assertTrue(all(call.kwargs.get("query") for call in spy.call_args_list))
+
     def test_temp_option_vars_sets_then_restores_each_type(self):
         """Each var holds the block's value inside, the user's after -- with
         its own type. Added: 2026-09-26
@@ -611,6 +645,30 @@ class TestCoreUtilsEdgeCases(MayaTkTestCase):
                 self.assertIsInstance(result, list)
         except (RuntimeError, RuntimeError):
             pass  # Expected behavior
+
+
+class TestClashVariant(unittest.TestCase):
+    """``is_clash_variant`` models the name Maya gives a node whose name is taken,
+    as measured on Maya 2025's FBX import. Added: 2026-12-03"""
+
+    def test_a_trailing_number_is_raised(self):
+        self.assertTrue(CoreUtils.is_clash_variant("Crate02", "Crate01"))
+        self.assertTrue(
+            CoreUtils.is_clash_variant("BoxFBXASC046002", "BoxFBXASC046001")
+        )
+        self.assertTrue(CoreUtils.is_clash_variant("ChairFBXASC047", "ChairFBXASC046"))
+        self.assertTrue(CoreUtils.is_clash_variant("pCube10", "pCube1"))
+        self.assertFalse(CoreUtils.is_clash_variant("Crate01", "Crate02"))
+
+    def test_a_number_is_appended_where_there_is_none(self):
+        self.assertTrue(CoreUtils.is_clash_variant("M_test", "M_test"))
+        self.assertTrue(CoreUtils.is_clash_variant("M_test1", "M_test"))
+        self.assertTrue(CoreUtils.is_clash_variant("M_xSG1", "M_xSG"))
+
+    def test_any_other_spelling_is_not(self):
+        self.assertFalse(CoreUtils.is_clash_variant("M_test_extra", "M_test"))
+        self.assertFalse(CoreUtils.is_clash_variant("Other", "M_test"))
+        self.assertFalse(CoreUtils.is_clash_variant("Box\u00b2", "Box"))
 
 
 class TestBoundingBox(MayaTkTestCase):

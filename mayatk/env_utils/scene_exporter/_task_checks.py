@@ -213,7 +213,7 @@ class _TaskChecksMixin(_TaskDataMixin):
         type), naming the residuals rather than blocking the fix. The override
         button skips it like any other check.
 
-        The judgement is pythontk's (``MapFactory.foreign_packings``), asked
+        The judgment is pythontk's (``MapFactory.foreign_packings``), asked
         of the maps the export's materials record names
         (:meth:`MaterialRecords.entries`, the one reader of the scene's
         materials) and keyed by the registry workflow the combobox named --
@@ -1098,8 +1098,8 @@ class _TaskChecksMixin(_TaskDataMixin):
 
         A mesh nobody assigned a material to still exports: Maya hands it
         ``lambert1`` through ``initialShadingGroup``, FBX carries it, and
-        FBX2glTF writes it out as ``Default_Material`` -- an untextured grey
-        with no base colour and **no normal map**. It is invisible in the
+        FBX2glTF writes it out as ``Default_Material`` -- an untextured gray
+        with no base color and **no normal map**. It is invisible in the
         exporter's other checks because nothing about it is missing or
         malformed; the object simply renders wrong, and only in the deliverable.
 
@@ -1452,7 +1452,7 @@ class _TaskChecksMixin(_TaskDataMixin):
         within 0.5 cm, and one at 0.2% (0.003) was exact.
 
         Parameters:
-            tolerance: Maximum |cos(angle)| between normalised local axes.
+            tolerance: Maximum |cos(angle)| between normalized local axes.
                 0 is perfectly orthogonal. Falsy skips the check.
 
         Returns:
@@ -1685,7 +1685,7 @@ class _TaskChecksMixin(_TaskDataMixin):
 
         # Stash for the post-export sidecar write: if the user proceeds (or
         # the level passes the diff), the manifest records the diff accepted.
-        # Tagged with the export path so a cancelled export's diff can never
+        # Tagged with the export path so a canceled export's diff can never
         # attach to a different asset exported later in the same session.
         self._hierarchy_last_diff = {
             "export_path": export_path,

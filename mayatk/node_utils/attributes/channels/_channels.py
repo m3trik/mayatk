@@ -1404,7 +1404,7 @@ class Channels:
     def _freeze_kwargs_for_attrs(cls, attr_names):
         """Translate *attr_names* into ``XformUtils.freeze_transforms`` kwargs.
 
-        Thin wrapper around :meth:`_groups_from_attrs` that materialises
+        Thin wrapper around :meth:`_groups_from_attrs` that materializes
         the result as a ``{group: True}`` dict for ``**kwargs`` spread.
         """
         return {grp: True for grp in cls._groups_from_attrs(attr_names)}

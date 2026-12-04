@@ -18,6 +18,8 @@ try:
 except Exception:
     cmds = mel = None
 
+from mayatk.core_utils._core_utils import CoreUtils
+
 
 class _KeyEditInternal:
     """Private helpers and ``AnimUtils`` method bodies; see the module docstring."""
@@ -78,7 +80,9 @@ class _KeyEditInternal:
         shape,
         only_keyed,
     ):
-        """Body of :meth:`AnimUtils.bake`."""
+        """Body of :meth:`AnimUtils.bake`. A group is named only when
+        ``bakeResults`` keyed a channel in it; a group keyed in part is named
+        whole, since the command returns one count for all of it."""
         # 1. Normalize objects
         if not objects:
             return []
@@ -170,16 +174,42 @@ class _KeyEditInternal:
             run_kwargs = kwargs.copy()
             if attr_tuple is not None:
                 run_kwargs["attribute"] = list(attr_tuple)
+            if not simulation:
+                cls._evaluate_plugs(objs_in_group, attr_tuple)
 
             try:
-                cmds.bakeResults(objs_in_group, **run_kwargs)
-                # bakeResults returns None but does not raise on
-                # success.  Record the objects as successfully baked.
-                results.extend([str(o) for o in objs_in_group])
+                # It returns the number of channels it keyed: 0 when it keyed
+                # none -- an IK chain's solved rotations outside a simulation
+                # bake (measured) -- and then the group is not reported baked.
+                if cmds.bakeResults(objs_in_group, **run_kwargs):
+                    results.extend([str(o) for o in objs_in_group])
             except Exception as e:
                 cmds.warning(f"AnimUtils.bake batch failed: {e}")
 
         return results
+
+    @staticmethod
+    def _evaluate_plugs(objects, attributes) -> None:
+        """Evaluate *attributes* of *objects* (each keyable one when None)
+        once in the normal context, before a plain ``bakeResults``.
+
+        A plain bake reads each plug at its frames in a time context, where a
+        network nothing animates and the scene never evaluated answers its
+        unset value: a still motion path, whose translate loops back through
+        ``transMinusRotatePivot``, keyed its rider at 0 where the path held
+        it at 5 (measured). One evaluation computes it; a plug that changes
+        over time is read again at each frame, so it bakes as before.
+        """
+        plugs = [
+            f"{obj}.{attr}"
+            for obj in objects
+            for attr in (attributes or cmds.listAttr(obj, keyable=True) or [])
+        ]
+        if plugs:
+            try:
+                cmds.dgeval(plugs)
+            except RuntimeError:
+                pass  # what it cannot evaluate, the bake reads as it always did
 
     @classmethod
     def _set_keys_for_attributes(
@@ -337,14 +367,13 @@ class _KeyEditInternal:
                     attr_key_data.setdefault((obj, attr), []).extend(frames)
 
         # Collect every value before any key goes in (a new key reshapes its
-        # neighbours), one scene evaluation per frame for all plugs; then set
+        # neighbors), one scene evaluation per frame for all plugs; then set
         # keys. Both phases scrub the playhead, so restore it regardless.
         plugs_at = {}
         for (obj, attr), frames in attr_key_data.items():
             for frame in frames:
                 plugs_at.setdefault(frame, []).append((obj, attr))
-        original_time = cmds.currentTime(query=True)
-        try:
+        with CoreUtils.preserved_frame():
             frame_values = {}
             for frame in sorted(plugs_at):
                 cmds.currentTime(frame, edit=True)
@@ -372,8 +401,6 @@ class _KeyEditInternal:
                                 continue
                         cmds.setAttr(plug, value)
                         cmds.setKeyframe(plug)
-        finally:
-            cmds.currentTime(original_time, edit=True)
 
     @classmethod
     def _remove_intermediate_keys(

@@ -221,7 +221,7 @@ class _MatrixMath:
                 # caller's convention — this is what makes decompose actually
                 # invert ``from_srt`` (which DOES build its euler in
                 # ``rotate_order``).  Without it the XYZ angles came back
-                # labelled as the requested order: the same three numbers
+                # labeled as the requested order: the same three numbers
                 # describing a different orientation.
                 index = _EULER_ORDER.get(str(rotate_order).lower(), 0)
                 if index:
@@ -484,7 +484,7 @@ class _DagTransforms:
 
         Joint chains: ``cmds.parent`` severs a joint-to-joint
         ``inverseScale`` feed; it is reconnected so segmentScaleCompensate
-        keeps cancelling the OLD parent's scale -- that cancellation is part
+        keeps canceling the OLD parent's scale -- that cancellation is part
         of the local matrix being preserved.
 
         Parameters:
@@ -584,7 +584,7 @@ class _DagTransforms:
             if rewrap and cmds.objExists(rewrap):
                 cmds.delete(rewrap)
         elif rewrap and cmds.objExists(rewrap):
-            # Static-value case: the constant travelled in matrixIn[0].
+            # Static-value case: the constant traveled in matrixIn[0].
             value = cmds.getAttr(f"{rewrap}.matrixIn[0]")
             cmds.delete(rewrap)  # also severs matrixSum -> offsetParentMatrix
             cmds.setAttr(opm_plug, value, type="matrix")

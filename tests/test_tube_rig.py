@@ -1,5 +1,6 @@
 import math
 import unittest
+from unittest import mock
 
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
@@ -160,6 +161,23 @@ class TestTubeRigBuild(unittest.TestCase):
         self.assertIs(TubeRig.for_node(rig.bundle.controls[0]), rig)
         self.assertIs(TubeRig.for_node(tube), rig)
 
+    def test_an_undone_build_leaves_no_rig_behind(self):
+        """The session's registry kept the instance an undone build had made,
+        so the tube still read as rigged: Remove Rig, Rename Rig and Rebind
+        Skin acted on a rig no longer in the scene. Added: 2026-12-03"""
+        was = cmds.undoInfo(query=True, state=True)
+        cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=was)
+        tube = _make_tube()
+        rig = TubeRig.for_build(tube)
+        rig.build(strategy="fk")
+        self.assertIs(TubeRig.for_node(tube), rig)
+        cmds.undo()
+        self.assertIsNone(TubeRig.for_node(tube))
+        cmds.select(tube)
+        self.assertEqual(TubeRig.selected_rigs(), [])
+        self.assertIsNot(TubeRig.for_build(tube), rig)
+
     def test_constrain_end_with_falloff_weights(self):
         """Regression: strategies never recorded the mesh skinCluster, so
         anchor falloff weighting silently no-oped."""
@@ -189,6 +207,98 @@ class TestTubeRigBuild(unittest.TestCase):
             skin[0], f"{tube}.vtx[{end_vtx}]", q=True, transform=str(anchor_joint)
         )
         self.assertGreater(w, 0.05, "no falloff weight applied at the tube end")
+
+
+class TestAFailedBuildLeavesNoHalfRig(unittest.TestCase):
+    """A build that cannot finish raises, and takes down what it made.
+
+    Bug: a ring of edges around the tube reads as one centerline point. Only
+    the anchor strategy refused it: the spline build raised an ``IndexError``
+    with two joints and the rig group left behind, and the FK build reported
+    success over two coincident joints. Any failure past the first step left
+    such a half rig, and a bind that failed was logged while the build reported
+    the rig made, its mesh unbound.
+    """
+
+    def setUp(self):
+        cmds.file(new=True, force=True)
+        self.tube = _make_tube()
+
+    @staticmethod
+    def _fail(*_args, **_kwargs):
+        raise RuntimeError("controls failed")
+
+    def _assert_no_rig(self, rig):
+        self.assertFalse(cmds.ls(type="joint"), "joints left behind")
+        self.assertFalse(cmds.objExists(f"{rig.rig_name}_GRP"), "rig group left behind")
+        self.assertFalse(
+            cmds.ls(cmds.listHistory(self.tube) or [], type="skinCluster"),
+            "the mesh is still bound",
+        )
+
+    def test_a_ring_of_edges_is_refused_by_every_strategy(self):
+        ring = [f"{self.tube}.e[{i}]" for i in range(60, 72)]  # one cross-section
+        for strategy in ("spline", "fk", "anchor"):
+            with self.subTest(strategy=strategy):
+                rig = TubeRig(self.tube, rig_name=f"Ring_{strategy}")
+                with self.assertRaises(ValueError):
+                    rig.build(strategy=strategy, edges=ring)
+                self._assert_no_rig(rig)
+
+    def test_a_failed_build_keeps_what_was_there_before_it(self):
+        """A failed build took down every skinCluster on the mesh and every
+        child of a group the caller supplied, so a skin the mesh already had
+        and the caller's other nodes went with the half rig (measured). It
+        takes down only what it made. Fixed: 2026-12-03"""
+        cmds.select(clear=True)
+        root = cmds.joint(name="char_root_jnt", p=(-6, 0, 0))
+        tip = cmds.joint(name="char_tip_jnt", p=(6, 0, 0))
+        skin = cmds.skinCluster(
+            [root, tip], self.tube, name="char_skinCluster", toSelectedBones=True
+        )[0]
+        grp = cmds.group(empty=True, name="hoses_GRP")
+        cmds.parent(cmds.spaceLocator(name="other_LOC")[0], grp)
+        rig = TubeRig(self.tube, rig_name="Kept", rig_group=grp)
+        with mock.patch.object(TubeRig, "create_spline_controls", self._fail):
+            with self.assertRaises(RuntimeError):
+                rig.build(strategy="spline", num_joints=6)
+        self.assertTrue(cmds.objExists(skin), "the mesh's own skin went")
+        self.assertEqual(cmds.listRelatives(grp, children=True), ["other_LOC"])
+        self.assertEqual(sorted(cmds.ls(type="joint")), sorted([root, tip]))
+        self.assertIsNone(TubeRig.scene_data(grp))
+
+    def test_a_build_that_fails_midway_takes_down_what_it_made(self):
+        rig = TubeRig(self.tube, rig_name="Midway")
+        with mock.patch.object(TubeRig, "create_spline_controls", self._fail):
+            with self.assertRaises(RuntimeError):
+                rig.build(strategy="spline", num_joints=6)
+        self._assert_no_rig(rig)
+
+    def test_a_failed_rebuild_is_one_undo_from_the_rig_it_replaced(self):
+        was = cmds.undoInfo(query=True, state=True)
+        cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=was)
+        rig = TubeRig(self.tube, rig_name="Again")
+        rig.build(strategy="spline", num_joints=6)
+        joints = sorted(cmds.ls(type="joint"))
+        with mock.patch.object(TubeRig, "create_spline_controls", self._fail):
+            with self.assertRaises(RuntimeError):
+                rig.build(strategy="spline", num_joints=6)
+        self._assert_no_rig(rig)
+        cmds.undo()
+        self.assertEqual(sorted(cmds.ls(type="joint")), joints)
+        self.assertTrue(cmds.ls(cmds.listHistory(self.tube) or [], type="skinCluster"))
+
+    def test_a_bind_that_fails_fails_the_build(self):
+        rig = TubeRig(self.tube, rig_name="Unbound")
+        boom = RuntimeError("no bind")
+        with mock.patch.object(SkinUtils, "bind_to_curve", side_effect=boom), mock.patch.object(
+            SkinUtils, "bind", side_effect=boom
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                rig.build(strategy="fk", num_joints=6)
+        self.assertIn("no bind", str(caught.exception))
+        self._assert_no_rig(rig)
 
 
 def _min_surface_distance(mesh, points):
@@ -469,6 +579,17 @@ class TestGetCenterlineUsingEdges(unittest.TestCase):
         max_r = max(math.hypot(p[1], p[2]) for p in pts)
         self.assertLess(max_r, 0.2, f"points off-axis by {max_r:.3f} (radius=1)")
 
+    def test_a_path_begun_mid_tube_comes_back_in_order(self):
+        """The path was walked from the first edge listed: begun mid-tube, it
+        ran to one end and jumped back, and the chain folded over itself.
+        Added: 2026-12-03"""
+        ring = cmds.polySelect(self.tube, q=True, edgeRing=0) or []
+        half = len(ring) // 2
+        edges = [f"{self.tube}.e[{i}]" for i in ring[half:] + ring[:half]]
+        xs = [p[0] for p in TubePath.get_centerline_using_edges(edges)]
+        self.assertGreaterEqual(len(xs), 5)
+        self.assertIn(xs, (sorted(xs), sorted(xs, reverse=True)), xs)
+
 
 class TestTubeRigCleanExport(unittest.TestCase):
     """Hierarchy cleanliness + double-transform guards (pre-existing suite,
@@ -668,7 +789,7 @@ class TestRingCyclicOrder(unittest.TestCase):
         self.assertEqual(TubePath.order_cycle([(0, 1), (1, 2)]), [])
 
     def test_rejects_two_disjoint_cycles(self):
-        """Both cycles pass the every-vertex-has-two-neighbours test; only a
+        """Both cycles pass the every-vertex-has-two-neighbors test; only a
         full traversal proves the edges form ONE ring."""
         edges = [(0, 1), (1, 2), (2, 0), (5, 6), (6, 7), (7, 5)]
         self.assertEqual(TubePath.order_cycle(edges), [])
@@ -683,7 +804,7 @@ class TestEdgeLoopOrientation(unittest.TestCase):
     near one bend on a user-modeled pipe. ``get_edge_loop_centers`` seeded
     from ``all_edges[0]`` assuming it was circumferential; on meshes where
     e[0] is longitudinal the loop/ring traversal transposes and every
-    "cross-section centre" is a longitudinal-strip centroid — a small ring
+    "cross-section center" is a longitudinal-strip centroid — a small ring
     of points around the mesh centroid instead of a path down the tube."""
 
     def setUp(self):
@@ -721,7 +842,7 @@ class TestEdgeLoopOrientation(unittest.TestCase):
     def test_open_angled_tube_ends_stay_on_axis(self):
         """Regression (2026-07-09, live report): on an OPEN tube whose ends
         are cut at an angle, ``_complete_cap_ends`` appended a RIM vertex as
-        the "end centre" (there is no cap for the past-the-end seed to hit,
+        the "end center" (there is no cap for the past-the-end seed to hit,
         and an angled rim projects beyond the end ring's centroid plane) —
         hooking the end joints off-axis toward an opening vertex."""
         tube = _make_tube_longitudinal_first_edge(
@@ -1006,8 +1127,8 @@ def _make_coil(
 ):
     """A helix whose coils pass closer together than its rings are spaced.
 
-    That inequality is the whole point: a nearest-neighbour walk over the
-    ring centres hops to the neighbouring coil instead of the next ring.
+    That inequality is the whole point: a nearest-neighbor walk over the
+    ring centers hops to the neighboring coil instead of the next ring.
     """
     total_ang = turns * 2 * math.pi
 
@@ -1230,8 +1351,8 @@ class TestCoiledTubeCenterline(unittest.TestCase):
     """A tube that passes near itself must still order end-to-end.
 
     Regression: the centerline was re-ordered geometrically with a greedy
-    nearest-neighbour walk. Where a coil's gap is smaller than its ring
-    spacing (a coarsely tessellated hose), that walk hops to the neighbouring
+    nearest-neighbor walk. Where a coil's gap is smaller than its ring
+    spacing (a coarsely tessellated hose), that walk hops to the neighboring
     pass, so the path's "end" lands mid-tube — and the rig builds its END
     control there.
     """
@@ -1276,7 +1397,7 @@ def _make_plug(name="plug", body_first=True, body_y=8.5):
     first in id order rigged a 1-unit chain on the body instead of the cable.
 
     Returns:
-        (mesh, cable_bottom, cable_top): the cable's end centres.
+        (mesh, cable_bottom, cable_top): the cable's end centers.
     """
     # sy=4: three INTERIOR rings (a capped cylinder's rim loops degenerate),
     # so the body yields a valid 3-ring walk of its own, as production's did.
@@ -1330,7 +1451,7 @@ class TestMultiShellCenterline(unittest.TestCase):
         rig.build(strategy="fk", num_controls=3)
         tip_ctrl = rig.bundle.controls[-1]
         rest = _all_vertex_positions(mesh)
-        # The body's every vertex is on its r=0.5 wall (n-gon caps, no centre).
+        # The body's every vertex is on its r=0.5 wall (n-gon caps, no center).
         body = [i for i, p in enumerate(rest) if math.hypot(p[0], p[2]) > 0.35]
         self.assertEqual(len(body), 30)
         tail_rest = om.MVector(*_ws(rig.bundle.joints[-1]))
@@ -1402,10 +1523,10 @@ class TestMultiShellCenterline(unittest.TestCase):
         self.assertGreater(bend, 0.05, "the jacket rode the bend as a rigid stick")
 
     def test_a_flat_fan_cap_adds_no_end_point(self):
-        """A triangle-fan cap's centre vertex lies IN its rim ring's plane.
+        """A triangle-fan cap's center vertex lies IN its rim ring's plane.
 
         Regression (production plugs): the rim was a closed ring, the fan's
-        centre 0.0014 off its centroid -- past the 0.001 dedupe -- so the
+        center 0.0014 off its centroid -- past the 0.001 dedupe -- so the
         path began with a near-zero segment. The parametric skin then found
         the joint stations out of order and fell back to a geodesic bind,
         where bending the TIP control moved every vertex, root end included.
@@ -1414,7 +1535,7 @@ class TestMultiShellCenterline(unittest.TestCase):
         cmds.makeIdentity(tube, apply=True, t=1, r=1, s=1, n=0, pn=1)
         fn = TubePath._mesh_fn(TubePath._resolve_mesh_shape(tube))
         points = fn.getPoints(om.MSpace.kWorld)
-        # The two fan centres are the vertices ON the axis; nudge them just
+        # The two fan centers are the vertices ON the axis; nudge them just
         # past the dedupe distance, as production's were.
         for i, p in enumerate(points):
             if abs(p.x) < 1e-6 and abs(p.z) < 1e-6:
@@ -1669,6 +1790,30 @@ class TestNameCollisionSafety(unittest.TestCase):
             cmds.ls(cmds.listHistory(sibling_tube) or [], type="skinCluster"),
             "sibling mesh lost its bind",
         )
+
+    def test_a_teardown_leaves_a_caller_group_its_own_children(self):
+        """A teardown emptied a group the caller supplied, so the caller's
+        other nodes in it went with the rig (measured). The build records the
+        children it found there, and a teardown leaves those, a rebuild's and
+        an end constraint's nodes going with the rest. Fixed: 2026-12-03"""
+        tube = _make_tube()
+        grp = cmds.group(empty=True, name="hoses_GRP")
+        cmds.parent(cmds.spaceLocator(name="other_LOC")[0], grp)
+        rig = TubeRig(tube, rig_name="Tenant", rig_group=grp)
+        rig.build(strategy="spline", num_joints=6)
+        rig.build(strategy="spline", num_joints=6)  # a rebuild: torn down first
+        anchor = cmds.spaceLocator(name="Tenant_anchor_LOC")[0]
+        cmds.xform(anchor, ws=True, t=(5.5, 0, 0))
+        rig.constrain_end_with_falloff(
+            rig.bundle.joints, anchor, falloff=3.0, joint_index=-1
+        )
+        self.assertIn("other_LOC", cmds.listRelatives(grp, children=True))
+
+        rig.teardown()
+
+        self.assertEqual(cmds.listRelatives(grp, children=True), ["other_LOC"])
+        self.assertFalse(cmds.ls(type="joint"), "a rig joint was left")
+        self.assertIsNone(TubeRig.scene_data(grp))
 
 
 class TestEndConstraints(unittest.TestCase):
@@ -2271,7 +2416,7 @@ class TestCorrugatedDuct(unittest.TestCase):
     The trap: 73 rings of alternating radius with only 12 joints, so no
     joint sits where a rib does. Weights that leak between neighboring
     rings would shear ribs into cones — per-ring integrity vs rest is the
-    metric that sees it (centerline curvature cannot: rib centres stay
+    metric that sees it (centerline curvature cannot: rib centers stay
     on-axis no matter how mangled the ribs are).
     """
 
@@ -2939,6 +3084,23 @@ class TestTweakLayer(unittest.TestCase):
         grp = cmds.ls(f"{rig.rig_name}_tweak_GRP", long=True)[0]
         self.assertEqual(cmds.getAttr(f"{grp}.visibility"), 0)
 
+    def test_controls_vis_hides_the_tweaks_too(self):
+        """``controlsVis`` hides every control: the tweaks, built after the
+        settings control, ignored it."""
+        _tube, rig = self._built("TwVis")
+        settings = f"{rig.rig_name}_settings_CTRL"
+        cmds.setAttr(f"{settings}.controlsVis", 0)
+        shown = [
+            _leaf(t)
+            for t in rig.bundle.tweak_controls
+            if cmds.getAttr(f"{t}.visibility")
+        ]
+        self.assertEqual(shown, [])
+        cmds.setAttr(f"{settings}.controlsVis", 1)
+        self.assertTrue(
+            all(cmds.getAttr(f"{t}.visibility") for t in rig.bundle.tweak_controls)
+        )
+
     def test_teardown_and_step_rerun_sweep_the_layer(self):
         tube, rig = self._built("TwSweep")
         self.assertTrue(cmds.ls(f"{rig.rig_name}_proxy_*"))
@@ -3091,6 +3253,59 @@ class TestRigHardening(unittest.TestCase):
         ws = cmds.xform(str(joints[len(joints) // 2]), q=True, ws=True, s=True)
         self.assertAlmostEqual(ws[0], 2.0, places=3, msg="FK joint double-transforms")
 
+    @staticmethod
+    def _tube_under(scale, name):
+        """A tube parented under a group scaled *scale*, its world size kept
+        (as ``cmds.parent`` keeps it), and the group."""
+        holder = cmds.group(empty=True, name=f"{name}_holder_GRP")
+        cmds.setAttr(f"{holder}.scale", scale, scale, scale, type="double3")
+        return holder, cmds.parent(_make_tube(), holder)[0]
+
+    def test_a_spline_rests_unstretched_under_a_scaled_parent(self):
+        """The stretch divided the curve's world length by the rig group's own
+        scaleX. Under a parent scaled 2x the group is parented at 0.5, so the
+        chain rested stretched 2x (the parametric bind refused its overshooting
+        joints), and a parent scaled after the build stretched it by that
+        scale. The curve is measured in the rig group's space. Fixed:
+        2026-12-03"""
+        holder, tube = self._tube_under(2.0, "ScaledParent")
+        rig = TubeRig(tube, rig_name="ScaledParent")
+        rig.build(strategy="spline", num_joints=-1)
+        joints = [str(j) for j in rig.bundle.joints]
+
+        def stretch():
+            return [round(cmds.getAttr(f"{j}.scaleX"), 4) for j in joints]
+
+        self.assertEqual(stretch(), [1.0] * len(joints), "stretched at rest")
+        cmds.setAttr(f"{holder}.scale", 3.0, 1.0, 1.0, type="double3")
+        self.assertEqual(stretch(), [1.0] * len(joints), "stretched by the parent")
+        x_min, _, _, x_max, _, _ = cmds.exactWorldBoundingBox(tube)
+        self.assertAlmostEqual(x_min, -7.5, places=3)
+        self.assertAlmostEqual(x_max, 7.5, places=3)
+
+    def test_auto_bend_rests_straight_when_the_parent_scales(self):
+        """Auto-bend compared the controls' world distance with the rest
+        length, so a parent scaled down after the build read as compression
+        and bowed the hose at rest. Fixed: 2026-12-03"""
+        holder, tube = self._tube_under(1.0, "BendScale")
+        rig = TubeRig(tube, rig_name="BendScale")
+        rig.build(strategy="spline", num_joints=-1, enable_auto_bend=True)
+        bend = f"{rig.rig_name}_mid_autoBend_GRP"
+        cmds.setAttr(f"{holder}.scale", 0.5, 0.5, 0.5, type="double3")
+        self.assertAlmostEqual(cmds.getAttr(f"{bend}.translateY"), 0.0, places=4)
+
+    def test_an_anchor_rests_unstretched_in_a_scaled_rig_group(self):
+        """The anchor stretch measures in the rig group's space but took its
+        rest length in world, so a rig group the caller hands in, scaled 2x
+        in world, rested at half length. The rest length is the network's own
+        reading. Fixed: 2026-12-03"""
+        holder, tube = self._tube_under(2.0, "AnchorGroup")
+        rig = TubeRig(tube, rig_name="AnchorGroup")
+        rig.rig_group = cmds.group(empty=True, name="AnchorGroup_mine", parent=holder)
+        rig.build(strategy="anchor")
+        start = str(rig.bundle.joints[0])
+        self.assertAlmostEqual(cmds.getAttr(f"{start}.scaleX"), 1.0, places=4)
+
     def test_referenced_rig_is_animatable(self):
         """Build, save, reference into a fresh scene: channel contract
         intact, controls posable, spaces switch, settings proxies live."""
@@ -3239,6 +3454,84 @@ class TestSceneRecord(unittest.TestCase):
             "the copy resolved to the ORIGINAL's mesh; tearing it down would "
             "unbind the original",
         )
+
+    def test_the_original_keeps_its_own_joints_beside_a_copy(self):
+        """A copy's members keep the original's names, so a lookup by name
+        found both chains and took the copy's for the original (its path sorts
+        first): Remove Rig or a rename on the original reached the copy."""
+        tube = _make_tube()
+        rig = TubeRig(tube, rig_name="hose")
+        rig.build(strategy="spline", num_joints=6)
+        grp = cmds.ls("hose_GRP", long=True)[0]
+        cmds.duplicate(grp)
+
+        found = TubeRig.from_scene(grp)
+
+        self.assertTrue(found.joints)
+        self.assertEqual(
+            [j for j in found.joints if not str(j).startswith(grp + "|")], []
+        )
+        self.assertTrue(str(found.ik_handle or grp).startswith(grp))
+
+    def test_a_copy_finds_its_own_chain_by_its_record_name(self):
+        """Ctrl+D names the copy's group ``hose_GRP1``, and its members keep
+        the original's names (``hose_jnt_1``). Its name was the group's leaf
+        less four characters, ``hose_``, which found none of its joints and
+        not its IK handle."""
+        tube = _make_tube()
+        TubeRig(tube, rig_name="hose").build(strategy="spline", num_joints=6)
+        chain = len(TubeRig.from_scene("hose_GRP").joints)
+        copy_grp = cmds.ls(cmds.duplicate("hose_GRP")[0], long=True)[0]
+
+        found = TubeRig.from_scene(copy_grp)
+
+        self.assertEqual(found.rig_name, "hose")
+        self.assertEqual(len(found.joints or []), chain)
+        self.assertEqual(
+            [j for j in found.joints if not str(j).startswith(copy_grp + "|")], []
+        )
+        self.assertTrue(str(found.ik_handle).startswith(copy_grp + "|"))
+
+    def test_removing_a_copy_leaves_the_original_pinned_and_its_controls(self):
+        """A copy's record is the original's, ``mesh_pinned`` included: Remove
+        Rig on the copy unpinned the ORIGINAL's tube (its ``inheritsTransform``
+        back on, its ``offsetParentMatrix`` reset), so it took its parent's
+        motion twice. The copy's controls set lookup, by the name it shares
+        with the original, must not reach the original's set either."""
+        module = cmds.group(empty=True, name="module_GRP")
+        cmds.setAttr(f"{module}.translateY", 5)
+        cmds.setAttr(f"{module}.scale", 2, 2, 2, type="double3")
+        tube = cmds.ls(cmds.parent(_make_tube(), module)[0], long=True)[0]
+        TubeRig(tube, rig_name="hose").build(strategy="spline", num_joints=6)
+        self.assertFalse(
+            cmds.getAttr(f"{tube}.inheritsTransform"), "fixture: the build pins it"
+        )
+        copy_grp = cmds.duplicate("hose_GRP")[0]
+
+        TubeRig.from_scene(copy_grp).teardown()
+
+        self.assertFalse(cmds.getAttr(f"{tube}.inheritsTransform"))
+        self.assertTrue(cmds.objExists("hose_controls_SET"))
+        self.assertTrue(cmds.ls("hose_GRP"))
+
+    def test_renaming_a_copy_renames_it_and_keeps_it_off_the_original(self):
+        """A stamp writes the group's own ``group_uuid``, so renaming a copy
+        made its copied record read as its own, the ORIGINAL's tube with it:
+        ``from_scene`` on the renamed copy resolved the original's mesh, and
+        Remove Rig on it would unbind the original. Named ``hose_``, the
+        rename had renamed none of the copy's members."""
+        tube = _make_tube()
+        TubeRig(tube, rig_name="hose").build(strategy="spline", num_joints=6)
+        original_mesh = cmds.ls(tube, long=True)[0]
+        copy = TubeRig.from_scene(cmds.duplicate("hose_GRP")[0])
+
+        copy.rename("hose2")
+
+        again = TubeRig.from_scene(copy._group_path())
+        self.assertNotEqual(cmds.ls(again.mesh, long=True), [original_mesh])
+        self.assertTrue(cmds.ls("hose2_jnt_1"))
+        self.assertTrue(cmds.ls("hose_jnt_1"), "the original's chain kept its name")
+        self.assertTrue(cmds.objExists("hose_controls_SET"))
 
     def test_a_rig_still_resolves_to_its_own_mesh(self):
         """The identity check must not cost the normal path."""
@@ -3855,7 +4148,9 @@ class TestRigOperationUndo(unittest.TestCase):
         cmds.file(new=True, force=True)
         # Batch/standalone Maya starts with undo recording OFF -- without this
         # every assertion below would pass vacuously.
+        was = cmds.undoInfo(query=True, state=True)
         cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=was)
 
     def _census(self):
         return {n for n in cmds.ls(long=True) if n.split("|")[-1] not in self._SOLVERS}
@@ -4281,7 +4576,9 @@ class TestPanelSelectionApi(unittest.TestCase):
         self.assertIs(TubeRig.for_build(a), rig_a)  # its own rig, found again
 
     def test_undo_step_is_one_undo_for_a_batch(self):
+        was = cmds.undoInfo(query=True, state=True)
         cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=was)
         with TubeRig.undo_step("Tube Rig: Test Batch"):
             cubes = [cmds.polyCube(name=f"batchCube{i}")[0] for i in range(3)]
         self.assertEqual(cmds.undoInfo(q=True, undoName=True), "Tube Rig: Test Batch")
@@ -4336,6 +4633,50 @@ class TestPanelSelectionApi(unittest.TestCase):
         self.assertEqual(count, len(joints))
         self.assertTrue(cmds.objExists(skin))
 
+    def test_a_strategy_no_one_registered_is_refused_at_every_step(self):
+        """A step given a name no strategy registers refuses it before it makes
+        anything, as build does: Create Controls built FK for any such name,
+        and Create Joints and Bind Skin a chain. Added: 2026-12-03"""
+        tube = _make_tube()
+        rig = TubeRig.for_build(tube, rig_name="StepTypo")
+        joints = rig.create_joints("fk", num_joints=6)
+        anchor = cmds.spaceLocator(name="typoAnchor")[0]
+        steps = (
+            ("create_joints", [tube], lambda: rig.create_joints("splin")),
+            (
+                "create_controls_from_selection",
+                [joints[0]],
+                lambda: TubeRig.create_controls_from_selection("splin"),
+            ),
+            (
+                "bind_from_selection",
+                [joints[0], tube],
+                lambda: TubeRig.bind_from_selection("splin"),
+            ),
+            (
+                "constrain_ends_from_selection",
+                [joints[0], anchor],
+                lambda: TubeRig.constrain_ends_from_selection("splin"),
+            ),
+        )
+        for step, selection, call in steps:
+            with self.subTest(step):
+                cmds.select(selection)
+                before = set(cmds.ls(long=True))
+                with self.assertRaises(ValueError) as caught:
+                    call()
+                self.assertIn("Available: anchor, fk, spline", str(caught.exception))
+                self.assertEqual(set(cmds.ls(long=True)), before)
+
+        # A strategy registered for the one-click build alone has no Step 2.
+        cmds.select(joints[0])
+        before = set(cmds.ls(long=True))
+        with mock.patch.dict(TubeRig.STRATEGIES, {"custom": TubeRig.STRATEGIES["fk"]}):
+            with self.assertRaises(ValueError) as caught:
+                TubeRig.create_controls_from_selection("custom")
+        self.assertIn("no step-by-step controls", str(caught.exception))
+        self.assertEqual(set(cmds.ls(long=True)), before)
+
     def test_constrain_ends_takes_one_anchor_per_end(self):
         tube = _make_tube()
         rig = TubeRig.for_build(tube, rig_name="StepEnd")
@@ -4360,6 +4701,22 @@ class TestPanelSelectionApi(unittest.TestCase):
             sorted((e, a) for e, a, _ in results), [("end", "farA"), ("start", "nearA")]
         )
         self.assertTrue(all(joint for _, _, joint in results))
+
+    def test_constrain_ends_refuses_a_mesh_unbound_since_the_build(self):
+        """The handle keeps the name of a skinCluster deleted since: the up-front
+        check passed on it, and the anchor was constrained with no weighting."""
+        tube = _make_tube()
+        rig = TubeRig.for_build(tube, rig_name="StepUnbound")
+        rig.build(strategy="spline", num_joints=6, num_controls=3)
+        joints = [str(j) for j in rig.bundle.joints]
+        cmds.delete(str(rig.skin_cluster))
+        anchor = cmds.spaceLocator(name="unboundA")[0]
+        cmds.xform(anchor, ws=True, t=_ws(joints[0]))
+
+        cmds.select(joints[0], anchor)
+        with self.assertRaises(ValueError) as caught:
+            TubeRig.constrain_ends_from_selection()
+        self.assertIn("Bind Skin", str(caught.exception))
 
     def test_rebind_targets_need_a_rig_in_the_selection(self):
         cmds.select(clear=True)

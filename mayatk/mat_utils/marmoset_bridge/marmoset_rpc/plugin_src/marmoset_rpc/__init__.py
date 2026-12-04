@@ -3,7 +3,7 @@
 """Marmoset Toolbag RPC plugin -- entry point.
 
 Toolbag's plugin loader imports this on startup. The generic half (op registry,
-main-thread marshalling, the HTTP routes :class:`pythontk.RpcClient` speaks) is
+main-thread marshaling, the HTTP routes :class:`pythontk.RpcClient` speaks) is
 :mod:`._rpc_core` -- a **staged verbatim copy** of
 ``pythontk.net_utils.rpc.plugin_core``, because an installed plugin has no
 ``pythontk`` on Toolbag's ``sys.path``. Never edit it here; edit the pythontk
@@ -56,7 +56,7 @@ register = registry.register
 run_on_main_thread = PLUGIN.marshaller.run
 
 # Imported AFTER the names above are bound: the op modules import them from this
-# partially-initialised package, which is what makes `@register` work at import time.
+# partially-initialized package, which is what makes `@register` work at import time.
 # Via `import_ops` rather than a plain `from . import ops`, so a host reload --
 # which rebuilds PLUGIN with an empty registry but leaves the ops submodules
 # cached -- still re-runs the `@register` decorators. A plain import is a cache

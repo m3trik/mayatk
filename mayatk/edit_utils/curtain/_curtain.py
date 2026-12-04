@@ -198,7 +198,7 @@ class CurtainMesh(ptk.CurtainDrape):
         mid_folds: Intensity of **V-folds** that fork down from the hang points
             (``0`` = off). Each apex sits on a seeded ~1/4–1/2 subset of the
             (interior) hang points and its two arms fan out and down into the
-            neighbouring spans — some short, some running nearly to the hem —
+            neighboring spans — some short, some running nearly to the hem —
             interrupting their plain in/out belly the way a heavy gathered drape
             forks below each hook. Each arm creases the cloth **out** at its line
             and **in** to either side (material-conserving), so the fold reads

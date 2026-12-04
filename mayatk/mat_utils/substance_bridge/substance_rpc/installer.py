@@ -55,7 +55,7 @@ class _InstallerInternal(object):
 
     @staticmethod
     def _documents_dir() -> Optional[Path]:
-        """Resolve the user's Documents folder, honouring OneDrive/redirects.
+        """Resolve the user's Documents folder, honoring OneDrive/redirects.
 
         Windows: ``SHGetKnownFolderPath(FOLDERID_Documents)`` -- the same
         API Painter itself uses, so a redirected Documents folder still

@@ -29,11 +29,11 @@ class for both hosts, reaching the API through `self.tk`).
   `emission`, openPBR `emissionLuminance`, StingrayPBS `emissive_intensity`
   (`ShaderAttributeMap.EMISSION_WEIGHT_ATTRS`); Blender's Principled BSDF
   `Emission Strength`. A Lambert, Blinn
-  or Phong glows by its `incandescence` colour: its copy's incandescence is the
-  base's times the weight, keyed per channel, against the base's colour it
+  or Phong glows by its `incandescence` color: its copy's incandescence is the
+  base's times the weight, keyed per channel, against the base's color it
   keeps (`emissiveGroupColour`). Refused by name, before anything changes: a
   base with no emission at all (an emission weight of 0, a black emission
-  colour or incandescence), a mapped incandescence (no weight can scale it),
+  color or incandescence), a mapped incandescence (no weight can scale it),
   a Blender strength a link drives, a shader with no emission (a Diffuse
   BSDF) and an unlit one (an Emission shader, which the delivery states
   unlit, so a weight on it plays nowhere). Weight 1 is the base's own glow.
@@ -41,23 +41,23 @@ class for both hosts, reaching the API through `self.tk`).
   strength times the weight); a keyed copy is the animation's, so `set_weight`
   leaves it and rests only the un-keyed ones. A copy that joins a keyed group
   plays its curve.
-- **Tint and states.** A tint multiplies a copy's emission colour (white: no
-  tint): emission is colour x tint x weight x strength. A state is a named
+- **Tint and states.** A tint multiplies a copy's emission color (white: no
+  tint): emission is color x tint x weight x strength. A state is a named
   tint and weight (`DEFAULT_STATES`: an indicator's *off*, *green*, *blue*,
   *amber*, *red*; `set_states` stores a group's own, as data). `set_tint` /
   `key_tint` rest or key the tint; `set_state` / `key_state` rest or key a
   state, keyed stepped (a state switches, it never fades); on a group with no
   states of its own they store its defaults in the same undo step, and
   `key_states({group: state})` keys several groups in one. The copy keeps the
-  base's colour (`emissiveGroupColour`) and its colour channels are that colour
+  base's color (`emissiveGroupColour`) and its color channels are that color
   times the tint, keyed per channel, so the copy stays in step while tinted
-  and a changed base colour re-keys the tint against the new one on `sync`.
-  Tintable: an unmapped emission colour on a shader with an emission weight
+  and a changed base color re-keys the tint against the new one on `sync`.
+  Tintable: an unmapped emission color on a shader with an emission weight
   (Maya `ShaderAttributeMap.constant_attr`: `emissionColor`, StingrayPBS
   `emissive`; Blender's Principled `Emission Color`). Refused by name: a mapped
-  colour, one with a black channel (no tint lights it), and a Lambert, Blinn
-  or Phong (its colour is its weight's); such a group's default states are its
-  weight's (`WEIGHT_STATES`: *off*, *on*). A white base colour shows each
+  color, one with a black channel (no tint lights it), and a Lambert, Blinn
+  or Phong (its color is its weight's); such a group's default states are its
+  weight's (`WEIGHT_STATES`: *off*, *on*). A white base color shows each
   state's tint as named.
 - **In step with the base.** A copy compares its values and maps with its
   base's (everything but the emission scalar and its tag). A changed base
@@ -75,7 +75,7 @@ class for both hosts, reaching the API through `self.tk`).
 A copy is tagged on its own data: `emissiveGroup` (the group),
 `emissiveGroupBase` (the base) and `emissiveGroupStrength` (the base's
 emission strength the copy was keyed against); a tinted copy adds
-`emissiveGroupColour` (the base colour its tint multiplies) and one with
+`emissiveGroupColour` (the base color its tint multiplies) and one with
 states `emissiveGroupStates` (JSON, `{name: {"tint", "weight"}}`).
 
 | Host | Copy | Tags | Keys |
@@ -97,8 +97,8 @@ tags or the material animation.
   (`EmissiveGroupsModel.render_effect_materials`): `{"material", "channels",
   "emission_color", "emission_strength", "tint"?, "states"?}` -- the channels
   its keys animate (`emission`, its weight; `tint_r`, `tint_g`, `tint_b`, its
-  tint), the colour its weight scales (white over a map; a colour shader's
-  incandescence at strength 1; a tinted copy's base colour), its base's
+  tint), the color its weight scales (white over a map; a color shader's
+  incandescence at strength 1; a tinted copy's base color), its base's
   strength, the tint the delivered material shows (so a reader recovers its
   resting weight) and its named states. `RenderEffects`'s
   producer publishes it beside its node tracks, and its stager stages the
@@ -120,7 +120,7 @@ tags or the material animation.
 
 ## The old tool's scenes
 
-Before 2026-11-07 a group was a mask over a slot: an `emissiveGroups` colour
+Before 2026-11-07 a group was a mask over a slot: an `emissiveGroups` color
 set or an `_EMask` texture, a slot registry on the internal carrier, keyable
 weights on the export carrier and the `emissive_groups` record. That record
 is retired (`ptk.SceneRecords.RETIRED`; the FBX records check names it with
@@ -130,7 +130,7 @@ Groups**). Face-level groups convert exactly, at their default weight, a
 keyed weight becoming the copies' keys; a face in two groups stays in the
 lower slot's, and a group that used the mask texture is reported by name with
 its fix (cut the faces at the source), never guessed. Then the stores, the
-weights, the colour set and both records go.
+weights, the color set and both records go.
 
 ## Panel
 

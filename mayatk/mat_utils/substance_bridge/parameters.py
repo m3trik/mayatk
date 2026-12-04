@@ -45,7 +45,7 @@ from uitk.bridge import (
 # ``BAKE_SOURCE_SET`` row defines) are applied through the plugin --
 # immediately on an open project, otherwise held and replayed when one
 # opens. The rest (normal-map format, project template, tangent mode) are
-# still New Project dialog territory: they are only honoured at project
+# still New Project dialog territory: they are only honored at project
 # *creation*, which the plugin does not drive.
 PARAMS: "dict[str, AttributeSpec]" = {
     # Shared across every hand-off bridge (uitk owns the one spec);

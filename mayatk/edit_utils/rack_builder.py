@@ -18,10 +18,10 @@ Maya geometry, composing existing ecosystem primitives
 re-implementing them.
 
 Units
-    Every dimension in a spec is real-world **millimetres**. The builder emits
-    at ``1 Maya unit = scene_unit_mm`` (default ``10.0`` → centimetres, Maya's
+    Every dimension in a spec is real-world **millimeters**. The builder emits
+    at ``1 Maya unit = scene_unit_mm`` (default ``10.0`` → centimeters, Maya's
     default working unit), so the result is metrically correct and rescales
-    cleanly for a project that works in metres or inches.
+    cleanly for a project that works in meters or inches.
 
 Example
     >>> from mayatk.edit_utils.rack_builder import RackBuilder, RackSpec
@@ -46,16 +46,16 @@ from mayatk.edit_utils.duplicate_grid import DuplicateGrid
 
 
 # -----------------------------------------------------------------------------
-# EIA-310 / IEC 60297 constants (millimetres). Single source of truth — every
+# EIA-310 / IEC 60297 constants (millimeters). Single source of truth — every
 # derived measurement in this module references these, never a magic literal.
 # -----------------------------------------------------------------------------
 class EIA310:
-    """EIA-310-D / IEC 60297-3-100 rack dimensions, in millimetres."""
+    """EIA-310-D / IEC 60297-3-100 rack dimensions, in millimeters."""
 
     U_MM: float = 44.45  # one rack unit (1.75 in)
     PANEL_WIDTH_MM: float = 482.6  # 19 in panel face
     HOLE_SPACING_MM: float = (
-        465.1  # between L/R mounting-flange hole centres (18.312 in)
+        465.1  # between L/R mounting-flange hole centers (18.312 in)
     )
     # Vertical hole pattern within one U, bottom-up (0.5 / 0.625 / 0.625 in),
     # arranged so a U boundary bisects the 0.5 in gap.
@@ -66,7 +66,7 @@ class EIA310:
 
     @classmethod
     def u_to_mm(cls, u: float) -> float:
-        """Rack units → millimetres."""
+        """Rack units → millimeters."""
         return u * cls.U_MM
 
 
@@ -162,7 +162,7 @@ class RackBuilder(ptk.LoggingMixin):
 
     # -- unit helper ------------------------------------------------------
     def _u(self, mm: float) -> float:
-        """Millimetres → Maya units at the spec's scene scale."""
+        """Millimeters → Maya units at the spec's scene scale."""
         return mm / self._s
 
     # -- geometry primitives ---------------------------------------------
@@ -172,7 +172,7 @@ class RackBuilder(ptk.LoggingMixin):
         size_mm: Tuple[float, float, float],
         center_mm: Tuple[float, float, float],
     ) -> str:
-        """A named poly cube of *size* (mm) centred at *center* (mm)."""
+        """A named poly cube of *size* (mm) centered at *center* (mm)."""
         w, h, d = (self._u(v) for v in size_mm)
         # constructionHistory=False returns only [transform] (no polyCube node).
         transform = cmds.polyCube(
@@ -221,7 +221,7 @@ class RackBuilder(ptk.LoggingMixin):
         Builds one aperture at the rail's base, arrays it UP the rail on the
         standard (averaged) pitch via :class:`DuplicateGrid`, then a single
         boolean cut. The rail spans ``[0, frame_h]`` in Y, so the column is
-        anchored to that base — not the rail centre.
+        anchored to that base — not the rail center.
         """
         aperture = self._box(
             f"{rail}_holeSeed",

@@ -1126,6 +1126,44 @@ class TestForeignLayerImport(_AuthoredLayers):
     """What ``import_scene`` owes a layer neither DCC wrote: the motion the file
     states between its samples, and each material under its own name."""
 
+    def test_a_stage_lands_at_the_size_it_states_by_default(self):
+        """mayaUsd converts no unit: a meter stage read as Maya's centimeters
+        landed 100x small (measured 2026-12-02: a CAD master's screw at 0.005
+        for 0.5 cm). ``import_scene`` conforms by default."""
+        from pxr import Gf, UsdGeom
+
+        path, stage = self._new_stage("metres.usda")
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+        UsdGeom.Xform.Define(stage, "/marker").AddTranslateOp().Set(Gf.Vec3d(1, 0, 0))
+        stage.GetRootLayer().Save()
+
+        UsdUtils.import_scene(path)
+        (marker,) = cmds.ls("marker", long=True)
+        self.assertAlmostEqual(cmds.xform(marker, q=True, ws=True, t=True)[0], 100.0, places=4)
+
+    def test_ctrl_z_after_the_import_finds_nothing_to_unpick(self):
+        """Maya's import clears the undo queue and cannot be undone, so the
+        conform recorded after it was a Ctrl+Z that put the stage back at a
+        hundredth of its size."""
+        from pxr import Gf, UsdGeom
+
+        path, stage = self._new_stage("metres_undo.usda")
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+        UsdGeom.Xform.Define(stage, "/marker").AddTranslateOp().Set(Gf.Vec3d(1, 0, 0))
+        stage.GetRootLayer().Save()
+        prior = cmds.undoInfo(q=True, state=True)
+        cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=prior)
+
+        UsdUtils.import_scene(path)
+
+        with self.assertRaises(RuntimeError):  # There are no more commands to undo.
+            cmds.undo()
+        (marker,) = cmds.ls("marker", long=True)
+        self.assertAlmostEqual(cmds.xform(marker, q=True, ws=True, t=True)[0], 100.0, places=4)
+
     def test_sparse_samples_read_as_usd_interpolates_them(self):
         """USD is linear between samples. mayaUsd's reader keys with Maya's
         GLOBAL default tangent, so under the stock ``auto`` a two-sample move

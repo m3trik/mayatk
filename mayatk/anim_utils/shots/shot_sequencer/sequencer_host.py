@@ -495,7 +495,7 @@ class SequencerHost:
 
         Returns True when the walk moved at all.  Every step is checked by
         NAME before it is taken (:attr:`_QUEUE_NOISE`), and the walk stops the
-        moment the top is our own marker or anything unrecognised -- so the
+        moment the top is our own marker or anything unrecognized -- so the
         worst case is that nothing moves and the caller behaves exactly as it
         did before.  If the marker is never reached, everything stepped over
         is put back: those entries were not ours to consume.  The caller holds
@@ -568,7 +568,7 @@ class SequencerHost:
             return False, True
         tag = store.peek_boundary_tag(redo=redo)
         if not isinstance(tag, tuple):
-            return True, True  # untagged (legacy push) — pre-pairing behaviour
+            return True, True  # untagged (legacy push) — pre-pairing behavior
         paired, marker = tag
         if marker != MayaShotsHost.undo_queue_top(redo=redo and bool(paired)):
             return False, True

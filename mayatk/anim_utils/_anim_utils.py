@@ -128,7 +128,7 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         "flat": {"remove_static_curves": True, "remove_flat_keys": True},
         # ... plus filterCurve(keyReducer) within value_tolerance.  Lossy by
         # construction: it removes keys whose absence changes the curve by less
-        # than the tolerance, which is a judgement about the tolerance.
+        # than the tolerance, which is a judgment about the tolerance.
         "simplify": {
             "remove_static_curves": True,
             "remove_flat_keys": True,
@@ -244,7 +244,9 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
                 playback range).
             sample_by: Step size for baking keys.
             preserve_outside_keys: Keep keys outside the bake range.
-            simulation: Perform simulation bake.
+            simulation: Perform simulation bake: step the scene through time.
+                Needed for a plug a solver writes with no wire to follow, such
+                as an IK chain's rotations, which a plain bake leaves unkeyed.
             destination_layer: Target animation layer name.
             remove_baked_attr_from_layer: Remove attributes from source layer.
             bake_on_override_layer: Bake onto the override layer.
@@ -256,7 +258,8 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
             only_keyed: Only bake attributes that already have animation curves.
 
         Returns:
-            List of objects that were baked successfully.
+            The objects of each group ``bakeResults`` keyed a channel in (one
+            group per attribute set). A group it keyed nothing in is left out.
         """
         return cls._bake(
             objects=objects,
@@ -495,7 +498,7 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         safe to offer on a key SELECTION (the shot sequencer's Simplify) as
         well as on a scene.  A per-frame-dense curve (a ``sample_by=1`` bake)
         gets the same boundary-only freeze unscoped: every other survivor
-        keeps neighbours one frame away, where no tangent algorithm can move
+        keeps neighbors one frame away, where no tangent algorithm can move
         a frame.
 
         Removal goes through ``MFnAnimCurve``, recorded on the undo queue by
@@ -980,7 +983,7 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         Applies tangent types in a separate call after angles/weights so that
         type-specific tangents (e.g. stepped) are not overridden by the
         angle/weight values which would implicitly force the type to 'fixed'.
-        A ``lock`` entry is honoured around them: a broken key is unlocked
+        A ``lock`` entry is honored around them: a broken key is unlocked
         before its angles (a unified one would swing its other side with
         each), a unified one locked after.
 
@@ -1980,12 +1983,12 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         That is what makes a shot self-contained: with a key on each of its
         bounds, nothing outside the shot can change what plays inside it, so a
         move that repositions the shot cannot alter its content. Without it,
-        moving a neighbour retimes the segment that spans the boundary -- and
+        moving a neighbor retimes the segment that spans the boundary -- and
         with auto tangents the change reaches back past the boundary into
         frames that never moved.
 
         Only times INSIDE a curve's own key range are inserted at, and that is
-        a correctness rule rather than an optimisation. Outside its keys a
+        a correctness rule rather than an optimization. Outside its keys a
         curve HOLDS (constant extrapolation), so there is no shape there to
         preserve and a rigid move carries the hold with the key that produces
         it -- while asking Maya to insert there is not a shape-preserving

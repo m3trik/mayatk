@@ -491,10 +491,10 @@ class TestRigUtils(MayaTkTestCase):
             self.assertAlmostEqual(a, b, places=4)
 
     def test_create_locator_at_object_places_the_locator_in_a_metre_scene(self):
-        """In a scene working in metres a keyed object's locator sits on its
+        """In a scene working in meters a keyed object's locator sits on its
         pivot, and a group's on its contents' centre: the pivot and the box
         are read in the working unit, the matrix placing the locator is in
-        the internal centimetre -- mixed, the locator landed at 1/100 of the
+        the internal centimeter -- mixed, the locator landed at 1/100 of the
         distance. Fixed: 2026-10-19
         """
         cmds.currentUnit(linear="m")
@@ -531,7 +531,7 @@ class TestRigUtils(MayaTkTestCase):
     def _restore_frozen_rig(self, name, unit, pivot_source):
         """A rig built at (10, 5, 0) cm in a container 300 cm off the origin,
         frozen (the container not), its anchor restored twice with the working
-        unit set to *unit*. Read back in centimetres: the GRP's and LOC's world
+        unit set to *unit*. Read back in centimeters: the GRP's and LOC's world
         rotate pivots, how far any geo vertex moved, what each restore returned.
         """
         container = cmds.group(empty=True, name=f"{name}_container", world=True)
@@ -564,10 +564,10 @@ class TestRigUtils(MayaTkTestCase):
         }
 
     def test_restore_rig_anchors_restores_in_a_metre_scene(self):
-        """In a scene working in metres a frozen rig's anchor comes back where
-        it was, as it does in centimetres: the anchor and the pivots are read
+        """In a scene working in meters a frozen rig's anchor comes back where
+        it was, as it does in centimeters: the anchor and the pivots are read
         and written in the working unit, the GRP's world position off its
-        matrix in the internal centimetre -- mixed, a rig in a container 3 m
+        matrix in the internal centimeter -- mixed, a rig in a container 3 m
         off the origin was thrown ~300 m, and a second restore moved it again.
         Fixed: 2026-10-19
         """
@@ -1070,6 +1070,34 @@ class TestRigUtils(MayaTkTestCase):
         self.assertAlmostEqual(
             cmds.getAttr(f"{bundle.distance_node}.distance"), 14.1421, places=3
         )
+
+    def test_telescope_rig_interiors_scale_once_under_a_scaled_parent(self):
+        """The interiors' driven scale tracked the WORLD distance, which grows
+        with a scaled parent they inherit already: an assembly scaled 2x
+        after the build scaled them 4x while the ends scaled 2x. The distance
+        is measured in the interiors' parent space. Fixed: 2026-12-03"""
+        assembly = cmds.group(empty=True, name="assembly_GRP")
+        base = cmds.parent(cmds.spaceLocator(n="base_loc")[0], assembly)[0]
+        end = cmds.parent(cmds.spaceLocator(n="end_loc")[0], assembly)[0]
+        cmds.setAttr(f"{end}.translateY", 10.0)
+        segs = []
+        for i in range(3):
+            seg = cmds.polyCube(n=f"seg{i + 1}")[0]
+            cmds.setAttr(f"{seg}.translateY", 1 + i * 2)
+            segs.append(cmds.parent(seg, assembly)[0])
+        bundle = TelescopeRig().setup_telescope_rig(
+            base, end, segs, collapsed_distance=2.0
+        )
+
+        cmds.setAttr(f"{assembly}.scale", 2.0, 2.0, 2.0, type="double3")
+        for seg in segs:
+            world = cmds.xform(seg, q=True, ws=True, s=True)[1]
+            self.assertAlmostEqual(world, 2.0, places=3, msg=seg)
+        cmds.setAttr(f"{end}.translateY", 16.0)  # extended, in the assembly
+        self.assertAlmostEqual(cmds.getAttr(f"{segs[1]}.scaleY"), 1.6, places=3)
+        self.assertTrue(bundle.space_nodes)
+        self.assertTrue(TelescopeRig().teardown(bundle))
+        self.assertFalse(cmds.ls(bundle.space_nodes))
 
     def test_telescope_rig_axis_parameter(self):
         """aim_axis remaps the driven scale channel and the lock set."""

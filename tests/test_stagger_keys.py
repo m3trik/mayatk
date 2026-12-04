@@ -16,18 +16,12 @@ import unittest
 
 # Initialize QApplication before importing mayatk to handle UI widgets created at module level
 try:
-    from PySide6.QtWidgets import QApplication
+    from qtpy.QtWidgets import QApplication
 
     if not QApplication.instance():
         app = QApplication([])
 except ImportError:
-    try:
-        from PySide2.QtWidgets import QApplication
-
-        if not QApplication.instance():
-            app = QApplication([])
-    except ImportError:
-        pass
+    pass
 
 import mayatk as mtk
 from mayatk.anim_utils.stagger_keys import StaggerKeys
@@ -380,22 +374,6 @@ class TestStaggerSharedCurves(MayaTkTestCase):
 # functionality has been moved to the shared KeyframeGrouper class.
 
 
-if __name__ == "__main__":
-    try:
-        from PySide6.QtWidgets import QApplication
-
-        if not QApplication.instance():
-            app = QApplication([])
-    except ImportError:
-        try:
-            from PySide2.QtWidgets import QApplication
-
-            if not QApplication.instance():
-                app = QApplication([])
-        except ImportError:
-            pass
-
-
 class TestStaggerSortOrder(MayaTkTestCase):
     """Test that stagger_keys respects time order regardless of selection order."""
 
@@ -639,7 +617,7 @@ class TestStaggerKeepsEachSegmentsShape(MayaTkTestCase):
     keys included: a segment plays after the stagger as it played before.
 
     A boundary key's derived tangent (auto, spline, clamped...) takes its slope
-    from its neighbours, and the layout gives it new ones; where two segments
+    from its neighbors, and the layout gives it new ones; where two segments
     meet at spacing 0 one key also has to stand for both sides, and the key the
     landing replaced took its side's tangent with it (measured 2026-10-11:
     a segment landed on a stationary one's start, auto, 0.74 off on both
@@ -692,7 +670,7 @@ class TestStaggerKeepsEachSegmentsShape(MayaTkTestCase):
 
     def test_invert_at_spacing_0_keeps_both_shapes(self):
         """B (20..30) on 0..10, A (0..10) on 10..20: the seam key and the
-        curve's new ends all take new neighbours."""
+        curve's new ends all take new neighbors."""
         for tangent in ("auto", "spline", "clamped", "linear"):
             cube = self._cube(TestStaggerSegmentReorder.TWO, name="seam_invert")
             self._assert_segments_keep_their_shape(
@@ -726,7 +704,7 @@ class TestStaggerKeepsEachSegmentsShape(MayaTkTestCase):
     def test_a_seam_that_takes_the_later_value_keeps_the_span_before_it(self):
         """C (40..50) ends at 5, B (20..30) starts at 10: laid C, B the seam
         holds B's 10, so C's last span arrives somewhere new -- but C's key at
-        45 keeps its neighbours, and its auto slope re-derived from the new
+        45 keeps its neighbors, and its auto slope re-derived from the new
         value, re-shaping C's FIRST span too (measured on a production scene
         2026-10-11: SOCKET_WRENCH_translateY 0.37 off over a span two keys
         from the seam)."""

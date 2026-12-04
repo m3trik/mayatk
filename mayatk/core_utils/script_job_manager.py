@@ -94,7 +94,7 @@ class ScriptJobManager:
     Ephemeral subscriptions (``ephemeral=True``) are automatically
     removed when a scene-change event (``SceneOpened`` or
     ``NewSceneOpened``) fires, mirroring Maya's ``killWithScene``
-    behaviour without destroying the shared job.
+    behavior without destroying the shared job.
 
     Parameters
     ----------

@@ -29,7 +29,7 @@ class TestAddClip(MayaTkTestCase):
 
     def test_registers_the_path_and_keys_the_span(self):
         track = _events.add_clip("C:/audio/Foot Step.wav", 10, frame_end=30)
-        self.assertEqual(track, "foot_step")  # normalised from the file's stem
+        self.assertEqual(track, "foot_step")  # normalized from the file's stem
         self.assertEqual(_events.get_path(track), "C:/audio/Foot Step.wav")
         self.assertEqual(
             [(e.start, e.stop) for e in _events.read_events(track)], [(10.0, 30.0)]

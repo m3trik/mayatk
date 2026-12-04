@@ -172,8 +172,8 @@ class ArticulatedRigGrab(ptk.LoggingMixin):
         return (eye.x, eye.y, eye.z), (direction.x, direction.y, direction.z)
 
     def _on_press(self, *_: Any) -> None:
-        # The dragger's point and the camera's (API, centimetres) in one unit,
-        # the rig's: a scene working in metres otherwise aims the ray amiss.
+        # The dragger's point and the camera's (API, centimeters) in one unit,
+        # the rig's: a scene working in meters otherwise aims the ray amiss.
         with Units.working_as():
             point = cmds.draggerContext(self.CONTEXT, query=True, anchorPoint=True)
             taken = self.press(*self.ray(point))

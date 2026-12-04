@@ -77,9 +77,9 @@ Preset, Bake Range, Rig Helpers and Verify The Written File hide for USD.
 
 | Section | Row | Default | What it sets |
 |:---|:---|:---|:---|
-| Output | FBX Preset | None | Maya's FBX export preset for the write; its tooltip lists what the chosen preset decides (animation, bake range, audio, embedded media, axis, file type), and the option box opens the preset folder or edits the selected preset. None resets the FBX plug-in to its factory options, then pins what a deliverable needs (embedded media; a GLB's tangents) |
+| Output | FBX Preset | None | Maya's FBX export preset for the write, its tooltip listing what it decides; the option box opens the preset folder or edits the preset. None resets the FBX plug-in to its factory options, then pins what a deliverable needs (embedded media; a GLB's tangents) |
 | | Format | FBX | FBX, GLB, FBX + GLB, or USD |
-| | Units | OFF | The working unit the file is written in, switched back after the write; OFF writes in the scene's own. A preset's own Units do not change it: the FBX plug-in writes the working unit whatever they say |
+| | Units | OFF | The working unit the file is written in, switched back after the write; OFF writes in the scene's own. The FBX plug-in writes the working unit whatever a preset's own Units say |
 | | Auto Set Workspace | on | Points the project and the working directory at the scene's own for the write, so the FBX plug-in finds its textures; both go back after |
 | Scope | Scope | All Scene Objects | All Scene Objects, All Visible Objects (animated visibility counts as visible), or Selected Objects Only |
 | | LODs | As Authored | As Authored, Most Detailed Only (LOD0 alone), or Generate Missing (a LOD group for each mesh that can take one) |
@@ -88,7 +88,7 @@ Preset, Bake Range, Rig Helpers and Verify The Written File hide for USD.
 | Exclude | Groups | `temp` | Top-level groups to leave out: comma-separated name patterns, wildcards allowed; the option box's **Aa** matches case |
 | | HDR Environment | on | Leaves the Arnold skydome out |
 | | Rig Helpers | on | Drops the controls, IK handles and driver joints a bake has made redundant from the written FBX (never from the scene) |
-| | Audio | off | Ships no sound: the audio record and the sound files stay out, and the FBX preset's Audio include is turned off (said when the preset had it on). Off, the preset decides the FBX's own audio layer: a Time Editor clip named by a path beside the file, the absolute path removed |
+| | Audio | off | Ships no sound: the audio record and the sound files stay out, and the FBX preset's Audio include is turned off. Off, the preset decides the FBX's own audio layer: a Time Editor clip, named by a path beside the file |
 
 ## The file name
 
@@ -139,8 +139,8 @@ back; *In Place* keeps them.
 
 Each fix arms a check of its own that runs after it, so a duplicate material,
 a mangled name, a sheared joint, an untied or a fractional key it left behind
-fails the export. Every FBX run also splits the shots into takes, and has no
-row for it (see [What the file carries](#what-the-file-carries)).
+fails the export. Every FBX run also splits the shots into takes, with no row
+for it (see [What the file carries](#what-the-file-carries)).
 
 ## Checks
 
@@ -178,9 +178,8 @@ checks still to run:
 - **Cancel**, also Enter and Esc: stop before anything is written. The log
   names what the run kept (the repairs that had already run).
 
-The banner of an export that went past a failure lists what was overridden.
-One check needs no row and survives Override Checks: the output folder must be
-writable. A run with nobody to ask (a script, a batch) stops on a failed check.
+The banner of an export that went past a failure lists what was overridden. A
+run with nobody to ask (a script, a batch) stops on a failed check.
 
 ## Export
 
@@ -206,10 +205,10 @@ A run, in order:
    The Written File runs if it is on.
 
 The log ends with the **EXPORT SUCCESSFUL** banner: the path, the time, the
-tasks run, the checks passed and any overridden. Every run's full detail,
-down to debug lines, is appended to the scene's own log file in your user
-cache, linked on the run's last line beside *Open containing folder*; a run
-that ships a GLB adds a link that opens it in the WebXR preview.
+tasks run, the checks passed and any overridden. Every run's full detail is
+appended to the scene's own log file in your user cache, linked on the run's
+last line; a run that ships a GLB adds a link that opens it in the WebXR
+preview.
 
 ## What the file carries
 

@@ -327,8 +327,8 @@ class _FakePainter:
 class TestSubstanceRpcPlugin(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Direct-call the ops instead of QTimer-marshalling (no pumped
-        # Qt event loop in the test process -- marshalling would hang).
+        # Direct-call the ops instead of QTimer-marshaling (no pumped
+        # Qt event loop in the test process -- marshaling would hang).
         os.environ["SUBSTANCE_RPC_DISABLE_MAIN_THREAD"] = "1"
         cls.port = _free_port()
         substance_rpc.start_server(port=cls.port)

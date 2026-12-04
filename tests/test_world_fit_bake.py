@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import maya.api.OpenMaya as om2
 import maya.cmds as cmds
+import pythontk as ptk
 
 from base_test import MayaTkTestCase
 
@@ -36,6 +37,45 @@ class _CountingCmds:
 
     def __getattr__(self, name):
         return getattr(self._real, name)
+
+
+class TestWalksHeedEsc(MayaTkTestCase):
+    """Each timeline walk checks the armed cancel scope (Esc on a panel's
+    ``@Cancelable`` slot) before each frame it evaluates, and puts the frame
+    back when it stops. Smart Bake's flatten runs them inside its matrix pass,
+    where Esc went unheard until they ended. Fixed: 2026-12-03
+    """
+
+    def test_each_walk_stops_on_esc_with_the_frame_kept(self):
+        cmds.playbackOptions(min=1, max=10)
+        group = cmds.group(empty=True, name="late")
+        cmds.setKeyframe(group, attribute="translateX", time=1, value=0)
+        cmds.setKeyframe(group, attribute="translateX", time=10, value=4)
+        group = cmds.ls(group, long=True)[0]
+        cube = cmds.ls(
+            cmds.parent(cmds.polyCube(name="loose")[0], group)[0], long=True
+        )[0]
+        cmds.setAttr(f"{cube}.inheritsTransform", False)
+        uuid = cmds.ls(cube, uuid=True)[0]
+        frames = list(range(1, 11))
+        walks = {
+            "sample_locals": lambda: WorldFitBake.sample_locals(
+                [(cube, uuid, group, False)], frames
+            ),
+            "non_inheriting": lambda: WorldFitBake.non_inheriting([cube], frames),
+            "similarity_ancestors": lambda: WorldFitBake.similarity_ancestors(
+                [cube], frames
+            ),
+        }
+        for name, walk in walks.items():
+            with self.subTest(walk=name):
+                cmds.currentTime(1)  # the group at the origin: a walk is owed
+                scope = ptk.CancelScope(name)
+                scope.cancel("esc")
+                with scope.activate():
+                    with self.assertRaises(ptk.OperationCancelled):
+                        walk()
+                self.assertEqual(cmds.currentTime(query=True), 1)
 
 
 class TestNonInheriting(MayaTkTestCase):

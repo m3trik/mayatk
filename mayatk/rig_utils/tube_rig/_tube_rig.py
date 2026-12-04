@@ -15,7 +15,7 @@ import contextlib
 import json
 import math
 import re
-from typing import Callable, Dict, List, Tuple, Optional, Type, Union
+from typing import Callable, Dict, List, Tuple, Optional, Set, Type, Union
 
 try:
     import maya.cmds as cmds
@@ -127,7 +127,7 @@ class _TubeRigInternal(object):
         Y is tried first and ties keep it, so every rig whose run is not
         vertical anywhere keeps the vector it already had and rebuilds
         identically -- this removes the degeneracy without touching the twist
-        behaviour of any rig that was working.
+        behavior of any rig that was working.
 
         Parameters:
             points: World positions along the run, in order (the controls, or
@@ -219,6 +219,16 @@ class _TubeRigInternal(object):
         span_end = _TubeRigInternal._xform_t_ws(joints[-1])
         margin = (sum((span[i] - span_end[i]) ** 2 for i in range(3)) ** 0.5) * 0.01
         return opposite if there < here - margin else joint_index
+
+    @staticmethod
+    def _scene_uuids() -> Set[str]:
+        """Every node's UUID: what a failed build found in the scene. (With no
+        objects, ``cmds.ls(uuid=True)`` lists names, measured.)"""
+        found, nodes = set(), om.MItDependencyNodes()
+        while not nodes.isDone():
+            found.add(om.MFnDependencyNode(nodes.thisNode()).uuid().asString())
+            nodes.next()
+        return found
 
     @staticmethod
     def _long_path(node) -> Optional[str]:
@@ -492,7 +502,6 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             TubeRig._instances[self._mesh_uuid] = self
         self.joints = None
         self.ik_handle = None
-        self.pole_vector = None
         self.skin_cluster = None
         self.start_loc = None
         self.end_loc = None
@@ -545,7 +554,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         rig = cls._instances.get(uuid)
         if rig is None:
             return None
-        if not rig._live_mesh():  # the mesh is gone, so is the instance
+        # The mesh gone, or the rig this instance built (its build undone, the
+        # file reopened without it): a lookup answers from the scene record.
+        if not rig._live_mesh() or rig._rig_gone():
             cls._instances.pop(uuid, None)
             return None
         return rig
@@ -597,6 +608,30 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             return None
         return data if isinstance(data, dict) else None
 
+    #: The record's fields that name other nodes: on a copy, the original's.
+    _NODE_FIELDS = ("mesh_uuid", "mesh_pinned", "caller_children")
+
+    @classmethod
+    def _is_copy(cls, grp) -> bool:
+        """Whether *grp* is a copy ``cmds.duplicate`` made of a rig group: the
+        copy carries the record verbatim, so its ``group_uuid`` names another
+        group. A record with no ``group_uuid`` predates the stamp: its own."""
+        stamped = (cls.scene_data(grp) or {}).get("group_uuid")
+        return bool(stamped) and stamped != TubeRig._uuid(grp)
+
+    @classmethod
+    def _own_record(cls, grp) -> dict:
+        """*grp*'s record as its own: on a copy (:meth:`_is_copy`), without the
+        fields that name nodes (:attr:`_NODE_FIELDS`), which are the ORIGINAL's:
+        its tube, its pinned tube, its group's children. Trusted, Remove Rig on
+        a copy unbound or unpinned the original's tube, and a stamp on the copy
+        (a rename) made them read as the copy's own."""
+        data = cls.scene_data(grp) or {}
+        if cls._is_copy(grp):
+            for key in cls._NODE_FIELDS:
+                data.pop(key, None)
+        return data
+
     def _stamp(self, **fields) -> None:
         """Merge *fields* into the rig group's ``DATA_ATTR`` record.
 
@@ -607,7 +642,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         grp = str(self._rig_group) if self._rig_group else ""
         if not grp or not cmds.objExists(grp):
             return
-        data = self.scene_data(grp) or {}
+        data = self._own_record(grp)
         data.update(fields)
         data["name"] = self.rig_name
         # The group's OWN uuid, so a record can tell whether it is still on the
@@ -669,8 +704,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 stamped = (
                     cmds.ls(f"*.{cls.DATA_ATTR}", objectsOnly=True, long=True) or []
                 )
+                # Each group's own record: a copy's names the original's tube.
                 for grp in stamped:
-                    if (cls.scene_data(grp) or {}).get("mesh_uuid") == mesh_uuid:
+                    if cls._own_record(grp).get("mesh_uuid") == mesh_uuid:
                         return grp
         return None
 
@@ -717,33 +753,32 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         grp = cls._rig_group_of(node)
         if grp is None:
             return None
-        data = cls.scene_data(grp) or {}
+        # A copy's record names none of the original's nodes (_own_record).
+        # Its members keep the original's names, so the record's name still
+        # finds them, under this group only (own() below).
+        data = cls._own_record(grp)
         name = data.get("name") or CoreUtils.leaf_name(grp)[: -len("_GRP")]
-        # A record whose group_uuid is not THIS group arrived by cmds.duplicate,
-        # which copies the attribute verbatim. Its mesh_uuid still names the
-        # ORIGINAL's tube, so trusting it made Remove Rig / Rebind Skin on the
-        # copy act on the original. A record with NO group_uuid predates this
-        # stamp and stays trusted, so rigs already stamped keep resolving.
-        stamped = data.get("group_uuid")
-        is_copy = bool(stamped) and stamped != TubeRig._uuid(grp)
-        if is_copy:
-            name = CoreUtils.leaf_name(grp)[: -len("_GRP")]
         mesh = None
-        if not is_copy and data.get("mesh_uuid"):
+        if data.get("mesh_uuid"):
             mesh = (cmds.ls(data["mesh_uuid"], long=True) or [None])[0]
         if not mesh:
             mesh = cls._bound_mesh(grp)
         rig = cls(mesh or grp, rig_name=name, rig_group=grp)
-        root = cmds.ls(f"{name}_jnt_1", type="joint", long=True) or []
+
+        # By name, but under this group only: a copy's members keep the
+        # original's names, and the copy's path can sort first.
+        def own(*names: str, **kwargs) -> List[str]:
+            found = cmds.ls(*names, long=True, **kwargs) or []
+            return [n for n in found if n.startswith(f"{grp}|")]
+
+        root = own(f"{name}_jnt_1", type="joint")
         if root:
             rig.joints = [str(j) for j in RigUtils.get_joint_chain_from_root(root[0])]
         else:
-            anchors = cmds.ls(
-                f"{name}_start_jnt", f"{name}_end_jnt", type="joint", long=True
-            )
-            rig.joints = anchors or None
+            ends = (f"{name}_start_jnt", f"{name}_end_jnt")
+            rig.joints = own(*ends, type="joint") or None
         rig.skin_cluster = SkinUtils.get_skin_cluster(mesh) if mesh else None
-        rig.ik_handle = (cmds.ls(f"{name}_ikHandle", long=True) or [None])[0]
+        rig.ik_handle = (own(f"{name}_ikHandle") or [None])[0]
         return rig
 
     # ------------------------------------------------------------------
@@ -901,6 +936,25 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             "joints or controls."
         )
 
+    @classmethod
+    def _strategy(cls, name: str) -> Type[TubeStrategy]:
+        """The strategy class *name* registers (:attr:`STRATEGIES`): the check
+        every entry point makes before it makes anything, so a name no strategy
+        registers is refused, never built as a chain or as FK. Mirrored by
+        blendertk's.
+
+        Raises:
+            ValueError: No strategy registers *name*; the message names the ones
+                that do.
+        """
+        strategy_cls = cls.STRATEGIES.get(name)
+        if strategy_cls is None:
+            raise ValueError(
+                f"Unknown tube rig strategy '{name}'. "
+                f"Available: {', '.join(sorted(cls.STRATEGIES))}."
+            )
+        return strategy_cls
+
     @staticmethod
     def _expand_joints(joints: List[str], strategy: str = "spline") -> List[str]:
         """A single joint expanded to its rig's joint set: its chain, or -- for
@@ -981,13 +1035,13 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             List[str]: The joints, root first.
 
         Raises:
-            ValueError: No centerline could be read from the mesh.
+            ValueError: No strategy registers *strategy*, or no centerline could
+                be read from the mesh (:meth:`resolve_centerline`).
         """
+        self._strategy(strategy)
         if strategy == "anchor":
             num_joints = 2
         centerline, num_joints = self.resolve_centerline(num_joints, edges=edges)
-        if not centerline or len(centerline) < 2:
-            raise ValueError("Failed to extract a valid centerline from the tube mesh.")
         if reverse:
             centerline = list(centerline)[::-1]
         joint_radius, _ = self.resolve_sizes(centerline, radius)
@@ -1028,9 +1082,17 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             names.
 
         Raises:
-            ValueError: The selection holds no fitting chain, or the chain
-                already has controls (the message says what to do instead).
+            ValueError: No strategy registers *strategy*, or it has no
+                step-by-step controls (one registered for the one-click build),
+                the selection holds no fitting chain, or the chain already has
+                controls (the message says what to do instead).
         """
+        cls._strategy(strategy)
+        if strategy not in ("spline", "anchor", "fk"):  # the branches below
+            raise ValueError(
+                f"Strategy '{strategy}' has no step-by-step controls; build it "
+                "in one click (TubeRig.build)."
+            )
         joints = cls._selected_joints(strategy)
         if not joints:
             raise ValueError(
@@ -1076,7 +1138,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 joints, size=size, enable_stretch=enable_stretch
             )
             kind = "Anchor"
-        else:
+        else:  # "fk"
             controls = rig.create_fk_controls(
                 joints, size=size, num_controls=num_controls
             )
@@ -1101,9 +1163,11 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             tuple: ``(mesh, joint_count, skin)`` -- leaf names, for a report.
 
         Raises:
-            ValueError: The selection is not ``[root joint] -> [tube mesh]``.
+            ValueError: The selection is not ``[root joint] -> [tube mesh]``,
+                or no strategy registers *strategy*.
             RuntimeError: The bind itself failed.
         """
+        cls._strategy(strategy)
         sel = cmds.ls(selection=True, flatten=True) or []
         if len(sel) < 2:
             raise ValueError(
@@ -1168,8 +1232,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
         Raises:
             ValueError: The selection is not a root joint plus one or two
-                anchors at different ends, or the rig is not bound yet.
+                anchors at different ends, the rig is not bound yet, or no
+                strategy registers *strategy*.
         """
+        cls._strategy(strategy)
         sel = cmds.ls(selection=True, flatten=True) or []
         root = (cmds.ls(sel[:1], type="joint", flatten=True) or []) if sel else []
         anchors = [s for s in sel[1:] if not cmds.ls(s, type="joint")]
@@ -1191,8 +1257,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             )
 
         rig = cls.for_build(joints[0], rig_name=rig_name)
-        # Falloff weighting needs a bound mesh — fail up front with the fix.
-        bound = rig.skin_cluster or (
+        # Falloff weighting needs a bound mesh — fail up front with the fix. The
+        # handle can still name a skinCluster deleted since the build.
+        recorded = rig.skin_cluster
+        bound = (recorded if recorded and cmds.objExists(str(recorded)) else None) or (
             cmds.listConnections(f"{joints[0]}.worldMatrix[0]", type="skinCluster")
         )
         if not bound:
@@ -1248,12 +1316,25 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
     def _owns_group(self, grp: str) -> bool:
         """True when *grp* was created by ``rig_group`` (so ``teardown`` may
-        delete the node); a caller-supplied group is emptied and kept instead.
-        Records older than the marker were always auto-named."""
+        delete the node); a caller-supplied group is kept instead, and only
+        the rig's children leave it (:meth:`_rig_children`). Records older
+        than the marker were always auto-named."""
         data = self.scene_data(grp) or {}
         return bool(
             data.get("owned_group", CoreUtils.leaf_name(grp) == f"{self.rig_name}_GRP")
         )
+
+    def _rig_children(self, grp: str) -> List[str]:
+        """The children of *grp*, a group the caller supplied, that are this
+        rig's: all but the caller's own, the ones ``build`` found there. A
+        record without that list (one from before it, or a copy's, which
+        :meth:`_own_record` leaves out) cannot tell them apart: every child."""
+        children = cmds.listRelatives(grp, children=True, fullPath=True) or []
+        theirs = self._own_record(grp).get("caller_children")
+        if theirs is None:
+            return children
+        theirs = set(theirs)
+        return [c for c in children if TubeRig._uuid(c) not in theirs]
 
     def _group_path(self) -> Optional[str]:
         """Long path of the rig group if it EXISTS — never creates it (the
@@ -1282,6 +1363,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         SHAPE, and only from that shape do the shading engine and its materials
         become reachable. Stopping at DAG keeps a same-stem shader out of the
         work set. Callers apply the name prefix as a FILTER, never as the search.
+
+        A copy (:meth:`_is_copy`) owns its group's subtree alone: Maya copies
+        no DG node with it, and the one its members reach is the original's
+        control set, which Maya puts the copy's controls in.
         """
         members = set()
         grp = self._group_path()
@@ -1290,6 +1375,8 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             members.update(
                 cmds.listRelatives(grp, allDescendents=True, fullPath=True) or []
             )
+            if self._is_copy(grp):
+                return [n for n in members if cmds.objExists(n)]
         mesh = self._live_mesh()
         if mesh:
             shape = NodeUtils.get_shape(mesh)
@@ -1303,10 +1390,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
         # Seed from the rig's DAG members, then close over DG nodes only.
         #
-        # A neighbour is always RECORDED, but only a prefixed one is EXPANDED. The
+        # A neighbor is always RECORDED, but only a prefixed one is EXPANDED. The
         # rig names everything it creates after itself -- the premise the old name
         # sweep rested on -- so its whole DG network is prefixed and this reaches
-        # all of it, while an unprefixed neighbour is a dead end rather than a
+        # all of it, while an unprefixed neighbor is a dead end rather than a
         # doorway. Without that bound the walk is only INCIDENTALLY bounded:
         # measured clean today (an animCurveTL has no explicit time input, so time1
         # is never reached), but a driven key or an expression bridges to shared
@@ -1374,7 +1461,6 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         for attr in (
             "joints",
             "ik_handle",
-            "pole_vector",
             "skin_cluster",
             "start_loc",
             "end_loc",
@@ -1544,13 +1630,25 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             self._teardown_scene()
             self._teardown_reset()
 
-    def _teardown_scene(self) -> None:
-        """Delete this rig's scene nodes — the destructive half of ``teardown``."""
+    def _teardown_scene(self, keep: Optional[Set[str]] = None) -> None:
+        """Delete this rig's scene nodes — the destructive half of ``teardown``.
+
+        Parameters:
+            keep: The UUIDs a failed ``build`` found in the scene before it
+                ran: none is its to delete, so a skin the mesh already had and
+                a caller's group, with its other children, stay.
+        """
+        keep = keep or set()
+
+        def made(nodes) -> List[str]:
+            return [n for n in nodes if TubeRig._uuid(n) not in keep]
+
         mesh = self._live_mesh()
         if mesh:
             shape = NodeUtils.get_shape(mesh)
             if shape:
-                for sc in cmds.ls(cmds.listHistory(shape) or [], type="skinCluster"):
+                skins = cmds.ls(cmds.listHistory(shape) or [], type="skinCluster")
+                for sc in made(skins):
                     cmds.delete(sc)
 
         grp_long = self._group_path()
@@ -1567,11 +1665,11 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         # stem, and a material named 'cable_rubber_MAT' beside a rig called
         # 'cable' is a DG node, so tearing the rig down deleted the shader.
         self._report(f"Removing rig {self.rig_name}: deleting utility nodes…")
-        mine = [
+        mine = made(
             n
             for n in self._owned_members(self.rig_name)
             if not cmds.ls(n, type="dagNode")
-        ]
+        )
         if mine:
             # One command for the whole set: Maya resolves the inter-node
             # dependencies itself (a dagPose going with its skinCluster, ...).
@@ -1579,14 +1677,13 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
         self._report(f"Removing rig {self.rig_name}: deleting joints and controls…")
         if grp_long and cmds.objExists(grp_long):
-            if self._owns_group(grp_long):
+            if self._owns_group(grp_long) and made([grp_long]):
                 cmds.delete(grp_long)
             else:
-                # A caller-supplied group is theirs: hand it back empty and
-                # without the record; the next build goes into it again.
-                children = (
-                    cmds.listRelatives(grp_long, children=True, fullPath=True) or []
-                )
+                # A caller-supplied group is theirs (as is one a failed build
+                # found): hand it back without the rig's children and record,
+                # its own children in place; the next build goes into it again.
+                children = made(self._rig_children(grp_long))
                 if children:
                     cmds.delete(children)
                 if cmds.attributeQuery(self.DATA_ATTR, node=grp_long, exists=True):
@@ -1605,7 +1702,6 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         ``teardown``, split from the scene half only to keep either readable."""
         self.joints = None
         self.ik_handle = None
-        self.pole_vector = None
         self.skin_cluster = None
         self.start_loc = None
         self.end_loc = None
@@ -1624,6 +1720,11 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         collapses into a single entry on Maya's undo queue, so one Ctrl+Z
         reverts it whether it was run from the UI or from a script.
 
+        A build that cannot finish takes down what it made before its error
+        is raised, so no half rig is left behind, and only that: a skin the
+        mesh already had, or a caller's group and its other children, stay.
+        A rig it replaced is that one Ctrl+Z away.
+
         Args:
             strategy (str): The rigging strategy to use — a key of
                 ``STRATEGIES`` ("spline", "anchor", "fk").
@@ -1632,14 +1733,13 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 operation, so this is what tells the user it is working rather
                 than hung. Wire a footer with ``sb.progress_adapter(update)``.
             **kwargs: Additional arguments for the build process.
+
+        Raises:
+            ValueError: No strategy registers *strategy* (:meth:`_strategy`),
+                or no centerline could be read (:meth:`resolve_centerline`).
+            RuntimeError: A step failed, the bind among them (:meth:`skin_mesh`).
         """
-        strategy_cls = self.STRATEGIES.get(strategy)
-        if strategy_cls is None:
-            raise NotImplementedError(
-                f"Strategy '{strategy}' not implemented. "
-                f"Available: {', '.join(sorted(self.STRATEGIES))}."
-            )
-        strat = strategy_cls()
+        strat = self._strategy(strategy)()
 
         with self._reporting(progress):
             existing_grp = self._rig_group or f"{self.rig_name}_GRP"
@@ -1651,7 +1751,21 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 self._report(f"Rebuilding {self.rig_name}: removing previous rig…")
                 self.teardown()
 
-            self.bundle = strat.build(self, **kwargs)
+            # What the scene holds now is not the strategy's to take down.
+            before = self._scene_uuids()
+            try:
+                self.bundle = strat.build(self, **kwargs)
+            except BaseException:
+                # What the strategy made goes; its own error is what the
+                # caller sees, so a failed cleanup is only logged.
+                try:
+                    self._teardown_scene(keep=before)
+                except Exception as error:
+                    self.logger.warning(
+                        f"Could not remove the partial rig {self.rig_name}: {error}"
+                    )
+                self._teardown_reset()
+                raise
             # Scene record: the strategy and every plain-valued option, so a
             # later session can rebuild with the same settings (``edges`` is a
             # transient selection and is not recorded).
@@ -1663,6 +1777,16 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                     if isinstance(v, (bool, int, float, str))
                 },
             )
+            grp = self._group_path()
+            if grp and not self._owns_group(grp):
+                # A caller's group: its own children, there before the build,
+                # are what a teardown leaves (_rig_children).
+                children = cmds.listRelatives(grp, children=True, fullPath=True)
+                self._stamp(
+                    caller_children=[
+                        u for u in map(TubeRig._uuid, children or ()) if u in before
+                    ]
+                )
 
             # Populate legacy attributes for backward compatibility
             self.joints = self.bundle.joints
@@ -1715,8 +1839,8 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
     ) -> Tuple[List, int]:
         """Extract this rig's tube centerline.
 
-        Single source for the extraction parameters so the step-by-step UI
-        and the one-click strategies stay in lock-step.
+        Single source for the extraction parameters, and the guard, so the
+        step-by-step UI and the one-click strategies stay in lock-step.
 
         Parameters:
             num_joints: Requested joint count; ``-1`` = one per edge loop.
@@ -1724,14 +1848,28 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
         Returns:
             Tuple of (centerline_points, resolved_num_joints).
+
+        Raises:
+            ValueError: Fewer than two points were found: no chain runs
+                along one (a ring of edges around the tube reads as one).
         """
-        return TubePath.get_centerline(
+        points, count = TubePath.get_centerline(
             self.mesh,
             num_joints=num_joints,
             precision=50,
             edges=edges,
             rings=None if edges else self._cross_sections(),
         )
+        if len(points) < 2:
+            found = f"{len(points)} centerline point{'s' if len(points) != 1 else ''}"
+            raise ValueError(
+                f"The selected edges give {found}: select edges that run along "
+                "the tube (a ring of edges around it reads as one point)."
+                if edges
+                else f"Found {found} on '{CoreUtils.leaf_name(str(self.mesh))}': "
+                "select edges that run along the tube to give it its path."
+            )
+        return points, count
 
     def _cross_sections(self) -> List[List[int]]:
         """This rig's mesh cross-section rings, extracted once per topology.
@@ -1739,7 +1877,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         Three build steps read the rings — centerline, end frames, skin
         stations — and each re-ran the ``polySelect`` loop walk, the one
         extraction cost that scales with mesh density. Keyed on the shape
-        and its vertex/edge/face counts so a re-modelled tube re-extracts.
+        and its vertex/edge/face counts so a re-modeled tube re-extracts.
         Empty without a resolvable mesh (a rig built from a bare joint).
         """
         shape = TubePath._resolve_mesh_shape(self.mesh)
@@ -1988,7 +2126,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         centerline: Optional[List] = None,
         skinning_method: str = "dqs",
         mesh: Optional[str] = None,
-    ) -> Optional[str]:
+    ) -> str:
         """Smooth-bind the mesh to *joints* and record the skinCluster
         (``constrain_end_with_falloff`` and re-builds depend on it).
 
@@ -2009,6 +2147,13 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         rides the mesh's parent, so the skin alone must carry the mesh —
         a mesh whose transform also inherits that motion is transformed
         twice. ``teardown`` restores inheritance.
+
+        Returns:
+            str: The skinCluster.
+
+        Raises:
+            RuntimeError: Neither bind could be made; the mesh is left unbound
+                and its pin released.
         """
         joints = [str(j) for j in joints]
         mesh = str(mesh) if mesh else str(self.mesh)
@@ -2044,7 +2189,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 if rings:
                     # A combined mesh's other COMPACT shells (a plug's
                     # connector and body) bind as rigid groups, one station
-                    # each; compact = within one bone length of their centre,
+                    # each; compact = within one bone length of their center,
                     # so a jacket running the tube's length still bends.
                     points = [
                         om.MVector(*_TubeRigInternal._xform_t_ws(j)) for j in joints
@@ -2090,9 +2235,11 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 name=name,
             )
         except Exception as e:
-            self.logger.warning(f"Failed to skin mesh: {e}")
             self._release_mesh_pin()
-            return None
+            raise RuntimeError(
+                f"Could not bind '{CoreUtils.leaf_name(mesh)}' to {len(joints)} "
+                f"joints: {e}"
+            ) from e
         self._set_mesh_display_locked(True)
         return self.skin_cluster
 
@@ -2141,7 +2288,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         Raises:
             ValueError: The rig has no resolvable mesh, or fewer than two
                 joints to bind to.
-            RuntimeError: The bind itself failed (see the Script Editor).
+            RuntimeError: The bind itself failed (:meth:`skin_mesh`).
         """
         if mesh is not None:
             candidate = str(mesh)
@@ -2192,10 +2339,6 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             centerline=centerline,
             skinning_method=skinning_method,
         )
-        if not skin_cluster:
-            raise RuntimeError(
-                f"Rebind failed for '{self.rig_name}' — see the Script Editor."
-            )
         # Upgrade a legacy rig on the way out: stamping the record now means
         # the NEXT time this tube's bind is destroyed it resolves back to its
         # rig on its own, so the explicit pairing is a one-time cost.
@@ -2213,7 +2356,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         curve_name = f"{self.rig_name}_ik_curve"
         # ``centerline`` may contain ``om.MPoint`` instances; cmds.curve
         # wants flat (x, y, z) tuples. Edit points (not CVs) — the curve must
-        # pass through the centerline or spline IK drags joints off-centre.
+        # pass through the centerline or spline IK drags joints off-center.
         points = [(float(p[0]), float(p[1]), float(p[2])) for p in centerline]
         curve = cmds.curve(ep=points, d=degree, name=curve_name)
         # Under the rig group for tidiness only. ``relative`` keeps the
@@ -2543,6 +2686,30 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         for chain in chains if chains is not None else [controls]:
             _TubeRigInternal._chain_controller_tags([str(c) for c in chain])
         self._register_in_control_set(controls)
+        self._follow_controls_vis(controls)
+
+    def _follow_controls_vis(
+        self, controls: List[str], settings: Optional[str] = None
+    ) -> None:
+        """Wire each control's visibility to the *settings* control's
+        ``controlsVis`` (default: this rig's, once there is one): a control
+        built after it (the tweak layer) otherwise ignored the switch that
+        hides every control. The channel policy hides ``v`` but leaves it
+        connectable for this."""
+        settings = settings or f"{self.rig_name}_settings_CTRL"
+        if not cmds.objExists(settings) or not cmds.attributeQuery(
+            "controlsVis", node=settings, exists=True
+        ):
+            return
+        for ctrl in controls:
+            if CoreUtils.leaf_name(ctrl) == CoreUtils.leaf_name(settings):
+                continue
+            try:
+                cmds.connectAttr(
+                    f"{settings}.controlsVis", f"{ctrl}.visibility", force=True
+                )
+            except RuntimeError:
+                pass  # a visibility locked by hand keeps its own value
 
     @CoreUtils.undoable
     def create_settings_control(self, size: float = 1.0) -> str:
@@ -2626,22 +2793,13 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         )
         cmds.setAttr(f"{ctrl}.meshDisplay", channelBox=True)
 
-        # controlsVis drives every registered control's (hidden, unlocked)
-        # visibility — the policy hides ``v`` but deliberately leaves it
-        # connectable for exactly this.
+        # controlsVis drives every registered control's visibility: those
+        # built so far here, and each one built later as it is finalized.
         set_name = f"{self.rig_name}_controls_SET"
         members = (
             cmds.sets(set_name, query=True) or [] if cmds.objExists(set_name) else []
         )
-        for member in members:
-            if CoreUtils.leaf_name(member) == CoreUtils.leaf_name(ctrl):
-                continue
-            try:
-                cmds.connectAttr(
-                    f"{ctrl}.controlsVis", f"{member}.visibility", force=True
-                )
-            except RuntimeError:
-                pass
+        self._follow_controls_vis(members, settings=ctrl)
 
         # jointsVis: drive the joint roots (chains inherit visibility).
         joint_roots = []
@@ -2681,6 +2839,16 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         if first:
             _TubeRigInternal._chain_controller_tags([ctrl, first])
         return ctrl
+
+    def _rig_gone(self) -> bool:
+        """Whether every node this instance built is gone -- its joints and
+        its group: a build undone, a file reopened without it. One that has
+        built nothing yet has not gone. Its group is read as recorded, never
+        through :attr:`rig_group`, which makes one."""
+        built = [str(j) for j in (self.joints or []) if j]
+        if self._rig_group:
+            built.append(str(self._rig_group))
+        return bool(built) and not any(cmds.objExists(node) for node in built)
 
     def _live_mesh(self) -> Optional[str]:
         """``self.mesh`` as a path that exists NOW — refreshed by UUID when the
@@ -2733,7 +2901,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
     def _release_mesh_pin(self) -> None:
         """Undo ``_pin_mesh`` for the mesh this rig pinned (no-op otherwise)."""
-        key = (self.scene_data(self._group_path()) or {}).get("mesh_pinned")
+        key = self._own_record(self._group_path()).get("mesh_pinned")
         if not key:
             return
         for mesh in cmds.ls(key, long=True) or []:
@@ -2754,7 +2922,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         """
         world = om.MMatrix(cmds.xform(str(node), q=True, ws=True, m=True))
         mesh = str(mesh) if mesh and cmds.objExists(str(mesh)) else None
-        key = (self.scene_data(self._group_path()) or {}).get("mesh_pinned")
+        key = self._own_record(self._group_path()).get("mesh_pinned")
         if not (mesh and key and key == TubeRig._uuid(mesh)):
             return world
         parent = NodeUtils.get_parent(mesh, type=None, full_path=True)
@@ -2806,7 +2974,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
         A ``<rig>_<role>_space_GRP`` inserts directly above the control's
         offset group — BELOW any follow or auto-bend groups, so those keep
-        composing in local mode and are exactly cancelled in world/custom
+        composing in local mode and are exactly canceled in world/custom
         mode (a world-pinned mid control stops following the ends, which is
         what pinning means). Local mode is a bit-exact no-op: the switch
         passes identity until a non-local space is selected
@@ -3043,7 +3211,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         # Fit each control to the gap between the joints it sits BETWEEN --
         # the span stride, not the joint stride, now that one control can
         # cover several joints. A control wider than that gap swallows its
-        # neighbour and the chain reads as one solid blob with nothing
+        # neighbor and the chain reads as one solid blob with nothing
         # individually pickable (reported as "this rig has no controls").
         anchors = [joints[s[0]] for s in spans]
         stride = [
@@ -3417,52 +3585,15 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         cmds.orientConstraint(end_ctrl, j2, mo=True)
 
         if enable_stretch:
-            # Measure the control distance in the rig's local space via
-            # multMatrix so scaling the rig group can't double-transform.
-            start_local_mm = cmds.createNode(
-                "multMatrix", name=f"{self.rig_name}_start_local_MM"
-            )
-            cmds.connectAttr(
-                f"{str(start_ctrl)}.worldMatrix[0]",
-                f"{start_local_mm}.matrixIn[0]",
-                force=True,
-            )
-            cmds.connectAttr(
-                f"{rig_grp}.worldInverseMatrix[0]",
-                f"{start_local_mm}.matrixIn[1]",
-                force=True,
-            )
-
-            end_local_mm = cmds.createNode(
-                "multMatrix", name=f"{self.rig_name}_end_local_MM"
-            )
-            cmds.connectAttr(
-                f"{str(end_ctrl)}.worldMatrix[0]",
-                f"{end_local_mm}.matrixIn[0]",
-                force=True,
-            )
-            cmds.connectAttr(
-                f"{rig_grp}.worldInverseMatrix[0]",
-                f"{end_local_mm}.matrixIn[1]",
-                force=True,
-            )
-
-            dist_node = cmds.createNode("distanceBetween", name=f"{self.rig_name}_dist")
-            cmds.connectAttr(
-                f"{start_local_mm}.matrixSum", f"{dist_node}.inMatrix1", force=True
-            )
-            cmds.connectAttr(
-                f"{end_local_mm}.matrixSum", f"{dist_node}.inMatrix2", force=True
-            )
-
-            initial_dist = (end_pos - start_pos).length()
-
+            distance = self._rig_space_distance(start_ctrl, end_ctrl, "dist")
             norm_md = cmds.createNode(
                 "multiplyDivide", name=f"{self.rig_name}_scale_MD"
             )
             cmds.setAttr(f"{norm_md}.operation", 2)  # Divide
-            cmds.connectAttr(f"{dist_node}.distance", f"{norm_md}.input1X", force=True)
-            cmds.setAttr(f"{norm_md}.input2X", initial_dist)
+            cmds.connectAttr(distance, f"{norm_md}.input1X", force=True)
+            # The rest length is the network's own reading, in the rig's
+            # space: a world one is off by any scale the rig group carries.
+            cmds.setAttr(f"{norm_md}.input2X", cmds.getAttr(distance))
 
             # Start joint scales to stretch toward end
             cmds.connectAttr(f"{norm_md}.outputX", f"{j1}.scaleX", force=True)
@@ -3478,6 +3609,27 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         self._finalize_controls([start_ctrl, end_ctrl])
         self.create_settings_control(size=size)
         return [start_ctrl, end_ctrl]
+
+    def _rig_space_distance(self, start: str, end: str, stem: str) -> str:
+        """The plug of a ``distanceBetween`` measuring *start* to *end* in the
+        rig group's space, named ``<rig>_<stem>``.
+
+        A world distance grows and shrinks with any scale above the rig (the
+        mesh's parent, which the group sits under, or the group itself), and
+        everything inside the rig inherits that scale already: a network fed
+        the world distance applies it twice.
+        """
+        rig_grp = str(self.rig_group)
+        dist_node = cmds.createNode("distanceBetween", name=f"{self.rig_name}_{stem}")
+        ends = (("start", start, "inMatrix1"), ("end", end, "inMatrix2"))
+        for side, node, plug in ends:
+            mm = cmds.createNode("multMatrix", name=f"{self.rig_name}_{stem}_{side}_MM")
+            cmds.connectAttr(f"{node}.worldMatrix[0]", f"{mm}.matrixIn[0]", force=True)
+            cmds.connectAttr(
+                f"{rig_grp}.worldInverseMatrix[0]", f"{mm}.matrixIn[1]", force=True
+            )
+            cmds.connectAttr(f"{mm}.matrixSum", f"{dist_node}.{plug}", force=True)
+        return f"{dist_node}.distance"
 
     @CoreUtils.undoable
     def setup_spline_twist(
@@ -3616,20 +3768,17 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         auto_bend_grp = _TubeRigInternal._parent_to(auto_bend_grp, orient_grp)
         offset_grp = _TubeRigInternal._parent_to(offset_grp, auto_bend_grp)
 
-        # Logic: (Initial_Length - Current_Dist) * autoBend -> translateY
-        dist_node = cmds.createNode("distanceBetween", name=f"{self.rig_name}_ab_dist")
-        cmds.connectAttr(
-            f"{start_ctrl}.worldMatrix[0]", f"{dist_node}.inMatrix1", force=True
-        )
-        cmds.connectAttr(
-            f"{end_ctrl}.worldMatrix[0]", f"{dist_node}.inMatrix2", force=True
-        )
+        # Logic: (rest length - current length) * autoBend -> translateY, both
+        # in the rig's space, as the bend group's translateY is: measured in
+        # world, a parent scaled down after the build read as compression and
+        # bowed the hose at rest.
+        distance = self._rig_space_distance(start_ctrl, end_ctrl, "ab_dist")
 
-        # Calculate compression: initial_length - current_dist
+        # Calculate compression: rest length - current length
         pma = cmds.createNode("plusMinusAverage", name=f"{self.rig_name}_ab_sub")
         cmds.setAttr(f"{pma}.operation", 2)  # Subtract
-        cmds.setAttr(f"{pma}.input1D[0]", initial_length)
-        cmds.connectAttr(f"{dist_node}.distance", f"{pma}.input1D[1]", force=True)
+        cmds.setAttr(f"{pma}.input1D[0]", cmds.getAttr(distance))
+        cmds.connectAttr(distance, f"{pma}.input1D[1]", force=True)
 
         # Clamp min 0 (ignore stretching, only bend on compression)
         clamp = cmds.createNode("clamp", name=f"{self.rig_name}_ab_clamp")
@@ -3665,24 +3814,29 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             self.logger.warning(f"setup_spline_stretch: no shape under {curve}")
             return
 
+        # The curve's length in the rig group's space (as _rig_space_distance
+        # measures the anchor's): its world length carries every scale above
+        # the rig, which the joints inherit already. Dividing by the group's
+        # own scaleX missed its parent's: under a parent scaled 2x the group
+        # is parented at 0.5, so the chain rested stretched 2x.
+        rig_space = cmds.createNode(
+            "transformGeometry", name=f"{self.rig_name}_curve_rig_space_TG"
+        )
+        cmds.connectAttr(
+            f"{curve_shape}.worldSpace[0]", f"{rig_space}.inputGeometry", force=True
+        )
+        cmds.connectAttr(
+            f"{rig_grp}.worldInverseMatrix[0]", f"{rig_space}.transform", force=True
+        )
         curve_info = cmds.createNode("curveInfo", name=f"{self.rig_name}_curveInfo")
         cmds.connectAttr(
-            f"{curve_shape}.worldSpace[0]", f"{curve_info}.inputCurve", force=True
+            f"{rig_space}.outputGeometry", f"{curve_info}.inputCurve", force=True
         )
         initial_length = cmds.getAttr(f"{curve_info}.arcLength")
 
-        scale_comp_md = cmds.createNode(
-            "multiplyDivide", name=f"{self.rig_name}_scale_comp_MD"
-        )
-        cmds.setAttr(f"{scale_comp_md}.operation", 2)  # Divide
-        cmds.connectAttr(
-            f"{curve_info}.arcLength", f"{scale_comp_md}.input1X", force=True
-        )
-        cmds.connectAttr(f"{rig_grp}.scaleX", f"{scale_comp_md}.input2X", force=True)
-
         norm_md = cmds.createNode("multiplyDivide", name=f"{self.rig_name}_norm_MD")
         cmds.setAttr(f"{norm_md}.operation", 2)
-        cmds.connectAttr(f"{scale_comp_md}.outputX", f"{norm_md}.input1X", force=True)
+        cmds.connectAttr(f"{curve_info}.arcLength", f"{norm_md}.input1X", force=True)
         cmds.setAttr(f"{norm_md}.input2X", initial_length)
 
         # Clamp logic for separate stretch/squash control
@@ -3809,24 +3963,6 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             **kwargs,
         )
 
-    @CoreUtils.undoable
-    def create_pole_vector(self, ik_handle, mid_joint: str, offset=(0, 5, 0)) -> str:
-        # Wrapper for RigUtils.create_pole_vector
-        # Note: RigUtils uses 'distance' float while old method used vector offset tuple?
-        # Old signature: offset=(0,5,0).
-        # RigUtils expects distance.
-        # We'll adapt.
-        dist = om.MVector(offset).length()
-        pv = RigUtils.create_pole_vector(
-            ik_handle=ik_handle,
-            mid_joint=mid_joint,
-            distance=dist,
-            name=f"{self.rig_name}_poleVector_LOC",
-            parent=self.rig_group,
-        )
-        self.pole_vector = pv
-        return pv
-
     # ------------------------------------------------------------------
 
     # ------------------------------------------------------------------
@@ -3847,7 +3983,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         build's bind step. Without an explicit *curve*/*centerline*, the
         centerline is re-extracted from the mesh (falling back to the joint
         positions); if the parametric solve fails, ``skin_mesh`` falls back
-        to a geodesic bind.
+        to a geodesic bind, and raises ``RuntimeError`` when that fails too.
         """
         self.logger.debug(f"Tube mesh: {obj} ({type(obj).__name__})")
         objs = list(dict.fromkeys(cmds.ls(obj, objectsOnly=True, flatten=True) or []))
@@ -3904,8 +4040,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         skin_cluster = self.skin_mesh(
             joints, curve=curve, centerline=centerline, mesh=transform
         )
-        if skin_cluster:
-            self.logger.debug(f"SkinCluster created: {skin_cluster}")
+        self.logger.debug(f"SkinCluster created: {skin_cluster}")
         return skin_cluster
 
     # ------------------------------------------------------------------

@@ -116,7 +116,7 @@ class MayaCancelProvider(CancelProvider):
         """Open the undo chunk (only when rollback was requested) and computation.
 
         The chunk is opt-in because opening one coalesces a slot's edits into a
-        single undo entry — a behaviour change for every existing slot if it
+        single undo entry — a behavior change for every existing slot if it
         were unconditional. Requesting rollback is the caller declaring that
         one-entry granularity is what they want.
         """

@@ -270,7 +270,7 @@ class _MayaEmissiveGroupsInternal:
 
     @staticmethod
     def _close(a, b) -> bool:
-        """Whether two colours (or ``None``) are the same, to float noise."""
+        """Whether two colors (or ``None``) are the same, to float noise."""
         if a is None or b is None:
             return a is b
         return len(a) == len(b) and all(abs(float(x) - float(y)) <= 1e-6 for x, y in zip(a, b))

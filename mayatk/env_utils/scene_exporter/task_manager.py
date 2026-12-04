@@ -125,7 +125,7 @@ class TaskManager(
                 src,
                 # Where the maps are NOW: the manifest riding the FBX records
                 # the folder the bake was committed from, which goes stale the
-                # moment the project is reorganised -- and then the GLB ships
+                # moment the project is reorganized -- and then the GLB ships
                 # unlit while the bake sits one folder away.
                 lightmap_dirs=self._lightmap_search_dirs(),
                 # The DELIVERABLE's folders: the FBX converted here is a local
@@ -312,7 +312,7 @@ class TaskManager(
 
         # Consume-and-clear: the stash belongs to THIS export's check; a
         # later export in the same session must not inherit it.  The path
-        # tag guards the cancelled-A-then-export-B case, where the check
+        # tag guards the canceled-A-then-export-B case, where the check
         # never re-ran to reset the stash.
         last_diff = self._hierarchy_last_diff
         self._hierarchy_last_diff = None

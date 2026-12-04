@@ -142,7 +142,7 @@ class UvBudgetResult:
 
     The measurement half is as much of the answer as the plan: a set whose
     ``stack_factor`` is 2.0 or whose density sits ten times below its
-    neighbours explains the plan far better than the page count does.
+    neighbors explains the plan far better than the page count does.
     """
 
     plan: Optional[ptk.BudgetPlan] = None
@@ -673,7 +673,7 @@ class _UvBudgetInternal:
         - ``"mesh"`` lets one material's meshes spread across maps. That is what
           makes even fills possible on lumpy content, and it is only usable
           downstream if the transfer step can write a mesh's textures to a
-          different map than its neighbours -- which is exactly what
+          different map than its neighbors -- which is exactly what
           :class:`mayatk.TextureTransfer` does.
 
         With *preserve*, each item carries the density it was authored at and

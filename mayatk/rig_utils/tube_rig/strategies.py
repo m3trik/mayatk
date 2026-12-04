@@ -216,8 +216,6 @@ class AnchorStrategy(TubeStrategy):
     def build(self, rig: "TubeRig", **kwargs) -> TubeRigBundle:
         rig._report("Building anchor rig: reading the tube's centerline…")
         centerline, _ = rig.resolve_centerline(2, edges=kwargs.get("edges"))
-        if len(centerline) < 2:
-            raise ValueError("Could not determine centerline")
         if kwargs.get("reverse"):
             centerline = list(centerline)[::-1]
         joint_radius, size = rig.resolve_sizes(centerline, kwargs.get("radius", -1.0))

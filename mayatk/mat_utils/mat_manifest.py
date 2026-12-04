@@ -1,7 +1,19 @@
 # !/usr/bin/python
 # coding=utf-8
+"""Material-to-texture manifest for bridge workflows.
+
+A material is read by the one walk every reader shares (``ptk.MaterialWalk``):
+its network is listed as data (``GraphCollector.outline``), mapped onto the
+walk's form by :attr:`MatManifest.NODE_TABLE`, and read into a
+``ptk.MaterialReading`` (:meth:`MatManifest.reading`). The manifest, the
+delivery's record and the bridge's hand-off are views of that reading, so a
+network one reads the others read.
+
+Mirror of blendertk's ``mat_utils.mat_manifest`` (name + behavior; each reads
+its own host's nodes).
+"""
 import logging
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Mapping, Optional, Tuple
 
 try:
     from maya import cmds
@@ -13,6 +25,76 @@ from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
 from mayatk.mat_utils._mat_utils import MatUtils
 
 logger = logging.getLogger(__name__)
+
+# Nodes that hand on what they are given, by the input and the outputs that do
+# it: the corrections no reading states, and a projection of the image.
+_PASS_NODES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    "gammaCorrect": ("value", ("outValue",)),
+    "luminance": ("value", ("outValue",)),
+    "clamp": ("input", ("output",)),
+    "colorCorrect": ("inColor", ("outColor",)),
+    "aiColorCorrect": ("input", ("outColor",)),
+    "remapHsv": ("color", ("outColor",)),
+    "remapColor": ("color", ("outColor",)),
+    "remapValue": ("inputValue", ("outValue", "outColor")),
+    "projection": ("image", ("outColor",)),
+    "stencil": ("image", ("outColor",)),
+}
+
+# A file node's alpha: the image's own, or its gray value where the node
+# derives alpha from luminance (an image with no alpha channel).
+_ALPHA = {"by": "alphaIsLuminance", "when": {"True": "rgb"}, "else": "a"}
+
+# The channels a ShaderFX sampler reads from its texture's red, though its
+# slot binds the whole image (``ShaderAttributeMap``: a ``TEX_*`` slot samples
+# only through its compound plug).
+_SAMPLER_SCALARS = ("roughness", "metallic", "ambientOcclusion", "opacity")
+
+# Inputs fed for the shader's own sake, which are no map of the material: a
+# ShaderFX graph's lighting lookups, and the attributes the engine parks a
+# packed image on so an FBX writer keeps it (``GameShader``).
+_SET_ASIDE: Dict[str, Tuple[str, ...]] = {
+    "StingrayPBS": ("TEX_global_diffuse_cube", "TEX_global_specular_cube", "TEX_brdf_lut"),
+    **{
+        node_type: ("Metallic_Smoothness_Map", "ORM_Map", "MSAO_Map")
+        for node_type in ("standardSurface", "aiStandardSurface", "openPBRSurface")
+    },
+}
+
+
+def _shader_rows() -> Dict[str, Dict[str, Any]]:
+    """Each shader type ``ShaderAttributeMap`` declares, as a row of the walk's
+    table: its slots by logical channel (the alternates a node may carry
+    instead too), a slot declared on ``outTransparency`` as the inverse of the
+    opacity it holds, the scalars it reads a plain map of from the red, the
+    inputs set aside (``None``: no channel, and nothing to say of them), and
+    the attributes that hold its values (``ShaderAttributeMap.value_attrs``),
+    one kept in another unit with its scale (``VALUE_SCALES``)."""
+    rows: Dict[str, Dict[str, Any]] = {}
+    for node_type, attrs in ShaderAttributeMap.SHADER_ATTRS.items():
+        slots = [(channel, slot) for channel, slot in attrs._asdict().items() if slot]
+        slots += [
+            (channel, slot)
+            for (kind, channel), alternates in ShaderAttributeMap.SLOT_ALTERNATES.items()
+            if kind == node_type
+            for slot in alternates
+        ]
+        inputs: Dict[str, Any] = {}
+        plain: Dict[str, str] = {}
+        for channel, (attr, plug) in slots:
+            inputs[attr] = {"name": channel, "invert": True} if plug == "outTransparency" else channel
+            if plug == "outColorR" or (attr.startswith("TEX_") and channel in _SAMPLER_SCALARS):
+                plain[channel] = "r"
+        inputs.update(dict.fromkeys(_SET_ASIDE.get(node_type, ())))
+        rows[node_type] = {"kind": "shader", "inputs": inputs, "plain": plain}
+        values = ShaderAttributeMap.value_attrs(node_type)
+        scales = ShaderAttributeMap.VALUE_SCALES.get(node_type, {})
+        if values:
+            rows[node_type]["values"] = {
+                attr: {"name": value, "scale": scales[value]} if value in scales else value
+                for attr, value in values.items()
+            }
+    return rows
 
 
 class MatManifest(ptk.HelpMixin):
@@ -34,8 +116,64 @@ class MatManifest(ptk.HelpMixin):
         }
 
     Slot keys match the field names defined in
-    :class:`~mayatk.mat_utils.shader_attribute_map.ShaderAttrs`.
+    :class:`~mayatk.mat_utils.shader_attribute_map.ShaderAttrs`, plus ``bump``
+    for a height map behind a ``bump2d`` in bump mode.
     """
+
+    #: Maya's node types in the walk's terms (``ptk.MaterialWalk.graph``):
+    #: what each is, and its plugs by the walk's names. Plain data, so a script
+    #: that runs where mayatk is not installed carries a copy of it, held
+    #: equal under test. A file's alpha is its gray value where the node
+    #: derives it from luminance, and its ``outTransparency`` the inverse of
+    #: that; a ``bump2d`` is a normal map in either tangent mode, else a bump;
+    #: a ``multiplyDivide`` that multiplies, and a ``blendColors``, is its one
+    #: image's map; a shader reads a plain scalar map from its red, and an
+    #: input of its own that it lists with no channel is no map of the material.
+    #: A shader's ``values`` are the attributes that hold what a reading states
+    #: of it beside its maps, read and set by this one row.
+    NODE_TABLE: Dict[str, Dict[str, Any]] = {
+        "file": {
+            "kind": "image",
+            "outputs": {
+                "outColor": "rgb",
+                "outColorR": "r",
+                "outColorG": "g",
+                "outColorB": "b",
+                "outAlpha": _ALPHA,
+                "outTransparency": {
+                    "by": "alphaIsLuminance",
+                    "when": {"True": {"name": "rgb", "invert": True}},
+                    "else": {"name": "a", "invert": True},
+                },
+            },
+        },
+        "reverse": {"kind": "invert", "inputs": {"input": "in"}, "outputs": {"output": "out"}},
+        "bump2d": {
+            "kind": {"by": "bumpInterp", "when": {"1": "normal_map", "2": "normal_map"}, "else": "bump"},
+            "inputs": {"bumpValue": "in", "normalCamera": "normal"},
+            "outputs": {"outNormal": "out"},
+        },
+        "aiNormalMap": {"kind": "normal_map", "inputs": {"input": "in"}, "outputs": {"outValue": "out"}},
+        "blendColors": {
+            "kind": "mix",
+            "inputs": {"color1": "a", "color2": "b", "blender": "factor"},
+            "outputs": {"output": "out"},
+        },
+        "multiplyDivide": {
+            "kind": {"by": "operation", "when": {"1": "mix"}},
+            "inputs": {"input1": "a", "input2": "b"},
+            "outputs": {"output": "out"},
+        },
+        **{
+            node_type: {"kind": "pass", "inputs": {taken: "in"}, "outputs": {given: "out" for given in gives}}
+            for node_type, (taken, gives) in _PASS_NODES.items()
+        },
+        **_shader_rows(),
+    }
+
+    #: What the table's choices follow and its shaders' values are read from:
+    #: the attributes a listing states of a node.
+    _ASKED: Tuple[str, ...] = ptk.MaterialWalk.asks(NODE_TABLE)
 
     @classmethod
     def build(cls, objects: List) -> Dict[str, Any]:
@@ -45,7 +183,7 @@ class MatManifest(ptk.HelpMixin):
             objects: Maya transform/shape nodes (strings or nodes).
 
         Returns:
-            Manifest dict ready for serialisation.
+            Manifest dict ready for serialization.
         """
         manifest: Dict[str, Any] = {"materials": {}}
 
@@ -76,50 +214,106 @@ class MatManifest(ptk.HelpMixin):
         return manifest
 
     @classmethod
-    def _process_material(cls, mat_name: str) -> Dict[str, str]:
-        """Resolve texture paths for every mapped slot of a single material.
+    def reading(cls, mat) -> Dict[str, Any]:
+        """*mat* read into a ``ptk.MaterialReading``'s mapping: each image by
+        the channel of its shader it drives and how it reaches it (the output
+        read, a scale and bias), and, in ``unread``, each channel no one image
+        drives, with why.
+
+        Its ``props`` are the values its shader holds beside those maps, in
+        the ``pbr`` family's vocabulary (``ShaderAttributeMap.value_attrs``): a
+        surface shader's and a StingrayPBS's, each where no map drives its
+        channel and nothing feeds its attribute.
+
+        The one read of a Maya material (``ptk.MaterialWalk`` over its network
+        as data): through a correction, a component plug (a packed map's
+        green), a ``reverse``, a ``bump2d`` (a tangent normal map, or a height
+        map: the ``bump`` channel, never the normal), a multiply or a blend
+        one image feeds. A scalar read from an image's red is its plain map,
+        stated as the whole image. Each file is an absolute path of this
+        machine; a tiled image keeps its pattern (``<UDIM>``).
 
         Parameters:
-            mat_name: The Maya material node name.
-
-        Returns:
-            Dict mapping slot names (e.g. ``"baseColor"``) to absolute file paths.
-            Empty dict if the shader type is unsupported or has no textures.
+            mat: A shader node. One of a type ``ShaderAttributeMap`` does not
+                declare, or that is not there, reads as no maps.
         """
+        return cls._read(mat)[0]
+
+    @classmethod
+    def _process_material(cls, mat_name: str) -> Dict[str, str]:
+        """``{slot: texture path}`` for every channel of *mat_name* its
+        :meth:`reading` states a map for, each file as its file node names it
+        (a tile set by the tile the node holds): what a manifest's consumers
+        open."""
+        return cls._files_of(cls._channel_file_nodes(mat_name))
+
+    @staticmethod
+    def _files_of(file_nodes: Mapping[str, str]) -> Dict[str, str]:
+        """``{slot: texture path}`` of *file_nodes* (``{slot: file node}``,
+        :meth:`_read`'s second half), each file as its node names it."""
         data: Dict[str, str] = {}
-        for field, file_node in cls._channel_file_nodes(mat_name).items():
+        for field, file_node in file_nodes.items():
             paths = MatUtils._paths_from_file_nodes([file_node], absolute=True)
             if paths:
                 data[field] = paths[0]
         return data
 
-    @staticmethod
-    def _channel_file_nodes(mat_name: str) -> Dict[str, str]:
-        """``{slot: file node}`` feeding each mapped slot of *mat_name* -- what
-        :meth:`_process_material` reads its paths from. Empty for a shader type
-        the attribute map does not declare."""
+    @classmethod
+    def _channel_file_nodes(cls, mat_name: str) -> Dict[str, str]:
+        """``{slot: file node}`` behind each map :meth:`reading` states of
+        *mat_name*: where a caller finds a map's placement (mirror of
+        blendertk's ``MatManifest._channel_image_nodes``)."""
+        return cls._read(mat_name)[1]
+
+    @classmethod
+    def _read(cls, mat) -> Tuple[Dict[str, Any], Dict[str, str]]:
+        """``(reading, {channel: file node})`` of *mat*, from one listing of
+        its network (:meth:`reading`), its maps in the attribute map's channel
+        order."""
+        graph = cls._graph(mat)
+        reading = ptk.MaterialWalk.read(graph, name=str(mat))
+        order = {channel: i for i, channel in enumerate(ShaderAttributeMap.logical_channels())}
+        reading["maps"].sort(key=lambda stated: order.get(stated["channel"], len(order)))
+        found = ptk.MaterialWalk.images(graph)
+        return reading, {stated["channel"]: found[stated["channel"]] for stated in reading["maps"]}
+
+    @classmethod
+    def _graph(cls, mat) -> Dict[str, Any]:
+        """*mat*'s network in the walk's form (``ptk.MaterialWalk.graph`` over
+        ``GraphCollector.outline``, by :attr:`NODE_TABLE`), each image stated
+        by its file as a path of this machine; an image node's id is its name."""
+        from mayatk.mat_utils.shader_templates.graph_collector import GraphCollector
+
+        mat = str(mat)
         try:
-            node_type = cmds.nodeType(mat_name)
+            node_type = cmds.nodeType(mat)
         except RuntimeError:
-            return {}
-
+            return {"nodes": [], "links": []}
         if node_type not in ShaderAttributeMap.SHADER_ATTRS:
-            logger.debug(
-                f"Unmapped shader type '{node_type}' on '{mat_name}', skipping."
-            )
-            return {}
+            logger.debug(f"Unmapped shader type '{node_type}' on '{mat}', skipping.")
+            return {"nodes": [], "links": []}
+        document = GraphCollector.outline(GraphCollector.network(mat), values=cls._ASKED)
+        cls._state_files(document)
+        return ptk.MaterialWalk.graph(document, cls.NODE_TABLE, shader=mat)
 
-        nodes: Dict[str, str] = {}
-        for field in ShaderAttributeMap.logical_channels():
-            # The slot this NODE has, not just the declared one -- a StingrayPBS
-            # graph or a version-dependent openPBR input may carry an alternate.
-            slot_def = ShaderAttributeMap.resolve_live_slot(mat_name, field, node_type)
-            if not slot_def:
+    @staticmethod
+    def _state_files(document: Dict[str, Any]) -> None:
+        """State each file node's image of *document* by its file as this
+        machine opens it (``MatUtils._paths_from_file_nodes``, the project's
+        own resolution); a tiled one keeps its pattern, in that folder."""
+        for entry in document.get("nodes") or ():
+            image = entry.get("image")
+            if entry.get("type") != "file" or not isinstance(image, dict):
                 continue
-            file_node = MatUtils.get_texture_file_node(mat_name, slot_def[0])
-            if file_node:
-                nodes[field] = file_node
-        return nodes
+            paths = MatUtils._paths_from_file_nodes([entry["id"]], absolute=True)
+            if not paths:
+                image.pop("file", None)
+                continue
+            path, pattern = paths[0], image.get("file") or ""
+            if ptk.TiledPath.has_token(pattern):
+                leaf = pattern.replace("\\", "/").rsplit("/", 1)[-1]
+                path = path[: len(path) - len(ptk.MaterialFamilies.file_name(path))] + leaf
+            image["file"] = path
 
     # ------------------------------------------------------------------
     # Restore
@@ -154,65 +348,299 @@ class MatManifest(ptk.HelpMixin):
             logger.debug(f"No manifest entry for '{key}', nothing to restore.")
             return 0
 
-        try:
-            node_type = cmds.nodeType(mat_name)
-        except RuntimeError:
-            return 0
-
-        if node_type not in ShaderAttributeMap.SHADER_ATTRS:
-            return 0
-
-        restored = 0
-
-        # Opacity last, whatever the producer's key order: on a StingrayPBS it
-        # can resolve to the colour map's alpha (``select_color_alpha``), which
-        # is recognisable only once that file drives ``TEX_color_map``. Listed
-        # first, it was refused on the uniform and the cutout rendered opaque.
-        ordered = sorted(mat_data.items(), key=lambda item: item[0] == "opacity")
-        for field, tex_path in ordered:
-            # None for an unknown key, an undeclared slot, or one this node lacks.
-            slot_def = ShaderAttributeMap.resolve_live_slot(mat_name, field, node_type)
-            if not slot_def:
-                continue
-
-            attr_name, _ = slot_def
-            full_attr = f"{mat_name}.{attr_name}"
-
-            # Find an existing file node that points to this path, or create one.
-            file_node = cls._find_or_create_file_node(tex_path)
-            if not file_node:
-                continue
-
-            # ShaderAttributeMap owns the plug mechanics (arity broadcast,
-            # alpha-source prep, the slot's ShaderFX ``use_*`` toggle) -- this
-            # used to retry a failed connection on "outColor", which swapped the
-            # SOURCE data to make the types line up and so wired a texture's RGB
-            # into opacity (color drove transparency on every rescued cutout
-            # material).
-            if not ShaderAttributeMap.connect_channel(
-                file_node, field, mat_name, shader_type=node_type
-            ):
-                logger.debug(
-                    f"Could not reconnect {file_node} -> {full_attr} ({field})"
-                )
-                continue
-            restored += 1
-
+        maps = cls.slot_maps(mat_data)
+        refused = cls.wire(mat_name, maps)
+        for why in refused:
+            logger.debug(f"Not restored on '{mat_name}': {why}")
+        restored = len(maps) - len(refused)
         if restored:
             logger.info(
                 f"Restored {restored} texture slot(s) on '{mat_name}' from manifest."
             )
         return restored
 
+    @classmethod
+    def slot_maps(cls, slots: Dict[str, str]) -> List[Dict[str, Any]]:
+        """A manifest's ``{slot: file}`` as the maps :meth:`wire` builds.
+
+        A slot names its file and no more, so its opacity is the image's alpha
+        where it has one, else its gray value: what a file node's alpha is to
+        every converter here."""
+        return [
+            dict(
+                {"channel": slot, "file": path},
+                **({"output": "a"} if slot == "opacity" and cls._has_alpha(path) else {}),
+            )
+            for slot, path in slots.items()
+            if path
+        ]
+
+    # ------------------------------------------------------------------
+    # Wire
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def wire(cls, mat, maps) -> List[str]:
+        """Build *maps* on *mat* with nodes, each as a ``ptk.MaterialReading``
+        states a map (its image, the channel it drives and how it reaches it:
+        the output read, an inversion), so that :meth:`reading` then states of
+        *mat* the maps it was given.
+
+        A whole image goes as ``ShaderAttributeMap`` declares its channel; one
+        component from the file node's own plug of it; an inversion through a
+        ``reverse``; a normal map through a tangent-space ``bump2d``, and a
+        bump over it; opacity from the image's alpha where the map says so,
+        else from its gray value. One image is one file node, a new one read
+        as data unless its channel is a color.
+
+        Parameters:
+            mat: The shader node to build on.
+            maps: The maps, in any order.
+
+        Returns:
+            What could not be built, a sentence each (``channel: why``): a
+            channel this shader has no input for, with the shader types that
+            take it; a read a ShaderFX texture input cannot make (it binds one
+            whole image); a scale and bias that is no inversion.
+        """
+        mat, maps = str(mat), list(maps or ())
+        try:
+            node_type = cmds.nodeType(mat)
+        except RuntimeError:
+            return [f"{stated['channel']}: no shader '{mat}' is there to build it on" for stated in maps]
+        if node_type not in ShaderAttributeMap.SHADER_ATTRS:
+            return [f"{stated['channel']}: {node_type} is no shader type a map is built on" for stated in maps]
+
+        refused: List[str] = []
+        # Opacity last, whatever the order given: on a StingrayPBS it can be
+        # the color map's alpha (``select_color_alpha``), recognizable only
+        # once that file drives ``TEX_color_map``. The bump after the normal
+        # map, likewise: it goes over the one built here, which it perturbs.
+        under = False
+        for stated in sorted(maps, key=lambda m: (m["channel"] == "opacity", m["channel"] == "bump")):
+            why = cls._wire_map(mat, node_type, stated, under)
+            if why:
+                refused.append(f"{stated['channel']}: {why}")
+            under = under or (not why and stated["channel"] == "normal")
+        return refused
+
+    # ------------------------------------------------------------------
+    # Values
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def set_values(cls, mat, props: Optional[Mapping[str, Any]]) -> List[str]:
+        """Set *mat* to a reading's values: each on the attribute of its
+        shader that holds it, by the row of :attr:`NODE_TABLE` :meth:`reading`
+        reads it by (``ptk.MaterialWalk.inputs``), so a value set here reads
+        back as the number it was given.
+
+        Parameters:
+            mat: A shader node.
+            props: A ``ptk.MaterialReading``'s ``props``, in the ``pbr``
+                family's vocabulary.
+
+        A value the shader has no attribute for is not set (a StingrayPBS
+        holds a color, metal, roughness and emission; its base weight goes
+        into the color). An attribute a node feeds is left as it is: a map
+        wired first keeps its channel. A color into a number is its mean, and
+        a number into a color fills it.
+
+        Returns:
+            The attributes set.
+        """
+        mat = str(mat)
+        try:
+            node_type = cmds.nodeType(mat)
+        except RuntimeError:
+            return []
+        done: List[str] = []
+        for attr, number in ptk.MaterialWalk.inputs(cls.NODE_TABLE.get(node_type), props).items():
+            if not cmds.attributeQuery(attr, node=mat, exists=True):
+                continue
+            plugs = [attr, *(cmds.attributeQuery(attr, node=mat, listChildren=True) or ())]
+            if any(cmds.listConnections(f"{mat}.{plug}", source=True, destination=False) for plug in plugs):
+                continue
+            if ShaderAttributeMap.set_constant(mat, attr, number):
+                done.append(attr)
+        return done
+
+    #: A map's scale and bias as a node here makes them: as it is, or inverted.
+    _TURNS = ((1.0, 0.0), (-1.0, 1.0))
+
+    @classmethod
+    def builds(cls, node_type: str, stated: Mapping[str, Any]) -> bool:
+        """Whether a shader of *node_type* takes *stated* (a
+        ``ptk.MaterialReading``'s map) through nodes, from its image as it
+        is: what :meth:`wire` builds there, asked before a shader exists, so
+        a receiver knows which maps need nothing prepared.
+
+        False for a channel the type declares no input for, a read no node
+        here makes, and a ShaderFX input: that binds an image its engine
+        prepares for it (``GameShader``), so a map there is the engine's.
+        """
+        read = ptk.MaterialFamilies.read_of(stated)
+        turn = (read.get("scale", 1.0), read.get("bias", 0.0))
+        channel = str(stated.get("channel"))
+        logical = "normal" if channel == "bump" else channel  # a height map is the normal input's
+        attrs = ShaderAttributeMap.SHADER_ATTRS.get(node_type)
+        slot = getattr(attrs, logical, None) if logical in getattr(attrs, "_fields", ()) else None
+        if turn not in cls._TURNS or not slot or cls._binds_an_image(node_type, slot[0]):
+            return False
+        return not (channel in ShaderAttributeMap.VECTOR_CHANNELS and (read.get("output") or turn != cls._TURNS[0]))
+
+    @staticmethod
+    def _binds_an_image(node_type: str, attr: str) -> bool:
+        """Whether ``attr`` of a *node_type* shader is a ShaderFX input: a
+        sampler, which binds one whole image as it is, or the opacity uniform,
+        which reads the color map's alpha alone."""
+        return attr.startswith("TEX_") or (node_type, attr) in ShaderAttributeMap.UNIFORM_SLOTS
+
+    @classmethod
+    def _wire_map(cls, mat: str, node_type: str, stated: Dict[str, Any], under: bool) -> Optional[str]:
+        """Build one map of :meth:`wire`; why not, where it cannot be built
+        (nothing is left behind then). *under*: a normal map built before it
+        drives the normal input, for a bump to go over."""
+        channel, path = str(stated["channel"]), str(stated["file"])
+        read = ptk.MaterialFamilies.read_of(stated)
+        output = read.get("output")
+        turn = (read.get("scale", 1.0), read.get("bias", 0.0))
+        if turn not in cls._TURNS:
+            return f"a scale of {turn[0]:g} with a bias of {turn[1]:g} is no inversion, and no node here builds it"
+        inverted = turn != cls._TURNS[0]
+
+        # A height map is the normal input's, through a bump node.
+        logical = "normal" if channel == "bump" else channel
+        others = [
+            other
+            for other, attrs in ShaderAttributeMap.SHADER_ATTRS.items()
+            if other != node_type and getattr(attrs, logical, None)
+        ]
+        takers = f" ({', '.join(others)} can)" if others else ""
+        slot = ShaderAttributeMap.resolve_live_slot(mat, logical, node_type)
+        if not slot:
+            return f"this {node_type} has no input for it{takers}"
+        attr, declared = slot
+        held = ptk.MapRegistry().get(ptk.MapRegistry.resolve_type_from_channel(channel))
+        data = held is None or held.color_space != "sRGB"
+        before = cls._map_nodes()
+
+        if cls._binds_an_image(node_type, attr):
+            alpha_of_color = channel == "opacity" and output == "a" and not inverted
+            if channel == "bump" or ((output or inverted) and not alpha_of_color):
+                return f"a {node_type} input takes one whole image as it is{takers}"
+            file_node = cls._find_or_create_file_node(path, data=data)
+            if alpha_of_color:
+                built = ShaderAttributeMap.select_color_alpha(mat, file_node)
+            else:
+                built = ShaderAttributeMap.connect_channel(file_node, channel, mat, shader_type=node_type)
+            return None if built else cls._refused(before, f"this {node_type} did not take it on '{attr}'{takers}")
+
+        if channel in ShaderAttributeMap.VECTOR_CHANNELS and (output or inverted):
+            return "a normal map is read whole, as it is"
+        file_node = cls._find_or_create_file_node(path, data=data)
+        if channel in ShaderAttributeMap.VECTOR_CHANNELS:
+            built = ShaderAttributeMap._connect_tangent_normal(file_node, mat, attr)
+        elif channel == "bump":
+            source = cls._source_plug(file_node, output, inverted, "outAlpha")
+            built = cls._connect_height(source, mat, attr, over_normal=under)
+        else:
+            # A slot declared on ``outTransparency`` holds the channel's inverse.
+            source = cls._source_plug(file_node, output, inverted != (declared == "outTransparency"), declared)
+            gain = ShaderAttributeMap._texture_gain(file_node, node_type, channel)
+            if gain is not None:
+                ShaderAttributeMap._apply_gain(file_node, gain)
+            # ``_connect_plug`` reconciles the arity: a source of another data
+            # (the old retry on ``outColor``) drove opacity with an image's color.
+            built = ShaderAttributeMap._connect_plug(source, mat, attr)
+        return None if built else cls._refused(before, f"'{mat}.{attr}' did not take it")
+
+    #: The nodes one map's build makes: its file, the file's placement, an
+    #: inversion (a bump cleans up after itself).
+    _MAP_NODE_TYPES = ("file", "place2dTexture", "reverse")
+
+    @classmethod
+    def _map_nodes(cls) -> set:
+        return set(cmds.ls(type=cls._MAP_NODE_TYPES) or ())
+
+    @classmethod
+    def _refused(cls, before: set, reason: str) -> str:
+        """*reason*, with each node made since *before* deleted: a map its
+        input refused leaves nothing behind (:meth:`_wire_map`)."""
+        made = cls._map_nodes() - before
+        if made:
+            cmds.delete(sorted(made))
+        return reason
+
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _find_or_create_file_node(tex_path: str) -> Optional[str]:
+    def _source_plug(file_node: str, output: Optional[str], inverted: bool, declared: str) -> str:
+        """The plug that carries *file_node*'s image as a map reads it: one
+        component (*output*: ``r``, ``g``, ``b`` or ``a``) or, with none, the
+        whole image as the slot's *declared* plug takes it (for one declared
+        on an alpha plug, its gray value: the node's alpha, read from
+        luminance), through a ``reverse`` where *inverted*. Sets the node's
+        alpha to the image's own or to its gray value, as the read says."""
+        gray = output is None and declared in ShaderAttributeMap.ALPHA_DERIVED_PLUGS
+        if gray or output == "a":
+            cmds.setAttr(f"{file_node}.alphaIsLuminance", gray)
+            if inverted and declared == "outTransparency":
+                return f"{file_node}.outTransparency"  # the node's own inverse, a color as the slot is
+            plug = f"{file_node}.outAlpha"
+        elif output:
+            plug = f"{file_node}.outColor{output.upper()}"
+        else:
+            plug = f"{file_node}.{declared}"
+        if not inverted:
+            return plug
+        whole = plug.endswith(".outColor")
+        reverse = cmds.shadingNode("reverse", asUtility=True)
+        cmds.connectAttr(plug, f"{reverse}.input" if whole else f"{reverse}.inputX", force=True)
+        return f"{reverse}.output" if whole else f"{reverse}.outputX"
+
+    @staticmethod
+    def _has_alpha(tex_path: str) -> bool:
+        """Whether the image at *tex_path* carries an alpha channel, as a file
+        node of it reports (the one this scene has for it, or a new one)."""
+        file_node = MatManifest._find_or_create_file_node(tex_path)
+        try:
+            return bool(cmds.getAttr(f"{file_node}.fileHasAlpha"))
+        except (RuntimeError, ValueError):
+            return False
+
+    @staticmethod
+    def _connect_height(source: str, mat_name: str, attr_name: str, over_normal: bool = False) -> bool:
+        """Drive ``mat_name.attr_name`` (a normal input) with *source*, the
+        plug of a height map's value: through a ``bump2d`` in bump mode.
+        *over_normal*: what drives the input now is the material's normal map,
+        which the bump then perturbs (it moves to the bump's
+        ``normalCamera``); else the bump replaces it. False, with nothing
+        built, where a connection is refused."""
+        target = f"{mat_name}.{attr_name}"
+        normal = (cmds.listConnections(target, source=True, destination=False, plugs=True) or []) if over_normal else []
+        bump = cmds.shadingNode("bump2d", asUtility=True)
+        try:
+            cmds.connectAttr(source, f"{bump}.bumpValue", force=True)
+            if normal:
+                cmds.connectAttr(normal[0], f"{bump}.normalCamera", force=True)
+            cmds.connectAttr(f"{bump}.outNormal", target, force=True)
+        except RuntimeError:
+            cmds.delete(bump)
+            return False
+        return True
+
+    @staticmethod
+    def _find_or_create_file_node(tex_path: str, data: bool = False) -> str:
         """Return an existing file node for *tex_path*, or create a new one.
 
         Searches all ``file`` nodes in the scene first to avoid duplicates.
+        *data*: a new node reads the image's values as they are (``Raw``),
+        never through the color space Maya's rules give its extension (a PNG
+        is sRGB to them, so a roughness map arrived gamma-decoded); one that
+        is there keeps its own.
         """
         import os
 
@@ -225,6 +653,12 @@ class MatManifest(ptk.HelpMixin):
         # Create a new file node + place2dTexture
         file_node = cmds.shadingNode("file", asTexture=True, isColorManaged=True)
         cmds.setAttr(f"{file_node}.fileTextureName", tex_path, type="string")
+        if data:
+            try:
+                cmds.setAttr(f"{file_node}.ignoreColorSpaceFileRules", True)
+                cmds.setAttr(f"{file_node}.colorSpace", "Raw", type="string")
+            except (RuntimeError, ValueError):
+                pass  # a configuration with no Raw space keeps the rule's
 
         p2d = cmds.shadingNode("place2dTexture", asUtility=True)
         _PAIRS = [

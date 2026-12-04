@@ -475,7 +475,7 @@ class XformUtils(_XformUtilsInternal, ptk.HelpMixin):
         simply moves into ``offsetParentMatrix``. ``store`` (default True)
         still records bake history, because the freeze/unfreeze CONTRACT is
         what the UI reads: without a stamp ``has_stored_transforms`` reports
-        False and the Channels panel greys out Un-Freeze on a node that is in
+        False and the Channels panel grays out Un-Freeze on a node that is in
         fact perfectly reversible. The stamp carries a ``{prefix}_opm_bake``
         marker so ``restore_transforms`` reverses it by clearing the OPM
         (:meth:`unfreeze_from_opm`) instead of counter-baking geometry that was
@@ -788,7 +788,7 @@ class XformUtils(_XformUtilsInternal, ptk.HelpMixin):
         The companion to Un-Freeze for the common case where the freeze is
         wanted but the authored frame is still needed to work in: a frozen
         object's local axes are the world's, so the gizmo can no longer show
-        the frame the asset was modelled in. This reads it back out of the
+        the frame the asset was modeled in. This reads it back out of the
         stored bake history and points the manipulator there — non-destructive,
         nothing about the object changes.
 
@@ -1045,7 +1045,7 @@ class XformUtils(_XformUtilsInternal, ptk.HelpMixin):
                 the permanent object pivot.
             mode (str): 'set' applies the pivot, 'get' returns it without changing the scene.
 
-        Component selections are honoured rather than collapsed to their object: the pivot
+        Component selections are honored rather than collapsed to their object: the pivot
         lands on the selected components' bounding-box center — per owning transform for
         'object', the combined center for 'manip' — instead of on the object's existing
         rotate pivot. The selection is never touched (the whole op addresses nodes by name),

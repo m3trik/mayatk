@@ -71,7 +71,7 @@ class ArnoldBridge(ptk.LoggingMixin, _ArnoldBridgeInternal):
         """
         Parameters:
             ambient_occlusion: Multiply an AO map (or a packed mask's AO channel)
-                into the base colour (default, the game material's look).
+                into the base color (default, the game material's look).
                 ``False`` leaves it unwired, for a bake: Arnold traces the
                 occlusion the map approximates, so AO-darkened albedo bounces it
                 twice (:meth:`TextureBaker.arnold_translation_guard`).
@@ -102,7 +102,7 @@ class ArnoldBridge(ptk.LoggingMixin, _ArnoldBridgeInternal):
     # property is read from the real alpha plug ('A' in ``rough``): with aIL=1
     # Maya synthesizes outAlpha from RGB luminance and IGNORES the packed alpha,
     # so smoothness would silently become luminance(metallic, ao, detail). Layouts
-    # that read everything from colour channels can leave aIL at either value.
+    # that read everything from color channels can leave aIL at either value.
     _PACKED_LAYOUTS = {
         # Unreal/glTF ORM: R=AO, G=Roughness, B=Metallic.
         "ORM": {"aIL": 0, "metal": "B", "rough": ("G", False), "ao": "R"},
@@ -655,8 +655,8 @@ class ArnoldBridge(ptk.LoggingMixin, _ArnoldBridgeInternal):
         each repeat the boilerplate.
 
         ``color_space`` defaults to ``Raw`` (correct for every data map —
-        normals, packed masks, roughness, etc.). Colour maps that are authored
-        sRGB (base colour, emissive) MUST pass ``color_space="sRGB"`` or the
+        normals, packed masks, roughness, etc.). Color maps that are authored
+        sRGB (base color, emissive) MUST pass ``color_space="sRGB"`` or the
         Arnold preview renders too dark and no longer matches the game material.
         """
         kwargs = dict(
@@ -671,7 +671,7 @@ class ArnoldBridge(ptk.LoggingMixin, _ArnoldBridgeInternal):
 
     @staticmethod
     def _chan_plug(file_node: str, channel: str) -> str:
-        """Output plug for a colour channel ('R'/'G'/'B') or 'A' (the alpha)."""
+        """Output plug for a color channel ('R'/'G'/'B') or 'A' (the alpha)."""
         if channel == "A":
             return f"{file_node}.outAlpha"
         return f"{file_node}.outColor{channel}"
@@ -820,7 +820,7 @@ class ArnoldBridge(ptk.LoggingMixin, _ArnoldBridgeInternal):
             self._connect_packed(f, ai_node, aiMult_node, layout)
             return True
 
-        # Colour → base color (via the AO multiply's input1). sRGB-authored, so
+        # Color → base color (via the AO multiply's input1). sRGB-authored, so
         # read it as sRGB — Raw would render the albedo too dark and break parity
         # with the game material.
         if texture_type in ("Base_Color", "Diffuse", "Albedo_Transparency"):
@@ -845,7 +845,7 @@ class ArnoldBridge(ptk.LoggingMixin, _ArnoldBridgeInternal):
             self._wire_roughness(ai_node, f"{f}.outAlpha", invert=True)
             return True
 
-        # Specular has no aiStandardSurface analogue — use its luminance as a
+        # Specular has no aiStandardSurface analog — use its luminance as a
         # metalness proxy (the registry's own Metallic fallback).
         if texture_type in ("Metallic", "Specular"):
             f = self._make_file(texture, alpha_is_luminance=1)
@@ -853,7 +853,7 @@ class ArnoldBridge(ptk.LoggingMixin, _ArnoldBridgeInternal):
             return True
 
         if texture_type == "Emissive":
-            # Emissive colour is sRGB-authored (see base colour).
+            # Emissive color is sRGB-authored (see base color).
             f = self._make_file(texture, color_space="sRGB")
             cmds.connectAttr(f"{f}.outAlpha", f"{ai_node}.emission", force=True)
             cmds.connectAttr(f"{f}.outColor", f"{ai_node}.emissionColor", force=True)

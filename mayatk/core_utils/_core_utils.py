@@ -544,6 +544,32 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
 
     @staticmethod
     @contextlib.contextmanager
+    def preserved_frame():
+        """Put the current frame back after a block that walks the timeline.
+
+        Sampling over frames moves the time slider, and a tool that leaves it
+        moved has changed the user's scene for nothing -- a block that raises
+        part-way too, so the frame comes back from ``finally``. It is set
+        again only when the block left it elsewhere: every ``currentTime`` is
+        a whole-scene evaluation. The restore is guarded -- logged, never
+        raised -- as :meth:`preserved_selection`'s is. Decorates a function
+        too (``@CoreUtils.preserved_frame()``).
+
+        Example:
+            >>> with CoreUtils.preserved_frame():
+            ...     for frame in frames:
+            ...         cmds.currentTime(frame)
+        """
+        frame = cmds.currentTime(query=True)
+        try:
+            yield frame
+        finally:
+            with CoreUtils.teardown_guard(logging.getLogger(__name__), "frame"):
+                if cmds.currentTime(query=True) != frame:
+                    cmds.currentTime(frame)
+
+    @staticmethod
+    @contextlib.contextmanager
     def temp_option_vars(values: Dict[str, Union[int, float, str]]):
         """Set Maya optionVars for a block, then put the user's values back.
 
@@ -1115,6 +1141,26 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
     def leaf_name(node) -> str:
         """Leaf name with namespace preserved: ``"|grp|ns:obj"`` -> ``"ns:obj"``."""
         return str(node).split("|")[-1]
+
+    @staticmethod
+    def is_clash_variant(candidate: str, want: str) -> bool:
+        """Whether *candidate* is *want*, or the name Maya gives a node that
+        clashes with it: a trailing number raised (``Crate01`` -> ``Crate02``;
+        ``ChairFBXASC046`` -> ``ChairFBXASC047``, an escape code's digits too)
+        or, where *want* ends in none, a number appended (``Box`` -> ``Box1``).
+
+        Example:
+            >>> CoreUtils.is_clash_variant("Crate02", "Crate01")
+            True
+        """
+        if candidate == want:
+            return True
+        stem = want.rstrip("0123456789")
+        tail = candidate[len(stem) :]
+        if not (candidate.startswith(stem) and tail.isascii() and tail.isdigit()):
+            return False
+        number = want[len(stem) :]
+        return not number or int(tail) > int(number)
 
 
 # --------------------------------------------------------------------------------------------

@@ -390,7 +390,7 @@ class KeyStash(ptk.KeyStash, _KeyStashInternal):
           — every key inside the inclusive range, optionally only on
           *attributes*.
 
-        The gap the keys leave is left as-is (neighbours interpolate across
+        The gap the keys leave is left as-is (neighbors interpolate across
         it, exactly as after Delete Keys); the shots system owns gap holds.
 
         Parameters:

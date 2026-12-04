@@ -44,10 +44,10 @@ class _ToolbagHelpersInternal(object):
 
     @staticmethod
     def _set_texture_srgb(sub, field_name, srgb, verbose=True):
-        """Pin the just-wired texture's colour-space (sRGB vs Linear).
+        """Pin the just-wired texture's color-space (sRGB vs Linear).
 
         Toolbag's ``setField(name, path)`` loads every texture Linear
-        (``Texture.sRGB = False``); colour maps then render washed-out. We read
+        (``Texture.sRGB = False``); color maps then render washed-out. We read
         the field's live Texture back and set its ``sRGB`` flag (verified to
         persist on the material). Best-effort: a subroutine/stub whose
         ``getField`` returns no Texture-like object is left untouched.
@@ -488,7 +488,7 @@ class ToolbagHelpers(_ToolbagHelpersInternal):
         Resolution rules (after chain classification):
 
         +-----------+----------+-----------------------------------------------+
-        | SRC sfx   | TGT sfx  | Behaviour                                     |
+        | SRC sfx   | TGT sfx  | Behavior                                     |
         +===========+==========+===============================================+
         | set       | set      | both matched explicitly; non-matches go       |
         |           |          | to *others* and stay unpaired.                |
@@ -650,7 +650,7 @@ class ToolbagHelpers(_ToolbagHelpersInternal):
 # We try each candidate against ``subroutine.getFieldNames()`` and use the
 # first match, falling back to the first listed name if discovery fails.
 #
-# The trailing bool is the texture colour-space: colour maps (albedo,
+# The trailing bool is the texture color-space: color maps (albedo,
 # emissive) must load sRGB or they wash out; data maps stay Linear. Toolbag's
 # ``setField`` loads every texture Linear, so we re-tag per slot after wiring.
 SLOT_MAP = {

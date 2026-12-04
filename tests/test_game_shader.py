@@ -280,13 +280,13 @@ class GameShaderLogicTest(QuickTestCase):
         return next((p for p in result if "MetallicSmoothness" in p), "")
 
     def test_output_extension_jpg(self):
-        """Combined map honours the JPG output extension."""
+        """Combined map honors the JPG output extension."""
         combined = self._combine_with_extension("jpg")
         self.assertTrue(combined.endswith(".jpg"), f"got {combined!r}")
         self.assertTrue(os.path.isfile(combined))
 
     def test_output_extension_tga(self):
-        """Combined map honours the TGA output extension."""
+        """Combined map honors the TGA output extension."""
         combined = self._combine_with_extension("tga")
         self.assertTrue(combined.endswith(".tga"), f"got {combined!r}")
         self.assertTrue(os.path.isfile(combined))
@@ -394,7 +394,7 @@ class GameShaderLogicTest(QuickTestCase):
         """Regression: the AO map reported "shader has no matching slot".
 
         The 'PBR Metallic/Roughness' preset declares opacity=True as a
-        capability. Nothing in this set carries an alpha, so honouring it
+        capability. Nothing in this set carries an alpha, so honoring it
         bought an opacity slot nothing could drive and spent the AO slot.
         """
         self._opaque_set()
@@ -797,6 +797,25 @@ class GameShaderTest(unittest.TestCase):
         )
 
         self.assertTrue(success)
+
+    def test_a_normal_input_that_refuses_the_map_is_a_miss_with_nothing_left(self):
+        """A shader whose normal input refuses the bump (a locked plug) took no
+        map: the wiring said it did, and left the map's file node behind."""
+        for shader_type, connect in (
+            ("standardSurface", self.shader.connect_standard_surface_nodes),
+            ("openPBRSurface", self.shader.connect_open_pbr_nodes),
+        ):
+            with self.subTest(shader_type):
+                try:
+                    node = cmds.shadingNode(shader_type, asShader=True)
+                except RuntimeError:
+                    self.skipTest(f"{shader_type} unavailable in this Maya")
+                plug = "geometryNormal" if cmds.attributeQuery("geometryNormal", node=node, exists=True) else "normalCamera"
+                cmds.setAttr(f"{node}.{plug}", lock=True)
+                files = set(cmds.ls(type="file"))
+                self.assertFalse(connect("model_Normal_OpenGL.png", "Normal_OpenGL", node))
+                self.assertEqual(set(cmds.ls(type="file")), files)
+                self.assertEqual(cmds.ls(type="bump2d"), [])
 
     def test_connect_stingray_emissive(self):
         """Test connecting emissive texture to Stingray node."""
@@ -2250,6 +2269,40 @@ class GameShaderTest(unittest.TestCase):
         connections = cmds.listConnections(f"{std_node}.normalCamera")
         self.assertIsNotNone(connections)
 
+    def test_an_occlusion_map_with_no_color_map_is_not_multiplied_into_black(self):
+        """Bug: a surface shader has no occlusion input, so the map is
+        multiplied into base color; with no color map there the multiply's
+        other side was left at its default, black, and the material rendered
+        black (measured 2026-12-03: ``multiplyDivide.input1`` (0, 0, 0) into
+        ``baseColor``). It is white, as Blender's twin builds it: the
+        occlusion alone. Fixed: 2026-12-03."""
+        texture_path = os.path.join(self.test_assets, "model_AO.png")
+        for setup, connect in (
+            (self.shader.setup_standard_surface_node, self.shader.connect_standard_surface_nodes),
+            (self.shader.setup_open_pbr_node, self.shader.connect_open_pbr_nodes),
+        ):
+            with self.subTest(setup.__name__):
+                node = setup(f"test_ao_alone_{setup.__name__}", opacity=False)
+                self.assertTrue(connect(texture_path, "Ambient_Occlusion", node))
+                (source,) = cmds.listConnections(f"{node}.baseColor", source=True, destination=False)
+                self.assertEqual(cmds.nodeType(source), "multiplyDivide")
+                self.assertEqual(cmds.getAttr(f"{source}.input1")[0], (1.0, 1.0, 1.0))
+
+    def test_an_emissive_map_opens_an_open_pbr_luminance_once(self):
+        """An OpenPBR surface's luminance defaults to 0 (no emission): a wired
+        emissive map opens it at the number a hand-off states as a weight of 1
+        (``ShaderAttributeMap.open_emission_gate``), as the other shaders'
+        weights open, and a luminance already set is the artist's (it was
+        overwritten with 1000). Fixed: 2026-12-03."""
+        node = self.shader.setup_open_pbr_node("test_emissive_opbr", opacity=False)
+        self.shader.connect_open_pbr_nodes("model_Emissive.png", "Emissive", node)
+        self.assertTrue(cmds.listConnections(f"{node}.emissionColor", source=True, destination=False))
+        self.assertAlmostEqual(cmds.getAttr(f"{node}.emissionLuminance"), 1000.0, places=3)
+        kept = self.shader.setup_open_pbr_node("test_emissive_opbr_kept", opacity=False)
+        cmds.setAttr(f"{kept}.emissionLuminance", 250.0)
+        self.shader.connect_open_pbr_nodes("model_Emissive.png", "Emissive", kept)
+        self.assertAlmostEqual(cmds.getAttr(f"{kept}.emissionLuminance"), 250.0, places=3)
+
     def test_connect_standard_surface_msao(self):
         """Test connecting MSAO mask map to Standard Surface (Unity HDRP)."""
         std_node = self.shader.setup_standard_surface_node(
@@ -2948,7 +3001,7 @@ class GameShaderTest(unittest.TestCase):
                 self.assertEqual(self._upstream_type(shader, attr), expected)
         for weight in ("coat", "sheen", "subsurface"):
             self.assertEqual(cmds.getAttr(f"{shader}.{weight}"), 1.0, weight)
-        # Standard Surface's film is nanometres with no weight: left unwired.
+        # Standard Surface's film is nanometers with no weight: left unwired.
         self.assertFalse(self._slot_sources(shader, "thinFilmThickness"))
 
     def test_a_set_named_for_a_lobe_wires_base_maps(self):

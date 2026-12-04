@@ -9,8 +9,10 @@ pins the launch contract — branding, category grouping, hidden scope column,
 the preset row over the macro store, and the window cache.
 
 Mock-only: it needs a mocked ``maya.cmds`` (this dir's ``conftest`` provides
-it and sandboxes ``QSettings``), so under the real-Maya runner (where the
-conftest isn't loaded) it skips. Presets are sandboxed via
+it and sandboxes ``QSettings``), and it skips where none is planted. The
+real-Maya runner loads that conftest for this folder's modules, as pytest
+does, so the test runs there, in the GUI pass (``run_tests.py``
+``GUI_REQUIRED``): mayapy cannot host a widget. Presets are sandboxed via
 ``UITK_PRESETS_ROOT`` so the row never touches the developer's live store.
 """
 
@@ -117,7 +119,7 @@ class TestMacroEditorWindow(unittest.TestCase):
         self.assertEqual(combo, Macros.editor_categories())
 
         # Every discoverable macro renders (in show-all) or in its group;
-        # honour whatever view the persisted pref selected, then force
+        # honor whatever view the persisted pref selected, then force
         # show-all for the full count.
         ed._set_show_all(True)
         labels = self._rows(ed)

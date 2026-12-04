@@ -28,6 +28,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import maya.cmds as cmds
 
@@ -42,6 +43,15 @@ from mayatk.env_utils.blender_bridge._scene_import import (
 from base_test import MayaTkTestCase
 
 
+def _template_text(path):
+    """A conversion template's text with the texts both templates share placed in
+    it (``BlenderSceneImport._shared_texts``): the script's source, its per-run
+    values aside. A template that shares none reads as it is."""
+    return ptk.StrUtils.replace_delimited(
+        Path(path).read_text(encoding="utf-8"), BlenderSceneImport._shared_texts()
+    )
+
+
 def _template_function(path, name, deps=()):
     """*name* lifted out of a conversion template and executed in isolation.
 
@@ -49,7 +59,7 @@ def _template_function(path, name, deps=()):
     imported at all; a drift guard over one of their definitions has to compile just
     that definition (plus the *deps* it closes over) into a namespace of its own.
     """
-    src = path.read_text(encoding="utf-8")
+    src = _template_text(path)
     wanted = set(deps) | {name}
     picked = [
         node
@@ -78,7 +88,7 @@ class TestSceneImportTemplate(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.txt = _IMPORT_TEMPLATE.read_text(encoding="utf-8")
+        cls.txt = _template_text(_IMPORT_TEMPLATE)
 
     def test_template_exists_and_is_hidden(self):
         self.assertTrue(_IMPORT_TEMPLATE.is_file())
@@ -329,9 +339,9 @@ class TestSceneImportRendering(unittest.TestCase):
         mat = SimpleNamespace(use_nodes=True, node_tree=tree)
         bpy = SimpleNamespace(path=SimpleNamespace(abspath=lambda p, library=None: p))
         wanted = {"_material_files", "_resolved_image_file", "_maya_openable"}
-        wanted |= {"_extend_sys_path", "_node_tree"}
+        wanted |= {"_extend_sys_path", "_node_tree", "_file_on_disk", "_image_path"}
         for template in (si._IMPORT_TEMPLATE, si._IMPORT_TEMPLATE_USD):
-            tree = ast.parse(template.read_text(encoding="utf-8"))
+            tree = ast.parse(_template_text(template))
             body = [
                 n
                 for n in tree.body
@@ -370,121 +380,155 @@ class TestSceneImportRendering(unittest.TestCase):
         )
 
 
-class TestPullManifestSlots(unittest.TestCase):
-    """The pull's manifest carries a ``slots`` map, as blendertk's send does.
+class TestPullManifestEntries(unittest.TestCase):
+    """The pull's manifest states each material's maps, as blendertk's send does.
 
-    The Maya-side rebuild places each texture by its FILENAME, and a file named
-    after a product ("crate.png") classifies to nothing. blendertk's send
-    manifests an explicit ``{channel: file}`` map traced from the material graph,
-    which ``_rebuild_material`` uses to rescue exactly those files; the pull's
-    Blender-side templates wrote ``files`` only. Measured 2026-09-27 (fresh
-    Blender child, fresh mayapy host): a cube whose only texture is ``crate.png``
-    wired to Base Color came back with NO file node, on the FBX and the USD
-    carrier alike.
+    The Maya-side rebuild places a texture by its FILENAME, and a file named
+    after a product ("crate.png") classifies to nothing. An entry states each
+    map by the channel it drives and how it is read (``ptk.MaterialReading.entry``),
+    which ``_rebuild_material`` builds from; the pull's Blender-side templates
+    once wrote ``files`` only. Measured 2026-09-27 (fresh Blender child, fresh
+    mayapy host): a cube whose only texture is ``crate.png`` wired to Base Color
+    came back with NO file node, on the FBX and the USD carrier alike.
 
     The templates cannot import blendertk (the target's Blender may not have it),
-    so they carry a dependency-free copy of ``MayaBridge._material_slots``; the
-    drift guard below runs blendertk's own method -- lifted from its source by
-    AST -- and the copy over the same graphs. The node-tree gate rides along:
-    the method reaches the tree through ``cls._node_tree`` (blendertk's
-    ``MatUtils.get_node_tree``, lifted the same way), the copy through its
-    inlined ``_node_tree``, and the graphs include a 4.x material with nodes off
-    and a 6.0 one with no ``use_nodes`` at all.
+    so they LIST a material's nodes and links and hand the listing to the one walk
+    every reader shares (``ptk.MaterialWalk``, which blendertk's own reader runs):
+    one text for both templates (``templates/_material_readers.py``). Its copy of
+    Blender's node table is held to blendertk's by the corpus run over both
+    (``m3trik/tests/material_corpus``); here the listing is read over duck-typed
+    graphs, a 4.x material with nodes off and a 6.0 one with no ``use_nodes`` among
+    them.
     """
 
     TEMPLATES = (si._IMPORT_TEMPLATE, si._IMPORT_TEMPLATE_USD)
-    BTK_BRIDGE = (
-        Path(__file__).resolve().parents[2]
-        / "blendertk"
-        / "blendertk"
-        / "env_utils"
-        / "maya_bridge"
-        / "_maya_bridge.py"
-    )
 
     # -- a duck-typed Blender material graph ------------------------------------
     class _Socket:
-        def __init__(self, name):
-            self.name = name
+        def __init__(self, identifier, value=None):
+            self.identifier = self.name = identifier
+            self.is_linked = False
+            if value is not None:
+                self.default_value = value
 
     class _Node:
-        def __init__(self, name, bl_idname, outputs=(), image=None):
-            self.name = name
-            self.bl_idname = bl_idname
-            self.outputs = [TestPullManifestSlots._Socket(n) for n in outputs]
-            self.image = image
+        def __init__(self, name, bl_idname, image=None, settings=None, values=None):
+            self.name, self.bl_idname, self.image = name, bl_idname, image
+            self.inputs = [
+                TestPullManifestEntries._Socket(k, v) for k, v in (values or {}).items()
+            ]
+            self.bl_rna = SimpleNamespace(
+                properties=[
+                    SimpleNamespace(identifier=k, type="ENUM", is_enum_flag=False)
+                    for k in settings or {}
+                ]
+            )
+            for key, value in (settings or {}).items():
+                setattr(self, key, value)
 
     class _Link:
         def __init__(self, from_node, from_socket, to_node, to_socket):
             self.from_node = from_node
-            self.from_socket = TestPullManifestSlots._Socket(from_socket)
+            self.from_socket = TestPullManifestEntries._Socket(from_socket)
             self.to_node = to_node
-            self.to_socket = TestPullManifestSlots._Socket(to_socket)
+            self.to_socket = TestPullManifestEntries._Socket(to_socket)
 
     def _image(self, name, path):
         return self._Node(
             name,
             "ShaderNodeTexImage",
-            ("Color", "Alpha"),
             SimpleNamespace(filepath=path, library=None),
         )
 
     def _material(self, nodes, links):
         tree = type("Tree", (), {})()  # hashable, as a node tree is
         tree.nodes, tree.links = nodes, links
-        return SimpleNamespace(use_nodes=True, node_tree=tree)
+        return SimpleNamespace(use_nodes=True, node_tree=tree, name="Mat")
 
     def _graphs(self):
-        """Named cases, mirroring blendertk's own slot-trace checks."""
+        """``(graphs, paths, expected maps)``: named cases, each with the maps
+        its manifest entry states."""
         d = self.tmp
         paths = {n: os.path.join(d, n) for n in ("crate.png", "orm.png", "nrm.png")}
         for p in paths.values():
             with open(p, "w") as fh:
                 fh.write("x")
         L = self._Link
-        cases = {}
-        bsdf = self._Node("BSDF", "ShaderNodeBsdfPrincipled")
-        img = self._image("img", paths["crate.png"])
-        cases["direct base color"] = (
-            [img, bsdf],
-            [L(img, "Color", bsdf, "Base Color")],
-        )
-        bsdf = self._Node("BSDF", "ShaderNodeBsdfPrincipled")
-        img = self._image("img", paths["crate.png"])
+        cases, expected = {}, {}
+
+        def surface():
+            return self._Node("BSDF", "ShaderNodeBsdfPrincipled")
+
+        bsdf, img = surface(), self._image("img", paths["crate.png"])
+        cases["direct base color"] = ([img, bsdf], [L(img, "Color", bsdf, "Base Color")])
+        expected["direct base color"] = [{"channel": "baseColor", "file": paths["crate.png"]}]
+
+        bsdf, img = surface(), self._image("img", paths["crate.png"])
         cases["color + alpha off one image"] = (
             [img, bsdf],
             [L(img, "Color", bsdf, "Base Color"), L(img, "Alpha", bsdf, "Alpha")],
         )
-        bsdf = self._Node("BSDF", "ShaderNodeBsdfPrincipled")
-        img = self._image("img", paths["nrm.png"])
+        expected["color + alpha off one image"] = [
+            {"channel": "baseColor", "file": paths["crate.png"]},
+            {"channel": "opacity", "file": paths["crate.png"], "output": "a"},
+        ]
+
+        bsdf, img = surface(), self._image("img", paths["nrm.png"])
         nmap = self._Node("nmap", "ShaderNodeNormalMap")
         cases["normal map chain"] = (
             [img, nmap, bsdf],
             [L(img, "Color", nmap, "Color"), L(nmap, "Normal", bsdf, "Normal")],
         )
-        bsdf = self._Node("BSDF", "ShaderNodeBsdfPrincipled")
-        img = self._image("img", paths["orm.png"])
-        sep = self._Node("sep", "ShaderNodeSeparateColor")
+        expected["normal map chain"] = [{"channel": "normal", "file": paths["nrm.png"]}]
+
+        # A packed map: each channel states the component it reads.
+        bsdf, img = surface(), self._image("img", paths["orm.png"])
+        sep = self._Node("sep", "ShaderNodeSeparateColor", settings={"mode": "RGB"})
         cases["packed map"] = (
             [img, sep, bsdf],
             [
                 L(img, "Color", sep, "Color"),
+                L(sep, "Red", bsdf, "Metallic"),
                 L(sep, "Green", bsdf, "Roughness"),
-                L(sep, "Blue", bsdf, "Metallic"),
             ],
         )
-        bsdf = self._Node("BSDF", "ShaderNodeBsdfPrincipled")
+        expected["packed map"] = [
+            {"channel": "metallic", "file": paths["orm.png"], "output": "r"},
+            {"channel": "roughness", "file": paths["orm.png"], "output": "g"},
+        ]
+
+        bsdf = surface()
         a = self._image("a", paths["crate.png"])
         b = self._image("b", paths["orm.png"])
-        mix = self._Node("mix", "ShaderNodeMix")
+        mix = self._Node("mix", "ShaderNodeMix", settings={"blend_type": "MULTIPLY"})
         cases["two images into one channel"] = (
             [a, b, mix, bsdf],
             [
-                L(a, "Color", mix, "A"),
-                L(b, "Color", mix, "B"),
-                L(mix, "Result", bsdf, "Base Color"),
+                L(a, "Color", mix, "A_Color"),
+                L(b, "Color", mix, "B_Color"),
+                L(mix, "Result_Color", bsdf, "Base Color"),
             ],
         )
+        expected["two images into one channel"] = []
+
+        bsdf, img = surface(), self._image("img", paths["crate.png"])
+        tint = self._Node("tint", "ShaderNodeMix", settings={"blend_type": "MULTIPLY"})
+        cases["a map tinted by a constant"] = (
+            [img, tint, bsdf],
+            [L(img, "Color", tint, "A_Color"), L(tint, "Result_Color", bsdf, "Base Color")],
+        )
+        expected["a map tinted by a constant"] = [{"channel": "baseColor", "file": paths["crate.png"]}]
+
+        bsdf, img = surface(), self._image("img", paths["crate.png"])
+        invert = self._Node("invert", "ShaderNodeInvert", values={"Fac": 1.0})
+        cases["an inverted map"] = (
+            [img, invert, bsdf],
+            [L(img, "Color", invert, "Color"), L(invert, "Color", bsdf, "Roughness")],
+        )
+        expected["an inverted map"] = [
+            {"channel": "roughness", "file": paths["crate.png"], "scale": -1.0, "bias": 1.0}
+        ]
+
         graphs = {k: self._material(*v) for k, v in cases.items()}
         # The gate's builds. 4.x declares a live ``use_nodes``, and a tree with
         # nodes off renders nothing; 6.0 declares none, and the tree is the
@@ -495,11 +539,13 @@ class TestPullManifestSlots(unittest.TestCase):
             properties={"use_nodes": SimpleNamespace(is_deprecated=False)}
         )
         graphs["4.x: nodes off"] = off
+        expected["4.x: nodes off"] = []
         gone = self._material(*cases["direct base color"])
         del gone.use_nodes
         gone.bl_rna = SimpleNamespace(properties={})
         graphs["6.0: no use_nodes"] = gone
-        return graphs, paths
+        expected["6.0: no use_nodes"] = [{"channel": "baseColor", "file": paths["crate.png"]}]
+        return graphs, paths, expected
 
     def setUp(self):
         import tempfile
@@ -516,14 +562,19 @@ class TestPullManifestSlots(unittest.TestCase):
         import sys
 
         wanted = {
+            "_file_on_disk",
+            "_image_path",
             "_resolved_image_file",
             "_maya_openable",
             "_extend_sys_path",
             "_material_files",
-            "_material_slots",
+            "_material_document",
+            "_material_reading",
+            "_material_entry",
             "_node_tree",
+            "collect_texture_manifest",
         }
-        tree = ast.parse(template.read_text(encoding="utf-8"))
+        tree = ast.parse(_template_text(template))
         body = [
             n
             for n in tree.body
@@ -532,7 +583,7 @@ class TestPullManifestSlots(unittest.TestCase):
                 isinstance(n, ast.Assign)
                 and any(
                     isinstance(t, ast.Name)
-                    and t.id in ("_TILE_TOKENS", "_PRINCIPLED_CHANNELS")
+                    and t.id in ("_TILE_TOKENS", "_NODE_TABLE", "_GROUP_DEPTH")
                     for t in n.targets
                 )
             )
@@ -541,97 +592,265 @@ class TestPullManifestSlots(unittest.TestCase):
         exec(compile(ast.Module(body, []), str(template), "exec"), ns)
         return ns
 
-    def _blendertk_gate(self):
-        """blendertk's ``MatUtils.get_node_tree`` (and the RNA probe it reads),
-        lifted from its source -- blendertk is not importable here."""
-        source = self.BTK_BRIDGE.parents[2] / "mat_utils" / "_mat_utils.py"
-        tree = ast.parse(source.read_text(encoding="utf-8"))
-        picked = {}
-        for cls_name, fn_name in (
-            ("_MatUtilsInternal", "_nodes_always_on"),
-            ("MatUtils", "get_node_tree"),
+    def test_both_templates_place_the_one_shared_text(self):
+        """One text, never a copy per template: each names where it goes, and the
+        script rendered from it defines each collector once."""
+        for template in self.TEMPLATES:
+            raw = template.read_text(encoding="utf-8")
+            names = [
+                n.name
+                for n in ast.parse(_template_text(template)).body
+                if isinstance(n, ast.FunctionDef)
+            ]
+            with self.subTest(template=template.name):
+                self.assertEqual(raw.count("__MATERIAL_READERS__"), 1)
+                self.assertNotIn("def _material_entry", raw)
+                for name in ("_material_files", "_material_entry", "collect_texture_manifest"):
+                    self.assertEqual(names.count(name), 1, name)
+
+    def test_the_shared_text_changes_the_conversions_cache_key(self):
+        """A fix to the shared readers must miss a payload cached before it."""
+        before = si.BlenderSceneImport._cache_key(__file__, {}, "fbx")
+        with tempfile.TemporaryDirectory() as folder:
+            other = Path(folder) / "_material_readers.py"
+            other.write_text("# another text\n", encoding="utf-8")
+            with mock.patch.dict(si._SHARED_TEXTS, {"MATERIAL_READERS": other}):
+                self.assertNotEqual(
+                    si.BlenderSceneImport._cache_key(__file__, {}, "fbx"), before
+                )
+
+    def test_the_manifests_version_changes_the_conversions_cache_key(self):
+        """The walk a script's readers call is pythontk's, outside the script's
+        own file: the manifest's version, raised whenever an entry's shape
+        changes, must miss a payload cached before it."""
+        before = si.BlenderSceneImport._cache_key(__file__, {}, "fbx")
+        with mock.patch.object(
+            ptk.HandoffManifest, "VERSION", ptk.HandoffManifest.VERSION + 1
         ):
-            cls_node = next(
-                n
-                for n in tree.body
-                if isinstance(n, ast.ClassDef) and n.name == cls_name
+            self.assertNotEqual(
+                si.BlenderSceneImport._cache_key(__file__, {}, "fbx"), before
             )
-            fn = next(
-                n
-                for n in cls_node.body
-                if isinstance(n, ast.FunctionDef) and n.name == fn_name
-            )
-            fn.decorator_list = []
-            picked[fn_name] = fn
-        ns = {}
-        exec(compile(ast.Module(list(picked.values()), []), str(source), "exec"), ns)
-        ns["_MatUtilsInternal"] = type(
-            "_MatUtilsInternal",
-            (),
-            {"_nodes_always_on": staticmethod(ns["_nodes_always_on"])},
-        )
-        return ns["get_node_tree"]
 
-    def _blendertk_slots(self):
-        """blendertk's ``MayaBridge._material_slots`` + its channel table, lifted
-        from its source (the method is exec'd against a stub ``cls`` whose
-        ``_node_tree`` is blendertk's own gate, lifted the same way)."""
-        if not self.BTK_BRIDGE.is_file():
-            self.skipTest("blendertk source not beside mayatk")
-        from typing import Dict, List
+    def test_pythontks_version_changes_the_conversions_cache_key(self):
+        """The walk, the readers and every other pythontk call a script makes
+        are outside its file, and an upgrade that changes what they write can
+        keep the manifest's shape: it must miss a payload cached before it."""
+        before = si.BlenderSceneImport._cache_key(__file__, {}, "fbx")
+        with mock.patch.object(ptk, "__version__", "999.0.0"):
+            self.assertNotEqual(si.BlenderSceneImport._cache_key(__file__, {}, "fbx"), before)
 
-        tree = ast.parse(self.BTK_BRIDGE.read_text(encoding="utf-8"))
-        cls_node = next(
-            n
-            for n in tree.body
-            if isinstance(n, ast.ClassDef) and n.name == "MayaBridge"
-        )
-        method = next(
-            n
-            for n in cls_node.body
-            if isinstance(n, ast.FunctionDef) and n.name == "_material_slots"
-        )
-        method.decorator_list = []
-        table = next(
-            n
-            for n in cls_node.body
-            if isinstance(n, ast.Assign)
-            and any(
-                isinstance(t, ast.Name) and t.id == "_PRINCIPLED_CHANNELS"
-                for t in n.targets
-            )
-        )
-        ns = {"Dict": Dict, "List": List}
-        exec(compile(ast.Module([table, method], []), str(self.BTK_BRIDGE), "exec"), ns)
-        stub = type(
-            "Stub",
-            (),
-            {
-                "_PRINCIPLED_CHANNELS": ns["_PRINCIPLED_CHANNELS"],
-                "_resolved_image_file": staticmethod(
-                    lambda image: image.filepath if image else None
-                ),
-                "_node_tree": staticmethod(self._blendertk_gate()),
-            },
-        )
-        channels = ns["_PRINCIPLED_CHANNELS"]
-        return (lambda mat: ns["_material_slots"](stub, mat)), channels
+    def test_a_script_writes_the_manifest_version_pythontk_declares(self):
+        """Each template has the version it writes from the renderer, never as
+        a number of its own: a bump reaches both routes, and no template is
+        left writing the one before."""
+        engine = si.BlenderSceneImport(blender_path="X:/fake/blender.exe")
+        for via, out in (("fbx", "C:/tmp/o.fbx"), ("usd", "C:/tmp/o.usd")):
+            with self.subTest(via=via):
+                self.assertNotRegex(_template_text(si.BlenderSceneImport._template(via)), r'"version": \d')
+                script = engine.render_script(r"C:\s.blend", out, via=via)
+                self.assertIn(f'"version": {ptk.HandoffManifest.VERSION},', script)
 
-    def test_the_copy_traces_what_blendertk_traces(self):
-        btk_slots, btk_channels = self._blendertk_slots()
-        graphs, _ = self._graphs()
+    def test_the_node_table_names_only_the_walks_kinds(self):
+        ns = self._template_ns(self.TEMPLATES[0])
+        known = set(ptk.MaterialWalk.KINDS) | {
+            ptk.MaterialWalk.GROUP_INPUT,
+            ptk.MaterialWalk.GROUP_OUTPUT,
+        }
+        for node_type, entry in ns["_NODE_TABLE"].items():
+            kind = entry["kind"]
+            kinds = list(kind["when"].values()) if isinstance(kind, dict) else [kind]
+            with self.subTest(node_type=node_type):
+                self.assertLessEqual(set(kinds), known)
+
+    def test_the_listing_reads_as_the_one_walk_reads_it(self):
+        graphs, _, expected = self._graphs()
         for template in self.TEMPLATES:
             ns = self._template_ns(template)
-            with self.subTest(template=template.name, part="channel table"):
-                self.assertEqual(ns["_PRINCIPLED_CHANNELS"], btk_channels)
             for name, mat in graphs.items():
                 with self.subTest(template=template.name, case=name):
-                    self.assertEqual(
-                        ns["_material_slots"](self.bpy, mat), btk_slots(mat)
-                    )
+                    files = ns["_material_files"](self.bpy, mat)[0]
+                    entry = ns["_material_entry"](self.bpy, mat, files, ["Crate"])
+                    self.assertEqual(entry["maps"], expected[name])
+                    self.assertEqual(ptk.MaterialReading.check(entry), [])
 
-    def test_the_pull_manifest_carries_a_slot_for_a_token_less_texture(self):
-        graphs, paths = self._graphs()
+    def test_an_entry_lists_the_images_no_map_states(self):
+        """Two images into one channel read as no map: both still cross, for
+        the Maya side to place by their names."""
+        graphs, paths, _ = self._graphs()
+        mat = graphs["two images into one channel"]
+        for template in self.TEMPLATES:
+            ns = self._template_ns(template)
+            files = ns["_material_files"](self.bpy, mat)[0]
+            entry = ns["_material_entry"](self.bpy, mat, files, ["Crate"])
+            with self.subTest(template=template.name):
+                self.assertEqual(entry["maps"], [])
+                self.assertEqual(sorted(entry["files"]), sorted([paths["crate.png"], paths["orm.png"]]))
+                self.assertEqual(entry["objects"], ["Crate"])
+                self.assertEqual(entry["shader_type"], "principled_bsdf")
+                self.assertNotIn("slots", entry)
+
+    def test_a_map_whose_image_is_gone_is_left_out_and_said(self):
+        graphs, paths, _ = self._graphs()
+        mat = graphs["direct base color"]
+        ns = self._template_ns(self.TEMPLATES[0])
+        os.remove(paths["crate.png"])
+        files = ns["_material_files"](self.bpy, mat)[0]
+        entry = ns["_material_entry"](self.bpy, mat, files, ["Crate"])
+        self.assertEqual(entry["maps"], [])
+        self.assertEqual(len(entry["unread"]), 1)
+        self.assertIn("baseColor: its image is not there to open", entry["unread"][0])
+
+    def test_without_pythontk_an_entry_is_its_files_alone(self):
+        """Where pythontk cannot be imported, every image is placed by name."""
+        import sys
+
+        graphs, paths, _ = self._graphs()
+        mat = graphs["direct base color"]
+        ns = self._template_ns(self.TEMPLATES[0])
+        files = ns["_material_files"](self.bpy, mat)[0]
+        with mock.patch.dict(sys.modules, {"pythontk": None}):
+            entry = ns["_material_entry"](self.bpy, mat, files, ["Crate"])
+        self.assertEqual(
+            entry,
+            {
+                "name": "Mat",
+                "family": "pbr",
+                "maps": [],
+                "files": [paths["crate.png"]],
+                "objects": ["Crate"],
+                "shader_type": "principled_bsdf",
+            },
+        )
+
+    def test_a_reading_states_the_component_and_the_inversion(self):
+        """The reading keeps the component and the inversion."""
+        graphs, paths, _ = self._graphs()
+        ns = self._template_ns(self.TEMPLATES[0])
+        packed = ns["_material_reading"](self.bpy, graphs["packed map"])
+        self.assertEqual(
+            packed["maps"],
+            [
+                {"channel": "metallic", "file": paths["orm.png"], "output": "r"},
+                {"channel": "roughness", "file": paths["orm.png"], "output": "g"},
+            ],
+        )
+        inverted = ns["_material_reading"](self.bpy, graphs["an inverted map"])
+        self.assertEqual(
+            inverted["maps"],
+            [{"channel": "roughness", "file": paths["crate.png"], "scale": -1.0, "bias": 1.0}],
+        )
+
+    # -- values (2026-12-03) ----------------------------------------------------
+    #: A Principled BSDF's sockets as Blender holds them, off their defaults.
+    SOCKETS = {
+        "Base Color": (0.2, 0.4, 0.6, 1.0),
+        "Metallic": 0.35,
+        "Roughness": 0.45,
+        "Specular IOR Level": 0.325,
+        "Emission Color": (1.0, 0.5, 0.25, 1.0),
+        "Emission Strength": 2.0,
+        "Alpha": 0.5,
+        "Coat Weight": 0.55,
+        "IOR": 1.33,
+    }
+    #: What a reading states of them: OpenPBR's names and units (the level is
+    #: half of OpenPBR's weight; a color is its three).
+    VALUES = {
+        "base_color": [0.2, 0.4, 0.6],
+        "metallic": 0.35,
+        "roughness": 0.45,
+        "specular_weight": 0.65,
+        "emission_color": [1.0, 0.5, 0.25],
+        "emission_weight": 2.0,
+        "opacity": 0.5,
+        "coat_weight": 0.55,
+        "specular_ior": 1.33,
+    }
+
+    def _scene(self, *materials):
+        """A ``bpy`` whose scene holds one mesh per material, named after it."""
+        objects = [
+            SimpleNamespace(
+                type="MESH", name=f"{mat.name}_object", material_slots=[SimpleNamespace(material=mat)]
+            )
+            for mat in materials
+        ]
+        return SimpleNamespace(
+            path=self.bpy.path, context=SimpleNamespace(scene=SimpleNamespace(objects=objects))
+        )
+
+    def test_a_material_of_values_alone_has_an_entry_of_them(self):
+        """A material with no image was skipped ("its flat colors ride the FBX
+        fine"), so its metal, roughness and every lobe -- which FBX's own
+        material model cannot hold -- never crossed. Its entry states them
+        (``props``). Fixed: 2026-12-03."""
+        flat = self._material([self._Node("BSDF", "ShaderNodeBsdfPrincipled", values=self.SOCKETS)], [])
+        flat.name = "Flat"
+        for template in self.TEMPLATES:
+            ns = self._template_ns(template)
+            entries, scene_materials = ns["collect_texture_manifest"](self._scene(flat))
+            with self.subTest(template=template.name):
+                self.assertEqual([entry["name"] for entry in entries], ["Flat"])
+                (entry,) = entries
+                self.assertEqual(ptk.MaterialReading.check(entry), [])
+                self.assertEqual((entry["maps"], entry["objects"]), ([], ["Flat_object"]))
+                self.assertNotIn("files", entry)
+                self.assertEqual(sorted(entry["props"]), sorted(self.VALUES))
+                for name, number in self.VALUES.items():
+                    for got, want in zip(ptk.make_iterable(entry["props"][name]), ptk.make_iterable(number)):
+                        self.assertAlmostEqual(got, want, places=6, msg=name)
+                self.assertEqual(scene_materials, ["Flat"])
+
+    def test_images_that_are_all_off_disk_are_said(self):
+        """A material whose images are not on disk had an entry with no file,
+        which the Maya side warned of by name. With its values in the entry
+        that warning had nothing to go on for an image no map states (a node
+        linked to nothing): it is said in ``unread``, as a stated map's is.
+        Fixed: 2026-12-03."""
+        gone = os.path.join(self.tmp, "nowhere", "gone.png")
+        bsdf, img = self._Node("BSDF", "ShaderNodeBsdfPrincipled", values=self.SOCKETS), self._image("img", gone)
+        loose = self._material([img, bsdf], [])
+        loose.name = "Loose"
+        bsdf, img = self._Node("BSDF", "ShaderNodeBsdfPrincipled", values=self.SOCKETS), self._image("img", gone)
+        linked = self._material([img, bsdf], [self._Link(img, "Color", bsdf, "Base Color")])
+        linked.name = "Linked"
+        for template in self.TEMPLATES:
+            ns = self._template_ns(template)
+            entries, _ = ns["collect_texture_manifest"](self._scene(loose, linked))
+            for entry in entries:
+                with self.subTest(template=template.name, material=entry["name"]):
+                    self.assertEqual((entry["maps"], entry.get("files")), ([], None))
+                    self.assertEqual(len(entry.get("unread") or ()), 1, entry)
+                    self.assertIn("not there to open", entry["unread"][0])
+                    self.assertEqual(ptk.MaterialReading.check(entry), [])
+            self.assertEqual([entry["name"] for entry in entries], ["Loose", "Linked"])
+
+    def test_a_material_that_states_nothing_still_rides_the_carrier(self):
+        """No image and no Principled BSDF to read a value from: no entry (the
+        carrier's material stands), though the scene's names still list it."""
+        bare = self._material([self._Node("Emit", "ShaderNodeEmission", values={"Strength": 3.0})], [])
+        bare.name = "Bare"
+        for template in self.TEMPLATES:
+            ns = self._template_ns(template)
+            entries, scene_materials = ns["collect_texture_manifest"](self._scene(bare))
+            with self.subTest(template=template.name):
+                self.assertEqual(entries, [])
+                self.assertEqual(scene_materials, ["Bare"])
+
+    def test_a_value_stands_beside_a_map_never_in_its_place(self):
+        bsdf = self._Node("BSDF", "ShaderNodeBsdfPrincipled", values=self.SOCKETS)
+        img = self._image("img", os.path.join(self.tmp, "crate.png"))
+        with open(img.image.filepath, "w") as fh:
+            fh.write("x")
+        mat = self._material([img, bsdf], [self._Link(img, "Color", bsdf, "Base Color")])
+        ns = self._template_ns(self.TEMPLATES[0])
+        entry = ns["_material_entry"](self.bpy, mat, ns["_material_files"](self.bpy, mat)[0], ["Crate"])
+        self.assertEqual([stated["channel"] for stated in entry["maps"]], ["baseColor"])
+        self.assertNotIn("base_color", entry["props"])
+        self.assertEqual(sorted(entry["props"]), sorted(set(self.VALUES) - {"base_color"}))
+
+    def test_the_pull_manifest_states_a_map_for_a_token_less_texture(self):
+        graphs, paths, _ = self._graphs()
         mat = graphs["color + alpha off one image"]
         mat.name = "A5CrateMat"
         obj = SimpleNamespace(
@@ -645,20 +864,21 @@ class TestPullManifestSlots(unittest.TestCase):
         )
         for template in self.TEMPLATES:
             ns = self._template_ns(template)
-            tree = ast.parse(template.read_text(encoding="utf-8"))
-            collect = next(
-                n
-                for n in tree.body
-                if isinstance(n, ast.FunctionDef)
-                and n.name == "collect_texture_manifest"
-            )
-            exec(compile(ast.Module([collect], []), str(template), "exec"), ns)
             entries, _ = ns["collect_texture_manifest"](bpy)
             with self.subTest(template=template.name):
                 self.assertEqual(len(entries), 1)
                 self.assertEqual(
-                    entries[0].get("slots"),
-                    {"baseColor": paths["crate.png"], "opacity": paths["crate.png"]},
+                    entries[0],
+                    {
+                        "name": "A5CrateMat",
+                        "family": "pbr",
+                        "maps": [
+                            {"channel": "baseColor", "file": paths["crate.png"]},
+                            {"channel": "opacity", "file": paths["crate.png"], "output": "a"},
+                        ],
+                        "objects": ["A5Crate"],
+                        "shader_type": "principled_bsdf",
+                    },
                 )
 
 
@@ -973,6 +1193,22 @@ class TestProjectBakeStore(unittest.TestCase):
         )
         self.assertTrue(os.path.isfile(used), "a referenced bake stays")
 
+    def test_purge_stops_when_the_open_scenes_references_cannot_be_read(self):
+        """The open scene's references count as live (a scene not saved since
+        an import names its bake nowhere on disk); a failure reading them in a
+        running Maya stops the purge, as Blender's does, never purging as if
+        the scene read nothing."""
+        from unittest import mock
+
+        import maya.cmds as cmds
+
+        stub = _StubBake()
+        unread = stub.bake_scene(self.src, project=self.project)
+        with mock.patch.object(cmds, "file", side_effect=RuntimeError("no query")):
+            with self.assertRaises(RuntimeError):
+                BlenderSceneImport().purge_unused_bakes(self.project)
+        self.assertTrue(os.path.isfile(unread), "nothing was purged")
+
     def test_a_temp_bake_is_rehomed_into_the_project(self):
         """A scene saved before 2026-10-13 references a bake in temp; the panel
         moves it into the project slot with its source recorded inside."""
@@ -1096,10 +1332,8 @@ class TestProjectBakeStore(unittest.TestCase):
         self.assertIn("BAKE_INFO = {'k': 'v'}", script)
 
 
-class TestImportMovesTexturesOutOfTemp(MayaTkTestCase):
-    """A glTF's unpacked images and an FBX's extracted media sit in the temp
-    root, so the imported file nodes -- and a bake saved from them -- named
-    files the temp sweep reclaims (TEMP-REF, file-handling audit 2026-10-13)."""
+class _TempTextureCase(MayaTkTestCase):
+    """An image in the temp root, and a crate wearing it written to an FBX."""
 
     def setUp(self):
         super().setUp()
@@ -1111,19 +1345,9 @@ class TestImportMovesTexturesOutOfTemp(MayaTkTestCase):
         with open(self.png, "wb") as fh:
             fh.write(b"\x89PNG\r\n\x1a\n")
 
-    def test_a_temp_texture_is_copied_home_and_repointed(self):
-        node = cmds.shadingNode("file", asTexture=True)
-        cmds.setAttr(f"{node}.fileTextureName", self.png, type="string")
-        home = os.path.join(self.project, "sourceimages", "crate")
-
-        moved = BlenderSceneImport._rehome_temp_media([node], home)
-
-        self.assertEqual(moved, 1)
-        path = cmds.getAttr(f"{node}.fileTextureName")
-        self.assertTrue(ptk.FileUtils.is_under(path, home), path)
-        self.assertTrue(os.path.isfile(path))
-
-    def test_the_import_moves_what_it_brought_in(self):
+    def _crate_fbx(self) -> str:
+        """Write a cube whose lambert reads the temp image to an FBX in the temp
+        store, then start a new scene; return the FBX's path."""
         cube = cmds.polyCube(name="crate")[0]
         shader = cmds.shadingNode("lambert", asShader=True)
         tex = cmds.shadingNode("file", asTexture=True)
@@ -1138,16 +1362,124 @@ class TestImportMovesTexturesOutOfTemp(MayaTkTestCase):
         cmds.select(cube)
         cmds.file(fbx, exportSelected=True, type="FBX export", force=True)
         cmds.file(new=True, force=True)
-        home = os.path.join(self.project, "sourceimages", "crate")
+        return fbx
 
-        BlenderSceneImport().import_payload(fbx, media_home=home)
-
+    def assertTexturesUnder(self, home: str) -> None:
         paths = [
             cmds.getAttr(f"{n}.fileTextureName") for n in cmds.ls(type="file") or []
         ]
         self.assertTrue(paths, "the import brought no texture")
         for path in paths:
             self.assertTrue(ptk.FileUtils.is_under(path, home), path)
+
+
+class TestImportMovesTexturesOutOfTemp(_TempTextureCase):
+    """A glTF's unpacked images and an FBX's extracted media sit in the temp
+    root, so the imported file nodes -- and a bake saved from them -- named
+    files the temp sweep reclaims (TEMP-REF, file-handling audit 2026-10-13)."""
+
+    def test_a_temp_texture_is_copied_home_and_repointed(self):
+        node = cmds.shadingNode("file", asTexture=True)
+        cmds.setAttr(f"{node}.fileTextureName", self.png, type="string")
+        home = os.path.join(self.project, "sourceimages", "crate")
+
+        moved = BlenderSceneImport._rehome_temp_media([node], home)
+
+        self.assertEqual(moved, 1)
+        path = cmds.getAttr(f"{node}.fileTextureName")
+        self.assertTrue(ptk.FileUtils.is_under(path, home), path)
+        self.assertTrue(os.path.isfile(path))
+
+    def test_the_import_moves_what_it_brought_in(self):
+        fbx = self._crate_fbx()
+        home = os.path.join(self.project, "sourceimages", "crate")
+
+        BlenderSceneImport().import_payload(fbx, media_home=home)
+
+        self.assertTexturesUnder(home)
+
+
+class _PayloadAt(BlenderSceneImport):
+    """The conversion stubbed: every source converts to the payload *payload*."""
+
+    def __init__(self, payload: str, **kwargs):
+        super().__init__(**kwargs)
+        self.payload = payload
+
+    def _cached_conversion(self, src, **_):
+        return SimpleNamespace(path=self.payload, scratch=None, hit=True)
+
+
+class TestImportLandsWhole(_TempTextureCase):
+    """Maya's import clears the undo queue and cannot be undone (measured: the
+    FBX route's import and the USD route's alike), so the landing is one file
+    operation, as Maya's own import is: nothing it does is recorded for undo,
+    and once the payload lands, neither a stop nor a failing step leaves half
+    of it in the scene."""
+
+    def setUp(self):
+        super().setUp()
+        self.fbx = self._crate_fbx()
+        self.src = os.path.join(self.project, "crate.blend")  # the stub never reads it
+        self.home = BlenderSceneImport._media_home(self.src, self.project)
+        prior = cmds.undoInfo(q=True, state=True)
+        cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=prior)
+
+    def _pull(self, progress=None):
+        """``import_scene`` of the crate, its media sent to the test project."""
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        with mock.patch.object(
+            DataNodes, "scene_project_root", return_value=self.project
+        ):
+            return _PayloadAt(self.fbx).import_scene(self.src, progress=progress)
+
+    def test_ctrl_z_finds_nothing_to_unpick(self):
+        """Each edit the replay recorded after the import was a Ctrl+Z that
+        unpicked it: here, the texture pointed back into temp."""
+        self._pull()
+
+        with self.assertRaises(RuntimeError):  # There are no more commands to undo.
+            cmds.undo()
+        self.assertTexturesUnder(self.home)
+        self.assertTrue(cmds.undoInfo(q=True, state=True), "recording is back on")
+
+    def test_a_stop_once_the_payload_lands_finishes_the_landing(self):
+        """A stop honored after the FBX landed left it in the scene, its texture
+        in temp and no later step run: half an import, with no undo."""
+
+        def progress(current, total, message):
+            landing = (message or "").startswith("Maya: ")
+            return not landing or message == "Maya: Importing the FBX"
+
+        imported = self._pull(progress)
+
+        self.assertEqual(len(imported), 1)
+        self.assertTexturesUnder(self.home)
+
+    def test_a_stop_before_the_payload_lands_imports_nothing(self):
+        with self.assertRaises(ptk.OperationCancelled):
+            self._pull(lambda _done, _total, text: text != "Maya: Importing the FBX")
+        self.assertFalse(cmds.ls("crate*", type="transform"))
+
+    def test_a_step_failing_after_the_landing_is_reported_not_raised(self):
+        """The clock adoption and the FBX route's group restore raised after the
+        payload had landed: the panel reported a failed import the scene held."""
+        for name, label in (
+            ("_apply_scene_manifest", "Adopting the scene clock"),
+            ("_restore_empty_groups", "Restoring empty groups"),
+        ):
+            with self.subTest(step=name):
+                cmds.file(new=True, force=True)
+                with mock.patch.object(
+                    BlenderSceneImport, name, side_effect=RuntimeError("broken")
+                ), mock.patch.object(BlenderSceneImport, "_section_failed") as failed:
+                    imported = BlenderSceneImport().import_payload(
+                        self.fbx, adopt_scene=True
+                    )
+                self.assertEqual(len(imported), 1)
+                self.assertIn(label, [call.args[0] for call in failed.call_args_list])
 
 
 class TestSceneImportGltfSource(unittest.TestCase):
@@ -1248,7 +1580,7 @@ class TestSceneImportGltfSource(unittest.TestCase):
                 # The default cube/camera/light must not ride along.
                 self.assertIn("read_factory_settings(use_empty=True)", txt)
                 # A container's images are packed by definition.
-                self.assertIn("def _unpack_images(bpy):", txt)
+                self.assertIn("def _unpack_images(bpy, missing_only=False):", txt)
                 # Files are named for the SOCKET they feed, not the datablock --
                 # a glTF's "Image_0" classifies as nothing on the Maya side.
                 self.assertIn("def _classified_names(bpy):", txt)
@@ -1272,7 +1604,7 @@ class TestSceneImportGltfSource(unittest.TestCase):
     @staticmethod
     def _template_source(template, name):
         """The source text of one top-level definition in *template*."""
-        src = template.read_text(encoding="utf-8")
+        src = _template_text(template)
         node = next(
             n
             for n in ast.parse(src).body
@@ -1418,12 +1750,46 @@ class TestSceneImportGltfSource(unittest.TestCase):
             self.assertIsNone(suffix_for({"Subsurface Weight"}))
             self.assertIsNone(suffix_for(set()))
 
-    def test_render_leaves_the_texture_dir_empty_for_a_blend(self):
-        # No unpack for a .blend -- its images already point at files on disk,
-        # and _unpack_images no-ops on an empty TEX_DIR.
+    def test_render_leaves_the_texture_dir_empty_when_given_none(self):
+        # Rendered with no texture dir, nothing is unpacked: _unpack_images
+        # no-ops on an empty TEX_DIR. (A conversion always gives one.)
         script = self.eng.render_script(r"C:\s.blend", "C:/tmp/o.fbx", via="fbx")
         self.assertIn('TEX_DIR = r""', script)
         compile(script, "_import_scene_rendered.py", "exec")
+
+    def test_a_blend_gets_a_texture_dir_too(self):
+        """REGRESSION (2026-12-02): an image stored in a .blend, its file not on
+        disk, crossed as nothing: the unpack ran for a glTF alone, and a .blend's
+        conversion was handed no folder to write into."""
+        with tempfile.TemporaryDirectory() as folder:
+            src = os.path.join(folder, "scene.blend")
+            with open(src, "w") as fh:
+                fh.write("x")
+            rendered = {}
+
+            def render(opened, out_path, **kwargs):
+                rendered.update(kwargs)
+                return "pass"
+
+            with mock.patch.object(self.eng, "require_blender", return_value="blender"), \
+                    mock.patch.object(self.eng, "render_script", side_effect=render), \
+                    mock.patch.object(
+                        self.eng,
+                        "_run_script",
+                        return_value=SimpleNamespace(duration=0.0, artifact=src),
+                    ):
+                self.eng.convert(src, os.path.join(folder, "out.fbx"), via="fbx")
+            self.assertEqual(rendered.get("texture_dir"), self.eng._texture_dir(src))
+
+    def test_a_blends_unpack_writes_only_what_has_no_file(self):
+        for template in (si._IMPORT_TEMPLATE, si._IMPORT_TEMPLATE_USD):
+            opened = self._template_source(template, "open_source")
+            unpack = self._template_source(template, "_unpack_images")
+            with self.subTest(template=template.name):
+                self.assertIn("_unpack_images(bpy, missing_only=True)", opened)
+                self.assertIn(
+                    "if missing_only and _resolved_image_file(bpy, image):", unpack
+                )
 
 
 class TestRigModeMayaSide(unittest.TestCase):
@@ -1822,6 +2188,47 @@ class TestFbxNameMatching(unittest.TestCase):
             with self.subTest(authored=authored):
                 self.assertEqual(maya_fold(authored), prim_fold(authored))
 
+    def test_a_duplicate_with_an_active_modifier_is_not_recorded_shared(self):
+        """The replay instances the master's shape under every member of a set:
+        a linked duplicate carrying an Array, which Blender's exporters write a
+        mesh of its own, would come back as the plain mesh, and one an Armature
+        deforms would take the master's deformation. Both templates' collectors
+        leave such an object out (measured on Blender 5.1: each recorded it).
+        Added: 2026-12-03"""
+        box = SimpleNamespace(name="BoxMesh")
+
+        def obj(name, *modifiers):
+            return SimpleNamespace(
+                name=name,
+                type="MESH",
+                data=box,
+                modifiers=[
+                    SimpleNamespace(show_viewport=v, show_render=r, type=kind)
+                    for v, r, kind in modifiers
+                ],
+            )
+
+        scene = SimpleNamespace(
+            objects=[
+                obj("Box"),
+                obj("Box.001", (False, False, "ARRAY")),  # disabled: changes nothing
+                obj("Box.002", (True, True, "ARRAY")),
+                obj("Box.003", (False, True, "ARRAY")),  # a render-mode export's
+                # The exporter leaves an Armature's geometry shared, and the
+                # deformation it carries per object is what one Maya shape cannot.
+                obj("Box.004", (True, True, "ARMATURE")),
+            ]
+        )
+        bpy = SimpleNamespace(context=SimpleNamespace(scene=scene))
+        for template in (si._IMPORT_TEMPLATE, si._IMPORT_TEMPLATE_USD):
+            with self.subTest(template=template.name):
+                collect = _template_function(
+                    template,
+                    "collect_instance_groups",
+                    deps=("_sanitize_prim_name", "_has_active_modifier"),
+                )
+                self.assertEqual(collect(bpy), [["Box", "Box_001"]])
+
     def test_the_rename_resolves_collisions_and_reports_what_it_did(self):
         """``sanitize_names`` returns ``{was: is}`` because that map is what the
         manifest's ``spell`` consults: a record that stored the ORIGINAL name has to
@@ -1884,13 +2291,6 @@ class TestFbxNameMatching(unittest.TestCase):
         self.assertEqual(
             [o.name for o in objects], [f"obj_{i:03d}" for i in range(1, 9)]
         )
-
-    def test_matches_with_clash_suffix(self):
-        self.assertTrue(BlenderSceneImport._matches_fbx_name("M_test", "M_test"))
-        # Maya's rename-on-clash appends digits.
-        self.assertTrue(BlenderSceneImport._matches_fbx_name("M_test1", "M_test"))
-        self.assertFalse(BlenderSceneImport._matches_fbx_name("M_test_extra", "M_test"))
-        self.assertFalse(BlenderSceneImport._matches_fbx_name("Other", "M_test"))
 
 
 class TestReturnLegVisibility(MayaTkTestCase):
@@ -2064,10 +2464,13 @@ class TestReturnLegVisibility(MayaTkTestCase):
     def test_a_missing_empty_or_malformed_section_is_a_quiet_no_op(self):
         node = cmds.polyCube(name="vis_quiet")[0]
         engine = BlenderSceneImport()
-        for section in ({}, None, "nonsense", {"absent_node": [[1.0, 0.0]]}):
+        for section in ({}, None, "nonsense"):
             with self.subTest(section=section):
                 path = self._manifest(section)
-                self.assertEqual(engine._apply_visibility_manifest(path, [node]), 0)
+                with self.assertNoLogs(engine.logger, level=logging.WARNING):
+                    self.assertEqual(
+                        engine._apply_visibility_manifest(path, [node]), 0
+                    )
         self.assertIsNone(
             cmds.keyframe(f"{node}.visibility", query=True, timeChange=True)
         )
@@ -2078,6 +2481,51 @@ class TestReturnLegVisibility(MayaTkTestCase):
             ),
             0,
         )
+
+    def test_what_the_replay_cannot_key_is_named_in_one_warning(self):
+        """A show/hide the replay drops is one the scene never plays, so it is named
+        (CODE_STANDARD 8): a name no imported object answers to, one that two
+        clash-renamed objects answer to (a guess could key the wrong one), and an
+        object whose visibility is locked -- where ``setKeyframe`` returns success
+        and sets nothing (measured), so the replay counted it keyed. Each was
+        skipped without a word. The twins are clash renames only because a node
+        from before the import holds their name (Maya renames only then).
+        Added: 2026-12-03"""
+        found = cmds.polyCube(name="vis_found")[0]
+        holder = cmds.polyCube(name="vis_twin")[0]
+        twins = [cmds.polyCube(name=f"vis_twin{i}")[0] for i in (1, 2)]
+        locked = cmds.polyCube(name="vis_locked")[0]
+        cmds.setAttr(f"{locked}.visibility", lock=True)
+        path = self._manifest(
+            {
+                "vis_found": [[1.0, 0.0]],
+                "vis_gone": [[1.0, 0.0]],
+                "vis_twin": [[1.0, 0.0]],
+                "vis_locked": [[1.0, 0.0]],
+            }
+        )
+        engine = BlenderSceneImport()
+
+        with self.assertLogs(engine.logger, level=logging.WARNING) as caught:
+            keyed = engine._apply_visibility_manifest(path, [found, *twins, locked])
+
+        self.assertEqual(keyed, 1)
+        self.assertEqual(len(caught.output), 1, caught.output)
+        warning = caught.output[0]
+        for skipped in (
+            "vis_gone (no imported object matches)",
+            "vis_twin (2 imported objects match)",
+            "vis_locked (its visibility is locked or driven)",
+        ):
+            self.assertIn(skipped, warning)
+        self.assertNotIn("vis_found", warning)
+        self.assertEqual(
+            cmds.keyframe(f"{found}.visibility", query=True, timeChange=True), [1.0]
+        )
+        for untouched in (holder, *twins):
+            self.assertIsNone(
+                cmds.keyframe(f"{untouched}.visibility", query=True, timeChange=True)
+            )
 
 
 class TestInstanceReplayOnTheFbxRoute(MayaTkTestCase):
@@ -2114,6 +2562,106 @@ class TestInstanceReplayOnTheFbxRoute(MayaTkTestCase):
         with self.assertRaises(RuntimeError):
             # Ungated, this is what the import would have reported every time.
             BlenderSceneImport()._apply_instance_manifest(path, [])
+
+    def test_a_member_renamed_on_a_clash_costs_only_its_own_set(self):
+        """This route imports into the open scene, where Maya gives a member whose
+        name is taken its clash digit. The replay matched members by exact name
+        and raised for the whole section, so one clash cost every set its rebuild.
+        A member now resolves by its clash digit where exactly one imported object
+        can be it; a set it cannot resolve is named in a warning, and the others
+        are rebuilt. The strict route (USD, isolated in a namespace) still refuses.
+        Added: 2026-12-03"""
+        cmds.polyCube(name="clash_cube")  # the scene's own: it holds the name
+        renamed = cmds.polyCube(name="clash_cube")[0]
+        self.assertEqual(renamed, "clash_cube1")
+        twin = cmds.polyCube(name="clash_twin")[0]
+        lone = cmds.polyCube(name="lone_twin")[0]
+        path = self._manifest(
+            [["clash_cube", "clash_twin"], ["lone_gone", "lone_twin"]]
+        )
+        engine = BlenderSceneImport()
+
+        with self.assertRaises(RuntimeError):
+            engine._apply_instance_manifest(path, [renamed, twin, lone])
+        with self.assertLogs(engine.logger, level=logging.WARNING) as caught:
+            rebuilt = engine._apply_instance_manifest(
+                path, [renamed, twin, lone], strict=False
+            )
+
+        self.assertEqual(rebuilt, 1)
+        shared = [
+            cmds.ls(cmds.listRelatives(t, shapes=True, fullPath=True)[0], uuid=True)
+            for t in (renamed, twin)
+        ]
+        self.assertEqual(shared[0], shared[1], "the renamed member's set is shared")
+        self.assertEqual(len(caught.output), 1, caught.output)
+        self.assertIn("lone_gone", caught.output[0])
+        self.assertNotIn("clash_", caught.output[0])
+        self.assertEqual(
+            len(cmds.listRelatives(lone, shapes=True) or []), 1, "left as it landed"
+        )
+
+    def test_a_member_whose_name_ends_in_a_number_resolves_after_a_clash(self):
+        """A send into a scene that holds the last one's objects lands a member
+        whose name ends in a number clash-renamed, and Maya raises that number
+        rather than appending one (measured: ``Crate01`` lands as ``Crate02``),
+        so the member was not found and its set was skipped. A name the import
+        lacks still claims nothing: Maya renames only a name a node already
+        holds, and a later-numbered object of the import is another's.
+        Fixed: 2026-12-03"""
+        cmds.polyCube(name="Crate01")  # the last send's object holds the name
+        master = cmds.polyCube(name="Crate01")[0]
+        self.assertEqual(master, "Crate02")
+        member = cmds.polyCube(name="Crate01FBXASC046001")[0]
+        other = cmds.polyCube(name="BoxFBXASC046003")[0]  # Box.003, no member
+        path = self._manifest([["Crate01", "Crate01.001"], ["Box.002", "Lamp"]])
+        engine = BlenderSceneImport()
+
+        with self.assertLogs(engine.logger, level=logging.WARNING) as caught:
+            rebuilt = engine._apply_instance_manifest(
+                path, [master, member, other], strict=False, carrier="fbx"
+            )
+
+        self.assertEqual(rebuilt, 1)
+        shared = [
+            cmds.ls(cmds.listRelatives(t, shapes=True, fullPath=True)[0], uuid=True)
+            for t in (master, member)
+        ]
+        self.assertEqual(shared[0], shared[1], "the renamed member's set is shared")
+        self.assertEqual(len(caught.output), 1, caught.output)
+        self.assertIn("Box.002", caught.output[0])
+        self.assertEqual(
+            len(cmds.listRelatives(other, shapes=True) or []), 1, "left as it landed"
+        )
+
+    def test_a_send_names_its_members_as_blender_spells_them(self):
+        """Blender's send records each member as Blender spells it, as every other
+        section of its sidecar does, and Maya's FBX importer lands ``Box.001`` as
+        ``BoxFBXASC046001``. The replay runs before the import's names are
+        repaired, so it matches each member as the carrier spells it, and names
+        a member it cannot find as the sidecar does. Added: 2026-12-03"""
+        master = cmds.polyCube(name="BoxFBXASC046001")[0]
+        stray = cmds.polyCube(name="BoxFBXASC046002")[0]
+        stray_shape = cmds.listRelatives(stray, shapes=True, fullPath=True)[0]
+        lone = cmds.polyCube(name="BoxFBXASC046003")[0]
+        path = self._manifest([["Box.001", "Box.002"], ["Box.003", "Gone.001"]])
+        engine = BlenderSceneImport()
+
+        with self.assertLogs(engine.logger, level=logging.WARNING) as caught:
+            rebuilt = engine._apply_instance_manifest(
+                path, [master, stray, lone], strict=False, carrier="fbx"
+            )
+
+        self.assertEqual(rebuilt, 1)
+        self.assertFalse(cmds.objExists(stray_shape), "its own shape is gone")
+        shared = [
+            cmds.ls(cmds.listRelatives(t, shapes=True, fullPath=True)[0], uuid=True)
+            for t in (master, stray)
+        ]
+        self.assertEqual(shared[0], shared[1])
+        self.assertEqual(len(caught.output), 1, caught.output)
+        self.assertIn("Gone.001", caught.output[0])
+        self.assertNotIn("FBXASC", caught.output[0])
 
     def test_a_member_that_already_shares_is_left_alone(self):
         master = cmds.polyCube(name="inst_master")[0]
@@ -3042,16 +3590,17 @@ class _StubbedImport(BlenderSceneImport):
         return calls["import_result"]()
 
     @staticmethod
-    def _rebuild_material(files, name, slots=None, shader_type="stingray"):
+    def _rebuild_material(files, name, maps=None, shader_type="stingray", props=None):
         calls = _StubbedImport.calls
-        # ``slots`` and ``shader_type`` are recorded in the SAME tuple, not
-        # parallel lists: the manifest's authoritative shader slots are what let
-        # a texture whose filename carries no map-type token be rebuilt at all,
-        # and the shader type is what the panel's Rebuild Shader choice actually
-        # controls. A signature change at this seam fails only at RUNTIME (the
-        # applier's per-entry except swallows it), so the call must be asserted
-        # whole.
-        calls.setdefault("created", []).append((tuple(files), name, slots, shader_type))
+        if props:  # the values the entry states, by material
+            calls.setdefault("values", {})[name] = props
+        # ``maps`` and ``shader_type`` are recorded in the SAME tuple, not
+        # parallel lists: the entry's stated maps are what let a texture whose
+        # filename says no map type be rebuilt at all, and the shader type is
+        # what the panel's Rebuild Shader choice actually controls. A signature
+        # change at this seam fails only at RUNTIME (the applier's per-entry
+        # except swallows it), so the call must be asserted whole.
+        calls.setdefault("created", []).append((tuple(files), name, maps, shader_type))
         if name == "M_unclass":
             return None  # "nothing classified" -- keep the FBX material
         # Cheap stand-in for the GameShader network: shader + SG, no textures.
@@ -3576,7 +4125,7 @@ class TestRebuildMaterialRescue(MayaTkTestCase):
         path = os.path.join(store.dir_path(), "panel.png").replace("\\", "/")
         Image.new("RGB", (4, 4)).save(path)
         sg = si.BlenderSceneImport._rebuild_material(
-            [], "M_rescue", {"normal": path}, shader_type="open_pbr"
+            [], "M_rescue", [{"channel": "normal", "file": path}], shader_type="open_pbr"
         )
         (shader,) = cmds.listConnections(f"{sg}.surfaceShader")
         if cmds.nodeType(shader) != "openPBRSurface":
@@ -3589,6 +4138,172 @@ class TestRebuildMaterialRescue(MayaTkTestCase):
         self.assertTrue(
             cmds.listConnections(f"{shader}.{slot}", source=True, destination=False)
         )
+
+    def _image(self, name):
+        from PIL import Image
+
+        store = ptk.TempArtifacts("scene_import_stated", policy="scoped")
+        self.addCleanup(store.cleanup)
+        path = os.path.join(store.dir_path(), name).replace("\\", "/")
+        Image.new("RGBA", (4, 4)).save(path)
+        return path
+
+    def _shader(self, sg):
+        (shader,) = cmds.listConnections(f"{sg}.surfaceShader")
+        return shader
+
+    def _read_back(self, shader):
+        from mayatk.mat_utils.mat_manifest import MatManifest
+
+        return [
+            dict(stated, file=stated["file"].replace("\\", "/"))
+            for stated in MatManifest.reading(shader)["maps"]
+        ]
+
+    def test_stated_maps_alone_build_the_default_shader(self):
+        """No file named for a map type, so the engine builds nothing by name:
+        the stated maps go on a bare shader of the type asked for. The bare
+        StingrayPBS was called with an argument it does not take, so the whole
+        entry was skipped. Fixed: 2026-12-03."""
+        path = self._image("crate.png")
+        maps = [
+            {"channel": "baseColor", "file": path},
+            {"channel": "opacity", "file": path, "output": "a"},
+        ]
+        shader = self._shader(si.BlenderSceneImport._rebuild_material([], "M_bare", maps))
+        if cmds.nodeType(shader) != "StingrayPBS":
+            self.skipTest("StingrayPBS unavailable in this session")
+        self.assertEqual(self._read_back(shader), [maps[0]])  # its opacity is a selector, no link
+        self.assertEqual(cmds.getAttr(f"{shader}.use_opacity_map"), 1)
+
+    def test_no_file_to_place_by_name_is_no_error(self):
+        """A material of stated maps or values alone has no file for the
+        engine to place by name, so the engine is not asked to: it logged an
+        ERROR for each such material before the bare shader was built."""
+        from mayatk.mat_utils.game_shader import GameShader
+
+        maps = [{"channel": "baseColor", "file": self._image("crate.png")}]
+        for name, stated, props in (("M_maps", maps, None), ("M_values", None, {"metallic": 0.35})):
+            with self.subTest(name), self.assertNoLogs(GameShader.logger, level=logging.ERROR):
+                self.assertTrue(si.BlenderSceneImport._rebuild_material([], name, stated, props=props))
+
+    def test_a_stated_component_and_an_inversion_are_built_with_nodes(self):
+        path = self._image("pack.png")
+        maps = [
+            {"channel": "roughness", "file": path, "output": "a", "scale": -1.0, "bias": 1.0},
+            {"channel": "metallic", "file": path, "output": "b"},
+        ]
+        shader = self._shader(
+            si.BlenderSceneImport._rebuild_material([], "M_stated", maps, shader_type="standard_surface")
+        )
+        self.assertEqual(self._read_back(shader), maps)
+
+    # -- values (2026-12-03) ----------------------------------------------------
+    PROPS = {
+        "base_color": [0.2, 0.4, 0.6],
+        "base_weight": 0.75,
+        "metallic": 0.35,
+        "roughness": 0.45,
+        "emission_color": [1.0, 0.5, 0.25],
+        "emission_weight": 2.0,
+        "opacity": 0.5,
+        "specular_weight": 0.65,
+        "coat_weight": 0.55,
+        "coat_roughness": 0.12,
+        "specular_ior": 1.33,
+    }
+
+    def _assert_values(self, got, want):
+        self.assertEqual(sorted(got), sorted(want))
+        for name, number in want.items():
+            held = got[name]
+            if name == "opacity":  # a color on one shader, a number on another
+                held = ptk.MaterialFamilies.opacity_scalar(held)
+            for a, b in zip(ptk.make_iterable(held), ptk.make_iterable(number)):
+                self.assertAlmostEqual(a, b, delta=1e-6, msg=name)
+
+    def _values(self, shader, names):
+        from mayatk.mat_utils.mat_manifest import MatManifest
+
+        props = MatManifest.reading(shader).get("props") or {}
+        return {name: props[name] for name in names if name in props}
+
+    def test_values_alone_build_the_shader_asked_for(self):
+        """An entry of values and no image built nothing (``None``: "keeping
+        the FBX-carried material"), so a flat material arrived as FBX's
+        approximation of it. Fixed: 2026-12-03."""
+        shader = self._shader(
+            si.BlenderSceneImport._rebuild_material([], "M_flat", [], shader_type="standard_surface", props=self.PROPS)
+        )
+        self.assertEqual(cmds.nodeType(shader), "standardSurface")
+        self._assert_values(self._values(shader, self.PROPS), self.PROPS)
+        # A number makes nothing a cutout: thin walls are an opacity MAP's.
+        self.assertFalse(cmds.getAttr(f"{shader}.thinWalled"))
+
+    def test_values_alone_build_the_default_shader_with_what_its_graph_holds(self):
+        shader = self._shader(si.BlenderSceneImport._rebuild_material([], "M_flat_game", [], props=self.PROPS))
+        if cmds.nodeType(shader) != "StingrayPBS":
+            self.skipTest("StingrayPBS unavailable in this session")
+        # It has no base weight (the color is the product), and an opacity
+        # only on its transparent graph, which a value under 1 asks for.
+        self._assert_values(
+            self._values(shader, self.PROPS),
+            {
+                "base_color": [0.15, 0.3, 0.45],
+                "metallic": 0.35,
+                "roughness": 0.45,
+                "emission_color": [1.0, 0.5, 0.25],
+                "emission_weight": 2.0,
+                "opacity": 0.5,
+            },
+        )
+
+    def test_an_opaque_value_keeps_the_default_shaders_opaque_graph(self):
+        from mayatk.mat_utils._mat_utils import MatUtils
+
+        opaque = dict(self.PROPS, opacity=1.0)
+        shader = self._shader(si.BlenderSceneImport._rebuild_material([], "M_solid", [], props=opaque))
+        if cmds.nodeType(shader) != "StingrayPBS":
+            self.skipTest("StingrayPBS unavailable in this session")
+        self.assertEqual(MatUtils.get_stingray_opacity_mode(shader), "none")
+
+    def test_a_value_is_set_beside_a_map_never_over_it(self):
+        path = self._image("crate.png")
+        maps = [{"channel": "baseColor", "file": path}]
+        shader = self._shader(
+            si.BlenderSceneImport._rebuild_material(
+                [], "M_mapped", maps, shader_type="standard_surface", props=self.PROPS
+            )
+        )
+        self.assertEqual(self._read_back(shader), maps)
+        rest = {name: number for name, number in self.PROPS.items() if name != "base_color"}
+        self._assert_values(self._values(shader, self.PROPS), rest)
+
+    def test_a_value_is_set_beside_a_named_files_map_never_over_it(self):
+        """A file placed by its name feeds the attribute the name says: the
+        value the source held under an unwired image leaves it fed."""
+        named = self._image("crate_Roughness.png")
+        shader = self._shader(
+            si.BlenderSceneImport._rebuild_material(
+                [named], "M_named", [], shader_type="standard_surface", props=self.PROPS
+            )
+        )
+        self.assertTrue(cmds.listConnections(f"{shader}.specularRoughness", source=True, destination=False))
+        self.assertAlmostEqual(cmds.getAttr(f"{shader}.metalness"), 0.35, places=6)
+
+    def test_nothing_to_place_and_no_value_builds_nothing(self):
+        self.assertIsNone(si.BlenderSceneImport._rebuild_material([], "M_none", [], props={}))
+
+    def test_a_map_the_shader_cannot_take_is_said_with_who_can(self):
+        path = self._image("pack.png")
+        maps = [{"channel": "roughness", "file": path, "output": "g"}]
+        with self.assertLogs(si._logger, level=logging.WARNING) as caught:
+            sg = si.BlenderSceneImport._rebuild_material([], "M_refused", maps)
+        if cmds.nodeType(self._shader(sg)) != "StingrayPBS":
+            self.skipTest("StingrayPBS unavailable in this session")
+        said = " ".join(caught.output)
+        self.assertIn("M_refused: roughness:", said)
+        self.assertIn("standardSurface", said)
 
 
 class TestSceneImportOrchestration(MayaTkTestCase):
@@ -3656,7 +4371,8 @@ class TestSceneImportOrchestration(MayaTkTestCase):
                     "fbx_material": "M_test",
                     "objects": ["objA"],
                     "files": [self.tex],
-                    # Authoritative shader slots -- must reach _rebuild_material.
+                    # An older entry's slot for a file its NAME places says
+                    # nothing more: the file goes to the engine by name.
                     "slots": {"baseColor": self.tex},
                 },
                 # Fallback path: importer renamed the material -> object-level.
@@ -3683,15 +4399,13 @@ class TestSceneImportOrchestration(MayaTkTestCase):
         self.assertEqual(sorted(imported), ["objA", "objB", "objC"])
 
         # Rebuilt from the on-disk file only for entries whose files exist.
-        # Asserted WHOLE (files, name, slots, shader_type): the manifest's shader
-        # slots must reach the rebuilder, or the one thing that lets an
-        # unclassifiably-named texture be rebuilt is silently dropped at the call
-        # site; the shader type must too, or the panel's choice is ignored.
+        # Asserted WHOLE (files, name, maps, shader_type): the shader type must
+        # reach the rebuilder, or the panel's choice is ignored.
         self.assertEqual(
             _StubbedImport.calls["created"],
             [
-                ((self.tex,), "M_test", {"baseColor": self.tex}, "stingray"),
-                ((self.tex,), "M_fb", None, "stingray"),
+                ((self.tex,), "M_test", [], "stingray"),
+                ((self.tex,), "M_fb", [], "stingray"),
             ],
         )
 
@@ -3718,6 +4432,204 @@ class TestSceneImportOrchestration(MayaTkTestCase):
         # Intermediate payload removed on success.
         self.assertFalse(os.path.exists(_StubbedImport.calls["fbx"]))
         self.assertFalse(os.path.exists(_StubbedImport.calls["fbx"] + ".manifest.json"))
+
+    def _apply(self, document, **kwargs):
+        """Apply *document* as a sidecar to the scene ``_build_imported_scene``
+        makes; the receiver's log lines."""
+        nodes = self._build_imported_scene()
+        artifacts = ptk.TempArtifacts("mtk_entry_apply", policy="scoped")
+        self.addCleanup(artifacts.cleanup)
+        manifest_path = artifacts.path(extension=".json")
+        with open(manifest_path, "w", encoding="utf-8") as fh:
+            json.dump(document, fh)
+        engine = _StubbedImport()
+        with self.assertLogs(engine.logger, level=logging.INFO) as caught:
+            engine._apply_texture_manifest(manifest_path, nodes, **kwargs)
+        return caught.output
+
+    def _files(self, *names):
+        paths = []
+        for name in names:
+            path = os.path.join(tempfile.gettempdir(), name)
+            with open(path, "wb") as fh:
+                fh.write(b"png-bytes")
+            self.addCleanup(os.remove, path)
+            paths.append(path)
+        return paths
+
+    def test_a_readings_entry_is_placed_by_name_where_the_name_agrees_else_as_stated(self):
+        """The entry a hand-off writes now (``ptk.MaterialReading.entry``): a
+        map whose file's name says what the reading states goes to the engine
+        by name; any other is handed over as stated; a loose file named for a
+        channel a stated map drives is left, and said; so is what the source's
+        reader could not place."""
+        silent, loose = self._files("mtk_entry_crate.png", "mtk_entry_Roughness.png")
+        stated = {"channel": "roughness", "file": silent, "output": "g"}
+        said = self._apply(
+            {
+                "version": ptk.HandoffManifest.VERSION,
+                "materials": [
+                    {
+                        "name": "M_test",
+                        "family": "pbr",
+                        "maps": [{"channel": "baseColor", "file": self.tex}, stated],
+                        "files": [loose],
+                        "objects": ["objA"],
+                        "unread": ["emission: two images mixed into one channel"],
+                    }
+                ],
+            }
+        )
+        self.assertEqual(
+            _StubbedImport.calls["created"], [((self.tex,), "M_test", [stated], "stingray")]
+        )
+        log = "\n".join(said)
+        self.assertIn(os.path.basename(loose), log)
+        self.assertIn("emission: two images mixed into one channel", log)
+        # The carrier's material is the entry's own name where it states no other.
+        self.assertTrue(cmds.sets("M_testSG1" if cmds.objExists("M_testSG1") else "M_testSG", q=True))
+
+    # -- values (2026-12-03) ----------------------------------------------------
+    VALUES = {"base_color": [0.2, 0.4, 0.6], "metallic": 0.35, "roughness": 0.45}
+
+    def test_an_entry_of_values_alone_is_rebuilt_and_warns_of_nothing(self):
+        """A material that never had an image got the "no texture paths
+        resolved ... may be packed into the file" warning, or (having no entry)
+        was left as the carrier's. Its values are the material. Fixed: 2026-12-03."""
+        engine_log = _StubbedImport().logger
+        entry = {"name": "M_test", "family": "pbr", "props": self.VALUES, "maps": [], "objects": ["objA"]}
+        said = self._apply({"version": ptk.HandoffManifest.VERSION, "materials": [entry]})
+        self.assertEqual(_StubbedImport.calls["created"], [((), "M_test", [], "stingray")])
+        self.assertEqual(_StubbedImport.calls["values"], {"M_test": self.VALUES})
+        log = "\n".join(said)
+        self.assertNotIn("WARNING", log)
+        self.assertIn("Rebuilt material M_test from its values", log)
+        self.assertTrue(cmds.sets("M_testSG1" if cmds.objExists("M_testSG1") else "M_testSG", q=True))
+        self.assertIsNotNone(engine_log)
+
+    def test_an_entry_whose_images_cannot_be_placed_is_built_from_its_values_and_said(self):
+        unread = ["baseColor: its image is not there to open (X:/gone/crate.png)"]
+        entry = {
+            "name": "M_test",
+            "family": "pbr",
+            "props": self.VALUES,
+            "maps": [],
+            "objects": ["objA"],
+            "unread": unread,
+        }
+        said = self._apply({"version": ptk.HandoffManifest.VERSION, "materials": [entry]})
+        self.assertEqual(_StubbedImport.calls["created"], [((), "M_test", [], "stingray")])
+        warned = "\n".join(line for line in said if line.startswith("WARNING"))
+        self.assertIn("M_test", warned)
+        self.assertIn("X:/gone/crate.png", warned)
+        self.assertIn("its values", warned)
+
+    def test_an_entry_whose_files_are_gone_is_built_from_its_values_and_said(self):
+        entry = {
+            "name": "M_test",
+            "family": "pbr",
+            "props": self.VALUES,
+            "maps": [{"channel": "baseColor", "file": "X:/missing/crate.png"}],
+            "objects": ["objA"],
+        }
+        said = self._apply({"version": ptk.HandoffManifest.VERSION, "materials": [entry]})
+        self.assertEqual(_StubbedImport.calls["created"], [((), "M_test", [], "stingray")])
+        warned = "\n".join(line for line in said if line.startswith("WARNING"))
+        self.assertIn("X:/missing/crate.png", warned)
+        self.assertIn("missing on disk", warned)
+
+    def test_an_entry_with_nothing_to_place_and_no_value_keeps_the_carriers_material(self):
+        entry = {"name": "M_test", "family": "pbr", "maps": [], "objects": ["objA"]}
+        said = self._apply({"version": ptk.HandoffManifest.VERSION, "materials": [entry]})
+        self.assertNotIn("created", _StubbedImport.calls)
+        self.assertIn("no texture paths resolved", "\n".join(said))
+        self.assertEqual(cmds.nodeType("M_test"), "phong")
+
+    def test_values_cross_beside_the_maps_of_an_entry(self):
+        entry = {
+            "name": "M_test",
+            "family": "pbr",
+            "props": self.VALUES,
+            "maps": [{"channel": "baseColor", "file": self.tex}],
+            "objects": ["objA"],
+        }
+        said = self._apply({"version": ptk.HandoffManifest.VERSION, "materials": [entry]})
+        self.assertEqual(_StubbedImport.calls["created"], [((self.tex,), "M_test", [], "stingray")])
+        self.assertEqual(_StubbedImport.calls["values"], {"M_test": self.VALUES})
+        self.assertIn("Rebuilt material M_test from 1 file(s) and its values", "\n".join(said))
+
+    def test_a_shader_that_builds_a_map_with_nodes_takes_it_as_stated_whatever_its_name(self):
+        """On a surface shader a stated map is built from its image where it
+        lives: the engine prepares (writes) nothing for a file because of its
+        name, so a hop there and back names the same images. Only what the
+        shader has no input for (occlusion) is the engine's, by name, with
+        the packed file it is in."""
+        packed, gloss = self._files("mtk_entry_ORM.png", "mtk_entry_Glossiness.png")
+        color = {"channel": "baseColor", "file": self.tex}
+        inverted = {"channel": "roughness", "file": gloss, "scale": -1.0, "bias": 1.0}
+        entry = {"name": "M_test", "family": "pbr", "maps": [color, inverted], "objects": ["objA"]}
+        self._apply(
+            {"version": ptk.HandoffManifest.VERSION, "materials": [entry]}, shader_type="standard_surface"
+        )
+        self.assertEqual(
+            _StubbedImport.calls["created"], [((), "M_test", [color, inverted], "standard_surface")]
+        )
+        # The default shader binds images its engine prepares: by name, as before.
+        _StubbedImport.calls.pop("created")
+        cmds.file(new=True, force=True)
+        self._apply({"version": ptk.HandoffManifest.VERSION, "materials": [entry]})
+        self.assertEqual(
+            _StubbedImport.calls["created"], [((self.tex, gloss), "M_test", [], "stingray")]
+        )
+        # Occlusion has no input on a surface shader: its packed file goes by name, whole.
+        _StubbedImport.calls.pop("created")
+        cmds.file(new=True, force=True)
+        occluded = dict(
+            entry,
+            maps=[
+                color,
+                {"channel": "ambientOcclusion", "file": packed, "output": "r"},
+                {"channel": "roughness", "file": packed, "output": "g"},
+                {"channel": "metallic", "file": packed, "output": "b"},
+            ],
+        )
+        self._apply(
+            {"version": ptk.HandoffManifest.VERSION, "materials": [occluded]}, shader_type="open_pbr"
+        )
+        self.assertEqual(_StubbedImport.calls["created"], [((packed,), "M_test", [color], "open_pbr")])
+
+    def test_an_older_entrys_slot_for_a_file_no_name_places_is_a_stated_map(self):
+        (silent,) = self._files("mtk_entry_product.png")
+        self._apply(
+            {
+                "version": 2,
+                "materials": [
+                    {
+                        "name": "M_test",
+                        "fbx_material": "M_test",
+                        "objects": ["objA"],
+                        "files": [silent],
+                        "slots": {"baseColor": silent},
+                    }
+                ],
+            }
+        )
+        self.assertEqual(
+            _StubbedImport.calls["created"],
+            [((), "M_test", [{"channel": "baseColor", "file": silent}], "stingray")],
+        )
+
+    def test_a_manifest_of_a_version_this_reader_does_not_know_is_refused(self):
+        said = self._apply(
+            {
+                "version": ptk.HandoffManifest.VERSION + 1,
+                "materials": [{"name": "M_test", "family": "pbr", "maps": [], "files": [self.tex]}],
+            }
+        )
+        self.assertNotIn("created", _StubbedImport.calls)
+        log = "\n".join(said)
+        self.assertIn(str(ptk.HandoffManifest.VERSION + 1), log)
+        self.assertIn(f"{ptk.HandoffManifest.OLDEST} to {ptk.HandoffManifest.VERSION}", log)
 
     def test_shader_type_choice_reaches_the_rebuilder(self):
         """The panel's Rebuild Shader choice must survive to GameShader.
@@ -4356,6 +5268,30 @@ class TestUsdInstanceReplayStrict(MayaTkTestCase):
         cmds.mayaUSDExport(file=usd_path, **self.USD_KW)
         cmds.file(new=True, force=True)
 
+    def test_a_sidecar_without_the_section_lands_the_import(self):
+        """Gated on the section being THERE, as blendertk's twin gates it: a sidecar
+        without one -- the Blender send's, which carries its materials, Empties and
+        scene records -- has no instances to replay, where the spelling gate used
+        to refuse it and take the whole import back out. An empty section is a
+        producer that looked and found none: still replayed, its spelling still
+        checked (below)."""
+        store = ptk.TempArtifacts("mtk_usd_no_instances", policy="scoped")
+        self.addCleanup(store.cleanup)
+        usd_path = os.path.join(store.dir_path(), "sent.usda")
+        self._export_chairs(usd_path, names=("Sent_001",))
+        manifest = ptk.HandoffManifest
+        manifest.build(
+            **{
+                manifest.VERSION_KEY: manifest.VERSION,
+                manifest.MATERIALS: [],
+                manifest.EMPTIES: [],
+            }
+        ).write(usd_path)
+
+        imported = BlenderSceneImport().import_payload(usd_path, via="usd")
+
+        self.assertEqual([n.rsplit("|", 1)[-1] for n in imported], ["Sent_001"])
+
     # ---- the replay itself -------------------------------------------------
     def test_replay_rebuilds_shared_shapes_and_per_instance_shading(self):
         for name in ("Chair_001", "Chair_002", "Chair_003"):
@@ -4529,9 +5465,14 @@ class TestUsdInstanceReplayStrict(MayaTkTestCase):
                 text = fh.read()
             found = re.findall(r'"version":\s*(\d+)', text)
             # A producer building through ``HandoffManifest`` writes the class's
-            # own number (``VERSION_KEY: HandoffManifest.VERSION``) -- it cannot
-            # drift, so the spelling counts as writing the version.
-            symbolic = re.search(r"VERSION_KEY\s*:\s*[\w.]*\bVERSION\b", text)
+            # own number (``VERSION_KEY: HandoffManifest.VERSION``), and a
+            # template the number its renderer fills in (``__MANIFEST_VERSION__``):
+            # neither can drift, so the spelling counts as writing the version.
+            symbolic = re.search(
+                r"VERSION_KEY\s*:\s*[\w.]*\bVERSION\b|"
+                r'"version":\s*__MANIFEST_VERSION__',
+                text,
+            )
             self.assertTrue(
                 found or symbolic, f"{os.path.basename(path)} writes no version"
             )
@@ -4649,8 +5590,9 @@ class TestUsdInstanceReplayStrict(MayaTkTestCase):
     def test_export_template_sidecar_contract(self):
         txt = (si._TEMPLATE_DIR / "_import_scene_usd.py").read_text(encoding="utf-8")
         # The manifest is ALWAYS written (empty groups included) so the Maya side
-        # can tell "no instances" from "sidecar lost"...
-        self.assertIn('"version": 2', txt)
+        # can tell "no instances" from "sidecar lost", at the version its
+        # renderer fills in...
+        self.assertIn('"version": __MANIFEST_VERSION__', txt)
         self.assertIn("def _sanitize_prim_name", txt)
         # ...and a failed sidecar withholds the USD -- for any failure, on both
         # routes: see TestAFailedConversionWithholdsItsArtifact.
@@ -4870,6 +5812,7 @@ class TestUsdPullRouteContracts(unittest.TestCase):
         out = os.path.join(self.tmp, "payload.usd")
         write.__globals__.update(
             OUT_USD=out,
+            __MANIFEST_VERSION__=ptk.HandoffManifest.VERSION,  # its renderer's
             collect_instance_groups=lambda bpy: [],
             collect_empties=lambda bpy: {},
         )
@@ -5054,6 +5997,12 @@ class TestUsdPullRouteContracts(unittest.TestCase):
     COPIES = (
         ("mark_orthographic", "env_utils/usd.py", "UsdUtils", "mark_orthographic"),
         (
+            "_has_active_modifier",
+            "env_utils/maya_bridge/_maya_bridge.py",
+            "MayaBridge",
+            "_has_active_modifier",
+        ),
+        (
             "collapse_static_xforms",
             "env_utils/usd.py",
             "UsdUtils",
@@ -5146,7 +6095,6 @@ class TestUsdPullRouteContracts(unittest.TestCase):
         the SHADER_TYPE rebuild, not usdPreviewSurface -- so the FBX route's
         manifest rides the USD and the USD branch replays it (live-verified:
         ORM split + bump normal identical to the FBX leg)."""
-        import ast
         import inspect
 
         text = self.TEMPLATE.read_text(encoding="utf-8")
@@ -5154,24 +6102,21 @@ class TestUsdPullRouteContracts(unittest.TestCase):
             "materials, scene_materials = collect_texture_manifest(bpy)", text
         )
         self.assertIn('"materials": materials or []', text)
-        # the collectors are the FBX template's copies -- AST-identical
+        # the collectors are the FBX template's own: one text, placed in both
         fbx_text = (si._TEMPLATE_DIR / "_import_scene.py").read_text(encoding="utf-8")
-
-        def dump(src, name):
-            fn = self._template_function_node(src, name)
-            self.assertIsNotNone(fn, name)
-            fn.body = [n for n in fn.body if not isinstance(n, ast.Expr)]
-            return ast.dump(fn)
-
+        for raw in (text, fbx_text):
+            self.assertEqual(raw.count("__MATERIAL_READERS__"), 1)
         for name in (
             "_resolved_image_file",
             "_maya_openable",
             "_material_files",
-            "_material_slots",
+            "_material_entry",
             "_node_tree",
             "collect_texture_manifest",
         ):
-            self.assertEqual(dump(text, name), dump(fbx_text, name), name)
+            self.assertIsNotNone(
+                self._template_function_node(_template_text(self.TEMPLATE), name), name
+            )
         src = inspect.getsource(BlenderSceneImport.import_payload)
         self.assertIn('carrier="usd"', src)
         self.assertIn("_convert_usd_preview_shaders(merged)", src)
@@ -5435,40 +6380,6 @@ class TestUsdPullRouteContracts(unittest.TestCase):
             self.assertIsNotNone(loop, path)
             loops.append(ast.dump(loop))
         self.assertEqual(len(set(loops)), 1, "locator fallback loops drifted apart")
-
-    def test_empty_group_fallback_loops_are_one_copy_across_the_send_templates(self):
-        """The FBX twin: both Maya-side send templates delegate the empty-group
-        repair to :meth:`BlenderSceneImport._restore_empty_groups` and fall back
-        to the children heuristic -- one loop, token-identical in both. The
-        interactive template used to carry a hand-kept copy of the whole repair,
-        manifest rules included, whose rename-on-clash match had already
-        diverged from the engine's (2026-09-19). Executed against the engine by
-        ``test_blender_bridge.TestPullTemplateCopiesMatchTheirSource``."""
-        import ast
-
-        templates = (
-            si._TEMPLATE_DIR.parents[4]
-            / "blendertk"
-            / "blendertk"
-            / "env_utils"
-            / "maya_bridge"
-            / "templates"
-        )
-        loops = []
-        for name in ("import.py", "_save_scene.py"):
-            path = templates / name
-            if not path.is_file():
-                self.skipTest(f"sibling checkout missing: {path}")
-            fn = self._template_function_node(
-                path.read_text(encoding="utf-8"), "restore_empty_groups"
-            )
-            self.assertIsNotNone(fn, path)
-            source = ast.unparse(fn)
-            self.assertIn("_restore_empty_groups(", source, f"{name}: no engine path")
-            loop = next((n for n in fn.body if isinstance(n, ast.For)), None)
-            self.assertIsNotNone(loop, path)
-            loops.append(ast.dump(loop))
-        self.assertEqual(len(set(loops)), 1, "empty-group fallback loops drifted apart")
 
 
 class TestRestoreUsdLocators(MayaTkTestCase):
@@ -5904,6 +6815,37 @@ class TestPayloadSectionPlan(MayaTkTestCase):
         self.assertTrue(
             any("Unreadable manifest" in m for m in caught.output), caught.output
         )
+
+    def test_an_unreadable_usd_sidecar_is_refused_before_the_scene_is_touched(self):
+        """A USD flattens its instancing and its sidecar replays it, so a damaged
+        sidecar is refused as a missing one is. Bug: it warned and landed the USD
+        flat. Fixed: 2026-12-03"""
+        usd = os.path.join(self.tmp, "payload.usd")
+        with open(usd, "wb") as fh:
+            fh.write(b"stub")
+        with open(ptk.HandoffManifest.path_for(usd), "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        before = set(cmds.ls())
+        with self.assertRaises(RuntimeError) as refused:
+            self.engine.import_payload(usd, via="usd")
+        self.assertIn("Unreadable USD sidecar", str(refused.exception))
+        self.assertEqual(set(cmds.ls()), before)
+
+    def test_a_manifest_of_an_unknown_version_stops_the_import_before_the_scene_is_touched(self):
+        """A hand-off written by a newer toolkit is a setup to fix, said with
+        both numbers, never a scene landed without what its manifest held."""
+        newer = ptk.HandoffManifest.VERSION + 1
+        self._sidecar({"version": newer, "materials": []})
+        imported = []
+        self.engine._import_fbx = lambda path, opts: imported.append(path) or []
+        seen = []
+        with self.assertRaises(RuntimeError) as stopped:
+            self.engine.import_payload(self.payload, step=lambda d, t, m: seen.append(m))
+        said = str(stopped.exception)
+        self.assertIn(f"version {newer}", said)
+        self.assertIn(f"{ptk.HandoffManifest.OLDEST} to {ptk.HandoffManifest.VERSION}", said)
+        self.assertIn("update the toolkit on this side", said)
+        self.assertEqual((imported, seen), ([], []))
 
 
 class TestBlendRigLogicProbe(unittest.TestCase):

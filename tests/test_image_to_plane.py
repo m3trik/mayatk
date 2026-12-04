@@ -71,7 +71,7 @@ def _create_test_image(width, height, name="test_img", directory=None):
         f.write(struct.pack("<I", 0))  # no compression
         f.write(struct.pack("<I", pixel_data_size))
         f.write(struct.pack("<ii", 2835, 2835))  # 72 DPI
-        f.write(struct.pack("<II", 0, 0))  # colours
+        f.write(struct.pack("<II", 0, 0))  # colors
 
         # -- Pixel data (blue fill) --
         row = (b"\xff\x00\x00" * width).ljust(row_bytes, b"\x00")

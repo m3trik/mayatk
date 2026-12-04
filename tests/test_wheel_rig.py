@@ -360,6 +360,18 @@ class TestWheelRig(MayaTkTestCase):
             "Should reuse existing decomposeMatrix node, not create a new one.",
         )
 
+    def test_a_one_wheel_world_space_rig_runs_again(self):
+        """A re-run updates the rig in place (the panel's Rig Rotation on a
+        rigged driver): a one-wheel World Space rig failed, because deleting
+        its old expression took along the decomposeMatrix that fed only it.
+        Fixed: 2026-12-03"""
+        rig = WheelRig(self.control, [self.wheel1], rig_name="ws_once")
+        rig.rig_rotation(movement_axis="translateZ", use_world_space=True)
+        rig.rig_rotation(movement_axis="translateZ", use_world_space=True)
+
+        code = cmds.expression(f"ws_once_{self.wheel1}_expr", query=True, string=True)
+        self.assertIn("ws_once_decompose.outputTranslateZ", code)
+
     def test_switch_world_to_local_cleans_decompose(self):
         """Switching from world-space to local should clean up the decompose node.
 
@@ -387,6 +399,54 @@ class TestWheelRig(MayaTkTestCase):
             f"switch_rig_{self.wheel1}_expr", query=True, string=True
         )
         self.assertIn(f"{self.control}.translateZ", code)
+
+    def _rolled(self, world: bool, move: str) -> float:
+        """The wheel's turn, in degrees, after half a rolling turn of travel
+        under a parent scaled x2: the driver's own (``move="driver"``) or the
+        parent's (``move="parent"``)."""
+        import math
+
+        cmds.file(new=True, force=True)
+        car = cmds.group(empty=True, name="car")
+        cmds.setAttr(f"{car}.scale", 2, 2, 2, type="double3")
+        ctrl = cmds.spaceLocator(name="car_ctrl")[0]
+        wheel = cmds.polyCylinder(r=0.5, h=0.2, axis=(1, 0, 0), name="car_wheel")[0]
+        cmds.parent(ctrl, car, relative=True)
+        cmds.parent(wheel, car, relative=True)
+        size = WheelRig.wheel_size(wheel, "translateZ")  # 1.0, in the car's units
+        rig = WheelRig(ctrl, [wheel], rig_name="car_rig", freeze_transforms=False)
+        rig.rig_rotation(
+            movement_axis="translateZ", wheel_height=size, use_world_space=world
+        )
+        # The wheel is 2 world units across: half a turn is pi world units.
+        if move == "driver":
+            cmds.setAttr(f"{ctrl}.translateZ", math.pi / 2)  # the car's units
+        else:
+            cmds.setAttr(f"{car}.translateZ", math.pi)  # world units
+        return cmds.getAttr(f"{wheel}.rotateX")
+
+    def test_both_spaces_roll_the_wheel_by_its_size_under_a_scaled_parent(self):
+        """World Space compared the driver's world travel with a diameter
+        measured in the wheel's parent's units (``wheel_size``): under a parent
+        scaled x2 the wheel turned twice its rolling amount. It reads the travel
+        in those units now, so both spaces roll the wheel by its own size, and
+        World Space still rolls it when only the parent moves.
+        Fixed: 2026-12-03"""
+        self.assertAlmostEqual(self._rolled(False, "driver"), 180.0, places=2)
+        self.assertAlmostEqual(self._rolled(True, "driver"), 180.0, places=2)
+        self.assertAlmostEqual(self._rolled(True, "parent"), 180.0, places=2)
+
+    def test_delete_expressions_removes_every_world_space_node(self):
+        """World Space reads each wheel's parent's scale through a node of the
+        rig's own: deleting the rig's expressions deletes those nodes too.
+        Added: 2026-12-03"""
+        rig = WheelRig(self.control, self.wheels, rig_name="ws_del_rig")
+        rig.rig_rotation(movement_axis="translateZ", use_world_space=True)
+        self.assertTrue(cmds.ls(type="decomposeMatrix"))
+
+        rig.delete_expressions(filter_by_rig=True)
+
+        self.assertEqual(cmds.ls(type="decomposeMatrix"), [])
 
     # ------------------------------------------------------------------
     # get_expressions & delete_expressions

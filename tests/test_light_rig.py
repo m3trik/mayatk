@@ -607,7 +607,7 @@ class TestLightRig(MayaTkTestCase):
         self.assertEqual(self.rig.compare(rig), [])  # no phantom difference after
 
     def test_a_compound_with_a_driven_child_is_left_alone_and_the_apply_goes_on(self):
-        """A colour whose red channel alone is driven: setting the colour would
+        """A color whose red channel alone is driven: setting the color would
         fail, so the override is reported and the rest of the rig applies."""
         mat = cmds.shadingNode("blinn", asShader=True, name="TEST_MAT")
         driver = cmds.shadingNode("multiplyDivide", asUtility=True)
@@ -679,7 +679,7 @@ class TestLightRig(MayaTkTestCase):
                     "exposure": 12,
                 }
             ],
-        }  # penumbra, intensity, colour: Maya's defaults
+        }  # penumbra, intensity, color: Maya's defaults
         self.rig.apply(rig, snapshot=False)
         self.assertEqual(self.rig.compare(rig), [])
         cmds.setAttr(self._shape("L_KEY") + ".coneAngle", 25)
@@ -695,10 +695,10 @@ class TestLightRig(MayaTkTestCase):
 
     # ------------------------------------------------------------------ units
     def test_a_rig_saved_in_centimetres_lands_in_place_in_a_metre_scene(self):
-        """A payload is centimetres and degrees whatever the scene works in
+        """A payload is centimeters and degrees whatever the scene works in
         (``ptk.LightRigPayload``): every light lands where it was saved, at
         its cone and radius, and the scene keeps its own units (2026-10-19:
-        positions rode the working unit, 100x off in a metre scene, while
+        positions rode the working unit, 100x off in a meter scene, while
         ``aiRadius`` -- a plain float, always cm -- stayed right)."""
         self._build_rig()
         placed = self._placement()
@@ -739,17 +739,17 @@ class TestLightRig(MayaTkTestCase):
         self._assert_same_placement(self._placement(), placed)
 
     def test_swap_back_reconnects_a_driver_as_the_scene_made_it(self):
-        """An override is centimetres, but a driver it took over is
+        """An override is centimeters, but a driver it took over is
         reconnected in the scene's own units: Maya sizes the unit conversion
         it inserts from the working unit at connect time, so a link made in a
-        metre scene and put back under centimetres would come back 100x off."""
+        meter scene and put back under centimeters would come back 100x off."""
         self._units("m", "deg")
         lamp = self._light("pointLight", "OFFICE_LIGHT", (0, 0, 0))
         driver = cmds.shadingNode("multiplyDivide", asUtility=True)
-        cmds.setAttr(driver + ".input1X", 2.5)  # metres, through a unit conversion
+        cmds.setAttr(driver + ".input1X", 2.5)  # meters, through a unit conversion
         cmds.connectAttr(driver + ".outputX", lamp + ".translateY")
 
-        def height():  # internal centimetres
+        def height():  # internal centimeters
             return cmds.xform(lamp, query=True, worldSpace=True, matrix=True)[13]
 
         self.assertAlmostEqual(height(), 250.0, places=3)
@@ -762,7 +762,7 @@ class TestLightRig(MayaTkTestCase):
             }
         )
         self.assertTrue(report["disconnected"], report)
-        self.assertAlmostEqual(height(), 120.0, places=3)  # the rig's centimetres
+        self.assertAlmostEqual(height(), 120.0, places=3)  # the rig's centimeters
         self.rig.swap_back()
         self.assertEqual(
             cmds.listConnections(

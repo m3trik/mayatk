@@ -9,7 +9,7 @@ Python: they cover the join (:meth:`Naming.affix_rules`), the compatibility view
 (``SUFFIX_TYPES``), and the property the whole design rests on -- that a
 convention change reaches the engine without anyone editing the engine.
 
-Scene behaviour (``suffix_by_type`` against real nodes) is covered by
+Scene behavior (``suffix_by_type`` against real nodes) is covered by
 test_naming.py under mayapy.
 """
 
@@ -89,7 +89,7 @@ class TestConventionBinding(unittest.TestCase):
     def test_an_affix_carries_its_own_separator(self):
         """Documented contract (``StrUtils.apply_affix`` concatenates verbatim):
         the separator is part of the affix, not something the engine inserts.
-        A UI that lets users type a bare token normalises it before it gets
+        A UI that lets users type a bare token normalizes it before it gets
         here — the engine must not guess."""
         rules = Naming.affix_rules({"mesh_suffix": "GEO"}, {"mesh_suffix": "prefix"})
         self.assertEqual(rules["mesh"].apply("body"), "GEObody")
@@ -113,7 +113,7 @@ class TestHostParity(unittest.TestCase):
             self.skipTest("blendertk not present beside mayatk")
         if os.path.join(MONO, "blendertk") not in sys.path:
             sys.path.insert(0, os.path.join(MONO, "blendertk"))
-        from blendertk.edit_utils.naming._naming import Naming as BNaming
+        from blendertk import Naming as BNaming
 
         return BNaming
 
@@ -126,7 +126,7 @@ class TestHostParity(unittest.TestCase):
         )
 
     def test_unsupported_types_name_real_convention_entries(self):
-        """The one host difference the shared Naming panel reads (it greys these
+        """The one host difference the shared Naming panel reads (it grays these
         rows): a typo would silently leave a row enabled."""
         BNaming = self._blendertk_naming()
         self.assertEqual(Naming.UNSUPPORTED_TYPES, {}, "Maya applies every row")

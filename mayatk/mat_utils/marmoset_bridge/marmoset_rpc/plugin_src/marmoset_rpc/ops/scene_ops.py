@@ -4,7 +4,7 @@
 
 All read-only for now. Mutating ops are *safe to add* -- every op runs
 through :func:`run_on_main_thread` in :mod:`..server`, so even an
-``mset.importModel`` call will be marshalled onto Toolbag's Qt main
+``mset.importModel`` call will be marshaled onto Toolbag's Qt main
 thread before it touches the scene.
 """
 

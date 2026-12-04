@@ -1116,7 +1116,7 @@ class TestXformUtils(MayaTkTestCase):
         Shared points cannot be counter-baked (every other instance would
         move), so the instanced-shape owner absorbs the group's restore delta
         into its own local matrix instead — its world (and its subtree's) is
-        preserved.  The old warn-but-move behaviour displaced 314 instanced
+        preserved.  The old warn-but-move behavior displaced 314 instanced
         meshes on a production module scene.
         """
         grp = cmds.group(empty=True, name="bnd_GRP")
@@ -1633,7 +1633,7 @@ class TestXformUtils(MayaTkTestCase):
         # Pass objects explicitly — before the fix this was a no-op
         XformUtils.reset_pivot_transforms(self.cube1)
 
-        # Pivot should now be re-centred on the object's bounding box
+        # Pivot should now be re-centered on the object's bounding box
         rp = cmds.xform(self.cube1, q=True, ws=True, rp=True)
         self.assertAlmostEqual(rp[0], 10.0, delta=0.5)
 

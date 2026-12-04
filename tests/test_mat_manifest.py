@@ -138,6 +138,252 @@ class TestPhongEMaps(MayaTkTestCase):
         self.assertEqual(entry.get("normalTexture"), "pe_Normal.png")
 
 
+class TestReading(MayaTkTestCase):
+    """``MatManifest.reading``: a material read by the one walk every reader
+    shares (``ptk.MaterialWalk``), over a listing of its network. Each case is
+    wired as Maya's own tools, and this toolkit's, wire it."""
+
+    def setUp(self):
+        super().setUp()
+        self.mat = cmds.shadingNode("standardSurface", asShader=True, name="rd_mat")
+        self.root = cmds.workspace(query=True, rootDirectory=True)
+
+    def _file(self, name, **attrs):
+        node = cmds.shadingNode("file", asTexture=True, isColorManaged=True)
+        path = os.path.join(self.root, "maps", name).replace("\\", "/")
+        cmds.setAttr(f"{node}.fileTextureName", path, type="string")
+        for attr, value in attrs.items():
+            cmds.setAttr(f"{node}.{attr}", value)
+        return node
+
+    def _maps(self, mat=None):
+        reading = MatManifest.reading(mat or self.mat)
+        self.assertEqual(ptk.MaterialReading.check(reading), [])
+        return {
+            stated["channel"]: dict(
+                {k: v for k, v in stated.items() if k not in ("channel", "file")},
+                file=os.path.basename(stated["file"]),
+            )
+            for stated in reading["maps"]
+        }
+
+    def test_it_names_the_material_and_states_absolute_files(self):
+        cmds.connectAttr(f"{self._file('T_BaseColor.png')}.outColor", f"{self.mat}.baseColor")
+        reading = MatManifest.reading(self.mat)
+        self.assertEqual((reading["name"], reading["family"]), ("rd_mat", "pbr"))
+        (stated,) = reading["maps"]
+        self.assertEqual(stated["channel"], "baseColor")
+        self.assertTrue(os.path.isabs(stated["file"]), stated["file"])
+        self.assertEqual(MatManifest._process_material(self.mat), {"baseColor": stated["file"]})
+
+    def test_a_scalar_read_from_red_is_the_whole_image(self):
+        cmds.connectAttr(f"{self._file('T_Roughness.png')}.outColorR", f"{self.mat}.specularRoughness")
+        cmds.connectAttr(f"{self._file('T_Metallic.png')}.outColorR", f"{self.mat}.metalness")
+        self.assertEqual(
+            self._maps(), {"roughness": {"file": "T_Roughness.png"}, "metallic": {"file": "T_Metallic.png"}}
+        )
+
+    def test_a_packed_map_states_the_component_each_channel_reads(self):
+        packed = self._file("T_ORM.png")
+        cmds.connectAttr(f"{packed}.outColorG", f"{self.mat}.specularRoughness")
+        cmds.connectAttr(f"{packed}.outColorB", f"{self.mat}.metalness")
+        self.assertEqual(
+            self._maps(),
+            {"roughness": {"file": "T_ORM.png", "output": "g"}, "metallic": {"file": "T_ORM.png", "output": "b"}},
+        )
+
+    def test_one_lane_of_a_reverse_inverts_its_map(self):
+        gloss = self._file("T_Gloss.png", alphaIsLuminance=True)
+        reverse = cmds.shadingNode("reverse", asUtility=True)
+        cmds.connectAttr(f"{gloss}.outAlpha", f"{reverse}.inputX")
+        cmds.connectAttr(f"{reverse}.outputX", f"{self.mat}.specularRoughness")
+        self.assertEqual(self._maps(), {"roughness": {"file": "T_Gloss.png", "scale": -1.0, "bias": 1.0}})
+
+    def test_a_reverse_inverts_two_maps_a_lane_each(self):
+        reverse = cmds.shadingNode("reverse", asUtility=True)
+        cmds.connectAttr(f"{self._file('T_Gloss.png')}.outColorR", f"{reverse}.inputX")
+        cmds.connectAttr(f"{self._file('T_CoatGloss.png')}.outColorR", f"{reverse}.inputY")
+        cmds.connectAttr(f"{reverse}.outputX", f"{self.mat}.specularRoughness")
+        cmds.connectAttr(f"{reverse}.outputY", f"{self.mat}.coatRoughness")
+        self.assertEqual(
+            self._maps(),
+            {
+                "roughness": {"file": "T_Gloss.png", "scale": -1.0, "bias": 1.0},
+                "coatRoughness": {"file": "T_CoatGloss.png", "scale": -1.0, "bias": 1.0},
+            },
+        )
+
+    def test_opacity_is_the_images_alpha_or_a_gray_image_whole(self):
+        cutout = self._file("T_Cutout.png")
+        for axis in "RGB":
+            cmds.connectAttr(f"{cutout}.outAlpha", f"{self.mat}.opacity{axis}")
+        self.assertEqual(self._maps(), {"opacity": {"file": "T_Cutout.png", "output": "a"}})
+        cmds.setAttr(f"{cutout}.alphaIsLuminance", True)
+        self.assertEqual(self._maps(), {"opacity": {"file": "T_Cutout.png"}})
+
+    def test_a_classic_shaders_transparency_is_its_opacity(self):
+        lambert = cmds.shadingNode("lambert", asShader=True, name="rd_lambert")
+        cmds.connectAttr(f"{self._file('T_Cutout.png')}.outTransparency", f"{lambert}.transparency")
+        self.assertEqual(self._maps(lambert), {"opacity": {"file": "T_Cutout.png", "output": "a"}})
+
+    def test_a_color_into_a_classic_transparency_is_an_inverted_opacity(self):
+        lambert = cmds.shadingNode("lambert", asShader=True, name="rd_lambert")
+        cmds.connectAttr(f"{self._file('T_Clear.png')}.outColor", f"{lambert}.transparency")
+        self.assertEqual(self._maps(lambert), {"opacity": {"file": "T_Clear.png", "scale": -1.0, "bias": 1.0}})
+
+    def test_a_tangent_normal_map_is_the_whole_image(self):
+        bump = cmds.shadingNode("bump2d", asUtility=True)
+        cmds.setAttr(f"{bump}.bumpInterp", 1)
+        cmds.connectAttr(f"{self._file('T_Normal.png')}.outAlpha", f"{bump}.bumpValue")
+        cmds.connectAttr(f"{bump}.outNormal", f"{self.mat}.normalCamera")
+        self.assertEqual(self._maps(), {"normal": {"file": "T_Normal.png"}})
+
+    def test_a_height_map_is_the_bump_channel_never_the_normal(self):
+        bump = cmds.shadingNode("bump2d", asUtility=True)
+        cmds.connectAttr(f"{self._file('T_Height.png', alphaIsLuminance=True)}.outAlpha", f"{bump}.bumpValue")
+        cmds.connectAttr(f"{bump}.outNormal", f"{self.mat}.normalCamera")
+        self.assertEqual(self._maps(), {"bump": {"file": "T_Height.png"}})
+        self.assertEqual(list(MatManifest._process_material(self.mat)), ["bump"])
+
+    def test_a_bump_over_a_normal_map_is_both(self):
+        """A height map detailing a baked normal, as Maya chains it: the normal
+        map's ``bump2d`` into the bump's ``normalCamera``."""
+        under = cmds.shadingNode("bump2d", asUtility=True)
+        cmds.setAttr(f"{under}.bumpInterp", 1)
+        cmds.connectAttr(f"{self._file('T_Normal.png')}.outAlpha", f"{under}.bumpValue")
+        over = cmds.shadingNode("bump2d", asUtility=True)
+        cmds.connectAttr(f"{self._file('T_Height.png', alphaIsLuminance=True)}.outAlpha", f"{over}.bumpValue")
+        cmds.connectAttr(f"{under}.outNormal", f"{over}.normalCamera")
+        cmds.connectAttr(f"{over}.outNormal", f"{self.mat}.normalCamera")
+        self.assertEqual(self._maps(), {"bump": {"file": "T_Height.png"}, "normal": {"file": "T_Normal.png"}})
+
+    def test_a_map_through_a_correction_or_a_tint_is_still_its_map(self):
+        gamma = cmds.shadingNode("gammaCorrect", asUtility=True)
+        tint = cmds.shadingNode("multiplyDivide", asUtility=True)
+        cmds.connectAttr(f"{self._file('T_BaseColor.png')}.outColor", f"{gamma}.value")
+        cmds.connectAttr(f"{gamma}.outValue", f"{tint}.input1")
+        cmds.connectAttr(f"{tint}.output", f"{self.mat}.baseColor")
+        self.assertEqual(self._maps(), {"baseColor": {"file": "T_BaseColor.png"}})
+        cmds.setAttr(f"{tint}.operation", 2)  # a divide is no tint
+        reading = MatManifest.reading(self.mat)
+        self.assertEqual(reading["maps"], [])
+        self.assertIn("multiplyDivide", " ".join(reading["unread"]))
+
+    def test_two_images_blended_state_no_map_and_say_why(self):
+        blend = cmds.shadingNode("blendColors", asUtility=True)
+        cmds.connectAttr(f"{self._file('T_A.png')}.outColor", f"{blend}.color1")
+        cmds.connectAttr(f"{self._file('T_B.png')}.outColor", f"{blend}.color2")
+        cmds.connectAttr(f"{blend}.output", f"{self.mat}.baseColor")
+        reading = MatManifest.reading(self.mat)
+        self.assertEqual(reading["maps"], [])
+        self.assertEqual(len(reading["unread"]), 1)
+        self.assertTrue(reading["unread"][0].startswith("baseColor:"), reading["unread"])
+
+    def test_a_tiled_image_is_stated_by_its_pattern_and_tiles(self):
+        folder = os.path.join(tempfile.gettempdir(), "mm_reading_tiles")
+        written = ptk.MaterialCorpus.write_images(ptk.MaterialCorpus.case("tiled"), folder)
+        self.addCleanup(__import__("shutil").rmtree, folder, True)
+        tiled = cmds.shadingNode("file", asTexture=True, isColorManaged=True)
+        cmds.setAttr(f"{tiled}.uvTilingMode", 3)
+        cmds.setAttr(f"{tiled}.fileTextureName", sorted(written.values())[0].replace("\\", "/"), type="string")
+        cmds.connectAttr(f"{tiled}.outColor", f"{self.mat}.baseColor")
+        (stated,) = MatManifest.reading(self.mat)["maps"]
+        self.assertEqual(os.path.basename(stated["file"]), "T_Tiled.<UDIM>.png")
+        self.assertEqual(
+            os.path.normcase(os.path.dirname(stated["file"])), os.path.normcase(os.path.abspath(folder))
+        )
+
+    def test_the_file_node_behind_each_map_is_named(self):
+        color, packed = self._file("T_BaseColor.png"), self._file("T_ORM.png")
+        cmds.connectAttr(f"{color}.outColor", f"{self.mat}.baseColor")
+        cmds.connectAttr(f"{packed}.outColorG", f"{self.mat}.specularRoughness")
+        self.assertEqual(MatManifest._channel_file_nodes(self.mat), {"baseColor": color, "roughness": packed})
+
+    def test_a_shader_no_table_row_names_reads_as_no_maps(self):
+        weird = cmds.shadingNode("useBackground", asShader=True, name="rd_weird")
+        self.assertEqual(MatManifest.reading(weird)["maps"], [])
+        self.assertEqual(MatManifest.reading("definitely_not_here")["maps"], [])
+
+    def test_the_table_names_every_slot_the_attribute_map_declares(self):
+        from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
+
+        for node_type, attrs in ShaderAttributeMap.SHADER_ATTRS.items():
+            row = MatManifest.NODE_TABLE[node_type]
+            self.assertEqual(row["kind"], "shader")
+            for channel, slot in attrs._asdict().items():
+                if slot is None:
+                    continue
+                named = row["inputs"][slot[0]]
+                self.assertEqual(named["name"] if isinstance(named, dict) else named, channel, (node_type, slot))
+        for (node_type, channel), slots in ShaderAttributeMap.SLOT_ALTERNATES.items():
+            for attr, _ in slots:
+                self.assertEqual(MatManifest.NODE_TABLE[node_type]["inputs"][attr], channel)
+
+
+class TestTheDeliveryStatesHowAMapIsRead(MayaTkTestCase):
+    """``MaterialRecords.entries`` states a material's reading: a packed or an
+    inverted map with how it is read, and a height map never as a normal."""
+
+    def setUp(self):
+        super().setUp()
+        self.cube = cmds.polyCube(name="dl_cube")[0]
+        self.mat = cmds.shadingNode("standardSurface", asShader=True, name="dl_mat")
+        group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name="dl_matSG")
+        cmds.connectAttr(f"{self.mat}.outColor", f"{group}.surfaceShader", force=True)
+        cmds.sets(self.cube, edit=True, forceElement=group)
+        self.root = cmds.workspace(query=True, rootDirectory=True)
+
+    def _file(self, name, **attrs):
+        node = cmds.shadingNode("file", asTexture=True, isColorManaged=True)
+        path = os.path.join(self.root, "maps", name).replace("\\", "/")
+        cmds.setAttr(f"{node}.fileTextureName", path, type="string")
+        for attr, value in attrs.items():
+            cmds.setAttr(f"{node}.{attr}", value)
+        return node
+
+    def _entry(self, notes=None):
+        from mayatk.env_utils.material_records import MaterialRecords
+
+        (entry,) = MaterialRecords.entries([self.cube], notes=notes)
+        return entry
+
+    def test_a_packed_map_is_stated_with_each_roles_component(self):
+        packed = self._file("T_Packed.png")
+        cmds.connectAttr(f"{packed}.outColorG", f"{self.mat}.specularRoughness")
+        cmds.connectAttr(f"{packed}.outColorB", f"{self.mat}.metalness")
+        entry = self._entry()
+        self.assertEqual((entry["roughnessTexture"], entry["metallicTexture"]), ("T_Packed.png", "T_Packed.png"))
+        self.assertEqual(entry["reads"], {"roughness": {"output": "g"}, "metallic": {"output": "b"}})
+
+    def test_a_plain_scalar_map_states_no_read(self):
+        cmds.connectAttr(f"{self._file('T_Roughness.png')}.outColorR", f"{self.mat}.specularRoughness")
+        entry = self._entry()
+        self.assertEqual(entry["roughnessTexture"], "T_Roughness.png")
+        self.assertNotIn("reads", entry)
+
+    def test_an_inverted_map_is_stated_inverted(self):
+        reverse = cmds.shadingNode("reverse", asUtility=True)
+        cmds.connectAttr(f"{self._file('T_Gloss.png')}.outColorR", f"{reverse}.inputX")
+        cmds.connectAttr(f"{reverse}.outputX", f"{self.mat}.specularRoughness")
+        entry = self._entry()
+        self.assertEqual(entry["roughnessTexture"], "T_Gloss.png")
+        self.assertEqual(entry["reads"], {"roughness": {"scale": -1.0, "bias": 1.0}})
+
+    def test_a_height_map_is_no_normal_texture(self):
+        bump = cmds.shadingNode("bump2d", asUtility=True)
+        cmds.connectAttr(f"{self._file('T_Height.png', alphaIsLuminance=True)}.outAlpha", f"{bump}.bumpValue")
+        cmds.connectAttr(f"{bump}.outNormal", f"{self.mat}.normalCamera")
+        self.assertNotIn("normalTexture", self._entry())
+
+    def test_the_placement_of_its_maps_is_still_stated(self):
+        color = self._file("T_BaseColor.png")
+        place = cmds.shadingNode("place2dTexture", asUtility=True)
+        cmds.connectAttr(f"{place}.outUV", f"{color}.uvCoord")
+        cmds.setAttr(f"{place}.repeatUV", 2.0, 3.0, type="double2")
+        cmds.connectAttr(f"{color}.outColor", f"{self.mat}.baseColor")
+        self.assertEqual(self._entry()["uvTransform"]["scale"], [2.0, 3.0])
+
+
 class TestProcessMaterial(MayaTkTestCase):
     """_process_material — single-material introspection used by MatSnapshot."""
 
@@ -212,6 +458,29 @@ class TestRestore(MayaTkTestCase):
             os.path.normpath(self.tex_path).lower(),
         )
 
+    def test_a_height_map_is_restored_through_a_bump_node(self):
+        """``bump`` is the manifest's word for a height map (``reading``): it
+        drives the normal input through a ``bump2d`` in bump mode, and reads
+        back as the height map it is."""
+        self.assertEqual(MatManifest.restore(self.mat, {"materials": {self.mat: {"bump": self.tex_path}}}), 1)
+        (bump,) = cmds.listConnections(f"{self.mat}.normalCamera", source=True, destination=False)
+        self.assertEqual((cmds.nodeType(bump), cmds.getAttr(f"{bump}.bumpInterp")), ("bump2d", 0))
+        self.assertEqual(list(MatManifest._process_material(self.mat)), ["bump"])
+
+    def test_a_bump_and_a_normal_map_are_restored_one_over_the_other(self):
+        """Stated together, the bump perturbs the normal map, whichever the
+        manifest lists first; alone, a bump replaces what drove the input."""
+        slots = {"bump": self.tex_path, "normal": self.tex_path.replace("rs_test", "rs_normal")}
+        for first in ("bump", "normal"):
+            with self.subTest(first=first):
+                mat = cmds.shadingNode("lambert", asShader=True, name=f"rs_both_{first}")
+                ordered = {key: slots[key] for key in sorted(slots, key=lambda k: k != first)}
+                self.assertEqual(MatManifest.restore(mat, {"materials": {mat: ordered}}), 2)
+                read = {k: os.path.basename(v) for k, v in MatManifest._process_material(mat).items()}
+                self.assertEqual(read, {"bump": "rs_test.png", "normal": "rs_normal.png"})
+        self.assertEqual(MatManifest.restore(mat, {"materials": {mat: {"bump": self.tex_path}}}), 1)
+        self.assertEqual(list(MatManifest._process_material(mat)), ["bump"])
+
     def test_restore_source_mat_name_aliases_lookup(self):
         """When the material was renamed after manifest capture, source_mat_name
         provides the original key to look up."""
@@ -225,6 +494,210 @@ class TestRestore(MayaTkTestCase):
             self.mat, manifest, source_mat_name="original_name"
         )
         self.assertEqual(result, 1)
+
+
+class TestWire(MayaTkTestCase):
+    """``MatManifest.wire``: a reading's maps built on a shader with nodes, so
+    that what ``reading`` then states of it is the maps it was given."""
+
+    INVERTED = {"scale": -1.0, "bias": 1.0}
+
+    def setUp(self):
+        super().setUp()
+        self.mat = cmds.shadingNode("standardSurface", asShader=True, name="wr_mat")
+        self.root = os.path.join(tempfile.gettempdir(), "wr_maps").replace("\\", "/")
+
+    def _map(self, channel, name, **read):
+        return dict({"channel": channel, "file": f"{self.root}/{name}"}, **read)
+
+    def _read_back(self, mat=None):
+        reading = MatManifest.reading(mat or self.mat)
+        return [
+            dict(stated, file=stated["file"].replace("\\", "/")) for stated in reading["maps"]
+        ], reading.get("unread")
+
+    def _round_trip(self, maps, mat=None):
+        self.assertEqual(MatManifest.wire(mat or self.mat, maps), [])
+        read, unread = self._read_back(mat)
+        key = lambda stated: stated["channel"]  # noqa: E731
+        self.assertEqual(sorted(read, key=key), sorted(maps, key=key))
+        self.assertIsNone(unread)
+
+    def test_a_whole_image_drives_its_channel(self):
+        self._round_trip([self._map("baseColor", "crate.png"), self._map("roughness", "rough.png")])
+
+    def test_a_component_is_read_from_the_file_nodes_own_plug(self):
+        maps = [
+            self._map("roughness", "pack.png", output="g"),
+            self._map("metallic", "pack.png", output="b"),
+        ]
+        self._round_trip(maps)
+        self.assertEqual(len(cmds.ls(type="file")), 1, "one file node for one image")
+        self.assertEqual(cmds.ls(type="reverse"), [])
+
+    def test_an_inversion_is_a_reverse_node_never_a_new_image(self):
+        self._round_trip([self._map("roughness", "gloss.png", **self.INVERTED)])
+        self.assertEqual(len(cmds.ls(type="reverse")), 1)
+
+    def test_a_component_inverted_is_both(self):
+        self._round_trip(
+            [
+                self._map("metallic", "mask.png"),
+                self._map("roughness", "mask.png", output="a", **self.INVERTED),
+            ]
+        )
+
+    def test_opacity_is_the_alpha_where_stated_else_the_gray_image(self):
+        self._round_trip([self._map("baseColor", "leaf.png"), self._map("opacity", "leaf.png", output="a")])
+        cmds.file(new=True, force=True)
+        self.mat = cmds.shadingNode("standardSurface", asShader=True, name="wr_mat")
+        self._round_trip([self._map("opacity", "mask.png")])
+
+    def test_a_classic_shaders_opacity_is_built_on_its_transparency(self):
+        lambert = cmds.shadingNode("lambert", asShader=True, name="wr_lambert")
+        self._round_trip([self._map("opacity", "leaf.png", output="a")], lambert)
+        cmds.file(new=True, force=True)
+        lambert = cmds.shadingNode("lambert", asShader=True, name="wr_lambert")
+        self._round_trip([self._map("opacity", "pack.png", output="g")], lambert)
+
+    def test_a_normal_map_is_a_tangent_space_bump_node(self):
+        self._round_trip([self._map("normal", "crate_n.png")])
+        (bump,) = cmds.listConnections(f"{self.mat}.normalCamera", source=True, destination=False)
+        self.assertEqual((cmds.nodeType(bump), cmds.getAttr(f"{bump}.bumpInterp")), ("bump2d", 1))
+
+    def test_a_bump_goes_over_the_normal_map_whichever_is_listed_first(self):
+        self._round_trip([self._map("bump", "height.png"), self._map("normal", "crate_n.png")])
+
+    def test_a_data_channels_new_file_node_reads_raw_values(self):
+        MatManifest.wire(self.mat, [self._map("roughness", "rough.png"), self._map("baseColor", "crate.png")])
+        spaces = {
+            os.path.basename(cmds.getAttr(f"{node}.fileTextureName")): cmds.getAttr(f"{node}.colorSpace")
+            for node in cmds.ls(type="file")
+        }
+        self.assertEqual(spaces["rough.png"], "Raw")
+        self.assertNotEqual(spaces["crate.png"], "Raw")
+
+    def test_a_channel_the_shader_has_no_input_for_is_said_with_who_takes_it(self):
+        lambert = cmds.shadingNode("lambert", asShader=True, name="wr_lambert")
+        refused = MatManifest.wire(lambert, [self._map("coat", "coat.png"), self._map("baseColor", "crate.png")])
+        self.assertEqual(len(refused), 1)
+        self.assertTrue(refused[0].startswith("coat:"), refused)
+        self.assertIn("lambert", refused[0])
+        self.assertIn("standardSurface", refused[0])
+        self.assertEqual([stated["channel"] for stated in self._read_back(lambert)[0]], ["baseColor"])
+
+    def test_a_map_the_input_refuses_leaves_nothing_behind(self):
+        """Its file, the file's placement and an inversion were made before the
+        input refused the map (a locked plug), and stayed in the scene."""
+        made = ("file", "place2dTexture", "reverse", "bump2d")
+        for channel, read in (("roughness", self.INVERTED), ("baseColor", {}), ("normal", {})):
+            with self.subTest(channel):
+                attr = {"roughness": "specularRoughness", "baseColor": "baseColor", "normal": "normalCamera"}[channel]
+                cmds.setAttr(f"{self.mat}.{attr}", lock=True)
+                before = set(cmds.ls(type=made))
+                refused = MatManifest.wire(self.mat, [self._map(channel, f"{channel}_locked.png", **read)])
+                self.assertEqual(len(refused), 1, refused)
+                self.assertEqual(set(cmds.ls(type=made)), before)
+                cmds.setAttr(f"{self.mat}.{attr}", lock=False)
+
+    def test_a_scale_and_bias_that_is_no_inversion_is_said(self):
+        refused = MatManifest.wire(self.mat, [self._map("roughness", "rough.png", scale=2.0, bias=0.5)])
+        self.assertEqual(len(refused), 1)
+        self.assertIn("roughness", refused[0])
+        self.assertEqual(self._read_back()[0], [])
+
+    def test_a_texture_slot_takes_a_whole_image_and_says_what_it_cannot(self):
+        from mayatk.mat_utils._mat_utils import MatUtils
+
+        try:
+            shader = MatUtils.create_stingray_shader("wr_stingray")
+        except RuntimeError as error:  # no shaderFX plugin on this install
+            self.skipTest(f"StingrayPBS unavailable: {error}")
+        refused = MatManifest.wire(
+            shader,
+            [self._map("baseColor", "crate.png"), self._map("roughness", "pack.png", output="g")],
+        )
+        self.assertEqual(len(refused), 1)
+        self.assertTrue(refused[0].startswith("roughness:"), refused)
+        self.assertIn("StingrayPBS", refused[0])
+        self.assertIn("standardSurface", refused[0])
+        self.assertEqual([stated["channel"] for stated in self._read_back(shader)[0]], ["baseColor"])
+
+    def test_a_surface_shader_builds_any_read_it_has_an_input_for(self):
+        """``builds``: what ``wire`` builds on a type, asked before any shader
+        is there, so a receiver knows which maps need nothing prepared."""
+        cases = [
+            self._map("baseColor", "crate.png"),
+            self._map("roughness", "pack.png", output="g"),
+            self._map("roughness", "gloss.png", **self.INVERTED),
+            self._map("normal", "crate_n.png"),
+            self._map("bump", "height.png"),
+            self._map("opacity", "leaf.png", output="a"),
+            self._map("coat", "coat.png"),
+        ]
+        for stated in cases:
+            self.assertTrue(MatManifest.builds("standardSurface", stated), stated)
+            self.assertTrue(MatManifest.builds("openPBRSurface", stated), stated)
+            # and ``wire`` does build it
+            cmds.file(new=True, force=True)
+            shader = cmds.shadingNode("standardSurface", asShader=True, name="wr_built")
+            self.assertEqual(MatManifest.wire(shader, [stated]), [], stated)
+
+    def test_what_a_shader_does_not_build_is_left_to_its_engine_or_refused(self):
+        refusals = [
+            self._map("ambientOcclusion", "ao.png"),  # no input for it
+            self._map("roughness", "rough.png", scale=2.0, bias=0.5),  # no node makes it
+            self._map("normal", "crate_n.png", output="g"),  # a normal map is read whole
+        ]
+        for stated in refusals:
+            self.assertFalse(MatManifest.builds("standardSurface", stated), stated)
+            cmds.file(new=True, force=True)
+            shader = cmds.shadingNode("standardSurface", asShader=True, name="wr_built")
+            self.assertEqual(len(MatManifest.wire(shader, [stated])), 1, stated)
+        # A ShaderFX input binds an image its engine prepares: nothing is built as stated there.
+        for stated in (self._map("baseColor", "crate.png"), self._map("roughness", "pack.png", output="g")):
+            self.assertFalse(MatManifest.builds("StingrayPBS", stated), stated)
+        self.assertFalse(MatManifest.builds("useBackground", self._map("baseColor", "crate.png")))
+
+    def test_a_shader_of_no_known_type_refuses_every_map(self):
+        weird = cmds.shadingNode("useBackground", asShader=True, name="wr_weird")
+        self.assertEqual(len(MatManifest.wire(weird, [self._map("baseColor", "crate.png")])), 1)
+        self.assertEqual(len(MatManifest.wire("definitely_not_here", [self._map("baseColor", "crate.png")])), 1)
+
+
+class TestWhatAHostFeedsForItself(MayaTkTestCase):
+    """A shader input the host or this toolkit's engine feeds for itself is no
+    map of the material that nobody could place: the reading does not say it."""
+
+    def test_the_engines_holder_of_a_packed_map_is_not_said(self):
+        from mayatk.mat_utils.game_shader import GameShader
+
+        mat = cmds.shadingNode("standardSurface", asShader=True, name="hf_mat")
+        packed = cmds.shadingNode("file", asTexture=True, isColorManaged=True)
+        cmds.setAttr(f"{packed}.fileTextureName", "C:/t/Crate_ORM.png", type="string")
+        cmds.connectAttr(f"{packed}.outColorG", f"{mat}.specularRoughness")
+        engine = GameShader(log_level="WARNING")
+        for holder in ("ORM_Map", "MSAO_Map", "Metallic_Smoothness_Map"):
+            engine._ensure_fbx_safe_connection(packed, mat, holder)
+        reading = MatManifest.reading(mat)
+        self.assertEqual([stated["channel"] for stated in reading["maps"]], ["roughness"])
+        self.assertNotIn("unread", reading)
+
+    def test_a_stingrays_own_lookups_are_not_said(self):
+        from mayatk.mat_utils._mat_utils import MatUtils
+
+        try:
+            shader = MatUtils.create_stingray_shader("hf_stingray")
+        except RuntimeError as error:  # no shaderFX plugin on this install
+            self.skipTest(f"StingrayPBS unavailable: {error}")
+        for lookup in ("TEX_global_diffuse_cube", "TEX_global_specular_cube", "TEX_brdf_lut"):
+            if not cmds.attributeQuery(lookup, node=shader, exists=True):
+                continue
+            if not cmds.listConnections(f"{shader}.{lookup}", source=True, destination=False):
+                node = cmds.shadingNode("file", asTexture=True, isColorManaged=True)
+                cmds.setAttr(f"{node}.fileTextureName", f"C:/t/{lookup}.dds", type="string")
+                cmds.connectAttr(f"{node}.outColor", f"{shader}.{lookup}", force=True)
+        self.assertNotIn("unread", MatManifest.reading(shader))
 
 
 class TestRestoreOpacityWiring(MayaTkTestCase):
@@ -483,8 +956,12 @@ class TestLiveSlotCapture(MayaTkTestCase):
 
         cmds.delete(file_node)  # what a graph reload does to every input
         self.assertEqual(MatManifest.restore(shader, manifest), 1)
+        # A surface shader's normal input takes a tangent-space bump node, as
+        # the engine wires it; the file drives that.
+        (bump,) = cmds.listConnections(f"{shader}.{slot}", source=True, destination=False)
+        self.assertEqual((cmds.nodeType(bump), cmds.getAttr(f"{bump}.bumpInterp")), ("bump2d", 1))
         (driver,) = cmds.listConnections(
-            f"{shader}.{slot}", source=True, destination=False, type="file"
+            f"{bump}.bumpValue", source=True, destination=False, type="file"
         )
         self.assertTrue(self._same_path(cmds.getAttr(f"{driver}.fileTextureName")))
 
@@ -536,6 +1013,150 @@ class TestFindOrCreateFileNode(MayaTkTestCase):
         other = self.tex_path.replace("fc_test", "fc_other")
         b = MatManifest._find_or_create_file_node(other)
         self.assertNotEqual(a, b)
+
+
+class TestValues(MayaTkTestCase):
+    """A material's values: read into the reading's ``props`` off the
+    attributes ``ShaderAttributeMap`` names, and set by
+    ``MatManifest.set_values``, by one row of the table."""
+
+    #: Every value a hand-off carries, each off every shader's default.
+    PROPS = {
+        "base_color": [0.2, 0.4, 0.6],
+        "base_weight": 0.75,
+        "metallic": 0.35,
+        "roughness": 0.45,
+        "emission_color": [1.0, 0.5, 0.25],
+        "emission_weight": 2.0,
+        "opacity": 0.5,
+        "transmission": 0.15,
+        "specular_weight": 0.65,
+        "specular_color": [0.9, 0.8, 0.7],
+        "specular_ior": 1.33,
+        "coat_weight": 0.55,
+        "coat_color": [0.6, 0.7, 0.8],
+        "coat_roughness": 0.12,
+        "coat_ior": 1.45,
+    }
+    #: A shader attribute is a 32-bit float.
+    TOLERANCE = 1e-6
+
+    def _assert_values(self, got, want):
+        self.assertEqual(sorted(got), sorted(want))
+        for name, number in want.items():
+            held = got[name]
+            if name == "opacity":  # a color on one shader, a number on another
+                held = ptk.MaterialFamilies.opacity_scalar(held)
+            held, number = list(ptk.make_iterable(held)), list(ptk.make_iterable(number))
+            self.assertEqual(len(held), len(number), name)
+            for a, b in zip(held, number):
+                self.assertAlmostEqual(a, b, delta=self.TOLERANCE, msg=name)
+
+    def test_the_table_holds_the_attribute_maps_values(self):
+        from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
+
+        for node_type in ShaderAttributeMap.SHADER_ATTRS:
+            held = ShaderAttributeMap.value_attrs(node_type)
+            scales = ShaderAttributeMap.VALUE_SCALES.get(node_type, {})
+            rows = {
+                attr: {"name": value, "scale": scales[value]} if value in scales else value
+                for attr, value in held.items()
+            }
+            self.assertEqual(MatManifest.NODE_TABLE[node_type].get("values", {}), rows, node_type)
+            for attr in held:
+                self.assertIn(attr, MatManifest._ASKED, "a listing states it")
+
+    def test_a_surface_shader_states_what_it_is_set(self):
+        for node_type in ("standardSurface", "openPBRSurface"):
+            with self.subTest(node_type):
+                mat = cmds.shadingNode(node_type, asShader=True)
+                self.assertEqual(len(MatManifest.set_values(mat, self.PROPS)), len(self.PROPS))
+                reading = MatManifest.reading(mat)
+                self.assertEqual(ptk.MaterialReading.check(reading), [])
+                self._assert_values(reading["props"], self.PROPS)
+
+    def test_an_openpbr_luminance_is_stated_as_the_weight_it_renders(self):
+        """OpenPBR's emission luminance is in nits, and Arnold renders 1000 of
+        them as a Standard Surface's emission weight of 1 (measured 2026-12-03,
+        mtoa 5.4.5, a white emitter baked to a texture: 0.979 at luminance
+        1000 and at weight 1, 0.00098 at luminance 1). The number crossed as
+        it was, so the 1000 nits this toolkit's own engine gives an emissive
+        map arrived in Blender as an Emission Strength of 1000.
+        Fixed: 2026-12-03."""
+        mat = cmds.shadingNode("openPBRSurface", asShader=True)
+        cmds.setAttr(f"{mat}.emissionLuminance", 1000.0)
+        self.assertAlmostEqual(
+            MatManifest.reading(mat)["props"]["emission_weight"], 1.0, delta=self.TOLERANCE
+        )
+        MatManifest.set_values(mat, {"emission_weight": 2.0})
+        self.assertAlmostEqual(cmds.getAttr(f"{mat}.emissionLuminance"), 2000.0, delta=1e-3)
+        # A Standard Surface's weight is the number as it is.
+        mat = cmds.shadingNode("standardSurface", asShader=True)
+        MatManifest.set_values(mat, {"emission_weight": 2.0})
+        self.assertAlmostEqual(cmds.getAttr(f"{mat}.emission"), 2.0, delta=self.TOLERANCE)
+
+    def test_an_untouched_shader_states_its_defaults(self):
+        props = MatManifest.reading(cmds.shadingNode("standardSurface", asShader=True))["props"]
+        self._assert_values(
+            {name: props[name] for name in ("base_color", "base_weight", "roughness", "emission_weight", "coat_weight")},
+            {"base_color": [0.8, 0.8, 0.8], "base_weight": 1.0, "roughness": 0.2, "emission_weight": 0.0, "coat_weight": 0.0},
+        )
+
+    def test_a_value_a_map_drives_is_neither_stated_nor_set(self):
+        mat = cmds.shadingNode("standardSurface", asShader=True)
+        tex = cmds.shadingNode("file", asTexture=True, isColorManaged=True)
+        cmds.setAttr(f"{tex}.fileTextureName", "C:/maps/T_BaseColor.png", type="string")
+        cmds.connectAttr(f"{tex}.outColor", f"{mat}.baseColor")
+        cmds.connectAttr(f"{tex}.outColorR", f"{mat}.specularRoughness")
+        props = MatManifest.reading(mat)["props"]
+        self.assertNotIn("base_color", props)
+        self.assertNotIn("roughness", props)
+        self.assertIn("base_weight", props, "a weight stands beside its map")
+        set_ = MatManifest.set_values(mat, self.PROPS)
+        self.assertNotIn("baseColor", set_)
+        self.assertNotIn("specularRoughness", set_)
+        self.assertEqual(cmds.listConnections(f"{mat}.baseColor", plugs=True), [f"{tex}.outColor"])
+
+    def test_an_attribute_a_node_feeds_is_left_as_it_is(self):
+        # The reading names no map on it, yet something drives it in this scene.
+        mat = cmds.shadingNode("standardSurface", asShader=True)
+        ramp = cmds.shadingNode("ramp", asTexture=True)
+        cmds.connectAttr(f"{ramp}.outColor", f"{mat}.baseColor")
+        self.assertNotIn("baseColor", MatManifest.set_values(mat, self.PROPS))
+        self.assertEqual(cmds.listConnections(f"{mat}.baseColor", plugs=True), [f"{ramp}.outColor"])
+
+    def test_a_stingray_takes_what_its_graph_holds(self):
+        from mayatk.mat_utils._mat_utils import MatUtils
+
+        try:
+            mat = MatUtils.create_stingray_shader("vl_stingray")
+        except RuntimeError as error:  # no shaderFX plugin on this install
+            self.skipTest(f"StingrayPBS unavailable: {error}")
+        set_ = MatManifest.set_values(mat, self.PROPS)
+        self.assertEqual(
+            sorted(set(set_) - {"opacity"}), ["base_color", "emissive", "emissive_intensity", "metallic", "roughness"]
+        )
+        props = MatManifest.reading(mat)["props"]
+        props.pop("opacity", None)  # only its transparent graph holds one
+        # It has no base weight: the color it shows is the product.
+        self._assert_values(
+            props,
+            {
+                "base_color": [0.15, 0.3, 0.45],
+                "metallic": 0.35,
+                "roughness": 0.45,
+                "emission_color": [1.0, 0.5, 0.25],
+                "emission_weight": 2.0,
+            },
+        )
+
+    def test_a_model_fbx_states_itself_states_no_values(self):
+        mat = cmds.shadingNode("lambert", asShader=True)
+        self.assertNotIn("props", MatManifest.reading(mat))
+        self.assertEqual(MatManifest.set_values(mat, self.PROPS), [])
+
+    def test_a_shader_that_is_not_there_is_set_nothing(self):
+        self.assertEqual(MatManifest.set_values("definitely_not_here", self.PROPS), [])
 
 
 if __name__ == "__main__":

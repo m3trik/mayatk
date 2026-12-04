@@ -453,7 +453,7 @@ class ShotSequencer(_ShotSequencerCore):
             motion_only=True,
             motion_rate=motion_rate,
         )
-        # Normalise obj to str — defensive; values are already strings
+        # Normalize obj to str — defensive; values are already strings
         # post-cmds migration, but callers historically passed nodes.
         for seg in segments:
             seg["obj"] = str(seg["obj"])
@@ -588,8 +588,8 @@ class ShotSequencer(_ShotSequencerCore):
         trailing gap up to the next shot's start -- which is what the ripple
         planner moves WITH this shot -- and, only when no shot precedes it,
         the open timeline before its start.  A key anywhere else is some
-        other shot's: inside a neighbour's span outright, or in a gap that
-        neighbour's envelope carries.  The old probe skipped only the spans,
+        other shot's: inside a neighbor's span outright, or in a gap that
+        neighbor's envelope carries.  The old probe skipped only the spans,
         so a fade tail parked in a FAR gap -- routine on a shared object --
         read as this shot's own overhang.  Measured on a production assembly:
         one 15-frame Move to Shot into "Step 3.1" [80-430] grew it to
@@ -626,7 +626,7 @@ class ShotSequencer(_ShotSequencerCore):
         bound -- the leading gap too, up to (never on) the previous shot's
         end, since the animator who set a key just before the shot means it
         for this shot whatever the ripple planner's envelope says.  A
-        neighbour's own span is never read.
+        neighbor's own span is never read.
         """
         inner_start = inner_end = None
         outer_start = outer_end = None
@@ -1035,7 +1035,7 @@ class ShotSequencer(_ShotSequencerCore):
         """True when a moved key would land exactly on a key that is staying put.
 
         ``keyframe(edit=True, relative=True, option="over")`` slides keys past
-        neighbours happily — but two keys cannot share a frame, so an exact
+        neighbors happily — but two keys cannot share a frame, so an exact
         landing makes Maya nudge the arrival a hair short of the occupant,
         leaving a sub-frame twin instead of the intended overwrite.  That is
         the one case the move cannot express, and the only one that needs the
@@ -1169,7 +1169,7 @@ class ShotSequencer(_ShotSequencerCore):
     def _absorb_holds(cls, crv: str, candidates: list, eps: float, ledger) -> list:
         """Cut every flat HOLD in *candidates*; return the ones that stayed.
 
-        A hold carries no pose -- both neighbours already sit at its value, so
+        A hold carries no pose -- both neighbors already sit at its value, so
         the curve plays the same constant with or without it
         (:meth:`_sample_is_redundant`).  Cutting one is therefore free, and it
         is the common case: the frames between two clips are exactly where
@@ -1278,8 +1278,8 @@ class ShotSequencer(_ShotSequencerCore):
         # of the SAME value merges into it instead: that pose already waits
         # there, so nothing is lost, while pushing both shifts what follows.
         # Measured 2026-09-23: a key dragged onto a contiguous seam pushed the
-        # old seam pose onto the neighbour's identical opening pose, and that
-        # pose a frame into the neighbour's motion. Alone, because the rest of
+        # old seam pose onto the neighbor's identical opening pose, and that
+        # pose a frame into the neighbor's motion. Alone, because the rest of
         # a block are still pushed by the same delta, PAST the key the merged
         # one joined: 50 (5), 55 (8) ahead of 56 (5) came out 56 (5), 61 (8),
         # the return to 5 after the 8 gone.
@@ -1412,7 +1412,7 @@ class ShotSequencer(_ShotSequencerCore):
     ) -> Optional[Tuple[float, float]]:
         """``(angle, weight)`` of *half* of *crv*'s key at *t* when its type is
         one of *kinds* -- by default the ones Maya re-derives from both
-        neighbours (:attr:`_NEIGHBOUR_DERIVED_TANGENTS`), the halves a move or
+        neighbors (:attr:`_NEIGHBOUR_DERIVED_TANGENTS`), the halves a move or
         a split disturbs -- else ``None``.  Read through
         :meth:`AnimUtils.tangent_half`."""
         from mayatk.anim_utils._anim_utils import AnimUtils
@@ -1477,7 +1477,7 @@ class ShotSequencer(_ShotSequencerCore):
         The ONE tangent hold of the shot system: the drag's interior hold, the
         plan writer's boundary hold, a split's held halves and the respace's
         hold freeze all end here.  It BREAKS the tangent first, so the other
-        half (facing the gap, or a new neighbour, which genuinely changed)
+        half (facing the gap, or a new neighbor, which genuinely changed)
         keeps its own type and stays derived; a half that did not really move
         keeps its type too.  The weight is compared, and put back where it
         drifted, only on a weighted curve (an unweighted one reports a fixed
@@ -1565,7 +1565,7 @@ class ShotSequencer(_ShotSequencerCore):
             # ``option="over"`` lets the cluster slide past keys that are
             # staying put — the default clamps against the first one — and the
             # whole key record travels with it: angles, weights, lock flags,
-            # and an enclosed breakdown key still riding its neighbours.
+            # and an enclosed breakdown key still riding its neighbors.
             try:
                 cmds.keyframe(
                     crv,
@@ -2067,7 +2067,7 @@ class ShotSequencer(_ShotSequencerCore):
         Maya's ``step`` discards the out-tangent's angle and weight, so the
         ``fixed`` type restored alone comes back flat and weightless -- and
         the seam key beside a pin is fixed (``setKeyframe -insert`` fixes the
-        inserted key's neighbours, in and out alike, one slope).  Measured
+        inserted key's neighbors, in and out alike, one slope).  Measured
         2026-10-05: a merge that released such a hold played the shot's last
         10 frames 0.8 off.  The out side is refilled from a FIXED in side --
         exact for that one-slope key on an unweighted curve, the angle alone
@@ -2228,7 +2228,7 @@ class ShotSequencer(_ShotSequencerCore):
                 if on:
                     # Keyed: the pose is its own, but a derived slope there is
                     # re-derived from whatever replaces the keys leaving -- the
-                    # half facing the neighbour's own content is held (a gap
+                    # half facing the neighbor's own content is held (a gap
                     # hold's stepped key's IN half excepted: BACKLOG
                     # 2026-10-11, the held tail).
                     half = "in" if edge == "end" else "out"
@@ -2254,7 +2254,7 @@ class ShotSequencer(_ShotSequencerCore):
         before it keeps its IN half, the key after it its OUT half, at the
         angle each plays now (:meth:`_freeze_derived_half`; the pythontk hook
         behind Move to Shot).  Maya derives an auto / spline / clamped
-        tangent from both neighbours, so with the run gone the key before it
+        tangent from both neighbors, so with the run gone the key before it
         re-derived from whatever followed it instead -- measured: a run
         leaving its shot's tail re-shaped the 10 frames into the shot's last
         stayed key, 0.29 off.  A gap hold's stepped key keeps its IN half
@@ -2306,7 +2306,7 @@ class ShotSequencer(_ShotSequencerCore):
             if kind[0] in ("step", "stepnext"):
                 out_type = kind[0]
         after = [t for t in times if t > frame]
-        if after:  # the next key keeps the slopes its old neighbour gave it
+        if after:  # the next key keeps the slopes its old neighbor gave it
             for half in ("in", "out"):
                 cls._freeze_derived_half(crv, after[0], half)
         try:
@@ -2358,7 +2358,7 @@ class ShotSequencer(_ShotSequencerCore):
 
         Two conditions, and equal values alone is NOT one of them:
 
-        1. the key sits in a flat plateau — both immediate neighbours carry
+        1. the key sits in a flat plateau — both immediate neighbors carry
            its value; and
         2. the segment its removal leaves behind is flat too.
 
@@ -2378,10 +2378,10 @@ class ShotSequencer(_ShotSequencerCore):
         if i == 0 or i == len(times) - 1:
             if not terminal:
                 return False
-            # No neighbour on one side.  The hold beyond a terminal key is
+            # No neighbor on one side.  The hold beyond a terminal key is
             # shape ONLY while something can differ there: under constant
             # infinity the curve holds its terminal value forever, so a
-            # terminal key that duplicates its one neighbour across a flat
+            # terminal key that duplicates its one neighbor across a flat
             # span changes nothing by going.  This is where the LAST shot's
             # end samples ended up: never "redundant" by the plateau test
             # (nothing follows them), never cut, and once disowned they held
@@ -2422,12 +2422,12 @@ class ShotSequencer(_ShotSequencerCore):
 
         # (b) And no surviving key may be RESHAPED by the cut.  A derived
         # tangent is computed from the keys on both sides of its own, so
-        # removing this one re-computes the neighbours' slopes -- including
+        # removing this one re-computes the neighbors' slopes -- including
         # the halves facing AWAY from the cut, which is how the damage hid:
         # on a production visibility curve the previous key's out-tangent was
         # ``step`` (so (a) passed) while its ``spline`` IN-tangent quietly
         # marched 2.12 -> 1.85 -> 1.12 -> 0.81 across four unrelated group
-        # drags.  A flat derived tangent is safe: the neighbour it gains
+        # drags.  A flat derived tangent is safe: the neighbor it gains
         # carries this key's own value, so it recomputes flat again.
         in_types = cmds.keyTangent(crv, q=True, time=span, inTangentType=True) or []
         if len(in_types) != 3:
@@ -2449,9 +2449,9 @@ class ShotSequencer(_ShotSequencerCore):
         """The first/last key case of :meth:`_sample_is_redundant`.
 
         Redundant when (1) the infinity beyond it is constant, (2) its one
-        neighbour carries its value, (3) the span between them plays flat
+        neighbor carries its value, (3) the span between them plays flat
         (a step out of the earlier key, or flat facing tangents), and (4)
-        the neighbour's own tangents are not neighbour-derived non-flat
+        the neighbor's own tangents are not neighbor-derived non-flat
         slopes that the cut would recompute.
         """
         last = i == len(times) - 1
@@ -2477,7 +2477,7 @@ class ShotSequencer(_ShotSequencerCore):
             and abs(float(in_ang[later])) <= _FLAT_ANGLE_TOL
         ):
             return False
-        keep = earlier if last else later  # the neighbour that survives
+        keep = earlier if last else later  # the neighbor that survives
         for tan_type, angle in (
             (in_types[keep], in_ang[keep]),
             (out_types[keep], out_ang[keep]),
@@ -2590,7 +2590,7 @@ class ShotSequencer(_ShotSequencerCore):
                     # shot gave up).  Disowned in place it was the gap's last
                     # key, the gap hold moved onto it, and the shot before
                     # played its held tail 1.18 off (SOL "A01_1", a head shrink
-                    # of "A01_2" at gap 10); or the neighbour rippled onto it.
+                    # of "A01_2" at gap 10); or the neighbor rippled onto it.
                     try:
                         cmds.cutKey(crv, time=(key_t - eps, key_t + eps), clear=True)
                     except RuntimeError:
@@ -2653,8 +2653,8 @@ class ShotSequencer(_ShotSequencerCore):
         the list left every unlisted object's keys where they were.  Measured
         on the production assembly: a Shift-drag of "Step 6" to 2145 scaled
         nothing on ``DA1_LOC``, whose highlight pulse the saved list never
-        named.  The one retime under :meth:`resize_shot`,
-        :meth:`set_shot_duration` and the gap handles' Shift drag.
+        named.  The one retime under :meth:`resize_shot` and the gap
+        handles' Shift drag.
         """
         import maya.cmds as cmds
 
@@ -2676,14 +2676,14 @@ class ShotSequencer(_ShotSequencerCore):
         restore()
 
     def _hold_retimed_bounds(self, nodes, old_start, old_end, new_start, new_end):
-        """Before a retime of ``[old_start, old_end]``: what the neighbours
+        """Before a retime of ``[old_start, old_end]``: what the neighbors
         play across its bounds, to put back once it is done.  Returns the
         restore (a zero-argument callable).
 
         The key on each bound faces OUT of the shot with one half -- the
         next shot's opening slope on its end, the previous shot's closing one
         on its start -- and ``scaleKey`` scaled that half with the shot's own.
-        A seam the retime's ripple already split left the neighbour's copy
+        A seam the retime's ripple already split left the neighbor's copy
         exactly where the shot's own sample lands: the copy (same pose) is
         cut first and its half is the one put back, so one key holds the seam
         (BACKLOG 2026-10-11: two keys at 60; SOL "A01_1" +8 stacked KEYS).  A
@@ -2790,7 +2790,7 @@ class ShotSequencer(_ShotSequencerCore):
         """Delete every key inside *shot_id*'s owned window.
 
         The window comes from :meth:`_shot_envelope`, so a sample shared with
-        a contiguous NEIGHBOUR stays with the neighbour that owns it —
+        a contiguous NEIGHBOR stays with the neighbor that owns it —
         deleting a shot must not take the previous shot's closing pose with
         it.  Audio events are out of scope: they are a separate keyed store
         with no per-event delete, and silently clearing whole tracks would
@@ -2916,7 +2916,7 @@ class ShotSequencer(_ShotSequencerCore):
         what another shot plays inside its own span.  With no key on the
         seam, the segment crossing it belongs to both shots, so the following
         shot's move re-timed it -- the preceding shot's last key gained a
-        moved neighbour and its derived tangent re-derived from its first
+        moved neighbor and its derived tangent re-derived from its first
         frame on, the gap hold then stepped its tail, and the following shot
         opened at a different value (measured 2026-10-07: keys 0/40/100 under
         A [0,50] and B [50,100], B moved 10: A 1.21 off, B 1.10; on a
@@ -2985,10 +2985,10 @@ class ShotSequencer(_ShotSequencerCore):
         that key), so a bound inside the hold has no shape to key -- but the
         two keys around it still do: each derived half facing its own shot
         (the held key's IN, the next key's OUT) is one slope Maya computes
-        from both neighbours, the other one across the gap.  The respace's
+        from both neighbors, the other one across the gap.  The respace's
         bound pin used to fix them as a side effect of keying the curve
         played ON toward the next shot (``setKeyframe -insert`` fixes its
-        neighbours); held first (``ShotSequencer.respace``), the tail is a
+        neighbors); held first (``ShotSequencer.respace``), the tail is a
         hold the pin declines, and moving the next shot re-derived the held
         shot's last segment -- 0.34 off for a 190-frame respace (2026-10-11).
         Each such half is held at its angle instead (``fixed``, broken from
@@ -3037,7 +3037,7 @@ class ShotSequencer(_ShotSequencerCore):
         at 941 re-derived 941's out slope (-2.984 -> -2.996 degrees) on
         every op that moved B06_1 and not frame 12 -- SCREWDRIVER 0.003 to
         0.1 off over its first 46 frames.  Compared after the WHOLE plan,
-        so a neighbour that moved by the same delta (every ripple) leaves
+        so a neighbor that moved by the same delta (every ripple) leaves
         nothing changed and nothing held.  The IN half of a key the gap hold
         steps is left alone: holding it breaks the step claim's key identity
         (BACKLOG 2026-10-11, the held tail's derived in-half).
@@ -3116,7 +3116,7 @@ class ShotSequencer(_ShotSequencerCore):
         :meth:`_plan_curves`) -- the analysis behind every refusal
         (:meth:`_reconcile_boundaries`).
 
-        Open intervals, so a shot's own bookend ON a bound is still analysed;
+        Open intervals, so a shot's own bookend ON a bound is still analyzed;
         only what lives strictly between two shots (*retimes*) is deferred.
         """
         from mayatk.anim_utils.shots._shot_plan import ShotPlanner
@@ -3171,7 +3171,7 @@ class ShotSequencer(_ShotSequencerCore):
         band-moved flush onto A, the poses agreeing, played A's last 40
         frames 0.67 off on B's opening key's derived in half (0.37 with a
         linear one).  The survivor's own half is read here too, before the
-        cut re-derives it against its new neighbour (B 0.59 off).
+        cut re-derives it against its new neighbor (B 0.59 off).
         """
         held: list = []
         stepped: list = []
@@ -3307,12 +3307,12 @@ class ShotSequencer(_ShotSequencerCore):
           curve that only holds the pose on needs none.  A derived tangent (:attr:`_NEIGHBOUR_DERIVED_TANGENTS`)
           on the sample is held too: the original's IN half and the copy's
           OUT half, each at the angle it had while shared -- after the split
-          each has a new neighbour, and Maya re-derives the slope from it
+          each has a new neighbor, and Maya re-derives the slope from it
           (measured: a spline sample played 0.343 off in the preceding shot
           and 0.197 off in the following one; :meth:`_hold_half`).
           A sample with no key before it -- nothing the preceding shot
           plays into -- is not copied but CARRIED: re-keyed at the new start, its OUT half held the same way
-          (it too re-derives against a neighbour that is now further away),
+          (it too re-derives against a neighbor that is now further away),
           and only then cut from its old frame (:meth:`_cut_carried_sample`).
         * **Merge** (gap collapsed).  Two samples converge on one frame.
           Maya would neither refuse nor overwrite — it stacks a duplicate a
@@ -3441,7 +3441,7 @@ class ShotSequencer(_ShotSequencerCore):
                 # sample was never shared -- it is the following shot's
                 # opening pose alone, the curve holds it before, so it
                 # travels with that shot instead of being duplicated and left
-                # behind on a curve its neighbour has no stake in.
+                # behind on a curve its neighbor has no stake in.
                 shared = any(t < key_t - _BATCH_MOVE_EPS for t in all_times)
                 if shared and self.ledger.owns_key(crv, key_t):
                     # The sample stays the preceding shot's closing pose, so a

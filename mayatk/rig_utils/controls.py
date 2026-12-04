@@ -234,7 +234,7 @@ class Controls(ptk.HelpMixin, metaclass=_ControlsMeta):
             raise ValueError("Controls: text cannot be empty")
 
         cmds.textCurves(ch=False, f=font, t=str(text))
-        # Maya may have selected the text root after textCurves — normalise via ls.
+        # Maya may have selected the text root after textCurves — normalize via ls.
         grp = cmds.ls(selection=True, type="transform", long=True) or []
         if not grp:
             raise RuntimeError("Controls: textCurves produced no transform")

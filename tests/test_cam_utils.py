@@ -190,6 +190,20 @@ class TestCamUtilsEdgeCases(MayaTkTestCase):
         self.assertAlmostEqual(cmds.getAttr(f"{self.cam1}.nearClipPlane"), 0.1)
         self.assertAlmostEqual(cmds.getAttr(f"{self.cam1}.farClipPlane"), 10000)
 
+    def test_a_camera_of_empty_names_is_no_camera(self):
+        """``[""]`` names no camera. Bug: the names were unpacked into
+        ``cmds.ls``, which lists every node when given none, so every camera
+        in the scene was re-clipped.
+        Added: 2026-12-02
+        """
+        before = {
+            shape: cmds.getAttr(f"{shape}.nearClipPlane")
+            for shape in cmds.ls(type="camera")
+        }
+        mtk.adjust_camera_clipping(camera=[""], near_clip=7.0)
+        after = {shape: cmds.getAttr(f"{shape}.nearClipPlane") for shape in before}
+        self.assertEqual(after, before)
+
     def test_get_default_camera_fallback(self):
         """Test _get_default_camera fallback logic."""
         from mayatk.cam_utils._cam_utils import CamUtils
@@ -245,7 +259,7 @@ class TestViewStateAndClipFitting(MayaTkTestCase):
     def test_zoom_view_dollies_a_perspective_camera_about_its_world_coi(self):
         cube = self._make_cube_at(-10)
         cmds.select(cube)
-        cmds.viewFit(self.cam_shape)  # centre of interest on the cube
+        cmds.viewFit(self.cam_shape)  # center of interest on the cube
         coi_before = cmds.getAttr(f"{self.cam_shape}.centerOfInterest")
         world_coi = cmds.camera(self.cam_shape, q=True, worldCenterOfInterest=True)
         pivot = cmds.getAttr(f"{self.cam_shape}.tumblePivot")[0]

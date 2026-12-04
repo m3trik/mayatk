@@ -151,7 +151,7 @@ class _BakeSessionStoreInternal(object):
         ``set_linear_unit`` task makes that gap routine: it is staged, so its
         revert fires at the END of the run and every restore in between lands
         under the export's unit. Reconnecting a rig's
-        ``multiplyDivide.outputX -> transform.translateY`` link under metres
+        ``multiplyDivide.outputX -> transform.translateY`` link under meters
         then yields cf=100 where the scene had a direct connection, scaling
         that channel by 100 permanently once the scene is saved.
 
@@ -186,9 +186,9 @@ class _BakeSessionStoreInternal(object):
 
         A pinned cf=1 node is left in place ON PURPOSE. It is arithmetically the
         direct link the scene authored, and deleting it to "tidy up" reintroduces
-        the bug: measured under the export's metre unit, deleting the inert node
+        the bug: measured under the export's meter unit, deleting the inert node
         makes Maya immediately insert a fresh one at cf=100 (driver 3.0 arrived
-        as 300.0). Only a delete performed under centimetres comes back clean,
+        as 300.0). Only a delete performed under centimeters comes back clean,
         and the restore does not control the working unit.
         """
         if factor is None:
@@ -214,7 +214,7 @@ class _BakeSessionStoreInternal(object):
         cmds.connectAttr(upstream[0], f"{conv}.input", force=True)
         cmds.connectAttr(f"{conv}.output", dst, force=True)
         # wiring the rebuilt node can itself trip Maya's implicit insertion; a
-        # second conversion in the chain is neutralised so the net factor holds
+        # second conversion in the chain is neutralized so the net factor holds
         extra = _BakeSessionStoreInternal._feeding_conversion(dst)
         if extra and extra != conv:
             cmds.setAttr(f"{extra}.conversionFactor", 1.0)
@@ -822,8 +822,8 @@ class BakeSessionStore(_BakeSessionStoreInternal):
         """Delete a bake's override layer and put back the conversions it hid.
 
         Deleting the layer makes MAYA rebuild each driver link, sizing any
-        implicit unitConversion from the CURRENT working unit -- metres during
-        an export, where the scene authored them in centimetres (a cf=100 on
+        implicit unitConversion from the CURRENT working unit -- meters during
+        an export, where the scene authored them in centimeters (a cf=100 on
         the loom auto-bend channels). So the factors the session recorded
         before the bake (``layer_conversions``) are re-pinned right after.
         The root layer Maya made with the bake's (marked as the bake's when the
@@ -937,7 +937,7 @@ class BakeSessionStore(_BakeSessionStoreInternal):
 
         # 2b. Matrix drives — drop the baked t/r/s, put back whatever those
         # channels held before, and reconnect the offsetParentMatrix network
-        # the bake neutralised. Order matters: the baked curves must go first,
+        # the bake neutralized. Order matters: the baked curves must go first,
         # or the restored static values would be overridden by them.
         for entry in session.get("matrix", []):
             obj = BakeSessionStore.resolve_ref(entry.get("object"))
@@ -961,7 +961,7 @@ class BakeSessionStore(_BakeSessionStoreInternal):
                 except RuntimeError as e:
                     result.warnings.append(f"Could not reset '{obj}.{channel}': {e}")
             # Optional fields (additive, absent in older manifests): the bake
-            # neutralises segmentScaleCompensate with the OPM and zeroes the
+            # neutralizes segmentScaleCompensate with the OPM and zeroes the
             # stale shear channel its xform writes leave behind.
             if entry.get("ssc") is not None:
                 try:
@@ -1054,8 +1054,8 @@ class BakeSessionStore(_BakeSessionStoreInternal):
                 except RuntimeError as e:
                     result.warnings.append(f"Could not restore '{vis_plug}': {e}")
 
-        # 6. IK handles — bakeResults(disableImplicitControl=True) zeroes
-        # ikBlend even when baking to a layer; put it back.
+        # 6. IK handles -- the bake hands each baked chain to its keys
+        # (ikBlend 0), on a layer as on the base; put it back.
         for entry in session.get("ik_handles", []):
             handle = BakeSessionStore.resolve_ref(entry.get("ref"))
             if not handle:

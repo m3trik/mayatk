@@ -132,10 +132,11 @@ class CamUtils(ptk.HelpMixin):
             new_camera = cmds.duplicate(camera)[0]
             cmds.showHidden(new_camera)
             new_camera = cmds.rename(new_camera, name)
-            print(f"# Result: {new_camera} #")
             return new_camera
-        else:
-            print("No modelPanel found")
+        cmds.warning(
+            "create_camera_from_view: no viewport has focus; no camera created."
+        )
+        return None
 
     @classmethod
     def _resolve_camera_shapes(cls, camera=None):
@@ -146,7 +147,9 @@ class CamUtils(ptk.HelpMixin):
         """
         shapes = []
         if camera:
-            raw = cmds.ls(*CoreUtils.as_strings(camera), long=True) or []
+            # The list, never unpacked: ``cmds.ls()`` with no names lists every
+            # node, so a camera of only empty names ([""]) resolved them all.
+            raw = cmds.ls(CoreUtils.as_strings(camera), long=True) or []
         else:
             current = cls.get_current_cam()
             raw = [current] if current and cmds.objExists(current) else []
@@ -500,7 +503,9 @@ class CamUtils(ptk.HelpMixin):
                     return search_name
 
         except Exception as e:
-            print(f"Error finding default camera {camera_name}: {e}")
+            cmds.warning(
+                f"Could not search for the default camera '{camera_name}': {e}"
+            )
 
         return None
 
@@ -553,7 +558,7 @@ class CamUtils(ptk.HelpMixin):
                 cmds.lookThru(default_cam)
                 camera_used = default_cam
             else:
-                print(f"Warning: Default camera '{camera_name}' not found in scene")
+                cmds.warning(f"The default camera '{camera_name}' is not in the scene.")
 
         # Restore initial selection
         if initial_selection:
@@ -723,7 +728,7 @@ class CamUtils(ptk.HelpMixin):
                 try:
                     restore()
                 except Exception as exc:
-                    print(
+                    cmds.warning(
                         f"capture_view: could not put the scene back as it was: {exc}"
                     )
         return path

@@ -44,7 +44,7 @@ class _FakeTexture:
 
     A real class (not a MagicMock auto-child) so each wired path yields a
     DISTINCT object: the helper sets ``sRGB`` at construction, and a shared
-    mock instance would let the last-wired slot's colour-space overwrite
+    mock instance would let the last-wired slot's color-space overwrite
     every earlier one.
     """
 
@@ -65,7 +65,7 @@ sys.modules["mset"] = _fake_mset
 def _bound_texture(sub):
     """``(field_name, Texture)`` from *sub*'s texture bind (its first setField).
 
-    The wiring pass binds an ``mset.Texture`` (colour-space set at
+    The wiring pass binds an ``mset.Texture`` (color-space set at
     construction -- mutating ``sRGB`` on an already-bound texture severs the
     binding on Toolbag 5.02) and may then call ``setField`` again to
     neutralize the module's scalar multipliers, so the FIRST call is the bind.
@@ -234,10 +234,10 @@ class TestWireMaterialsFromManifest(unittest.TestCase):
         _assert_bound(self, mat.surface, "Normal Map", self.normal_png)
 
     def test_color_slots_tagged_srgb_data_slots_left_linear(self):
-        """Colour maps must be bound sRGB and data maps Linear.
+        """Color maps must be bound sRGB and data maps Linear.
 
         Toolbag loads every texture Linear by default, which washes out
-        albedo/emissive. The colour-space is set on the ``mset.Texture``
+        albedo/emissive. The color-space is set on the ``mset.Texture``
         BEFORE it is bound -- mutating ``sRGB`` on an already-bound texture
         severs the binding (verified on Toolbag 5.02: the albedo field read
         back empty and baked flat)."""
@@ -246,7 +246,7 @@ class TestWireMaterialsFromManifest(unittest.TestCase):
 
         helpers.wire_materials_from_manifest(self._manifest_path.name, verbose=False)
 
-        # baseColor -> albedo: colour map, must be sRGB.
+        # baseColor -> albedo: color map, must be sRGB.
         self.assertIs(_bound_texture(mat.albedo)[1].sRGB, True)
         # normal -> surface: data map, must stay Linear.
         self.assertIs(_bound_texture(mat.surface)[1].sRGB, False)
@@ -558,7 +558,7 @@ class TestSplitHighLow(unittest.TestCase):
         ]
         # Force the opposite classification via the sidecar. The sidecar's
         # vocabulary is 'source'/'target' -- the same words the Maya-side
-        # ``build_bake_pairs_manifest`` writes; an unrecognised value must
+        # ``build_bake_pairs_manifest`` writes; an unrecognized value must
         # NOT quietly pass, which is why these are asserted literally.
         pre = {
             "body_high": "target",
@@ -589,7 +589,7 @@ class TestSplitHighLow(unittest.TestCase):
 
     def test_pre_classified_none_or_empty_is_no_op(self):
         """``None`` and ``{}`` must be equivalent and not break the chain
-        walker's existing behaviour."""
+        walker's existing behavior."""
         objs = [self._obj("body_high"), self._obj("body_low")]
         h1, l1, o1 = helpers.split_source_target(
             objs, "_high", "_low", pre_classified=None

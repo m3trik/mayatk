@@ -61,7 +61,52 @@ def _drop_fade_node(plane):
     assert ShadowRig._fade_node(plane) is None
 
 
-class TestShadowRig(MayaTkTestCase):
+_project = None  # (the project before, the module's store): setUpModule
+
+
+def setUpModule():
+    """A project of the module's own. A rig writes its maps into the scene's
+    texture folder, where a map another module's test left is another scene's
+    to it (``ShadowRig._free_path``): it would take a ``_<k>`` name."""
+    global _project
+    _project = (
+        cmds.workspace(query=True, rootDirectory=True),
+        ptk.TempArtifacts("mtk_shadow_rig", policy="scoped"),
+    )
+    folder = _project[1].dir_path(name="project")
+    ptk.Workspace.create(folder)
+    cmds.workspace(folder, openWorkspace=True)
+
+
+def tearDownModule():
+    previous, store = _project
+    if previous and os.path.isdir(previous):
+        cmds.workspace(previous, openWorkspace=True)
+    store.cleanup()
+
+
+class _ShadowCase(MayaTkTestCase):
+    """Removes the files a test writes into the scene's texture folder, so the
+    next test's rig never finds one there (another scene's map, to it)."""
+
+    def setUp(self):
+        super().setUp()
+        maps = ShadowRig.default_texture_dir()
+        kept = set(os.listdir(maps)) if os.path.isdir(maps) else set()
+        # Registered first, so it runs last: after the test's own cleanups.
+        self.addCleanup(self._sweep, maps, kept)
+
+    @staticmethod
+    def _sweep(maps, kept):
+        if os.path.isdir(maps):
+            for name in set(os.listdir(maps)) - kept:
+                try:
+                    os.remove(os.path.join(maps, name))
+                except OSError:
+                    pass  # a folder, or held open
+
+
+class TestShadowRig(_ShadowCase):
     """Tests for the ShadowRig projected-shadow rig."""
 
     def setUp(self):
@@ -872,12 +917,23 @@ class TestShadowRig(MayaTkTestCase):
 
     def test_rebuild_keeps_the_name_and_reads_the_new_geometry(self):
         """rebuild tears the rig down and builds it again from its stamps
-        against the target's CURRENT geometry, keeping the plane's name."""
+        against the target's CURRENT geometry, keeping the plane's name and
+        its map's: each Rebuild wrote ``Box_shadow_1.png``, ``_2``... beside
+        the old map, left on disk (fixed 2026-12-03)."""
         rig = self._make()
         self._textures.append(rig.texture_path)
         cmds.setAttr(f"{self.cube}.scaleY", 2)  # now 4 tall
         new = ShadowRig.rebuild(rig.shadow_plane, texture_res=32)
         self.assertIsNotNone(new)
+        self._textures.append(new.texture_path)
+        self.assertEqual(
+            os.path.normcase(new.texture_path), os.path.normcase(rig.texture_path)
+        )
+        folder = os.path.dirname(rig.texture_path)
+        self.assertEqual(
+            sorted(f for f in os.listdir(folder) if f.startswith("Box_shadow")),
+            ["Box_shadow.png"],
+        )
         self.assertEqual(new.shadow_plane, "Box_shadow")
         self.assertFalse(cmds.objExists("Box_shadow1"))
         self.assertAlmostEqual(cmds.getAttr("Box_shadow.objectHeight"), 4.0, places=3)
@@ -1058,8 +1114,31 @@ class TestShadowRig(MayaTkTestCase):
         first, second = ptk.ExportContext(), ptk.ExportContext()
         self.assertIsNone(ShadowRig.export_record(first))
         self.assertIsNone(ShadowRig.export_record(second))
-        self.assertEqual(len([n for n in first.notes if "no horizon map" in n]), 1)
+        (left_out,) = [n for n in first.notes if "no horizon map" in n]
+        self.assertIn("none could be baked: its targets are gone", left_out)
         self.assertEqual([n for n in second.notes if "no horizon map" in n], [])
+
+    def test_a_plane_left_out_names_why_its_map_was_not_baked(self):
+        """Bug: an export dropped the error of a bake that left a plane with
+        no map, and the plane it left out was said to have lost its targets,
+        whatever had failed. The note carries the bake's own error.
+        Fixed: 2026-12-03"""
+        from unittest import mock
+
+        rig = self._make()
+        plane = rig.shadow_plane
+        if rig.horizon_path and os.path.exists(rig.horizon_path):
+            os.remove(rig.horizon_path)
+        cmds.setAttr(f"{plane}.{ShadowRig._HORIZON_TEX_ATTR}", "", type="string")
+        ctx = ptk.ExportContext()
+        with mock.patch.object(
+            ShadowRig, "bake_horizon", side_effect=OSError("the folder is read-only")
+        ):
+            self.assertIsNone(ShadowRig.export_record(ctx))
+        told = [n for n in ctx.notes if "Left out" in n]
+        self.assertEqual(len(told), 1, ctx.notes)
+        self.assertIn("the folder is read-only", told[0])
+        self.assertNotIn("targets are gone", told[0])
 
     def test_the_live_fade_is_the_shared_models(self):
         """The expression's fade (the viewport preview) equals
@@ -1445,6 +1524,25 @@ class TestShadowRig(MayaTkTestCase):
         self.assertEqual(os.path.getmtime(rig.horizon_path), after)
         self.assertAlmostEqual(self._record("Box_shadow")["max_stretch"], 3.0, places=6)
 
+    def test_the_map_is_rebaked_when_what_it_is_baked_from_changes(self):
+        """Bug: the map's stamped key was the target's world geometry, while
+        the bake reads the target in the contact's frame and from the ground.
+        A moved ground never re-baked the map (Recalculate and an export kept
+        one measured from the old floor), and a prop carried whole with its
+        contact re-baked an identical one. Added: 2026-12-03"""
+        rig = self._make(rig_type="horizon", horizon_size=32, horizon_spans=2)
+        self._textures.append(rig.horizon_path)
+        baked = os.path.getmtime(rig.horizon_path)
+        cmds.setAttr(f"{self.cube}.translate", 3.0, 0.0, -2.0, type="double3")
+        ShadowRig.refresh_silhouette([rig.shadow_plane])
+        carried = os.path.getmtime(rig.horizon_path)
+        ShadowRig.set_ground_height([rig.shadow_plane], -1.0)
+        ShadowRig.refresh_silhouette([rig.shadow_plane])
+        self.assertGreater(
+            os.path.getmtime(rig.horizon_path), carried, "the ground moved"
+        )
+        self.assertEqual(carried, baked, "carried whole with its contact")
+
     def test_rebuild_keeps_the_horizon_type(self):
         rig = self._make(rig_type="horizon", horizon_size=32, horizon_spans=2)
         self._textures.append(rig.horizon_path)
@@ -1514,6 +1612,27 @@ class TestShadowRig(MayaTkTestCase):
             ((bbox[0] + bbox[3]) / 2, bbox[1], (bbox[2] + bbox[5]) / 2),
         ):
             self.assertAlmostEqual(got, want, places=4)
+
+    def test_a_combined_rig_over_targets_sharing_no_parent_deletes_whole(self):
+        """Targets sharing no parent: the contact hangs in the rig's own
+        group. Bug: the group was a deletion root only while it held the
+        plane alone, and the contact under it was left out of the teardown
+        manifest, so deleting the rig left both behind, and a rebuild took
+        their names with a suffix. Fixed: 2026-12-03"""
+        a = cmds.polyCube(name="Left")[0]
+        b = cmds.polyCube(name="Right")[0]
+        cmds.setAttr(f"{b}.translateX", 4.0)
+        loose = self._combined([a, b], source_name="sun_loc")
+        group, contact = loose.group, loose.contact_locator
+        rebuilt = ShadowRig.rebuild(loose.shadow_plane)
+        self._textures.extend(p for p in (rebuilt.texture_path, rebuilt.horizon_path) if p)
+        leaf = lambda path: path.split("|")[-1]  # noqa: E731
+        self.assertEqual(
+            (leaf(rebuilt.group), leaf(rebuilt.contact_locator)), (leaf(group), leaf(contact))
+        )
+        self.assertEqual(ShadowRig.delete_rigs([rebuilt.shadow_plane]), [rebuilt.shadow_plane])
+        self.assertEqual(cmds.ls("*_shadow_grp", "*_contact_loc"), [])
+        self.assertTrue(cmds.objExists(a) and cmds.objExists(b))
 
     def test_a_target_moved_on_its_own_restales_a_combined_rig_and_refits_it(self):
         """One member of a Combined rig carried away from the others: stale
@@ -1660,6 +1779,48 @@ class TestShadowRig(MayaTkTestCase):
         )
         self.assertNotIn("atlas", self._record("Box_shadow")["silhouette"])
 
+    def test_recalculate_at_another_size_keeps_a_packed_tile_its_size(self):
+        """A packed plane is drawn at its tile's size: asked for another (Set
+        Source passes the panel's resolution), it says so, and its own PNG and
+        its atlas cell stay alike. A PNG left at another size is drawn at the
+        packed size again. Bug: the tile was drawn at the size asked, the
+        atlas refused it (ValueError), and the two disagreed.
+        Fixed: 2026-12-03"""
+        from PIL import Image
+
+        other = cmds.polyCube(name="Crate", width=1, height=1, depth=1)[0]
+        cmds.setAttr(f"{other}.translateX", 4.0)
+        rigs = ShadowRig.create_per_object(
+            [self.cube, other], ["shadow_source"], texture_res=32
+        )
+        self._textures.extend(r.texture_path for r in rigs)
+        atlas = ShadowRig.pack_atlas([r.shadow_plane for r in rigs])["projected"]
+        self._textures.append(atlas)
+        box = rigs[0].shadow_plane
+        own = ShadowRig._plane_texture_path(box)
+
+        def tile_and_cell():
+            with Image.open(own) as im:
+                tile = np.asarray(im.convert("RGBA")).copy()
+            with Image.open(atlas) as im:
+                self.assertEqual(im.size, (64, 32))
+                cell = np.asarray(im.convert("RGBA"))[0:32, 0:32].copy()
+            return tile, cell
+
+        cmds.setAttr("shadow_source.translateX", -6.0)
+        with self.assertLogs(ShadowRig.logger, level="WARNING") as caught:
+            self.assertEqual(ShadowRig.refresh_silhouette([box], size=64), [box])
+        self.assertIn("32", " ".join(caught.output))
+        tile, cell = tile_and_cell()
+        self.assertEqual(tile.shape[:2], (32, 32))
+        self.assertTrue((tile == cell).all())
+
+        Image.new("RGBA", (16, 16)).save(own)
+        self.assertEqual(ShadowRig.refresh_silhouette([box]), [box])
+        tile, cell = tile_and_cell()
+        self.assertEqual(tile.shape[:2], (32, 32))
+        self.assertTrue((tile == cell).all())
+
     def test_a_packed_plane_whose_tile_vanished_leaves_the_atlas(self):
         """Its rect would otherwise be handed to another plane by the next
         repack, and it would wear that plane's shadow."""
@@ -1721,6 +1882,55 @@ class TestShadowRig(MayaTkTestCase):
         hz = self._record("Crate_shadow")["horizon"]
         self.assertGreater(hz["rect"][0], 0.9)
 
+    def test_a_map_of_the_name_no_plane_reads_is_another_scenes(self):
+        """Bug: a rig wrote its maps under fixed names into the project's texture folder, which the project's
+        scenes share: a second scene's Box rig wrote over the first's Box_shadow.png and its atlases, and an
+        unpack or a delete then removed the atlas the first scene samples. Fixed: 2026-12-02."""
+        folder = ShadowRig.default_texture_dir()
+        os.makedirs(folder, exist_ok=True)
+        theirs = [
+            os.path.join(folder, name).replace("\\", "/")
+            for name in ("Box_shadow.png", "Box_horizon.png", *ShadowRig.ATLAS_BASENAMES.values())
+        ]
+        for path in theirs:
+            with open(path, "wb") as fh:
+                fh.write(b"another scene's map")
+            self._textures.append(path)
+        rig = self._make(rig_type="horizon", horizon_size=32, horizon_spans=2)
+        plane = rig.shadow_plane
+        self._textures.append(rig.horizon_path)
+        self.assertEqual(os.path.basename(rig.texture_path), "Box_shadow_1.png")
+        self.assertEqual(os.path.basename(rig.horizon_path), "Box_horizon_1.png")
+        packed = ShadowRig.pack_atlas([plane])
+        self._textures.extend(packed.values())
+        self.assertEqual(
+            sorted(os.path.basename(p) for p in packed.values()),
+            ["shadow_atlas_horizon_1.png", "shadow_atlas_projected_1.png"],
+        )
+        self.assertEqual(ShadowRig.pack_atlas([plane]), packed, "a repack rewrites the scene's own atlases")
+        # Recalculate re-rasters, and re-bakes a changed target, over the rig's own maps.
+        cmds.setAttr(f"{self.cube}.scaleY", 1.5)
+        ShadowRig.refresh_silhouette([plane])
+        self.assertEqual(os.path.basename(ShadowRig._plane_texture_path(plane)), "Box_shadow_1.png")
+        self.assertEqual(os.path.basename(ShadowRig._plane_horizon_path(plane)), "Box_horizon_1.png")
+        ShadowRig.unpack_atlas([plane])
+        for path in packed.values():
+            self.assertFalse(os.path.exists(path), f"{path}: the scene's own atlas goes once nothing samples it")
+        ShadowRig.delete_rigs([plane], delete_textures=True)
+        self.assertFalse(os.path.exists(rig.texture_path), "delete_textures removes the rig's own maps")
+        for path in theirs:
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), b"another scene's map", path)
+
+    def test_delete_textures_spares_a_map_another_plane_reads(self):
+        """A duplicated rig reads its source's maps: deleting one with its textures left the other's
+        silhouette gone. Fixed: 2026-12-02."""
+        rig = self._make()
+        twin = cmds.duplicate(rig.shadow_plane, upstreamNodes=True)[0]
+        self.assertEqual(ShadowRig._plane_texture_path(twin), rig.texture_path)
+        ShadowRig.delete_rigs([rig.shadow_plane], delete_textures=True)
+        self.assertTrue(os.path.exists(rig.texture_path), "the twin still reads it")
+
     def test_known_producer_registration(self):
         """The shadow producer is wired into FbxUtils.PRODUCERS, so an export
         pipeline's publish refreshes the channel."""
@@ -1735,7 +1945,7 @@ class TestShadowRig(MayaTkTestCase):
         self.assertEqual(len(payload["planes"]), 1)
 
 
-class TestDetachPlanes(MayaTkTestCase):
+class TestDetachPlanes(_ShadowCase):
     """``ShadowRig.detach_planes``: a rig becomes a plain unlit textured plane.
 
     For a shadow whose links were broken on purpose (a static prop's, a
@@ -1789,7 +1999,7 @@ class TestDetachPlanes(MayaTkTestCase):
         moved = cmds.xform(self.plane, query=True, worldSpace=True, matrix=True)
         source = self.rig.texture_path
         with Image.open(source) as image:
-            peak = max(image.convert("RGBA").getchannel("A").getdata())
+            peak = image.convert("RGBA").getchannel("A").getextrema()[1]
 
         result = ShadowRig.detach_planes([self.plane])
 
@@ -1797,7 +2007,7 @@ class TestDetachPlanes(MayaTkTestCase):
         path = result[self.plane]
         with Image.open(path) as image:
             alpha = image.convert("RGBA").getchannel("A")
-        self.assertAlmostEqual(max(alpha.getdata()), round(peak * 0.5), delta=1)
+        self.assertAlmostEqual(alpha.getextrema()[1], round(peak * 0.5), delta=1)
         # Nothing of the rig is left on or around it.
         self.assertEqual(ShadowRig.find_shadow_planes(), [])
         self.assertEqual(cmds.ls(type="expression"), [])
@@ -1842,11 +2052,11 @@ class TestDetachPlanes(MayaTkTestCase):
         )
         self.assertLess(want, 0.8)
         with Image.open(self.rig.texture_path) as image:
-            peak = max(image.convert("RGBA").getchannel("A").getdata())
+            peak = image.convert("RGBA").getchannel("A").getextrema()[1]
         path = ShadowRig.detach_planes([self.plane])[self.plane]
         with Image.open(path) as image:
             alpha = image.convert("RGBA").getchannel("A")
-        self.assertAlmostEqual(max(alpha.getdata()), round(peak * want), delta=1)
+        self.assertAlmostEqual(alpha.getextrema()[1], round(peak * want), delta=1)
 
     def test_detach_is_one_undo_step(self):
         was = cmds.undoInfo(query=True, state=True)
@@ -1857,7 +2067,7 @@ class TestDetachPlanes(MayaTkTestCase):
         self.assertEqual(ShadowRig.find_shadow_planes(), cmds.ls(self.plane))
 
 
-class TestUnlitMaterials(MayaTkTestCase):
+class TestUnlitMaterials(_ShadowCase):
     """What the materials record states unlit -- the GLB's
     ``KHR_materials_unlit`` (``MaterialRecords``).
 
@@ -1902,7 +2112,7 @@ class TestUnlitMaterials(MayaTkTestCase):
         self.assertEqual(modes.get(flat), "BLEND")
 
 
-class TestIntensityAndGround(MayaTkTestCase):
+class TestIntensityAndGround(_ShadowCase):
     """``ShadowRig.set_intensity`` / ``set_ground_height``: the overall darkness
     and the floor's height, on a plane whatever drives it.
 
@@ -2036,13 +2246,49 @@ class TestIntensityAndGround(MayaTkTestCase):
 
         original = self.rig.texture_path  # setUp removes it; a rebuild keeps the name
         rig = ShadowRig.rebuild(self.plane)
-        if os.path.normcase(rig.texture_path) != os.path.normcase(original):
-            self.addCleanup(os.remove, rig.texture_path)
+        self.assertEqual(os.path.normcase(rig.texture_path), os.path.normcase(original))
         for attr, value in before.items():
             self.assertAlmostEqual(
                 cmds.getAttr(f"{rig.shadow_plane}.{attr}"), value, places=4,
                 msg=f"rebuild {attr}",
             )
+
+    def test_the_stale_check_after_a_unit_switch_measures_in_the_rigs_unit(self):
+        """Bug: Follow Source's check measured the source's distance and the
+        layout in the scene's unit against stamps in the rig's, so a unit
+        switch called every unmoved rig stale. Fixed: 2026-12-03"""
+        self.addCleanup(cmds.currentUnit, linear="cm")
+        cmds.currentUnit(linear="m")
+        self.assertFalse(
+            ShadowRig.silhouette_is_stale(
+                self.plane,
+                degrees=ShadowRig.AUTO_RECALCULATE_DEG,
+                distance=ShadowRig.AUTO_RECALCULATE_DISTANCE,
+            )
+        )
+
+    def test_a_set_source_after_a_unit_switch_keeps_the_rigs_unit(self):
+        """Set Source rebuilds the rig's expression, which stamps the unit it
+        is made in. Bug: it ran in the scene's unit, so a centimeter rig in a
+        scene switched to meters was stamped meters over its centimeter
+        stamps, and its plane read them a hundred times too large. The edit
+        now runs in the rig's unit, as a Recalculate's does.
+        Fixed: 2026-12-03"""
+        stamps = ("basePlaneSize", "groundHeight", "footprintRadius")
+        before = {a: self._get(a) for a in stamps if cmds.objExists(f"{self.plane}.{a}")}
+        self.assertTrue(before)
+        placed = cmds.getAttr(f"{self.plane}.scale")[0]
+        self.addCleanup(cmds.currentUnit, linear="cm")
+        cmds.currentUnit(linear="m")
+
+        self.rig.set_source(self.rig.light)  # the same source: nothing moves
+        self.assertEqual(ShadowRig.rig_unit(self.plane), "cm")
+        for attr, value in before.items():
+            self.assertAlmostEqual(self._get(attr), value, places=4, msg=attr)
+        cmds.currentUnit(linear="cm")
+        cmds.dgdirty(allPlugs=True)
+        for got, want in zip(cmds.getAttr(f"{self.plane}.scale")[0], placed):
+            self.assertAlmostEqual(got, want, places=4)
 
     def test_one_undo_step(self):
         cmds.setAttr(self._cut_fade(), 0.8)
@@ -2055,7 +2301,7 @@ class TestIntensityAndGround(MayaTkTestCase):
         self.assertAlmostEqual(self._get("shadowIntensity"), 1.0)
 
 
-class TestPanelReadings(MayaTkTestCase):
+class TestPanelReadings(_ShadowCase):
     """What tentacle's Shadow Rig panel reads through the engine (its panel
     half: tentacle's test_shadow_rig_panel.py): the casters in a selection, a
     source by name, the selection as sources, and the PNGs a discarded
@@ -2142,8 +2388,87 @@ class TestPanelReadings(MayaTkTestCase):
             self.assertEqual(ShadowRig.delete_orphaned_textures([live]), [])
         self.assertTrue(os.path.exists(live))
 
+    def test_a_reopened_rule_relative_link_reads_absolute(self):
+        """A ``.ma`` can store the silhouette's path relative to the project's
+        sourceImages rule -- the form Normalize Paths wrote in late 2026-08 --
+        and Maya hands that one back as stored when the scene opens (a
+        root-relative one it expands; a live set absolutizes). Every reader of
+        the plane's map opens, writes or deletes the file, so the plane's path
+        is the one Maya resolves, never one the process's working folder would.
+        Added: 2026-12-03"""
+        import re
 
-class TestTheFadeNeverShips(MayaTkTestCase):
+        rig = ShadowRig.create([self.cube], light_pos=(5, 10, 5), texture_res=32)
+        self.addCleanup(ShadowRig.delete_rigs, None, True)
+        live = os.path.normcase(os.path.normpath(rig.texture_path))
+        root = cmds.workspace(query=True, rootDirectory=True)
+        rule = os.path.join(root, cmds.workspace(fileRuleEntry="sourceImages"))
+        try:
+            relative = os.path.relpath(rig.texture_path, rule).replace("\\", "/")
+        except ValueError:  # another drive: no relative form to store
+            self.skipTest("the texture folder is on another drive than the project")
+        plane = cmds.ls(rig.shadow_plane, long=True)[0]
+        node = ShadowRig._plane_texture_node(plane)
+        scene = os.path.join(root, "scenes", "relative_link.ma")
+        os.makedirs(os.path.dirname(scene), exist_ok=True)
+        self.addCleanup(lambda: os.path.exists(scene) and os.remove(scene))
+        cmds.file(rename=scene)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        # Maya writes the .ma in the system code page: latin-1 keeps every byte.
+        with open(scene, encoding="latin-1") as fh:
+            text = fh.read()
+        stored = [
+            m
+            for m in re.finditer(r'(setAttr "\.ftn" -type "string" ")([^"]+)"', text)
+            if os.path.normcase(os.path.normpath(m.group(2))) == live
+        ]
+        self.assertEqual(len(stored), 1, "the plane's file node stores its path once")
+        start, end = stored[0].span(2)
+        with open(scene, "w", encoding="latin-1", newline="") as fh:
+            fh.write(text[:start] + relative + text[end:])
+        cmds.file(scene, open=True, force=True)
+        self.assertEqual(
+            cmds.getAttr(f"{node}.fileTextureName"), relative, "Maya keeps the stored form"
+        )
+        got = ShadowRig._plane_texture_path(plane)
+        self.assertEqual(os.path.normcase(os.path.normpath(got)), live, got)
+
+    def test_a_rebake_whose_atlas_is_gone_says_so(self):
+        """A packed plane's re-bake rewrites its tile into the atlas; with the
+        atlas gone from disk it cannot, and the plane keeps showing the atlas
+        as it was -- said in a warning naming it, where it passed in silence.
+        Added: 2026-12-03"""
+        other = cmds.polyCube(name="Crate", width=1, height=1, depth=1)[0]
+        cmds.setAttr(f"{other}.translateX", 4.0)
+        rigs = ShadowRig.create_per_object(
+            [self.cube, other], ["shadow_source"], texture_res=32
+        )
+        self.addCleanup(ShadowRig.delete_rigs, None, True)
+        atlas = ShadowRig.pack_atlas([r.shadow_plane for r in rigs])["projected"]
+        box = rigs[0].shadow_plane
+        os.remove(atlas)
+        cmds.setAttr("shadow_source.translateX", -6.0)
+        with self.assertLogs(ShadowRig.logger, level="WARNING") as caught:
+            self.assertEqual(ShadowRig.refresh_silhouette([box]), [box])
+        self.assertIn(os.path.basename(atlas), " ".join(caught.output))
+
+    def test_a_map_the_delete_cannot_remove_is_named(self):
+        """Deleting a rig with its maps leaves one it cannot remove (held open
+        elsewhere, read-only) on disk, and says which, where it passed in
+        silence. Added: 2026-12-03"""
+        from unittest import mock
+
+        rig = ShadowRig.create([self.cube], light_pos=(5, 10, 5), texture_res=32)
+        self.addCleanup(ShadowRig.delete_rigs, None, True)
+        held = PermissionError(13, "in use")
+        with mock.patch("os.remove", side_effect=held):
+            with self.assertLogs(ShadowRig.logger, level="WARNING") as caught:
+                ShadowRig.delete_rigs([rig.shadow_plane], True)
+        self.assertTrue(os.path.exists(rig.texture_path))
+        self.assertIn(os.path.basename(rig.texture_path), " ".join(caught.output))
+
+
+class TestTheFadeNeverShips(_ShadowCase):
     """A live shadow rig through the Scene Exporter: the plane's placement
     may ship keyed (its documented FBX export), its fade never -- every
     reader evaluates it from the record (shadows v3) -- with or without
@@ -2275,7 +2600,7 @@ class TestTheFadeNeverShips(MayaTkTestCase):
         self.assertGreater(max(fades) - min(fades), 1e-3, "the preview still fades")
 
 
-class TestAuthoredFadeKeys(MayaTkTestCase):
+class TestAuthoredFadeKeys(_ShadowCase):
     """Bug: an artist's keyed ``opacity`` or ``visibility`` on a shadow plane
     was taken for a bake's -- Unbake and Set Source deleted every curve on
     both (and showed the plane), every export deleted a baked plane's keyed
