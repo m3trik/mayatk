@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-04 -- Docs: the front page and the Shot Manifest guide answer their review (`docs/README.md`, `docs/shot_manifest.md`).** The front page drops a lead-in line and four generic highlight bullets (Exploded View, Image Tracer, the widget inspector, Style Setter), names the uitk editors `MayaUiHandler` opens, and says the WebXR Preview aims the same hand-off at a browser. The Shot Manifest guide names the four words it builds, says the Unity manifest is unitytk's Manifest window, defines a row's eye, and states what it owns in one lead and three bullets: it never keys over an animator's keys, never writes the sheet, and only the panel keeps a shot no step pairs with.
+  - Tests: `check_docs.py --workspace .` passes.
+
 - **2026-12-04 -- Changed: the game shader's slot-miss row names a refused input too (`mat_utils/game_shader.py`).** A map its shader input refuses (a locked plug) is reported with the slot misses, so the row reads "no slot on the '<graph>' graph, or its input refused the map", and off StingrayPBS "no matching slot, or its input refused the map".
   - Tests: `tests/test_game_shader.py` (in the affected run: 2468 tests, 0 failures).
 

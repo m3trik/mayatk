@@ -71,8 +71,8 @@ sheet.new out=<file.csv>`).
 | | | | `hide` | `FILTER` | | |
 
 The panel shows each row as the sentence its cells mean ("Selecting LATCH_UPPER
-with KEY in hand plays A01_1"). It keys the three words it builds (`highlight`,
-`show`, `hide`) and leaves every other word to the tool that builds it. A look
+with KEY in hand plays A01_1"). It keys the four words it builds (`highlight`,
+`show`, `hide`, `ghost`) and leaves every other word to the tool that builds it. A look
 that names its take in Clip is keyed into that take. One that names none
 belongs to its step: a Linear sheet, played straight through, has it keyed into
 the step's shot; an Interactive one, whose steps wait on the user, leaves it to
@@ -281,7 +281,8 @@ in sync.
 the shots on the Shot Sequencer's timeline, each step's narration keyed at its
 start. B02 stays red: the sheet names a GASKET the scene lacks.*
 
-The table's layout and words are the Unity manifest's. Above it:
+The table's layout and words are the Unity manifest's (unitytk's Manifest
+window, which builds the same sheet in Unity). Above it:
 
 - **Select**: rows (with issues, unbuilt, all, none), or, in the scene, the
   selected rows' objects, every object the manifest lists, or those it does not
@@ -297,7 +298,7 @@ The table's layout and words are the Unity manifest's. Above it:
 
 **Settings**, at the end of the sheet's row, shows in the detail the sheet it
 reads and each behavior the steps use, with its mode for every row (Key, Marker
-◆, Off) and its eye. **Add Object** in a step's header gives it the object
+◆, Off) and its eye (whether its chips show). **Add Object** in a step's header gives it the object
 selected in the scene, then its first behavior (a Local Edit).
 
 Under the table, the selected line shows as an inspector (drag the splitter to
@@ -444,20 +445,10 @@ checked against that sheet.
 
 ## What it owns
 
-These are the rules any change to the Shot Manifest keeps. The sheet owns the
-plan, the manifest owns what it generates (shots, their membership, its own
-behavior keys, which the shot ledger records as authored), and artists own the
-scene's content and their keys. Before adding a feature, ask which side of that
-line it writes.
+The sheet owns the plan, the manifest what it generates (shots, their
+membership, its own behavior keys, which the shot ledger records as authored),
+and artists the scene's content and their keys, so a scene is safe to hand it:
 
-- **It never creates, renames or deletes the objects a sheet names.** A missing
-  one is a finding for an artist, never a placeholder. What Build makes is its
-  own: shots, keys, the channels and audio nodes they need, and the helpers a
-  placing row names where the scene has none.
-- **The panel's Build never removes a shot.** The panel builds with
-  `remove_missing=False`, so a shot no step pairs with is listed and removed by
-  hand. That is the panel's choice: `ShotManifest.sync` and `update` default to
-  `remove_missing=True`.
 - **It never keys over an animator's keys**, and never guesses which step goes
   with which stretch of time on an unbuilt scene: steps pair through
   `ShotManifest.pair`, and placing steps onto animated regions by order is
@@ -466,8 +457,6 @@ line it writes.
   `ptk.ManifestEdits`, keyed by the sheet's own IDs and saved with the scene;
   they always apply. A step's ID stays its shot binding, so renaming a step
   renames its shot. A locked step takes no edits, and Build passes it by.
-- **Reconcile both ways, with explicit verbs**: Build (manifest to scene), Add
-  to the Manifest and Pair with Step (scene to manifest), Export (the manifest
-  out, never into the loaded sheet).
-- **A showing assessment stays current by itself**: an edit, a sheet read
-  again, a hide toggle or a shot edit re-runs it (debounced).
+- **Only the panel keeps a shot no step pairs with.** Its Build runs with
+  `remove_missing=False`, so such a shot is listed and removed by hand;
+  `ShotManifest.sync` and `update` default to `remove_missing=True`.

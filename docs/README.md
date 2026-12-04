@@ -74,8 +74,6 @@ For the full public surface, search it: `python -m pythontk ops run api.search "
 
 ## Tour
 
-A curated subset — the packages table is the map; these are the standouts.
-
 ### Drive Maya from outside
 
 `MayaConnection` launches and remote-controls Maya from any Python process:
@@ -115,27 +113,23 @@ The report behind tentacle's Get Scene Info; blendertk's `SceneAnalyzer` produce
 
 One-click hand-offs that export the selection and drive the target app with a templated script: **Marmoset Toolbag** (including a bundled JSON-RPC plugin for live Toolbag scene ops), **Substance 3D Painter**, **RizomUV**, **Blender**, and **Unity**.
 
-`WebXrPreview` is the same engine aimed at a browser instead of an application: `mtk.WebXrPreview().push()` converts the selection to glTF and publishes it to a loopback server, so a tab left open — including one open in a PC-tethered headset — swaps to the new version on its next poll. Baked lightmaps and the scene's records ride along automatically. See **[Live WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/webxr_preview.md)**.
+`WebXrPreview` aims the same hand-off at a browser instead of an application: `mtk.WebXrPreview().push()` converts the selection to glTF and publishes it to a loopback server, so a tab left open — including one open in a PC-tethered headset — swaps to the new version on its next poll. Baked lightmaps and the scene's records ride along automatically. See **[Live WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/webxr_preview.md)**.
 
 ### More highlights
 
 - `Preview` — uitk's `PreviewController` bound to a Maya scene session: tools show live results, roll back on cancel, replay on commit.
-- `ExplodedView` — force-based exploded view (vectorized repulsion), toggleable and reversible.
 - `NamespaceSandbox` — import files into disposable namespaces for analysis or object swapping, with guaranteed cleanup.
 - `HierarchySync` — diff a working scene against a reference and repair it: create stubs, quarantine extras, fix fuzzy renames and reparents.
 - `TubeRig` / `WheelRig` / `ShadowRig` — rig builders: FK / spline-IK / anchor chains from a mesh centerline, expression-driven wheel rotation, fake contact shadows.
 - `ArticulatedRig` — rigid parts on hinge / swivel / ball / slide joints, proposed from the geometry; the skeleton ships with an `articulation` record so a hand can grab it in Unity and the WebXR preview, solved as the Maya Grab Tool solves it.
-- `ImageTracer` — trace images or Blue Pencil strokes into curves and meshes.
-- `DevTools` / `WidgetInspector` — grep Maya's MEL source and globals; walk, snapshot, and diff Maya's live Qt widget tree.
-- `StyleSetter` — restyle Maya's scriptable viewport colors to match another DCC.
 
 ---
 
 ## Bundled UITK Editors
 
-`MayaUiHandler` ships with a one-line entry point for launching the
-[uitk](https://github.com/m3trik/uitk) editor windows from a Maya shelf
-button or script:
+`MayaUiHandler` opens a [uitk](https://github.com/m3trik/uitk) editor (`ui_browser`,
+`style_editor`, `shortcut_editor`, `global_shortcuts`, `preset_editor`) from a
+shelf button or script:
 
 ```python
 import mayatk as mtk
