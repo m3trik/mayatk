@@ -1,6 +1,8 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-04 -- Docs: the front page is shorter (`docs/README.md`).** Asides and internals are cut: the editor table, the session-safety section (the `MayaConnection` entry says it), each guide's list of contents, the design note's link (its tool guide carries it). The examples stay. 1,554 words to 918.
+
 - **2026-12-03 -- Tests: the macro editor and Substance plugin modules run in the GUI pass from the start (`tests/run_tests.py` `GUI_REQUIRED`; `tests/mock_tests/test_macro_editor_window.py`'s docstring).** Both build Qt widgets, which mayapy's QGuiApplication cannot host, so every `--all` run crashed a headless chunk on each and relaunched it before the GUI pass ran them (2026-12-03: 2 tests and 83, passing there). The macro editor test's docstring said it skips under the runner; the driver loads `mock_tests`' conftest for that folder's modules, as pytest does, so it runs.
   - Test(s): `run_tests.py test_macro_editor_window test_substance_rpc_plugin`: both go to the GUI pass with their reasons, no native crash, 85 tests passed; the full `--all` run before it, 9,591 tests, 0 failures.
 - **2026-12-03 -- Tests: the shadow rig's detach tests read the alpha through `get_flattened_data` (`tests/test_shadow_rig.py`).** `Image.getdata` is deprecated since Pillow 12.1, which mayapy carries, and goes in Pillow 14 (2027-10); the readings are the same.
