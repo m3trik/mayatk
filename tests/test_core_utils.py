@@ -556,9 +556,7 @@ class TestCoreUtils(MayaTkTestCase):
         """
         cmds.currentTime(3)
         real = cmds.currentTime
-        with patch(
-            "mayatk.core_utils._core_utils.cmds.currentTime", wraps=real
-        ) as spy:
+        with patch("mayatk.core_utils._core_utils.cmds.currentTime", wraps=real) as spy:
             with CoreUtils.preserved_frame():
                 pass
         self.assertTrue(all(call.kwargs.get("query") for call in spy.call_args_list))

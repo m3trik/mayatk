@@ -1547,21 +1547,36 @@ class TestNondestructiveRestore(unittest.TestCase):
         cube, loc, constraint = self._constraint_scene()
         self.assertEqual(cmds.ls(type="animLayer"), [])
         SmartBake(objects=[cube]).execute()
-        self.assertTrue(cmds.ls(type="animLayer"), "the case: the bake made its layer, and Maya the root with it")
+        self.assertTrue(
+            cmds.ls(type="animLayer"),
+            "the case: the bake made its layer, and Maya the root with it",
+        )
         self.assertTrue(SmartBake.restore().success)
-        self.assertEqual(cmds.ls(type="animLayer"), [], "no layer of the bake's is left")
+        self.assertEqual(
+            cmds.ls(type="animLayer"), [], "no layer of the bake's is left"
+        )
 
-        own = cmds.animLayer("ARTIST_LAYER")  # the scene's own layer: Maya makes the root with it
+        own = cmds.animLayer(
+            "ARTIST_LAYER"
+        )  # the scene's own layer: Maya makes the root with it
         root = cmds.animLayer(query=True, root=True)
         SmartBake(objects=[cube]).execute()
         self.assertTrue(SmartBake.restore().success)
-        self.assertEqual(sorted(cmds.ls(type="animLayer")), sorted([root, own]), "the scene's own layers stay")
+        self.assertEqual(
+            sorted(cmds.ls(type="animLayer")),
+            sorted([root, own]),
+            "the scene's own layers stay",
+        )
 
-        cmds.delete(own)  # the scene's root, left empty by its last layer: Maya keeps it
+        cmds.delete(
+            own
+        )  # the scene's root, left empty by its last layer: Maya keeps it
         self.assertEqual(cmds.ls(type="animLayer"), [root])
         SmartBake(objects=[cube]).execute()
         self.assertTrue(SmartBake.restore().success)
-        self.assertEqual(cmds.ls(type="animLayer"), [root], "an empty root the scene had stays")
+        self.assertEqual(
+            cmds.ls(type="animLayer"), [root], "an empty root the scene had stays"
+        )
 
     def test_the_root_the_bake_made_goes_however_its_layer_goes(self):
         """Review of the release (2026-11-30): the root stayed when the bake's layer was deleted by hand before the
@@ -1574,14 +1589,23 @@ class TestNondestructiveRestore(unittest.TestCase):
         result = SmartBake(objects=[cube]).execute()
         cmds.delete(result.override_layer)  # by hand
         SmartBake.restore()
-        self.assertEqual(cmds.ls(type="animLayer"), [], "its layer gone first: the restore still takes the root")
+        self.assertEqual(
+            cmds.ls(type="animLayer"),
+            [],
+            "its layer gone first: the restore still takes the root",
+        )
 
         first = SmartBake(objects=[cube]).execute()
         second = SmartBake(objects=[cube]).execute()
         self.assertTrue(SmartBake.restore(first.session_id).success)
-        self.assertTrue(cmds.ls(type="animLayer"), "the second bake's layer still stands under the root")
+        self.assertTrue(
+            cmds.ls(type="animLayer"),
+            "the second bake's layer still stands under the root",
+        )
         self.assertTrue(SmartBake.restore(second.session_id).success)
-        self.assertEqual(cmds.ls(type="animLayer"), [], "restored oldest first, the root still goes")
+        self.assertEqual(
+            cmds.ls(type="animLayer"), [], "restored oldest first, the root still goes"
+        )
 
     # -- IK (latent-bug regression) ---------------------------------------
 
@@ -1605,12 +1629,21 @@ class TestNondestructiveRestore(unittest.TestCase):
             for frame in frames:
                 cmds.currentTime(frame)
                 out.append(
-                    [round(cmds.getAttr(f"{j}.rotate{a}"), 3) for j in joints for a in "XYZ"]
+                    [
+                        round(cmds.getAttr(f"{j}.rotate{a}"), 3)
+                        for j in joints
+                        for a in "XYZ"
+                    ]
                 )
             return out
 
-        for layer, sampled in ((True, True), (True, False), (False, False)):
-            with self.subTest(layer=layer, sampled=sampled):
+        for layer, sampled, delete in (
+            (True, True, False),
+            (True, False, False),
+            (False, False, False),
+            (False, False, True),
+        ):
+            with self.subTest(layer=layer, sampled=sampled, delete_inputs=delete):
                 cmds.file(new=True, force=True)
                 cmds.playbackOptions(minTime=1, maxTime=10)
                 j1 = cmds.joint(position=(0, 0, 0))
@@ -1627,21 +1660,39 @@ class TestNondestructiveRestore(unittest.TestCase):
                 live = pose([j1, j2])
 
                 with mock.patch.object(SmartBake, "SAMPLE_LAYER_BAKE", sampled):
-                    result = SmartBake(objects=[j1, j2], use_override_layer=layer).execute()
+                    result = SmartBake(
+                        objects=[j1, j2],
+                        use_override_layer=layer,
+                        delete_inputs=delete,
+                        backup_file=False,
+                    ).execute()
                 for joint in (j1, j2):
                     self.assertLessEqual(
-                        {"rx", "ry", "rz"}, set(result.baked.get(joint, ())), result.describe()
+                        {"rx", "ry", "rz"},
+                        set(result.baked.get(joint, ())),
+                        result.describe(),
                     )
-                self.assertEqual(cmds.getAttr(f"{handle}.ikBlend"), 0.0, "handed to its keys")
+                if delete:  # the symptom: with its inputs deleted, the keys alone
+                    self.assertEqual(pose([j1, j2]), live, "the chain kept its motion")
+                    continue
+                self.assertEqual(
+                    cmds.getAttr(f"{handle}.ikBlend"), 0.0, "handed to its keys"
+                )
                 # The keys drive it: moving the handle moves nothing.
                 cmds.setKeyframe(handle, attribute="translateY", time=10, value=1)
-                self.assertEqual(pose([j1, j2]), live, "the keys hold the solved motion")
+                self.assertEqual(
+                    pose([j1, j2]), live, "the keys hold the solved motion"
+                )
 
                 self.assertTrue(SmartBake.restore().success)
                 self.assertEqual(cmds.getAttr(f"{handle}.ikBlend"), 1.0)
-                self.assertTrue(cmds.isConnected(f"{stretch}.translateX", f"{j2}.translateX"))
+                self.assertTrue(
+                    cmds.isConnected(f"{stretch}.translateX", f"{j2}.translateX")
+                )
                 self.assertNotEqual(
-                    pose([j1, j2], frames=(10,)), live[-1:], "the solver drives it again"
+                    pose([j1, j2], frames=(10,)),
+                    live[-1:],
+                    "the solver drives it again",
                 )
 
     # -- driver muting -----------------------------------------------------
@@ -2490,6 +2541,38 @@ class TestInheritedVisibilityBake(unittest.TestCase):
             cmds.keyframe(f"{child}.visibility", query=True, timeChange=True),
             [1.0, 60.0],
             "the artist's own visibility keys were mutated",
+        )
+
+    def test_a_stop_between_objects_hands_back_the_keyed_visibility(self):
+        """The pass keys each object's visibility in turn and checked for no
+        stop, so Esc went unheard until it ended. A stop at the second object
+        now rolls back what the first was keyed, its own curve included.
+        Fixed: 2026-12-03"""
+        from maya import cmds
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        _, merged = self._ancestor_scene("mrg", own_keys=[(1, 0), (60, 1)])
+        _, fresh = self._ancestor_scene("frs")
+        heard = []
+
+        def stop_at_the_second(done, total, text):
+            if text.startswith("Keying inherited visibility"):
+                heard.append(text)
+            return False if len(heard) == 2 else None
+
+        with self.assertRaises(ptk.OperationCancelled):
+            SmartBake(objects=[merged, fresh], bake_inherited_visibility=True).execute(
+                progress_callback=stop_at_the_second
+            )
+        self.assertEqual(len(heard), 2, heard)
+        self.assertEqual(
+            cmds.keyframe(f"{merged}.visibility", query=True, timeChange=True),
+            [1.0, 60.0],
+        )
+        self.assertEqual(
+            cmds.listConnections(f"{fresh}.visibility", source=True, type="animCurve")
+            or [],
+            [],
         )
 
     def test_visibility_curves_lists_only_bake_created_curves(self):
@@ -4434,13 +4517,83 @@ class TestFailedBakeLeavesNoState(unittest.TestCase):
             scope.cancel("esc")  # held as the matrix pass begins
             return matrix_pass(*args, **kwargs)
 
-        with scope.activate(), patch.object(
-            SmartBake, "_bake_matrix_drivers", esc_then_the_matrix_pass
+        with (
+            scope.activate(),
+            patch.object(SmartBake, "_bake_matrix_drivers", esc_then_the_matrix_pass),
         ):
             with self.assertRaises(ptk.OperationCancelled):
                 SmartBake(objects=[grp, opm], use_override_layer=True).execute()
         self.assertTrue(scope.consumed)
         self._assert_unbaked(grp, opm, authored)
+
+    def _stopped_at(self, step, grp, opm, layer=True):
+        """Bake the rig with the callback refusing the first step whose text
+        starts with *step*, and prove the bake stopped there."""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        heard = []
+
+        def refuse(done, total, text):
+            heard.append(text)
+            return False if text.startswith(step) else None
+
+        with self.assertRaises(ptk.OperationCancelled):
+            SmartBake(
+                objects=[grp, opm], use_override_layer=layer, optimize_keys="flat"
+            ).execute(progress_callback=refuse)
+        self.assertTrue(heard and heard[-1].startswith(step), heard)
+
+    def test_a_stop_after_the_matrix_pass_hands_back_what_it_wrote(self):
+        """Stopped as the layer's channels are sampled, the bake has already
+        cut the offsetParentMatrix drive and keyed its t/r/s: the rollback
+        reconnects the one and removes the other. Added: 2026-12-03"""
+        grp, opm = self._rig()
+        authored = self._ty(grp, 10)
+        cmds.currentTime(4)
+        self._stopped_at("Sampling channels", grp, opm)
+        self.assertEqual(cmds.currentTime(query=True), 4)
+        self._assert_unbaked(grp, opm, authored)
+
+    def test_a_stop_at_a_bake_group_hands_back_the_base_layer(self):
+        """A base-layer bake stopped at a ``bakeResults`` group is rolled back
+        from its record, the matrix pass's cut and keys with it.
+        Added: 2026-12-03"""
+        grp, opm = self._rig()
+        authored = self._ty(grp, 10)
+        cmds.currentTime(4)
+        self._stopped_at("Baking", grp, opm, layer=False)
+        self.assertEqual(cmds.currentTime(query=True), 4)
+        self._assert_unbaked(grp, opm, authored)
+
+    def test_a_stop_at_the_optimize_hands_back_every_baked_curve(self):
+        """Stopped at the optimize step, every channel is already baked: the
+        rollback hands the whole bake back. Added: 2026-12-03"""
+        grp, opm = self._rig()
+        authored = self._ty(grp, 10)
+        cmds.currentTime(4)
+        self._stopped_at("Optimizing", grp, opm)
+        self.assertEqual(cmds.currentTime(query=True), 4)
+        self._assert_unbaked(grp, opm, authored)
+
+    def test_a_stop_inside_the_cmds_keying_puts_the_pivot_translates_back(self):
+        """A sample the om2 writer cannot land is keyed through cmds, whose
+        ``xform -matrix`` parks a pivoted node's compensation in its pivot
+        translates. No key or session record holds them, and they were put
+        back only once the keying loop ended, so a stop inside it left them
+        moved after the rollback. Fixed: 2026-12-03"""
+        from unittest.mock import patch
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        grp, opm = self._rig()
+        cmds.setKeyframe("mdrv_LOC", attribute="rotateZ", time=1, value=0)
+        cmds.setKeyframe("mdrv_LOC", attribute="rotateZ", time=10, value=90)
+        cmds.setAttr(f"{opm}.rotatePivot", 1.0, 2.0, 3.0)
+        cmds.setAttr(f"{opm}.scalePivot", -1.0, 0.5, 2.0)
+        with patch.object(SmartBake, "_write_matrix_keys", return_value=False):
+            self._stopped_at("Keying matrix drivers: frame 5", grp, opm)
+        for plug in ("rotatePivotTranslate", "scalePivotTranslate"):
+            self.assertEqual(cmds.getAttr(f"{opm}.{plug}")[0], (0.0, 0.0, 0.0), plug)
+        self._assert_unbaked(grp, opm)
 
     def test_the_bake_holds_the_viewport_still(self):
         """Each of a bake's frame changes could redraw an interactive Maya's
@@ -4468,8 +4621,9 @@ class TestFailedBakeLeavesNoState(unittest.TestCase):
             held.append(depth[0])
             return body(baker, *args, **kwargs)
 
-        with patch.object(CoreUtils, "suspended_refresh", suspended), patch.object(
-            SmartBake, "_bake", watched
+        with (
+            patch.object(CoreUtils, "suspended_refresh", suspended),
+            patch.object(SmartBake, "_bake", watched),
         ):
             SmartBake(objects=[grp, opm], use_override_layer=True).execute()
         self.assertEqual(held, [1], "the bake ran with the viewport live")
@@ -4637,10 +4791,18 @@ class TestPerObjectBakeRanges(unittest.TestCase):
         curve = cmds.curve(degree=1, point=[(0, 0, 0), (10, 0, 0)], name="path_crv")
         follower = cmds.polyCube(name="follower")[0]
         cmds.pathAnimation(
-            follower, curve, fractionMode=True, follow=True, startTimeU=1,
-            endTimeU=10, worldUpType="object", worldUpObject=up,
+            follower,
+            curve,
+            fractionMode=True,
+            follow=True,
+            startTimeU=1,
+            endTimeU=10,
+            worldUpType="object",
+            worldUpObject=up,
         )
-        carried = cmds.curve(degree=1, point=[(0, 0, 5), (10, 0, 5)], name="carried_crv")
+        carried = cmds.curve(
+            degree=1, point=[(0, 0, 5), (10, 0, 5)], name="carried_crv"
+        )
         cmds.setKeyframe(carried, attribute="translateZ", time=1, value=0)
         cmds.setKeyframe(carried, attribute="translateZ", time=60, value=8)
         rider = cmds.polyCube(name="rider")[0]
@@ -4650,6 +4812,28 @@ class TestPerObjectBakeRanges(unittest.TestCase):
 
         self.assertEqual(result.object_time_ranges[follower], (1, 40))
         self.assertEqual(result.object_time_ranges[rider], (1, 60))
+
+    def test_a_motion_path_nothing_moves_bakes_one_frame_on_the_path(self):
+        """A motion path whose every input is still (an unkeyed uValue on a
+        still curve) holds its object still, so it bakes one frame, where the
+        path puts it. Its range was read from uValue alone, and an unkeyed
+        one took the whole range. Changed: 2026-12-03"""
+        self._spanning_object(1, 100)
+        curve = cmds.curve(degree=1, point=[(0, 0, 0), (10, 0, 0)], name="still_crv")
+        rider = cmds.polyCube(name="still_rider")[0]
+        path = cmds.pathAnimation(
+            rider, curve, fractionMode=True, startTimeU=1, endTimeU=10
+        )
+        cmds.cutKey(path, attribute="uValue")
+        cmds.setAttr(f"{path}.uValue", 0.5)
+
+        result = self._bake([rider])
+
+        self.assertEqual(result.object_time_ranges[rider], (1, 1))
+        self.assertEqual(self._keys(rider), 1)
+        for frame in (1, 50):
+            cmds.currentTime(frame)
+            self.assertAlmostEqual(cmds.getAttr(f"{rider}.translateX"), 5.0, places=4)
 
     def test_staggered_drivers_get_their_own_ranges(self):
         loc_a = self._keyed_locator("a_LOC", 10, 20)
@@ -5995,7 +6179,6 @@ class TestBakeReport(unittest.TestCase):
         self.assertFalse(result.restorable)
 
 
-
 class TestNearestEulerThroughGimbal(unittest.TestCase):
     """The layer bake's Euler filter keys a turn swept through gimbal lock on
     the axis it rides. At the lock only the inner and outer angles' sum or
@@ -6023,7 +6206,9 @@ class TestNearestEulerThroughGimbal(unittest.TestCase):
                         previous, baked, authored = None, [], []
                         # From inside the middle's range: a first key is
                         # taken as read.
-                        for step in (-6.0, -3.0, 0.0, 3.0, 6.0)[:: 1 if lock > 0 else -1]:
+                        for step in (-6.0, -3.0, 0.0, 3.0, 6.0)[
+                            :: 1 if lock > 0 else -1
+                        ]:
                             want = [0.0, 0.0, 0.0]
                             want[middle], want[carried] = lock + step, 30.0
                             authored.append(want)

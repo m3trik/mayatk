@@ -372,19 +372,10 @@ class ShotManifest(_EngineShotManifest, _ShotManifestInternal):
     @contextlib.contextmanager
     def _placing(self):
         """The playhead and the selection as they were, once the helpers are placed."""
-        import maya.cmds as _cmds
+        from mayatk.core_utils._core_utils import CoreUtils
 
-        was = _cmds.currentTime(query=True)
-        selected = _cmds.ls(selection=True, long=True) or []
-        try:
+        with CoreUtils.preserved_frame(), CoreUtils.preserved_selection():
             yield
-        finally:
-            _cmds.currentTime(was, update=True)
-            kept = _cmds.ls(selected, long=True) if selected else []  # what of it the scene still holds
-            if kept:
-                _cmds.select(kept, replace=True)
-            else:
-                _cmds.select(clear=True)
 
     def _placement_scene(self, frame: Optional[float]) -> "ptk.PlacementScene":
         """The scene at *frame*, in Maya's internal unit -- the rays' (``MFnMesh``:

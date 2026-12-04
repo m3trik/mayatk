@@ -22,6 +22,8 @@ chain's parent structure, so a post-reparent evaluation answers a different rig
 import math
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+import pythontk as ptk
+
 try:
     import maya.cmds as cmds
 except ImportError:  # pragma: no cover - Maya environment required
@@ -151,6 +153,7 @@ class WorldFitBake:
         held: Dict[Tuple[str, str], "om2.MMatrix"] = {}
         with CoreUtils.preserved_frame():
             for frame in frames:
+                ptk.CancelScope.check()  # Esc on a panel's armed scope
                 cmds.currentTime(frame)
                 inverses = {t: dag_paths[t].inclusiveMatrixInverse() for t in targets}
                 for path, _, target, _ in plan:
@@ -533,6 +536,7 @@ class WorldFitBake:
                     judged = [n for n in judged_at.pop(frame, ()) if n not in placed]
                     if not judged:
                         continue
+                    ptk.CancelScope.check()  # Esc on a panel's armed scope
                     cmds.currentTime(frame, edit=True)
                     for node in judged:
                         if off_origin(parents[node]):
@@ -629,6 +633,7 @@ class WorldFitBake:
         with CoreUtils.preserved_frame():
             for frame in list(frames) if frames else [None]:
                 if frame is not None:
+                    ptk.CancelScope.check()  # Esc on a panel's armed scope
                     cmds.currentTime(frame)
                 for candidate, ok in verdict.items():
                     if not ok:

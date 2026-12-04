@@ -778,26 +778,21 @@ class ShadowRig(ptk.LoggingMixin):
         locked one, named in a warning. Mirrored by blendertk's.
 
         A stored ``fileTextureName`` may be project-relative (a saved and
-        reopened scene), so both sides are compared as Maya resolves them
-        (:meth:`MatUtils.resolve_path`, no repair search).
+        reopened scene), so a plane's is read as Maya resolves it
+        (:meth:`MatUtils.resolve_path`, no repair search) and compared as the
+        filesystem names it (``ptk.FileUtils.remove_files``' *keep*).
 
         Returns:
             list: The paths removed.
         """
-
-        def key(path):
-            resolved = MatUtils.resolve_path(path, search=False) or path
-            return os.path.normcase(os.path.abspath(resolved))
-
-        live = {
-            key(t)
+        live = [
+            MatUtils.resolve_path(t, search=False) or t
             for plane in cls.find_shadow_planes()
             for t in (cls._plane_texture_path(plane), cls._plane_horizon_path(plane))
             if t
-        }
+        ]
         return ptk.FileUtils.remove_files(
-            (p for p in paths or [] if p and key(p) not in live),
-            warn=cls.logger.warning,
+            paths or [], warn=cls.logger.warning, keep=live
         )
 
     # --------------------------------------------------------------- plane
@@ -2180,7 +2175,9 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         with Units.working_as(linear=cls.rig_unit(plane), angle=None):
             rig = cls.from_plane(plane)
             if rig is None:
-                cls.logger.warning(f"{plane}: {cls._unlinked_reason(plane)}; cannot rebuild.")
+                cls.logger.warning(
+                    f"{plane}: {cls._unlinked_reason(plane)}; cannot rebuild."
+                )
                 return None
             if recursive is None:
                 recursive = True
@@ -3053,7 +3050,8 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                 else:
                     # Said here, with its cause: the record leaves the plane
                     # out, and its own note (once a session) could only guess.
-                    cls._note_once(ctx, "left_out", plane, cls._left_out_note(plane, error))
+                    note = cls._left_out_note(plane, error)
+                    cls._note_once(ctx, "left_out", plane, note)
                 continue
             if not has_map or cls._plane_attr(plane, cls._HORIZON_HASH_ATTR, "") != before:
                 if cls._plane_attr(plane, cls._HORIZON_ATLAS_ATTR, ""):
@@ -3153,9 +3151,9 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         out = {}
         for plane in cls._atlased_planes():
             for kind in cls.RIG_TYPES:
-                attr = (
-                    cls._ATLAS_TEX_ATTR if kind == "projected" else cls._HORIZON_ATLAS_ATTR
-                )
+                attr = cls._HORIZON_ATLAS_ATTR
+                if kind == "projected":
+                    attr = cls._ATLAS_TEX_ATTR
                 name = cls._plane_attr(plane, attr, "")
                 if name and kind not in out:
                     tex = cls._plane_texture_path(plane)
@@ -3170,9 +3168,9 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         nor one on disk that none of them reads. A project's scenes share its
         texture folder, so such a file is another scene's for all this one
         can tell: writing over it replaced that scene's shadow, and a cleanup
-        then deleted it. The lightmap baker's rule
-        (``ptk.FileDependencies.strangers``) with no writer record, so a file
-        this scene stopped reading is passed over too. Mirror of blendertk's.
+        then deleted it. ``ptk.FileDependencies.free_path`` with no writer
+        record, so a file this scene stopped reading is passed over too; the
+        references are this host's. Mirror of blendertk's.
 
         Parameters:
             folder: The folder the map goes in.
@@ -3187,23 +3185,14 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         refs = []
         for plane in cls.find_shadow_planes():
             bound = cls._plane_bound_path(plane)
-            for path in (bound, cls._plane_texture_path(plane), cls._plane_horizon_path(plane)):
+            own = (cls._plane_texture_path(plane), cls._plane_horizon_path(plane))
+            for path in (bound, *own):
                 if path:
                     refs.append((key(plane), path))
         refs.extend(("", path) for path in cls._sampled_atlases().values())
-        claims = ptk.FileDependencies.claims(refs)
-        stem, ext = os.path.splitext(file_name)
-        strangers = ptk.FileDependencies.strangers(
-            folder, stem, ext, claims, lambda _name: False
+        return ptk.FileDependencies.free_path(
+            folder, file_name, refs, [key(p) for p in owners if p]
         )
-        return ptk.FileUtils.unique_path(
-            folder,
-            stem,
-            ext,
-            claims=claims,
-            owners=[key(p) for p in owners if p],
-            avoid=strangers,
-        ).replace("\\", "/")
 
     @staticmethod
     def default_texture_dir() -> str:
@@ -3234,7 +3223,8 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         sampled = cls._sampled_atlases() if sampled is None else sampled
         if sampled.get(kind):
             return sampled[kind]
-        return cls._free_path(folder or cls.default_texture_dir(), cls.ATLAS_BASENAMES[kind])
+        folder = folder or cls.default_texture_dir()
+        return cls._free_path(folder, cls.ATLAS_BASENAMES[kind])
 
     @classmethod
     def _set_plane_uvs(cls, plane, rect):
@@ -3643,13 +3633,14 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         and driver nodes, the whole shading network (shader, SG,
         file/place2d/opacity nodes — via the ``shadowRigMembers`` manifest
         stamped at create), and the contact locator, under the targets'
-        parent or, for targets sharing none, in the group. The targets and the shared
-        shadow-source locator are left untouched; the ``shadows``
+        parent or, for targets sharing none, in the group. The targets and the
+        shared shadow-source locator are left untouched; the ``shadows``
         channel is republished afterwards.
 
         Rigs built before the manifest existed still lose the plane, group,
-        and any live expression/driver nodes (resolved via connections);
-        their shading network is left assigned-but-orphaned.
+        contact locator (found by its name) and any live expression/driver
+        nodes (resolved via connections); their shading network is left
+        assigned-but-orphaned.
 
         Args:
             planes: Shadow plane transform(s); None deletes every shadow
@@ -3717,22 +3708,17 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             repack = repack or atlased
         if maps:
             # A PNG a surviving plane still reads (a duplicated rig shares
-            # its maps) stays.
-            kept = {
-                os.path.normcase(os.path.abspath(p))
+            # its maps) stays, and one held open stays, named; the node
+            # teardown has happened.
+            read = [
+                p
                 for plane in cls.find_shadow_planes()
-                for p in (cls._plane_texture_path(plane), cls._plane_horizon_path(plane))
-                if p
-            }
-            # One held open stays, named; the node teardown has happened.
-            ptk.FileUtils.remove_files(
-                (
-                    p
-                    for p in maps
-                    if p and os.path.normcase(os.path.abspath(p)) not in kept
-                ),
-                warn=cls.logger.warning,
-            )
+                for p in (
+                    cls._plane_texture_path(plane),
+                    cls._plane_horizon_path(plane),
+                )
+            ]
+            ptk.FileUtils.remove_files(maps, warn=cls.logger.warning, keep=read)
         if repack:
             cls._repack_atlased(previous)
         if deleted:

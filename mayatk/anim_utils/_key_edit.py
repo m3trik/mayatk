@@ -174,6 +174,8 @@ class _KeyEditInternal:
             run_kwargs = kwargs.copy()
             if attr_tuple is not None:
                 run_kwargs["attribute"] = list(attr_tuple)
+            if not simulation:
+                cls._evaluate_plugs(objs_in_group, attr_tuple)
 
             try:
                 # It returns the number of channels it keyed: 0 when it keyed
@@ -185,6 +187,29 @@ class _KeyEditInternal:
                 cmds.warning(f"AnimUtils.bake batch failed: {e}")
 
         return results
+
+    @staticmethod
+    def _evaluate_plugs(objects, attributes) -> None:
+        """Evaluate *attributes* of *objects* (each keyable one when None)
+        once in the normal context, before a plain ``bakeResults``.
+
+        A plain bake reads each plug at its frames in a time context, where a
+        network nothing animates and the scene never evaluated answers its
+        unset value: a still motion path, whose translate loops back through
+        ``transMinusRotatePivot``, keyed its rider at 0 where the path held
+        it at 5 (measured). One evaluation computes it; a plug that changes
+        over time is read again at each frame, so it bakes as before.
+        """
+        plugs = [
+            f"{obj}.{attr}"
+            for obj in objects
+            for attr in (attributes or cmds.listAttr(obj, keyable=True) or [])
+        ]
+        if plugs:
+            try:
+                cmds.dgeval(plugs)
+            except RuntimeError:
+                pass  # what it cannot evaluate, the bake reads as it always did
 
     @classmethod
     def _set_keys_for_attributes(

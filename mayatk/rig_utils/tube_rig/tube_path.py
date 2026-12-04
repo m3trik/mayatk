@@ -3,7 +3,7 @@
 """Tube-mesh centerline extraction — pure geometry analysis, no scene objects.
 
 Given a tube-shaped mesh, produce an ordered list of centerline points (edge-loop
-ring centres, or a sampled fallback) plus the cross-section vertex groups and the
+ring centers, or a sampled fallback) plus the cross-section vertex groups and the
 tube radius. Everything here reads the mesh and returns plain data — the rig
 engine in :mod:`mayatk.rig_utils.tube_rig._tube_rig` turns that data into
 joints, curves and skin weights.
@@ -136,7 +136,7 @@ class TubePath(_TubePathInternal):
             edge-loop cross-sections found.
 
         Note:
-            Edge-loop centres are always preferred when the topology yields
+            Edge-loop centers are always preferred when the topology yields
             them — they are exact and include the tube's end loops. Callers
             that want fewer joints than loops resample downstream
             (``generate_joint_chain``). The samplers are fallbacks only.
@@ -167,14 +167,14 @@ class TubePath(_TubePathInternal):
                 shape, precision=precision, smooth=True
             )
         # Sampled end estimates get pulled inboard by the cap planes (~one
-        # radius on triangulated tubes) — extend to the true cap centres, as
+        # radius on triangulated tubes) — extend to the true cap centers, as
         # the edge-loop path already does.
         if len(pts) >= 2:
             pts = TubePath._complete_cap_ends(shape, pts)
         return pts, resolved
 
     # ------------------------------------------------------------------
-    # Algorithm: Edge-loop centres (topology-accurate)
+    # Algorithm: Edge-loop centers (topology-accurate)
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -260,12 +260,12 @@ class TubePath(_TubePathInternal):
         """Vertex-id groups for every circumferential edge loop, in ring order.
 
         The shared traversal behind ``get_edge_loop_centers`` (which averages
-        each group into a centre) and ``get_vertex_rings`` (which hands the
+        each group into a center) and ``get_vertex_rings`` (which hands the
         groups to the skin solve).
 
         A mesh can hold several ring walks -- one per tube-like shell of a
         combined mesh (a cable plug: connector, body and cable shells). The
-        LONGEST walk (by centre path length) is the tube; the first one in id
+        LONGEST walk (by center path length) is the tube; the first one in id
         order is merely whichever shell was combined first. Seeding from it
         rigged a 1-unit plug body instead of its 8-unit cable on one of two
         otherwise identical plugs. A single-tube mesh has one walk, unchanged.
@@ -274,7 +274,7 @@ class TubePath(_TubePathInternal):
         # arbitrary edge may be LONGITUDINAL (common on user-modeled pipes;
         # polyCylinder just happens to number a rim edge first) — seeding from
         # one transposes the loop/ring traversal, and every "cross-section
-        # centre" becomes a longitudinal-strip centroid: a small ring of points
+        # center" becomes a longitudinal-strip centroid: a small ring of points
         # around the mesh centroid instead of a path down the tube. Closure is
         # the topology-exact discriminator (see ``_loop_topology``). Every
         # edge of a rejected loop or of a walked tube is skipped thereafter,
@@ -306,13 +306,13 @@ class TubePath(_TubePathInternal):
     @staticmethod
     def _ring_path_length(rings: List[List[int]], points) -> float:
         """Length of the path through *rings*' centroids, in ring order."""
-        centres = []
+        centers = []
         for ring in rings:
             accum = om.MVector(0.0, 0.0, 0.0)
             for v in ring:
                 accum += om.MVector(points[v])
-            centres.append(accum / len(ring))
-        return sum((b - a).length() for a, b in zip(centres, centres[1:]))
+            centers.append(accum / len(ring))
+        return sum((b - a).length() for a, b in zip(centers, centers[1:]))
 
     @staticmethod
     def _walk_rings(mesh, fn_mesh, seed_edge: int) -> Tuple[List[List[int]], set]:
@@ -334,7 +334,7 @@ class TubePath(_TubePathInternal):
             loop_edges = cmds.polySelect(mesh, q=True, edgeLoop=edge_idx)
             # Boundary rings on capped tubes degenerate to a single edge (cap
             # fan triangles break loop traversal) — their midpoint is off-axis,
-            # so skip them; _complete_cap_ends recovers the true cap centres.
+            # so skip them; _complete_cap_ends recovers the true cap centers.
             # Open paths (partial arcs from irregular topology) are skipped
             # too: an arc's centroid sits off the tube axis.
             if not loop_edges or len(loop_edges) < 3:
@@ -398,9 +398,9 @@ class TubePath(_TubePathInternal):
         points = fn_mesh.getPoints(om.MSpace.kWorld)
         compact = []
         for ids in shells.values():
-            centre = sum((om.MVector(points[v]) for v in ids), om.MVector()) / len(ids)
+            center = sum((om.MVector(points[v]) for v in ids), om.MVector()) / len(ids)
             if all(
-                (om.MVector(points[v]) - centre).length() <= max_radius for v in ids
+                (om.MVector(points[v]) - center).length() <= max_radius for v in ids
             ):
                 compact.append(ids)
         return compact
@@ -485,7 +485,7 @@ class TubePath(_TubePathInternal):
             )
 
         # The edge-RING walk already visits cross-sections in connectivity
-        # order along the tube, so the centres arrive ordered — do NOT
+        # order along the tube, so the centers arrive ordered — do NOT
         # re-derive that order geometrically. ``Polyline.order_points`` is a
         # greedy nearest-neighbor walk, which is correct only while the next
         # ring is the nearest point: on a tube that passes near itself with
@@ -495,7 +495,7 @@ class TubePath(_TubePathInternal):
         # after order_points 7 — and the "end" of the scrambled path sits
         # mid-tube, which is how an end CONTROL ends up built in the middle
         # of the hose. Only near-coincident filtering remains (bevels and
-        # high-res loops produce virtually identical centres, which make
+        # high-res loops produce virtually identical centers, which make
         # zero-length bone vectors downstream).
         if loop_centers:
             loop_centers = ptk.Polyline.dedupe_consecutive(loop_centers)
@@ -507,7 +507,7 @@ class TubePath(_TubePathInternal):
             # tubes the same way greedy ordering does.
             start, end = TubePath._topological_cap_centers(fn_mesh, rings)
             reached = start is not None and end is not None
-            # A FLAT cap adds no length: a triangle fan's centre vertex lies
+            # A FLAT cap adds no length: a triangle fan's center vertex lies
             # in its rim ring's plane, a hair off the ring centroid. Appended,
             # it made a near-zero path segment that knocked the parametric
             # skin's joint stations out of order (production cable plugs fell
@@ -537,13 +537,13 @@ class TubePath(_TubePathInternal):
         if cap is None:
             return None
 
-        def centre(ring):
+        def center(ring):
             accum = om.MVector(0.0, 0.0, 0.0)
             for v in ring:
                 accum += om.MVector(points[v])
             return accum / len(ring)
 
-        c_end, c_inner = centre(end_ring), centre(inner_ring)
+        c_end, c_inner = center(end_ring), center(inner_ring)
         outward = c_end - c_inner
         if outward.length() < 1e-9:
             return cap
@@ -574,7 +574,7 @@ class TubePath(_TubePathInternal):
             rings: Cross-section rings already extracted (None = extract).
             start_point: The path's START (e.g. a centerline's first point).
                 The rings run in topology order, which a reversed rig runs
-                against: the end whose ring centre lies nearer *start_point*
+                against: the end whose ring center lies nearer *start_point*
                 is the start. None = the rings' own first ring.
 
         Returns:
@@ -594,14 +594,14 @@ class TubePath(_TubePathInternal):
             accum = om.MVector(0.0, 0.0, 0.0)
             for v in ring:
                 accum += om.MVector(points[v])
-            centre = accum / len(ring)
+            center = accum / len(ring)
             # Newell's method: robust for a non-planar or unevenly sampled ring.
             normal = om.MVector(0.0, 0.0, 0.0)
             for i, v in enumerate(ring):
-                a = om.MVector(points[v]) - centre
-                b = om.MVector(points[ring[(i + 1) % len(ring)]]) - centre
+                a = om.MVector(points[v]) - center
+                b = om.MVector(points[ring[(i + 1) % len(ring)]]) - center
                 normal += a ^ b
-            return (centre, normal.normal() if normal.length() > 1e-9 else None)
+            return (center, normal.normal() if normal.length() > 1e-9 else None)
 
         (c_first, n_first), (c_last, n_last) = (
             _plane_normal(rings[0]),
@@ -632,7 +632,7 @@ class TubePath(_TubePathInternal):
     def _topological_cap_centers(
         fn_mesh, rings
     ) -> Tuple[Optional[om.MPoint], Optional[om.MPoint]]:
-        """Cap centres from CONNECTIVITY, for the two ends of a ring walk.
+        """Cap centers from CONNECTIVITY, for the two ends of a ring walk.
 
         A capped tube's end ring bounds the cap polygon, where ``polySelect
         -edgeLoop`` degenerates and drops it — so the walk stops one band
@@ -647,7 +647,7 @@ class TubePath(_TubePathInternal):
         recovered "end" is somewhere else entirely.
 
         Returns:
-            (start_centre, end_centre); either is None when that end has no
+            (start_center, end_center); either is None when that end has no
             recoverable neighbors (an open rim, already-complete walk).
         """
         if not rings:
@@ -671,7 +671,7 @@ class TubePath(_TubePathInternal):
 
         points = fn_mesh.getPoints(om.MSpace.kWorld)
 
-        def _centre(vertex_ids):
+        def _center(vertex_ids):
             if not vertex_ids:
                 return None
             accum = om.MVector(0.0, 0.0, 0.0)
@@ -679,16 +679,16 @@ class TubePath(_TubePathInternal):
                 accum += om.MVector(points[w])
             return om.MPoint(accum / len(vertex_ids))
 
-        return _centre(found[0]), _centre(found[1])
+        return _center(found[0]), _center(found[1])
 
     @staticmethod
     def _complete_cap_ends(mesh, centers: List[om.MPoint]) -> List[om.MPoint]:
-        """Extend a loop-centre path to the mesh's true ends.
+        """Extend a loop-center path to the mesh's true ends.
 
         Tubes can lose their end rings to degenerate loop queries (cap fans,
         boundary-adjacent topology), leaving the path one band short. The
         closest surface point past each end tells how far the surface really
-        extends; the appended end centre is that hit's projection ONTO THE
+        extends; the appended end center is that hit's projection ONTO THE
         TANGENT AXIS. Using the raw hit is wrong on OPEN tubes: with no cap
         for the seed to hit, the closest point is a RIM vertex one
         wall-radius off-axis (an angle-cut opening also projects past the end
@@ -774,7 +774,7 @@ class TubePath(_TubePathInternal):
         pushed onto the central axis via opposing-surface-hit refinement
         (see ``_refine_centers``). Works for a longitudinal edge path and
         for cross-section rings alike; near-coincident results (e.g. all
-        edges of one ring) collapse to a single centre. The path is walked
+        edges of one ring) collapse to a single center. The path is walked
         from an end, the one nearer the edge the selection lists first
         (``ptk.Polyline.order_points``' *from_end*), so a selection begun
         mid-tube comes back in order.

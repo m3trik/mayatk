@@ -6663,6 +6663,29 @@ class TestAuditRegressionFixes(MayaTkTestCase):
             [j1, j2],
         )
 
+    def test_bake_keys_a_still_motion_path_where_the_path_holds_it(self):
+        """A plain ``bakeResults`` reads each plug at its frames in a time
+        context, where a network nothing animates and the scene never
+        evaluated answers its unset value: a still motion path, whose
+        translate loops back through ``transMinusRotatePivot``. Bug: the rider
+        the path holds at x 5 was keyed at 0, every frame, with or without
+        attributes named. Fixed: 2026-12-03"""
+        for attributes in (["tx"], None):
+            with self.subTest(attributes=attributes):
+                cmds.file(new=True, force=True)
+                curve = cmds.curve(degree=1, point=[(0, 0, 0), (10, 0, 0)])
+                rider = cmds.polyCube(name="rider")[0]
+                path = cmds.pathAnimation(
+                    rider, curve, fractionMode=True, startTimeU=1, endTimeU=10
+                )
+                cmds.cutKey(path, attribute="uValue")
+                cmds.setAttr(f"{path}.uValue", 0.5)
+                AnimUtils.bake([rider], attributes=attributes, time_range=(1, 3))
+                self.assertEqual(
+                    cmds.keyframe(f"{rider}.tx", query=True, valueChange=True),
+                    [5.0, 5.0, 5.0],
+                )
+
 
 class TestUndoContract(MayaTkTestCase):
     """A key edit is ONE undo step: it reverts exactly, redoes exactly, and leaves

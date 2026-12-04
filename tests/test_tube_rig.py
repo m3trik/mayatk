@@ -275,7 +275,9 @@ class TestAFailedBuildLeavesNoHalfRig(unittest.TestCase):
         self._assert_no_rig(rig)
 
     def test_a_failed_rebuild_is_one_undo_from_the_rig_it_replaced(self):
+        was = cmds.undoInfo(query=True, state=True)
         cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=was)
         rig = TubeRig(self.tube, rig_name="Again")
         rig.build(strategy="spline", num_joints=6)
         joints = sorted(cmds.ls(type="joint"))
@@ -4146,7 +4148,9 @@ class TestRigOperationUndo(unittest.TestCase):
         cmds.file(new=True, force=True)
         # Batch/standalone Maya starts with undo recording OFF -- without this
         # every assertion below would pass vacuously.
+        was = cmds.undoInfo(query=True, state=True)
         cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=was)
 
     def _census(self):
         return {n for n in cmds.ls(long=True) if n.split("|")[-1] not in self._SOLVERS}
@@ -4572,7 +4576,9 @@ class TestPanelSelectionApi(unittest.TestCase):
         self.assertIs(TubeRig.for_build(a), rig_a)  # its own rig, found again
 
     def test_undo_step_is_one_undo_for_a_batch(self):
+        was = cmds.undoInfo(query=True, state=True)
         cmds.undoInfo(state=True, infinity=True)
+        self.addCleanup(cmds.undoInfo, state=was)
         with TubeRig.undo_step("Tube Rig: Test Batch"):
             cubes = [cmds.polyCube(name=f"batchCube{i}")[0] for i in range(3)]
         self.assertEqual(cmds.undoInfo(q=True, undoName=True), "Tube Rig: Test Batch")

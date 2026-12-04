@@ -2069,7 +2069,8 @@ class SmartBake(_SmartBakeInternal):
         """
         merged: Set[str] = set()
 
-        for obj, data in objects.items():
+        for i, (obj, data) in enumerate(objects.items()):
+            self._step(i, len(objects), f"Keying inherited visibility: {obj}")
             # Reuse plugs from analysis; fall back to source_nodes curves.
             ancestor_plugs: List[str] = data.source_nodes.get(
                 "inherited_visibility_plugs", []
@@ -2660,7 +2661,8 @@ class SmartBake(_SmartBakeInternal):
                 through_cmds.append(entry)
         # xform -matrix parks a pivoted node's compensation in the pivot
         # translates, which are not keyed: only the last frame's value would
-        # survive (as with shear below). Put the pre-bake values back.
+        # survive (as with shear below). Put the pre-bake values back, after
+        # a stop inside the loop too: no session record holds them.
         pivot_translates = {
             obj: (
                 cmds.getAttr(f"{obj}.rotatePivotTranslate")[0],
@@ -2668,26 +2670,28 @@ class SmartBake(_SmartBakeInternal):
             )
             for obj, _, _, _ in through_cmds
         }
-        for i, frame in enumerate(frames if through_cmds else []):
-            self._step(i, len(frames), f"Keying matrix drivers: frame {frame}")
-            cmds.currentTime(frame)
-            for obj, _, _, channels in through_cmds:
-                low, high = windows[obj]
-                if not low <= frame <= high:
-                    continue
-                # xform applies the whole matrix (jointOrient/rotateAxis
-                # included -- probe-verified identity on orient-carrying
-                # joints). A LOCKED channel still refuses and keeps its
-                # value.
-                cmds.xform(obj, matrix=list(sampled[obj][frame]))
-                if obj not in static:
-                    cmds.setKeyframe(obj, attribute=channels, time=frame)
-        for obj, (rpt, spt) in pivot_translates.items():
-            try:
-                cmds.setAttr(f"{obj}.rotatePivotTranslate", *rpt)
-                cmds.setAttr(f"{obj}.scalePivotTranslate", *spt)
-            except RuntimeError:
-                pass  # locked/connected: keeps whatever it holds
+        try:
+            for i, frame in enumerate(frames if through_cmds else []):
+                self._step(i, len(frames), f"Keying matrix drivers: frame {frame}")
+                cmds.currentTime(frame)
+                for obj, _, _, channels in through_cmds:
+                    low, high = windows[obj]
+                    if not low <= frame <= high:
+                        continue
+                    # xform applies the whole matrix (jointOrient/rotateAxis
+                    # included -- probe-verified identity on orient-carrying
+                    # joints). A LOCKED channel still refuses and keeps its
+                    # value.
+                    cmds.xform(obj, matrix=list(sampled[obj][frame]))
+                    if obj not in static:
+                        cmds.setKeyframe(obj, attribute=channels, time=frame)
+        finally:
+            for obj, (rpt, spt) in pivot_translates.items():
+                try:
+                    cmds.setAttr(f"{obj}.rotatePivotTranslate", *rpt)
+                    cmds.setAttr(f"{obj}.scalePivotTranslate", *spt)
+                except RuntimeError:
+                    pass  # locked/connected: keeps whatever it holds
 
         for obj, _, _, channels in surviving:
             prior = result.baked.get(obj, [])
@@ -4095,8 +4099,9 @@ class SmartBake(_SmartBakeInternal):
 
         - Deletes the override animation layer (drivers resume).
         - Unmutes drivers to their recorded nodeState values.
-        - Re-enables IK handles (``disableImplicitControl`` zeroes ikBlend
-          even when baking to a layer).
+        - Re-enables IK handles: puts back each ``ikBlend`` the bake set to 0
+          to hand a chain to its keys (:meth:`_hand_chains_to_their_keys`, on
+          a layer too).
         - Restores visibility: deletes baked curves, reconnects the stashed
           original curve or resets the recorded static value.
         - Base-layer bakes: deletes the baked curves and rebuilds the driver

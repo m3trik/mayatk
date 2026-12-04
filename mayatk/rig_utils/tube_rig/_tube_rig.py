@@ -775,7 +775,8 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         if root:
             rig.joints = [str(j) for j in RigUtils.get_joint_chain_from_root(root[0])]
         else:
-            rig.joints = own(f"{name}_start_jnt", f"{name}_end_jnt", type="joint") or None
+            ends = (f"{name}_start_jnt", f"{name}_end_jnt")
+            rig.joints = own(*ends, type="joint") or None
         rig.skin_cluster = SkinUtils.get_skin_cluster(mesh) if mesh else None
         rig.ik_handle = (own(f"{name}_ikHandle") or [None])[0]
         return rig
