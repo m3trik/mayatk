@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: Smart Bake's expression hold is all or nothing, and a release that fails never replaces the bake's own stop (`anim_utils/smart_bake/_smart_bake.py` `_hold_expressions`, `_bake`).** A hold refused part-way left the holder node and the holds made before it, which no rollback knew of; deleting the holder deletes the expressions it holds. The holds made are now released and the refusal raised, and the hold is made inside the bake's guard. A release that raised (a locked or referenced expression) replaced the exception in flight, so a stop arrived as a `RuntimeError`; it now warns, naming the holder to disconnect first.
+  - Test(s): `tests/test_smart_bake.py` new `test_a_hold_that_fails_part_way_holds_nothing` and `test_a_release_that_fails_never_hides_the_bakes_own_stop` (both red first); `test_smart_bake` passes (193); the affected suites pass (29 modules, 3,326 tests).
+
 - **2026-12-04 -- Tests: the shadow rig's detach tests read the alpha's peak with `getextrema`, on any Pillow (`tests/test_shadow_rig.py`).** `Image.getdata` is deprecated since Pillow 12.1, and its successor `get_flattened_data` is 12.1's, above pythontk's `Pillow>=9.1` floor.
   - Test(s): `tests/test_shadow_rig.py`, 102 tests, in mayapy.
 

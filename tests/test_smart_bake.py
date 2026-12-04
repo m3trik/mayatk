@@ -2045,6 +2045,50 @@ class TestNondestructiveRestore(unittest.TestCase):
         self.assertEqual(cmds.ls(f"{SmartBake._EXPRESSION_HOLDER}*"), [])
         self._assert_the_expressions_drive(a, b)
 
+    def test_a_release_that_fails_never_hides_the_bakes_own_stop(self):
+        """A release that raises (a locked or referenced expression) replaced
+        the stop in flight: a cancel arrived as a RuntimeError."""
+        from unittest import mock
+
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        a, b, _ = self._expression_scene()
+
+        def stop_at_the_bake(done, total, text):
+            return False if text.startswith("Baking") else None
+
+        with mock.patch.object(SmartBake, "_release_expressions", side_effect=RuntimeError("locked")):
+            with self.assertRaises(ptk.OperationCancelled):
+                SmartBake(objects=[a, b], use_override_layer=False).execute(
+                    progress_callback=stop_at_the_bake
+                )
+
+    def test_a_hold_that_fails_part_way_holds_nothing(self):
+        """The holder, with the holds made before the refusal, stayed in the
+        scene, and no rollback knew of it: deleting it deletes what it holds."""
+        from unittest import mock
+
+        from maya import cmds
+        from mayatk.anim_utils.smart_bake import _smart_bake as sb
+
+        a, b, exprs = self._expression_scene()
+        connect, holds = cmds.connectAttr, []
+
+        def refuse_the_second_hold(src, dst, *args, **kwargs):
+            if ".hold[" in dst:
+                holds.append(dst)
+                if len(holds) == 2:
+                    raise RuntimeError("refused")
+            return connect(src, dst, *args, **kwargs)
+
+        with mock.patch.object(sb.cmds, "connectAttr", side_effect=refuse_the_second_hold):
+            with self.assertRaises(RuntimeError):
+                sb.SmartBake(objects=[a, b], use_override_layer=False).execute()
+        self.assertEqual(cmds.ls(f"{sb.SmartBake._EXPRESSION_HOLDER}*"), [])
+        for expr in exprs:
+            self.assertTrue(cmds.objExists(expr), expr)
+            self.assertEqual(cmds.getAttr(f"{expr}.output", multiIndices=True), [0])
+
     def test_a_stopped_bake_with_nothing_to_reverse_says_so(self):
         """A base-layer bake that records nothing to reverse (``delete_inputs``)
         is not rolled back when stopped part-way, and it said nothing: the

@@ -3148,6 +3148,9 @@ class SmartBake(_SmartBakeInternal):
         not bake keeps it, so each is given one more output, into a holder
         node, until :meth:`_release_expressions`.
 
+        All or nothing: a hold refused part-way releases the ones made, and
+        the refusal is raised.
+
         Returns:
             The holder node, or ``None`` when no expression drives *to_bake*.
         """
@@ -3164,13 +3167,17 @@ class SmartBake(_SmartBakeInternal):
         holder = cmds.createNode(
             "network", name=cls._EXPRESSION_HOLDER, skipSelect=True
         )
-        cmds.addAttr(holder, longName="hold", attributeType="double", multi=True)
-        for i, node in enumerate(expressions):
-            used = cmds.getAttr(f"{node}.output", multiIndices=True) or []
-            cmds.connectAttr(
-                f"{node}.output[{max(used) + 1 if used else 0}]",
-                f"{holder}.hold[{i}]",
-            )
+        try:
+            cmds.addAttr(holder, longName="hold", attributeType="double", multi=True)
+            for i, node in enumerate(expressions):
+                used = cmds.getAttr(f"{node}.output", multiIndices=True) or []
+                cmds.connectAttr(
+                    f"{node}.output[{max(used) + 1 if used else 0}]",
+                    f"{holder}.hold[{i}]",
+                )
+        except Exception:
+            cls._release_expressions(holder)
+            raise
         return holder
 
     @staticmethod
@@ -3807,12 +3814,10 @@ class SmartBake(_SmartBakeInternal):
 
         # bakeResults deletes an expression whose every output it bakes: on
         # the base layer each is held through it (_hold_expressions).
-        holder = (
-            None
-            if self.use_override_layer
-            else self._hold_expressions(remaining_to_bake)
-        )
+        holder, held = None, []
         try:
+            if not self.use_override_layer:
+                holder = self._hold_expressions(remaining_to_bake)
             batches = list(grouped_by_channels.items())
             for k, ((channels, obj_range, simulate), objects) in enumerate(batches):
                 self._step(k, len(batches), f"Baking {len(objects)} object(s)")
@@ -3860,7 +3865,14 @@ class SmartBake(_SmartBakeInternal):
                         result.skip(obj, f"bakeResults failed ({e})")
                     cmds.warning(f"SmartBake: Failed to batch bake {channels}: {e}")
         finally:
-            held = self._release_expressions(holder)
+            try:
+                held = self._release_expressions(holder)
+            except Exception as error:  # noqa: BLE001 -- never masks the bake's own error
+                cmds.warning(
+                    f"SmartBake: the expressions held through the bake could not be "
+                    f"released ({error}); '{holder}' still holds them, so disconnect "
+                    f"its hold inputs before deleting it, or it deletes them."
+                )
 
         if sampled:
             # Reported from what the write KEYED, not from what was sampled: a
