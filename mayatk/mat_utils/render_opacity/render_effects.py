@@ -1125,7 +1125,7 @@ class RenderEffects(ptk.LoggingMixin):
         The revision path for a look signed off after the pulses were keyed.
         The color lives on its own attribute rather than in the curve, so it
         can be rewritten at any time and the animation is untouched -- which is
-        what makes a scene-wide recolour a one-liner instead of a re-key.
+        what makes a scene-wide recolor a one-liner instead of a re-key.
 
         Parameters:
             objects: Nodes to write. ``None`` takes the selection, and falls

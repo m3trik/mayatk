@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-04 -- Docs: "recolor" and "colorway" in American spelling (`mat_utils/render_opacity/render_effects.py`, `tests/test_render_opacity.py`).** The workspace's spelling check now knows the British forms of both words, so the ones prose still held are swapped.
+  - Tests: `check_english_only.py` passes.
+
 - **2026-12-04 -- Fixed: a Blender scene import's scripts write the manifest version pythontk declares, its cache key carries pythontk's version, and a material with no file to place by name logs no error (`env_utils/blender_bridge/_scene_import.py`, `templates/_import_scene.py`, `templates/_import_scene_usd.py`).** Each template wrote `"version": 4` as its own number, which a bump of `ptk.HandoffManifest.VERSION` would not reach; the renderer now fills it in. The conversion cache keyed the manifest's version but not the pythontk calls a script makes, so an upgrade that changed what they write replayed a payload cached before it. `GameShader.create_network` was asked to place no files for a material of stated maps or values alone, and logged an ERROR each time; it is no longer asked.
   - Test(s): `tests/test_scene_import.py` new `test_a_script_writes_the_manifest_version_pythontk_declares`, `test_pythontks_version_changes_the_conversions_cache_key` and `test_no_file_to_place_by_name_is_no_error` (all red first); three older tests read the raw templates for a literal version and now expect the placeholder; `test_scene_import` passes (297), and the affected suites (29 modules, 3,326 tests).
 

@@ -1262,7 +1262,7 @@ class TestChannelColourRevision(MayaTkTestCase):
         after = cmds.keyframe(
             f"{self.cube}.highlight", q=True, timeChange=True, valueChange=True
         )
-        self.assertEqual(before, after, "a recolour must not touch the pulse")
+        self.assertEqual(before, after, "a recolor must not touch the pulse")
 
     def test_objects_without_the_channel_are_skipped(self):
         written = RenderEffects.set_channel_color(
