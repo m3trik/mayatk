@@ -1310,12 +1310,13 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
             shader_node = self.setup_stringray_node(name, opacity_mode=opacity_mode)
 
         # Which ShaderFX graph the node actually got (None off StingrayPBS).
-        # The report names it: a slot miss is the GRAPH's doing.
+        # The report names it: a slot miss is the GRAPH's doing. A miss is
+        # also an input that refused the map (a locked plug).
         graph_mode = MatUtils.get_stingray_opacity_mode(shader_node)
         slot_note = (
-            f"no slot on the '{graph_mode}' graph"
+            f"no slot on the '{graph_mode}' graph, or its input refused the map"
             if graph_mode
-            else "shader has no matching slot"
+            else "no matching slot, or its input refused the map"
         )
 
         # Validation: Check for Opacity without Base Color
