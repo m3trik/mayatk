@@ -3148,8 +3148,8 @@ class SmartBake(_SmartBakeInternal):
         not bake keeps it, so each is given one more output, into a holder
         node, until :meth:`_release_expressions`.
 
-        All or nothing: a hold refused part-way releases the ones made, and
-        the refusal is raised.
+        All or nothing: a hold refused part-way releases the ones made
+        (:meth:`_release_or_warn`), and the refusal is raised.
 
         Returns:
             The holder node, or ``None`` when no expression drives *to_bake*.
@@ -3176,7 +3176,7 @@ class SmartBake(_SmartBakeInternal):
                     f"{holder}.hold[{i}]",
                 )
         except Exception:
-            cls._release_expressions(holder)
+            cls._release_or_warn(holder)
             raise
         return holder
 
@@ -3208,6 +3208,25 @@ class SmartBake(_SmartBakeInternal):
             released.append(src.partition(".")[0])
         cmds.delete(holder)
         return released
+
+    @classmethod
+    def _release_or_warn(cls, holder: Optional[str]) -> List[str]:
+        """:meth:`_release_expressions` while another outcome is in flight (the
+        bake's own error or stop, a hold's refusal): a release that fails warns
+        what it left, and never raises over that outcome.
+
+        Returns:
+            The expressions released; none when the release failed.
+        """
+        try:
+            return cls._release_expressions(holder)
+        except Exception as error:  # noqa: BLE001 -- never masks the outcome in flight
+            cmds.warning(
+                f"SmartBake: the expressions held through the bake could not be "
+                f"released ({error}); '{holder}' still holds them, so disconnect "
+                f"its hold inputs before deleting it, or it deletes them."
+            )
+            return []
 
     @staticmethod
     def _mute_spent_expressions(
@@ -3865,14 +3884,7 @@ class SmartBake(_SmartBakeInternal):
                         result.skip(obj, f"bakeResults failed ({e})")
                     cmds.warning(f"SmartBake: Failed to batch bake {channels}: {e}")
         finally:
-            try:
-                held = self._release_expressions(holder)
-            except Exception as error:  # noqa: BLE001 -- never masks the bake's own error
-                cmds.warning(
-                    f"SmartBake: the expressions held through the bake could not be "
-                    f"released ({error}); '{holder}' still holds them, so disconnect "
-                    f"its hold inputs before deleting it, or it deletes them."
-                )
+            held = self._release_or_warn(holder)
 
         if sampled:
             # Reported from what the write KEYED, not from what was sampled: a

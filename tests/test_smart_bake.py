@@ -2063,6 +2063,30 @@ class TestNondestructiveRestore(unittest.TestCase):
                     progress_callback=stop_at_the_bake
                 )
 
+    def test_a_release_that_fails_never_hides_a_holds_refusal(self):
+        """A hold refused part-way releases the holds it made, and a release
+        that raised there replaced the refusal with its own error.
+        Fixed: 2026-12-04"""
+        from unittest import mock
+
+        from maya import cmds
+        from mayatk.anim_utils.smart_bake import _smart_bake as sb
+
+        a, b, _ = self._expression_scene()
+        connect = cmds.connectAttr
+
+        def refuse_every_hold(src, dst, *args, **kwargs):
+            if ".hold[" in dst:
+                raise RuntimeError("refused")
+            return connect(src, dst, *args, **kwargs)
+
+        with mock.patch.object(sb.cmds, "connectAttr", side_effect=refuse_every_hold):
+            with mock.patch.object(
+                sb.SmartBake, "_release_expressions", side_effect=RuntimeError("locked")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "refused"):
+                    sb.SmartBake(objects=[a, b], use_override_layer=False).execute()
+
     def test_a_hold_that_fails_part_way_holds_nothing(self):
         """The holder, with the holds made before the refusal, stayed in the
         scene, and no rollback knew of it: deleting it deletes what it holds."""
