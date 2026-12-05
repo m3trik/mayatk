@@ -52,9 +52,9 @@ class DataNodes(ptk.SceneStoreBase):
     nothing but the store it is handed.
     """
 
-    INTERNAL = "data_internal"
-    EXPORT = "data_export"
-    NAMES: Dict[ptk.Scope, str] = {_Scope.PRIVATE: INTERNAL, _Scope.DELIVERABLE: EXPORT}
+    #: The carriers' names, as ``ptk.SceneStoreBase.NAMES`` declares them.
+    INTERNAL = ptk.SceneStoreBase.NAMES[_Scope.PRIVATE]
+    EXPORT = ptk.SceneStoreBase.NAMES[_Scope.DELIVERABLE]
 
     _LOCATOR_ATTR = "data_export_locator"
     #: Message attr on ``data_internal`` fed by an undeletable default node.

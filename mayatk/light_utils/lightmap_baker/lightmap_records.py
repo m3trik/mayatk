@@ -88,7 +88,8 @@ class LightmapRecords(ptk.LoggingMixin):
     # FBX as a user property. Non-destructive
     # bookkeeping (the material and UVs are untouched) -- it records what the
     # engine should composite and what to republish into the export manifest.
-    LIGHTMAP_INFO_ATTR: str = "lightmapInfo"
+    # Its name is the deliverable's, declared once in pythontk.
+    LIGHTMAP_INFO_ATTR: str = ptk.MeshConvert.LIGHTMAP_INFO_KEY
 
     # ``data_export`` channel: a scene-wide JSON manifest of every lighting-only
     # lightmap, regenerated from the per-transform markers, rides the FBX as a

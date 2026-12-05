@@ -2610,12 +2610,13 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 data = json.load(fh)
         except (OSError, ValueError):
             return rules
-        empties = data.get("empties") if isinstance(data, dict) else []
+        manifest_cls = ptk.HandoffManifest
+        empties = data.get(manifest_cls.EMPTIES) if isinstance(data, dict) else []
         for entry in empties or []:
             if not isinstance(entry, dict) or not entry.get("name"):
                 continue
             name = spell(entry["name"])
-            node_type = str(entry.get("maya_node_type") or "").lower()
+            node_type = str(entry.get(manifest_cls.NODE_TYPE_KEY) or "").lower()
             if node_type:
                 rules[name] = node_type == "locator"
             elif str(entry.get("display_type") or "PLAIN_AXES") != "PLAIN_AXES":
@@ -2776,7 +2777,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         except (OSError, ValueError) as e:
             self.logger.warning(f"Visibility manifest unreadable ({e}); skipped.")
             return 0
-        vis = data.get("visibility") if isinstance(data, dict) else None
+        vis = data.get(ptk.HandoffManifest.VISIBILITY) if isinstance(data, dict) else None
         if not isinstance(vis, dict) or not vis:
             return 0
         spell = _BlenderSceneImportInternal._carrier_spelling(carrier)
@@ -3542,7 +3543,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         # to Mat2" and get repainted with Mat's rebuilt textures. Older
         # manifests lack the key; the entries-only guard above still applies.
         wants |= {
-            spell(n) for n in manifest.get("scene_materials", []) if isinstance(n, str)
+            spell(n)
+            for n in manifest.get(ptk.HandoffManifest.SCENE_MATERIALS, [])
+            if isinstance(n, str)
         }
 
         # A material's name clashes with any node's, not only a material's.
