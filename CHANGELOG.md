@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-05 -- Fixed: the live round-trip check runs again, and an empty hop no longer passes it (`tests/scene_roundtrip_live_e2e.py`).** Every hop failed at once since a bake became a project file ("No project to keep the bake in"): each run is now its own project, `<work>/project`. Run on real scenes it then showed three gaps of its own, all closed: a first hop that carried nothing (a scene of one unassigned material) passed every check, so `hop 1 carried content` now fails it; the clock was compared exactly, which a source range starting at frame 1.25 can never meet in Blender, so it is compared in whole frames; and the fixed point is checked for every pair a run holds, so `--hops 6` shows whether a scene that carries live rig logic on its first trip settles on its second.
+  - Tests: the check itself, run on four real scenes (2026-12-05): a rig through USD passed; the same rig through FBX settled on its second trip (hops 5 and 6 equal 3 and 4); a 210-mesh scene failed on its images alone (the backlog's two entries of that date).
+
 - **2026-12-05 -- Fixed: a light no statement holds is left out of the read by name (`light_utils/light_statements.py` `LightStatements.read`).** The read stated a light whose values `ptk.LightStatement.validate` refuses (a driven intensity gone to infinity, or NaN), and `ptk.LightTransfer.entry` then raised, so one such light aborted a bridge send, and failed the USD light pass for every light. The read now validates each statement, as the build does, and says which light was not stated and why.
   - Tests: `tests/test_light_statements.py` `test_a_light_no_statement_holds_is_named_and_not_stated` failed without the check (both lights stated); with `test_usd_lights`, 42 passed.
 

@@ -31,7 +31,8 @@ the second pass must decide the same. So the contract is
 
     census(hop1) == census(hop3)      # .blend -> .blend
     census(hop2) == census(hop4)      # .ma    -> .ma
-    clock(hop_n) == clock(source)     # for every n
+    clock(hop_n) == clock(source)     # for every n, in whole frames
+    hop1 is not empty                 # a fixed point of nothing proves nothing
 
 That single invariant is what four of the five 2026-09-20 defects violated while
 211 unit tests passed, because those tests assert that each STEP RAN, never that
@@ -102,7 +103,9 @@ import shutil, traceback
 SRC, DST = sys.argv[sys.argv.index("--") + 1:][:2]
 from blendertk import MayaSceneImport
 try:
-    got = MayaSceneImport(log_level="INFO").bake_scene(SRC, via=__VIA__, use_cache=False)
+    got = MayaSceneImport(log_level="INFO").bake_scene(
+        SRC, via=__VIA__, use_cache=False, project=__PROJECT__
+    )
     shutil.copy2(got, DST)
     print("===HOP OK===", flush=True)
 except Exception:
@@ -121,7 +124,9 @@ maya.standalone.initialize(name="python")
 SRC, DST = sys.argv[1], sys.argv[2]
 from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
 try:
-    got = BlenderSceneImport(log_level="INFO").bake_scene(SRC, via=__VIA__, use_cache=False)
+    got = BlenderSceneImport(log_level="INFO").bake_scene(
+        SRC, via=__VIA__, use_cache=False, project=__PROJECT__
+    )
     shutil.copy2(got, DST)
     print("===HOP OK===", flush=True)
 except Exception:
@@ -307,15 +312,28 @@ ptk.ProcessExit.hard_exit(0)
 )
 
 
+def _whole(clock):
+    """A census clock's start and end as whole frames."""
+    return [int(round(float(v))) for v in clock[:2]]
+
+
 def _write(text, work, name, via="fbx"):
     """Render a child script into *work*, substituting the tokens it declares.
 
-    ``__ROOTS__`` and ``__VIA__``, by textual replacement rather than ``format``:
-    these scripts are full of ``{}`` dict literals (see the module note above).
+    ``__ROOTS__``, ``__VIA__`` and ``__PROJECT__``, by textual replacement rather
+    than ``format``: these scripts are full of ``{}`` dict literals (see the module
+    note above). A bake is a project file, never a temp one, so each run is its own
+    project: ``<work>/project``, which holds every hop's bake and goes with the run.
     """
+    project = os.path.join(work, "project")
+    os.makedirs(project, exist_ok=True)
     path = os.path.join(work, name)
     with open(path, "w", encoding="utf-8") as fh:
-        fh.write(text.replace("__ROOTS__", repr(_ROOTS)).replace("__VIA__", repr(via)))
+        fh.write(
+            text.replace("__ROOTS__", repr(_ROOTS))
+            .replace("__VIA__", repr(via))
+            .replace("__PROJECT__", repr(project))
+        )
     return path
 
 
@@ -459,13 +477,27 @@ def main(argv=None):
                     f"{got['orphan_utility_nodes']} orphaned",
                 )
             if src_census:
+                # In whole frames: Blender's ranges hold no fraction, so a source
+                # range starting at 1.25 is 1 from the first hop on (measured on a
+                # real scene, where the exact comparison could never pass).
                 ok &= check(
-                    f"hop {hop}: the scene clock is the source's",
-                    got["clock"][:2] == src_census["clock"][:2],
+                    f"hop {hop}: the scene clock is the source's, in whole frames",
+                    _whole(got["clock"]) == _whole(src_census["clock"]),
                     f"{got['clock'][:2]} vs source {src_census['clock'][:2]}",
                 )
+        # A hop that carried nothing settles at once: an unassigned material and no
+        # mesh (a real scene's whole content) made every check below pass on nothing.
+        if censuses.get(1):
+            ok &= check(
+                "hop 1 carried content",
+                bool(censuses[1].get("objects") or censuses[1].get("materials")),
+                "an empty first hop makes the fixed point a pass about nothing",
+            )
         # THE invariant: the second pass decides what the first decided.
-        for a, b in ((1, 3), (2, 4)):
+        # Every pair a run holds: with --hops 6 the later pairs say whether a scene
+        # that carries live rig logic on its first trip (and its baked result from
+        # the second on) settles one trip later.
+        for a, b in ((n, n + 2) for n in range(1, max(opts.hops - 1, 3))):
             if a in censuses and b in censuses and censuses[a] and censuses[b]:
                 drift = {
                     k: (censuses[a][k], censuses[b][k])
