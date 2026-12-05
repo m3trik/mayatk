@@ -1781,8 +1781,20 @@ class EnvUtils(ptk.HelpMixin):
                     else:
                         cmds.select(clear=True)
             progress(text="Converting to GLB…")
+            # Where the maps the records name are, and the lights the probe
+            # draws as highlights, as the Scene Exporter hands its build them.
+            from mayatk.light_utils.lightmap_baker.lightmap_records import (
+                LightmapRecords,
+            )
+
+            scope = (prior or None) if options["selection_only"] else None
             glb_path = ptk.MeshConvert.fbx_to_glb(
-                write_path, overwrite=True, auto_install=True, prompt=False
+                write_path,
+                overwrite=True,
+                auto_install=True,
+                prompt=False,
+                lightmap_dirs=LightmapRecords.search_dirs(scope),
+                lights=LightmapRecords.highlight_lights(scope),
             )
             if not (glb_path and os.path.isfile(glb_path)):
                 raise RuntimeError("FBX to GLB conversion produced no file.")

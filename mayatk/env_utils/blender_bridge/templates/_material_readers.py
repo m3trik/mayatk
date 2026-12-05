@@ -128,7 +128,13 @@ def _material_files(bpy, mat):
 # each is, and its sockets' identifiers by the walk's names. A copy of blendertk's
 # ``MatManifest.NODE_TABLE``, held equal under test (the corpus run).
 _NODE_TABLE = {
-    "ShaderNodeTexImage": {"kind": "image", "outputs": {"Color": "rgb", "Alpha": "a"}},
+    "ShaderNodeTexImage": {
+        "kind": "image",
+        "outputs": {"Color": "rgb", "Alpha": "a"},
+        # Read as data, not as color: what tells an occlusion multiplied into
+        # Base Color from the color image beside it.
+        "data": {"by": "colorspace", "when": {"Non-Color": True}},
+    },
     "ShaderNodeSeparateColor": {
         "kind": {"by": "mode", "when": {"RGB": "separate"}},
         "inputs": {"Color": "in"},
@@ -160,7 +166,7 @@ _NODE_TABLE = {
         "outputs": {"Normal": "out"},
     },
     "ShaderNodeMix": {
-        "kind": {"by": "blend_type", "when": {"MIX": "mix", "MULTIPLY": "mix"}},
+        "kind": {"by": "blend_type", "when": {"MIX": "mix", "MULTIPLY": "multiply"}},
         "inputs": {
             "Factor_Float": "factor",
             "Factor_Vector": "factor",
@@ -172,11 +178,15 @@ _NODE_TABLE = {
             "B_Color": "b",
         },
         "outputs": {"Result_Float": "out", "Result_Vector": "out", "Result_Color": "out"},
+        # What its color inputs hold: the color under an occlusion multiplied
+        # into Base Color is the base color's value.
+        "values": {"A_Color": "a", "B_Color": "b"},
     },
     "ShaderNodeMixRGB": {
-        "kind": {"by": "blend_type", "when": {"MIX": "mix", "MULTIPLY": "mix"}},
+        "kind": {"by": "blend_type", "when": {"MIX": "mix", "MULTIPLY": "multiply"}},
         "inputs": {"Fac": "factor", "Color1": "a", "Color2": "b"},
         "outputs": {"Color": "out"},
+        "values": {"Color1": "a", "Color2": "b"},
     },
     "ShaderNodeMath": {
         "kind": {"by": "operation", "when": {"MULTIPLY": "mix", "GREATER_THAN": "mix"}},
@@ -255,9 +265,9 @@ def _material_document(bpy, tree, depth=0):
     """*tree* listed as the walk's capture form (a ``pythontk.MaterialGraph``
     document that kept its files): each node by its name and type, with the
     choices it holds (its enum settings) and what its unlinked inputs hold (a
-    number, or a color's or a vector's numbers), an image by its own path and
-    tiles, a group by its own tree; each link by the identifiers of the sockets
-    it joins.
+    number, or a color's or a vector's numbers), an image by its own path, its
+    tiles and the color space it is read in, a group by its own tree; each link
+    by the identifiers of the sockets it joins.
 
     A plain listing: what a node IS, and which of its sockets is which, is the
     table's (``_NODE_TABLE``) and the walk's to say.
@@ -296,6 +306,7 @@ def _material_document(bpy, tree, depth=0):
                 listed["file"] = path
             if getattr(image, "source", "") == "TILED":
                 listed["tiles"] = [tile.number for tile in image.tiles]
+            listed["colorspace"] = image.colorspace_settings.name
             entry["image"] = listed
         inner = getattr(node, "node_tree", None)
         if inner is not None and depth < _GROUP_DEPTH:

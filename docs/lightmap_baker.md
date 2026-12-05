@@ -377,9 +377,11 @@ point with the bake's own settings, written beside the maps as
   parts from up to 2.8x too bright to 0.65-1.45x.
 - **Highlights.** A light hanging inside the room (over a bench) reflects off
   the probe as if it hung on the wall behind it, so its highlight misses the
-  metals. The GLB export draws the bake's lights into copies of the probe, each
+  metals. The export draws the bake's lights into copies of the probe, each
   placed for a group of receivers -- the room's shell keeps the probe as
-  captured -- and the lights themselves never ship
+  captured -- in the GLB and the FBX alike, reading them at the export
+  (`LightmapRecords.highlight_lights`; the record holds no light list). The
+  GLB carries no light; the FBX keeps the native lights its writer writes
   ([Highlights](https://github.com/m3trik/pythontk/blob/main/docs/webxr_preview.md#highlights-the-bakes-lights-drawn-into-the-probe)).
   They are the lights the bake used, as the bake record holds them: a light
   Include Scene Lighting left out gets no highlight, and a hidden one Include

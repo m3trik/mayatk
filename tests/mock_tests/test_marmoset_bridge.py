@@ -296,6 +296,33 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
             )
         )
 
+    def test_a_script_not_saved_as_utf8_is_refused_naming_the_fix(self):
+        """A person's script in another encoding: the send says how to fix it,
+        never raises (a replaced letter in a string literal would run a wrong
+        script)."""
+        import pythontk as ptk
+
+        root = tempfile.mkdtemp(prefix="marmoset_test_cp1252_")
+        self.addCleanup(shutil.rmtree, root, True)
+        model = os.path.join(root, "a.fbx")
+        with open(model, "wb") as fh:
+            fh.write(b"fbx")
+        with unittest.mock.patch.dict(os.environ, {ptk.UserConfig.CONFIG_ROOT_ENV_VAR: root}):
+            mine = ptk.ScriptTemplate.user_dir("marmoset")
+            mine.mkdir(parents=True)
+            (mine / "mine.py").write_bytes(b'# caf\xe9\nBRIDGE_MODES = ("send_to",)\n')
+            engine = MarmosetBridge().deliverer
+            with unittest.mock.patch.object(engine, "_launch_toolbag") as launch:
+                with self.assertLogs(engine.logger, "ERROR") as logs:
+                    result = engine.send(
+                        model_path=model, output_dir=os.path.join(root, "out"), template="mine"
+                    )
+        self.assertIsNone(result)
+        launch.assert_not_called()
+        self.assertIn(
+            "is not saved as UTF-8: save it as UTF-8 and send again.", "\n".join(logs.output)
+        )
+
     # ------------------------------------------------------------------
     # BRIDGE_MODES parsing
     # ------------------------------------------------------------------

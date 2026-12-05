@@ -56,14 +56,14 @@ travels separately, per instance.
    panels' switches, same meaning: ``INCLUDE_SCENE_LIGHTS`` (on) every light in the
    scene, one outside the send on a null of its own (off: only the lights inside
    the sent hierarchy, like meshes), and ``INCLUDE_HIDDEN_LIGHTS`` (off) the hidden
-   ones too, switched on. The Maya side decides which records it writes; this side
-   rebuilds whatever arrives. The lights that cross travel as
-   manifest DATA rather than as FBX lights -- see :func:`rebuild_scene_lights`, which also
-   explains why the light's aim has to travel with it -- and their power is
-   rebalanced by ``SCENE_LIGHT_STRENGTH``, because Maya intensity is unitless and no
-   exact conversion to watts exists. Relative brightnesses survive; the overall level
-   is the dial. The bake summary reports each light's final wattage per light, so
-   that dial is tuned from a number rather than a guess.
+   ones too, switched on. The Maya side decides which lights it states; this side
+   builds whatever arrives. Each light crosses as its statement in UsdLux's terms
+   (the sidecar's ``lights`` section) on the null the FBX placed -- see
+   :func:`rebuild_scene_lights`, which also explains why the light's aim has to
+   travel with it -- and its power is the measured conversion of Arnold's to
+   Cycles' (pythontk's light factor table), so a bake matches Maya's render.
+   ``SCENE_LIGHT_STRENGTH`` scales the lot on top (1 keeps the match). The bake
+   summary reports each light's final wattage.
 2. The world: ``ENVIRONMENT_HDR`` (+ ``WORLD_STRENGTH``), an equirect image -- or, left
    empty, the Maya scene's own Arnold sky dome, which crosses as the manifest's
    ``world`` (its image or flat color, the level Arnold renders it at, and the way it
@@ -250,38 +250,43 @@ def apply_texture_manifest(new_objects):
 
 
 def rebuild_scene_lights():
-    """Replay the manifest's light records through blendertk's applier.
+    """Build the sidecar's lights on the imported nodes through blendertk's applier.
 
-    The scene's own Maya lights reach the bake as DATA, not as FBX light objects:
-    one FBX light aborts Blender 5.1's importer outright (``lamp.cycles.cast_shadow``,
-    removed in Cycles 5.x -- geometry and all), and FBX cannot represent Arnold light
-    types at any version. Their TRANSFORMS do cross, as nulls the importer places and
-    unit-converts correctly, so a real light is attached to each. The schema lives on
-    ``MayaSceneImport._rebuild_lights`` beside the other Maya-manifest appliers, so
-    this and the plain import template share one implementation.
+    The scene's own Maya lights reach the bake as statements beside the FBX, not
+    as FBX light objects: one FBX light aborts Blender 5.1's importer outright
+    (``lamp.cycles.cast_shadow``, removed in Cycles 5.x -- geometry and all), and
+    FBX cannot represent Arnold light types at any version. Their TRANSFORMS do
+    cross, as nulls the importer places and unit-converts correctly, so each
+    statement is built on the null of its path, turned by the aim its entry
+    carries (Maya's exporter reconciles a light's axis on the way out).
+    ``MayaSceneImport.build_lights`` is the one implementation the plain import
+    shares, over every object in the file: the bake's scene holds the import
+    alone (``read_factory_settings(use_empty=True)``). A statement whose node did
+    not arrive (usually a scope that excluded it) and a light it could not build
+    are printed by name.
 
-    Returns ``{record name: object name}`` -- empty when the send carried no lights.
+    Returns the light objects built -- none when the send carried no lights.
     """
     manifest = FBX_PATH + ".manifest.json"
     try:
         from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
 
-        built = MayaSceneImport._rebuild_lights(manifest)
-        if built and os.path.isfile(manifest):
-            with open(manifest, "r", encoding="utf-8") as fh:
-                records = (json.load(fh) or {}).get("lights") or []
-            missing = {r.get("name") for r in records} - set(built)
-            if missing:
-                # The transform did not arrive -- usually a scope that excluded it.
-                print(
-                    "Scene light(s) not rebuilt (no matching object in the import): %s"
-                    % ", ".join(sorted(n for n in missing if n))
-                )
+        build = getattr(MayaSceneImport, "build_lights", None)
+        if build is None:
+            # A blendertk from before sidecar version 5 (mayatk publishes first).
+            print(
+                "This blendertk builds no version 5 light statements; baking "
+                "without the scene's lights. Update blendertk."
+            )
+            return []
+        built, notices = build(manifest, list(bpy.data.objects))
+        for notice in notices:
+            print(notice)
         return built
     except Exception:
         print("Scene-light rebuild failed; baking without them:")
         traceback.print_exc()
-        return {}
+        return []
 
 
 def lightmap_records(meshes):
@@ -365,10 +370,10 @@ def emissive_material_count():
 
 
 def light_scene():
-    """Apply the world and rebuild the scene's lights; report what actually lights the bake.
+    """Apply the world and build the scene's lights; report what actually lights the bake.
 
-    Both sources are optional and compose. Existing light objects that DID survive the FBX
-    are left untouched and simply bake alongside these.
+    Both sources are optional and compose. A light built hidden (its statement
+    says it contributes nothing) neither renders nor counts.
 
     The returned summary rides home in the manifest. Printing it is not enough: this runs
     in a headless child whose stdout the bridge only surfaces when the run *fails*, so a
@@ -410,18 +415,18 @@ def light_scene():
         % (EMISSION_STRENGTH, LightUtils.set_emission_strength(EMISSION_STRENGTH))
     )
 
-    # The scene's own lights, rebuilt from the manifest onto the empties the FBX
+    # The scene's own lights, built from their statements on the nulls the FBX
     # placed (see rebuild_scene_lights for why they travel as data).
     rebuild_scene_lights()
 
-    existing = [o for o in bpy.data.objects if o.type == "LIGHT"]
+    existing = [
+        o for o in bpy.data.objects if o.type == "LIGHT" and not o.hide_render
+    ]
     scene_light_report = {}
     if existing:
-        # Two composable primitives: the rebuild set each light's converted wattage,
-        # this rebalances the lot. Applied BEFORE reporting so the printed numbers
-        # are the ones actually baked -- Maya intensity is unitless, so the level is
-        # only meaningful as a measured result, and this is what the artist tunes
-        # SCENE_LIGHT_STRENGTH against.
+        # Two composable primitives: the build set each light's measured wattage,
+        # this scales the lot (1 keeps Maya's render). Applied BEFORE reporting so
+        # the printed numbers are the ones actually baked.
         scene_light_report = LightUtils.scale_light_energy(
             SCENE_LIGHT_STRENGTH, existing
         )

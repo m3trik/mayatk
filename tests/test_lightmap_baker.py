@@ -3450,29 +3450,33 @@ class TestIncludeSceneLighting(MayaTkTestCase):
         report = baker.stale_report()
         self.assertEqual(report.targets, (cube_b,), report.lines())
 
-    def test_the_manifest_ships_the_lights_the_bake_used(self):
-        """Its ``lights`` (drawn into the GLB's probe copies as highlights) are
-        exactly the bake's: not a light outside the Scope, and a hidden light
-        Include Hidden Lights switched on for the bake -- hidden again when the
-        manifest is written."""
+    def test_the_export_draws_the_lights_the_bake_used(self):
+        """The lights an export draws into the probe as highlights
+        (``highlight_lights``, handed to the GLB build and the FBX pass in
+        memory) are exactly the bake's: not a light outside the Scope, and a
+        hidden light Include Hidden Lights switched on for the bake -- hidden
+        again when the export reads them. The record carries no light list
+        (lightmaps 4). Changed: 2026-12-05 (the record's ``lights``)"""
         group, _cube = self._module("slShips")
         in_t, _inside = self._light("slShipsIn", parent=group)
         hid_t, _hidden = self._light("slShipsHidden", parent=group)
         cmds.setAttr(f"{hid_t}.visibility", False)
         out_t, _outside = self._light("slShipsOut")
-        # Each at its own place: the record names no light (a light's name is
-        # the scene's bookkeeping, which no reader of the record used), so a
-        # shipped light is told by where it stands. Updated: 2026-10-20
         for transform, x in ((in_t, 10.0), (hid_t, 20.0), (out_t, 30.0)):
             cmds.xform(transform, worldSpace=True, translation=(x, 0.0, 0.0))
         result, _fake = self._bake(
             [group], include_scene_lights=False, include_hidden_lights=True
         )
         self.assertTrue(result.maps, result.refused)
-        shipped = LightmapRecords._record().payload.get("lights", [])
-        self.assertFalse(any("name" in light for light in shipped), shipped)
+        self.assertNotIn("lights", LightmapRecords._record().payload)
+        drawn = LightmapRecords.highlight_lights()
+        self.assertEqual(sorted(light["name"] for light in drawn), ["slShipsHidden", "slShipsIn"])
+        for light in drawn:
+            self.assertEqual(light["light"]["type"], "SphereLight")
+            self.assertTrue(ptk.LightStatement.validate(light["light"]).ok, light)
+        # Each placed in the frame: its world matrix, meters, its own place.
         self.assertEqual(
-            sorted(round(light["position"][0]) for light in shipped), [10, 20]
+            sorted(round(light["matrix"][12], 6) for light in drawn), [0.1, 0.2]
         )
         self.assertFalse(cmds.getAttr(f"{hid_t}.visibility"), "handed back hidden")
 
@@ -5699,6 +5703,13 @@ class TestReflectionProbe(MayaTkTestCase):
             ptk.TempArtifacts("lm_probe", policy="scoped")
         ).dir_path()
 
+    def _exr(self, name, value=0.5):
+        """A small EXR named *name* in the test's folder: its path."""
+        cv2, np = _cv2()
+        path = os.path.join(self.tmp, name)
+        cv2.imwrite(path, np.full((8, 16, 3), value, np.float32))
+        return path
+
     def _room(self):
         """A 10 x 4 x 10 m room (cm) on the floor, a table in it and an
         unbaked prop on the table, off-center: ``(room, table, prop)``."""
@@ -5717,10 +5728,12 @@ class TestReflectionProbe(MayaTkTestCase):
         )
         return result, fake
 
-    def test_the_manifest_carries_the_lights_for_their_highlights(self):
-        """A lightmap holds no highlight: the bake's lights ride the manifest so
-        a reader lights their specular (Arnold's look on a metal), in the
-        file's unit: the record's one unit_scale (version 2)."""
+    def test_the_export_hands_the_lights_to_the_highlight_pass_in_the_frame(self):
+        """A lightmap holds no highlight, and the record no light (lightmaps
+        4): the export reads the bake's lights as statements, each placed by
+        its node's world matrix in the frame (meters, +Y up, row vectors), and
+        hands them to the pass that draws them into the probe. Changed:
+        2026-12-05 (the record's ``lights``, in its unit)"""
         room, table, _prop = self._room()
         spot = cmds.spotLight(intensity=3.0, coneAngle=50.0)
         cmds.xform(
@@ -5731,12 +5744,63 @@ class TestReflectionProbe(MayaTkTestCase):
         )
         self._bake([room, table])
         manifest = json.loads(LightmapRecords._record().text)
-        (light,) = manifest["lights"]
-        self.assertEqual(light["type"], "spot")
-        self.assertEqual(manifest["unit_scale"], 0.01)
-        self.assertNotIn("unit_scale", light, "stated once, by the record")
-        self.assertAlmostEqual(light["position"][1], 380.0, places=3)
-        self.assertAlmostEqual(light["direction"][1], -1.0, places=5)
+        self.assertEqual(manifest["version"], ptk.SceneRecords.LIGHTMAPS.version)
+        self.assertNotIn("lights", manifest)
+        self.assertNotIn("unit_scale", manifest)
+        (light,) = LightmapRecords.highlight_lights()
+        self.assertEqual(light["light"]["type"], "SphereLight")
+        self.assertAlmostEqual(light["light"]["shaping:cone:angle"], 25.0, places=4)
+        matrix = light["matrix"]
+        self.assertEqual(len(matrix), 16)
+        self.assertAlmostEqual(matrix[13], 3.8, places=6)  # meters
+        self.assertAlmostEqual(-matrix[9], -1.0, places=5)  # it shines down its -Z
+        (drawn,) = ptk.MeshConvert.drawn_lights([light])
+        self.assertEqual(drawn["type"], "spot")
+        self.assertAlmostEqual(drawn["position"][1], 3.8, places=6)
+
+    def test_a_z_up_scenes_lights_are_handed_upright(self):
+        """Its FBX writer turns the geometry upright ((x, y, z) to (x, z, -y)),
+        and so does each light's matrix: a lamp 3 m above a Z-up floor shines
+        down the frame's -Y. Added: 2026-12-05"""
+        cmds.upAxis(axis="z", rotateView=False)
+        self.addCleanup(cmds.upAxis, axis="y", rotateView=False)
+        cube = cmds.ls(cmds.polyCube(name="pbZCube", width=100, height=100, depth=100)[0], long=True)[0]
+        spot = cmds.spotLight(intensity=3.0, coneAngle=50.0)
+        transform = cmds.listRelatives(spot, parent=True, fullPath=True)[0]
+        cmds.xform(transform, ws=True, t=(40, -30, 300), ro=(0, 0, 0))  # its -Z: down
+        LightmapRecords.commit({_lightmap_set(cube): self._exr("pbZCube_LM.exr")})
+        (light,) = LightmapRecords.highlight_lights()
+        m = light["matrix"]
+        self.assertEqual([round(c, 6) for c in m[12:15]], [0.4, 3.0, 0.3])
+        self.assertEqual([round(-c, 6) + 0.0 for c in m[8:11]], [0.0, -1.0, 0.0])
+
+    def test_a_z_up_scenes_probe_is_recorded_upright(self):
+        """The record states +Y up, meters: a probe committed in a Z-up scene
+        is turned upright as its FBX writer turns the geometry, its box's
+        corners too. Added: 2026-12-05 (BACKLOG: a Z-up Maya scene's lightmaps
+        probe is recorded in Z-up axes)"""
+        cmds.upAxis(axis="z", rotateView=False)
+        self.addCleanup(cmds.upAxis, axis="y", rotateView=False)
+        cube = cmds.ls(cmds.polyCube(name="pbZRoom")[0], long=True)[0]
+        LightmapRecords.commit({_lightmap_set(cube): self._exr("pbZRoom_LM.exr")})
+        LightmapRecords.commit_probe(
+            self._exr("pbZRoom_Probe.exr"), (40.0, 30.0, 100.0), [[-50.0, -60.0, 0.0], [50.0, 60.0, 200.0]]
+        )
+        probe = json.loads(LightmapRecords._record().text)["probe"]
+        self.assertEqual(probe["position"], [0.4, 1.0, -0.3])
+        self.assertEqual(probe["box"], {"min": [-0.5, 0.0, -0.6], "max": [0.5, 2.0, 0.6]})
+
+    def test_a_probe_committed_in_centimeters_ships_meters_from_a_meter_scene(self):
+        """The probe keeps the unit it was committed in, and the record states
+        meters whatever the working unit is at the export. Added: 2026-12-05"""
+        cube = cmds.ls(cmds.polyCube(name="pbMRoom")[0], long=True)[0]
+        LightmapRecords.commit({_lightmap_set(cube): self._exr("pbMRoom_LM.exr")})
+        LightmapRecords.commit_probe(self._exr("pbMRoom_Probe.exr"), (40.0, 150.0, -20.0))
+        cmds.currentUnit(linear="m")
+        self.addCleanup(cmds.currentUnit, linear="cm")
+        probe = json.loads(LightmapRecords._record().text)["probe"]
+        self.assertEqual(probe["position"], [0.4, 1.5, -0.2])
+        self.assertIsNone(probe["box"])
 
     def test_a_bake_captures_the_room_over_what_moves_and_records_it(self):
         room, table, prop = self._room()
@@ -5775,18 +5839,22 @@ class TestReflectionProbe(MayaTkTestCase):
             self.assertAlmostEqual(got, want, delta=1.0)
 
         manifest = json.loads(LightmapRecords._record().text)
-        # Carried to the GLB in the record's shape: its box {min, max}, its unit
-        # the record's one unit_scale.
+        # Carried to the GLB in the record's shape: its box {min, max}, in
+        # meters (lightmaps 4: the frame, no unit of its own).
+        meters = ptk.LightmapRecord._point
         self.assertEqual(
             manifest["probe"],
             {
                 "map": probe["map"],
-                "position": probe["position"],
-                "box": {"min": [x0, y0, z0], "max": [x1, y1, z1]},
+                "position": meters([c * 0.01 for c in probe["position"]]),
+                "box": {
+                    "min": meters([c * 0.01 for c in (x0, y0, z0)]),
+                    "max": meters([c * 0.01 for c in (x1, y1, z1)]),
+                },
             },
             "the manifest carries it to the GLB",
         )
-        self.assertEqual(manifest["unit_scale"], probe["unit_scale"])
+        self.assertNotIn("unit_scale", manifest)
         deps = {d["map"]: d for d in LightmapRecords.lightmap_dependencies()}
         self.assertEqual(deps[probe["map"]]["objects"], [], "the scene's, no object's")
         self.assertTrue(deps[probe["map"]]["path"], "a GLB build finds it")

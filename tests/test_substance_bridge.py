@@ -168,6 +168,24 @@ class TestParseScriptHeader(unittest.TestCase):
         self.assertEqual(SubstanceBridge.parse_template(self._write("s.py", "this is not python {{[\n")), expected)
         self.assertEqual(SubstanceBridge.parse_template(Path(self.tmpdir) / "nope.py"), expected)
 
+    def test_a_script_saved_in_another_encoding_still_lists_its_header(self):
+        """A header is ASCII: one cp1252 letter in a comment never breaks the
+        list (sending the script names the fix)."""
+        path = Path(self.tmpdir) / "cp1252.py"
+        path.write_bytes(b'# caf\xe9\nWORKS_ON = "new"\nBRIDGE_MODES = ("send_to", "roundtrip")\n')
+        meta = SubstanceBridge.parse_template(path)
+        self.assertEqual((meta["WORKS_ON"], meta["BRIDGE_MODES"]), ("new", (SEND_TO, ROUND_TRIP)))
+
+
+    def test_a_script_saved_as_utf16_lists_with_the_defaults(self):
+        """A UTF-16 file reads as text full of null bytes, which ``ast.parse``
+        raises on as ``ValueError`` before Python 3.12 (the hosts' Python): it
+        lists with the defaults, as any script that does not parse, and never
+        raises out of the list."""
+        path = Path(self.tmpdir) / "u16.py"
+        path.write_bytes('WORKS_ON = "new"\n'.encode("utf-16"))
+        self.assertEqual(SubstanceBridge.parse_template(path), dict(_TEMPLATE_DEFAULTS, BRIDGE_MODES=(SEND_TO,)))
+
 
 class _OwnConnection:
     """A Painter this bridge launched, as its registry holds it."""
@@ -570,6 +588,21 @@ class TestPreflightRefusals(unittest.TestCase):
             mine.mkdir(parents=True)
             (mine / "broken.py").write_text("def broken(:\n", encoding="utf-8")
             self.assertFalse(self.bridge._preflight([], self._request("broken")))
+
+    def test_a_script_not_saved_as_utf8_is_refused_naming_the_fix(self):
+        """Never read past the letter here: inside a string literal it would
+        run a wrong script."""
+        from unittest import mock
+
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, root, True)
+        with mock.patch.dict(os.environ, {ptk.UserConfig.CONFIG_ROOT_ENV_VAR: str(root)}):
+            mine = ptk.ScriptTemplate.user_dir("substance")
+            mine.mkdir(parents=True)
+            (mine / "cp1252.py").write_bytes(b'# caf\xe9\nWORKS_ON = "project"\n')
+            with self.assertLogs(self.bridge.logger, "ERROR") as logs:
+                self.assertFalse(self.bridge._preflight([], self._request("cp1252")))
+        self.assertIn("is not saved as UTF-8: save it as UTF-8 and send again.", "\n".join(logs.output))
 
     def test_a_missing_script_or_mesh_is_refused(self):
         self.assertFalse(self.bridge._preflight([], self._request("no_such_script")))

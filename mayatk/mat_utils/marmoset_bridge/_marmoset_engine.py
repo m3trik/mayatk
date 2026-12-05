@@ -500,7 +500,8 @@ class MarmosetEngine(ptk.Deliverer, ptk.LoggingMixin):
         source_model_path: Optional[str] = None,
         save_dir: Optional[str] = None,
     ) -> Optional[str]:
-        """Return the rendered Toolbag Python script body, or *None* on miss.
+        """Return the rendered Toolbag Python script body, or *None* (logged)
+        when the template is missing or not saved as UTF-8.
 
         *params* is a plain ``{KEY: value}`` dict merged over
         :data:`template_params.DEFAULTS` and formatted into Python-literal
@@ -521,7 +522,14 @@ class MarmosetEngine(ptk.Deliverer, ptk.LoggingMixin):
             )
             return None
 
-        body = template_path.read_text(encoding="utf-8")
+        try:
+            body = template_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            self.logger.error(
+                f"Template '{template_path}' is not saved as UTF-8: save it as UTF-8 "
+                "and send again."
+            )
+            return None
 
         merged = template_params.TemplateParams.defaults()
         merged.update(params or {})

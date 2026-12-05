@@ -428,8 +428,8 @@ class SubstanceEngine(ptk.HandoffBridge):
         return objects
 
     def _preflight(self, objects, request) -> bool:
-        """Refuse before exporting: a script that is missing, does not compile,
-        or does not run in the requested mode."""
+        """Refuse before exporting: a script that is missing, is not saved as
+        UTF-8, does not compile, or does not run in the requested mode."""
         template_path = SubstanceEngine.template_path(request.template)
         if not template_path.is_file():
             available = sorted(p.stem for p in self.list_templates())
@@ -439,6 +439,11 @@ class SubstanceEngine(ptk.HandoffBridge):
             compile(template_path.read_text(encoding="utf-8-sig"), str(template_path), "exec")
         except SyntaxError as e:
             self.logger.error(f"{template_path.name} does not compile (line {e.lineno}): {e.msg}")
+            return False
+        except UnicodeDecodeError:
+            self.logger.error(
+                f"Template '{template_path}' is not saved as UTF-8: save it as UTF-8 and send again."
+            )
             return False
         meta = self.parse_template(template_path)
         if request.mode != SEND_TO and request.mode not in meta["BRIDGE_MODES"]:
@@ -1352,11 +1357,13 @@ class SubstanceEngine(ptk.HandoffBridge):
         Parsing uses :func:`ast.literal_eval`, so a broken script can't
         import-crash the others. Each parsed value is type-checked against
         :data:`_TEMPLATE_TYPES`; a mismatch is logged and the default is used.
+        A file saved in another encoding still parses: a header is ASCII, so a
+        character that does not decode as UTF-8 (in a comment) is replaced.
         """
         out: Dict[str, Any] = dict(_TEMPLATE_DEFAULTS)
         try:
-            tree = ast.parse(template_path.read_text(encoding="utf-8-sig"))
-        except (OSError, SyntaxError) as e:
+            tree = ast.parse(template_path.read_text(encoding="utf-8-sig", errors="replace"))
+        except (OSError, SyntaxError, ValueError) as e:  # ValueError: a null byte (a UTF-16 file), before Python 3.12
             logger.warning("Could not parse script %s: %s", template_path, e)
             return out
         for node in tree.body:

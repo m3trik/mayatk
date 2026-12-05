@@ -99,7 +99,8 @@ class TaskManager(
 
         The build is :class:`pythontk.GlbPipeline` -- the SAME chain the WebXR
         preview publishes through -- handed this run's dials: where the maps
-        live NOW (:meth:`_lightmap_search_dirs`) and the GLB's half of the
+        live NOW (:meth:`_lightmap_search_dirs`), the lights its probe draws
+        as highlights (:meth:`_highlight_lights`) and the GLB's half of the
         panel's texture rows (:meth:`pythontk.ExportRun.glb_texture_params`, the
         method the preview resolves the same rows with). Everything else the
         GLB states -- every material, the handoff, the lighting choices -- it
@@ -137,6 +138,10 @@ class TaskManager(
                 # GLB Key Tolerance: the deviation bound, or None for the
                 # converter's per-frame keys.
                 key_tolerance=self.run.glb_key_tolerance,
+                # The lights its probe draws as highlights, in memory (the
+                # record carries none); the build names each light it leaves
+                # out of the GLB, once.
+                lights=self._highlight_lights(),
                 progress=lambda message: self._report_progress(None, None, message),
                 logger=self.logger,
             )

@@ -112,19 +112,17 @@ class TestKnownProducers(MayaTkTestCase):
 
 
 class TestRecordUnits(MayaTkTestCase):
-    """Every record ships its lengths in the file's unit -- the export's
-    target, which the Scene Exporter makes the working unit before it runs the
-    producers (``set_linear_unit``) -- with ``unit_scale`` beside them, whatever
-    unit the scene's tools ran in; a record in glTF's frame (articulation v2)
-    ships metres.
+    """Every record with a length states it in glTF's frame -- meters, no
+    ``unit_scale`` (lightmaps v4, shadows v4, articulation v2) -- whatever unit
+    the scene's tools ran in and whatever the export works in (the Scene
+    Exporter's Units row switches the working unit before the producers run).
 
     A value read in one unit and labeled with another shipped a meter
     export's lights 100x too far (2026-10-17). Each measured producer's
     fixture builds one physical scene, runs its tool under (cm, deg) and under
-    (m, rad), and produces the record under both: each record's
-    ``unit_scale`` is its export's unit, and its metres (:meth:`_in_metres`)
-    are the same in all four. Its fixtures also build the scene every
-    producer's record is checked against its declaration on.
+    (m, rad), and produces the record under both: the four records are the
+    same. Its fixtures also build the scene every producer's record is
+    checked against its declaration on.
     Added: 2026-10-17
     """
 
@@ -155,13 +153,13 @@ class TestRecordUnits(MayaTkTestCase):
         produced = {spec.key for spec in FbxUtils.PRODUCERS}
         self.assertEqual(produced, set(self.UNITLESS) | set(self._fixtures()))
 
-    def test_the_lightmap_record_is_in_the_file_unit_whatever_the_units(self):
+    def test_the_lightmap_record_states_meters_whatever_the_units(self):
         self._assert_invariant(ptk.SceneRecords.LIGHTMAPS.key)
 
-    def test_the_shadow_record_is_in_the_file_unit_whatever_the_units(self):
+    def test_the_shadow_record_states_meters_whatever_the_units(self):
         self._assert_invariant(ptk.SceneRecords.SHADOWS.key)
 
-    def test_the_articulation_record_is_in_the_file_unit_whatever_the_units(self):
+    def test_the_articulation_record_states_meters_whatever_the_units(self):
         self._assert_invariant(ptk.SceneRecords.ARTICULATION.key)
 
     def test_every_record_a_producer_makes_is_one_its_declaration_reads(self):
@@ -298,63 +296,22 @@ class TestRecordUnits(MayaTkTestCase):
                 record = producer(FbxUtils.export_context())
                 self.assertIsNotNone(record, f"{key}: the fixture made no record")
                 payload = json.loads(record.text)
-                unit = ptk.MathUtils.metres_per_unit(produced[0])
-                self._assert_unit_scale(payload, unit, f"{key} {authored + produced}")
-                payloads[authored + produced] = self._in_metres(
-                    key, payload, unit, ptk.MathUtils.metres_per_unit(authored[0])
-                )
+                self._assert_no_unit_scale(payload, f"{key} {authored + produced}")
+                payloads[authored + produced] = payload
         reference = payloads[("cm", "deg", "cm", "deg")]
-        for units, metres in payloads.items():
-            self._assert_same(reference, metres, f"{key} {units}")
+        for units, payload in payloads.items():
+            self._assert_same(reference, payload, f"{key} {units}")
         return reference
 
-    def _assert_unit_scale(self, payload, unit, where):
-        """Every ``unit_scale`` in *payload* is the file's: *unit* metres."""
+    def _assert_no_unit_scale(self, payload, where):
+        """*payload* states no ``unit_scale``: its lengths are meters."""
         if isinstance(payload, dict):
-            if "unit_scale" in payload:
-                self.assertAlmostEqual(payload["unit_scale"], unit, msg=where)
+            self.assertNotIn("unit_scale", payload, where)
             for k, v in payload.items():
-                self._assert_unit_scale(v, unit, f"{where}.{k}")
+                self._assert_no_unit_scale(v, f"{where}.{k}")
         elif isinstance(payload, list):
             for i, v in enumerate(payload):
-                self._assert_unit_scale(v, unit, f"{where}[{i}]")
-
-    @staticmethod
-    def _in_metres(key, payload, unit, rig=1.0):
-        """*payload* as its readers take it, in metres: the lights through the
-        GLB's own conversion, every other length times its ``unit_scale`` --
-        the articulation record is in metres already (v2: glTF's frame).
-        A shadow plane's ``source_ramp`` is one unit of its rig, *rig*
-        metres, whatever the file's unit: it comes back in rig units."""
-        import copy
-
-        out = copy.deepcopy(payload)
-        if key == ptk.SceneRecords.LIGHTMAPS.key:
-            # Version 2: one unit_scale for the probe and the lights alike.
-            scale = out.pop("unit_scale", 1.0)
-            out["lights"] = ptk.MeshConvert.lights_in_metres(out.get("lights"), scale)
-            probe = out.get("probe") or {}
-            probe["position"] = [c * scale for c in probe.get("position") or []]
-            box = probe.get("box") or {}
-            probe["box"] = {k: [c * scale for c in box[k]] for k in box}
-        elif key == ptk.SceneRecords.SHADOWS.key:
-            scale = out.pop("unit_scale")
-            for plane in out["planes"]:
-                for name in (
-                    "ground",
-                    "radius",
-                    "height",
-                    "source_size",
-                    "fade_height",
-                ):
-                    plane[name] *= scale
-                plane["source_ramp"] *= scale / rig
-                if plane.get("horizon"):
-                    plane["horizon"]["bounds"] = [
-                        c * scale for c in plane["horizon"]["bounds"]
-                    ]
-                    plane["horizon"]["height_scale"] *= scale
-        return out
+                self._assert_no_unit_scale(v, f"{where}[{i}]")
 
     def _assert_same(self, want, got, where):
         if isinstance(want, dict):
@@ -394,16 +351,14 @@ class TestRecordUnits(MayaTkTestCase):
 
     # ------------------------------------------------------------ fixtures
     def _lightmaps(self, units):
-        """A marked bench, a recorded probe, and a spot and an area light."""
+        """A marked bench and a recorded probe (a v4 record states no light:
+        the highlight pass is handed the export's lights)."""
         import os
 
         from mayatk.light_utils.lightmap_baker.lightmap_records import (
             LightmapRecords,
         )
 
-        _arnold = __import__("mayatk").Plugins.available("mtoa")
-        if _arnold:
-            __import__("mayatk").Plugins.load("mtoa")
         bench = cmds.polyCube(name="Bench", width=200, height=90, depth=80)[0]
         self._set_units(units)
         lightmap = os.path.join(self.tmp, "Bench_Lightmap.exr")
@@ -419,21 +374,6 @@ class TestRecordUnits(MayaTkTestCase):
             self._here((0.0, 1.2, 0.5)),
             [self._here((-2.0, 0.0, -1.0)), self._here((2.0, 2.5, 1.5))],
         )
-        spot = cmds.shadingNode("spotLight", asLight=True)
-        cmds.xform(
-            spot, worldSpace=True, translation=self._here((0.4, 3.0, -0.2))
-        )
-        cmds.xform(spot, worldSpace=True, rotation=[self._deg(-90.0), 0.0, 0.0])
-        cmds.setAttr(f"{spot}.coneAngle", self._deg(40.0))
-        cmds.setAttr(f"{spot}.penumbraAngle", self._deg(10.0))
-        cmds.setAttr(f"{spot}.intensity", 2.0)
-        shape = cmds.listRelatives(spot, shapes=True, fullPath=True)[0]
-        if cmds.attributeQuery("aiRadius", node=shape, exists=True):
-            cmds.setAttr(f"{shape}.aiRadius", 5.0)  # a plain float: centimeters
-        area = cmds.shadingNode("areaLight", asLight=True)
-        cmds.xform(area, worldSpace=True, translation=self._here((0.1, 1.2, 2.5)))
-        cmds.xform(area, scale=(125, 8, 1))
-        cmds.setAttr(f"{area}.intensity", 3.0)
 
     def _shadows(self, units):
         """A shadow rig on a box, lit from above and to the side. The last
@@ -2445,6 +2385,14 @@ class TestFinishDeliverable(QuickTestCase):
             (["D:/maps"], "", []),
         )
         self.assertTrue(any("files not resolved (no scene)" in line for line in logs.output))
+
+    def test_the_export_lights_reach_the_highlight_pass(self):
+        """The lights a delivery draws into its probe are handed over in
+        memory (lightmaps 4: the record carries none). Added: 2026-12-05"""
+        lights = [{"name": "key", "light": {"type": "SphereLight"}, "matrix": [0.0] * 16}]
+        with patch.object(ptk.MeshConvert, "finish_fbx_deliverable", return_value={}) as finish:
+            FbxUtils.finish_deliverable("room.fbx", lights=lights)
+        self.assertEqual(finish.call_args.kwargs.get("lights"), lights)
 
 
 

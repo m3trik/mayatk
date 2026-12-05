@@ -169,6 +169,15 @@ class MayaExportMixin:
 
         return LightmapRecords.search_dirs()
 
+    def highlight_lights(self) -> List[Dict[str, Any]]:
+        """The lights a GLB build draws into the probe as highlights
+        (:class:`pythontk.PreviewBridge` hook): the read the Scene Exporter
+        hands its own build (:meth:`LightmapRecords.highlight_lights`), so a
+        preview draws the highlights the deliverable does."""
+        from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
+
+        return LightmapRecords.highlight_lights()
+
     #: What the USD carrier does with an instanced selection. USD leaves Maya FLAT
     #: (``exportInstances`` off -- see :class:`UsdUtils`: the native instancing
     #: collapses material export), so shape sharing does not survive the hop and
@@ -669,7 +678,12 @@ class MayaExportMixin:
 
         Params map where USD has a native answer and are reported where it has
         none: ``INCLUDE_MATERIALS`` off is ``shadingMode='none'`` (no strip
-        duplicates needed); ``INCLUDE_ANIMATION`` samples only the frames that
+        duplicates needed); ``INCLUDE_LIGHTS``, where the send says it is off,
+        filters the light types out (``filterTypes``: each light's shape is
+        left out and its transform written as a plain Xform, its children
+        kept, the FBX route's null; mayaUsd's ``excludeExportTypes``
+        ``Lights`` drops the transform and everything under it, both measured
+        on 0.30); ``INCLUDE_ANIMATION`` samples only the frames that
         carry motion (:meth:`UsdUtils.sampling_frame_range` -- ``frameRange`` is a
         direct multiplier on export cost); ``EMBED_TEXTURES`` / ``TRIANGULATE``
         have no USD export flag and are logged as inert rather than silently
@@ -681,6 +695,14 @@ class MayaExportMixin:
                 "useRegistry" if bool(params.get("INCLUDE_MATERIALS", True)) else "none"
             ),
         )
+        if not bool(params.get("INCLUDE_LIGHTS", True)):
+            from mayatk.core_utils.plugins._plugins import Plugins
+            from mayatk.light_utils._light_utils import LightUtils
+
+            # Maya's lights are a ``light``; Arnold's, locators, are named
+            # where they exist (mayaUsd warns of a type it does not know).
+            arnold = LightUtils.ARNOLD_LIGHT_TYPES if Plugins.is_loaded("mtoa") else ()
+            options["filterTypes"] = ["light", *arnold]
         if self._includes_animation(params):
             frame_range = UsdUtils.sampling_frame_range(transforms)
             if frame_range:
@@ -703,8 +725,8 @@ class MayaExportMixin:
 
         The USD twin of :meth:`_export_fbx`. No strip path: ``INCLUDE_MATERIALS``
         off exports with ``shadingMode='none'``, so the originals are never
-        touched. The ``data_export`` carrier joins the export set exactly as it
-        does for FBX.
+        touched. No ``data_export`` carrier rides it (:meth:`UsdUtils.export`
+        leaves every one out): the records travel with the FBX route.
 
         Refuses an instanced selection unless :attr:`usd_flattens_instances`:
         the export is flat (see :attr:`UsdUtils._DEFAULT_EXPORT_OPTIONS`), so
@@ -746,13 +768,6 @@ class MayaExportMixin:
             stagers=self._export_stagers(),
         ):
             options = self._usd_options(params, transforms)
-            carrier = self._data_export_carrier()
-            if carrier:
-                self.logger.warning(
-                    "The data_export carrier rides the USD payload as custom attributes; "
-                    "whether the target reads them as userProperties is not yet verified "
-                    "on this route."
-                )
             prior = cmds.ls(selection=True, long=True) or []
 
             Path(usd_path).parent.mkdir(parents=True, exist_ok=True)
@@ -760,7 +775,7 @@ class MayaExportMixin:
             try:
                 UsdUtils.export(
                     file_path=usd_path,
-                    objects=list(transforms) + carrier,
+                    objects=list(transforms),
                     options=options,
                     selection_only=True,
                 )

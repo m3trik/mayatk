@@ -163,6 +163,27 @@ class TestLightsFromGeometry(MayaTkTestCase):
             aim_y = -matrix[9]  # a Maya light emits down its local -Z
             self.assertLess(aim_y, -0.9, f"{transform} aims {aim_y:.3f}, not down")
 
+    def test_a_coplanar_ceiling_grid_aims_down_in_a_z_up_scene(self):
+        """With no floor the center lies in the plates' plane, so the scene's
+        up axis alone says which way is down: Z in a Z-up scene."""
+        self.addCleanup(cmds.upAxis, axis="y", rotateView=False)
+        cmds.upAxis(axis="z", rotateView=False)
+        plates = []
+        for i, (x, y, z) in enumerate(
+            [(-200, 0, 390.0), (200, 0, 390.0001), (-200, 400, 389.9999), (200, 400, 390.0001)]
+        ):
+            cube = cmds.polyCube(
+                name=f"t{i}", width=372.0, height=72.0, depth=10.0, constructionHistory=False
+            )[0]
+            cmds.xform(cube, translation=(x, y, z), worldSpace=True)
+            plates.append(cube)
+        created = mtk.LightUtils.lights_from_geometry(plates)
+        self.assertEqual(len(created), 4)
+        for transform in created:
+            matrix = cmds.xform(transform, query=True, matrix=True, worldSpace=True)
+            aim_z = -matrix[10]  # a Maya light emits down its local -Z
+            self.assertLess(aim_z, -0.9, f"{transform} aims {aim_z:.3f} along Z, not down")
+
     def test_face_selection_sizes_the_emitter_to_the_lens(self):
         """The whole point of components: housing is not the emitter."""
         self._floor()
@@ -726,7 +747,8 @@ class TestSpecularLights(MayaTkTestCase):
         self.assertAlmostEqual(light["intensity"], 3.0, places=5)
 
     def _shipped(self, unit):
-        """The lights in meters, as a GLB carries them, read under *unit*."""
+        """The lights in meters, as a light layer's capture draws them, read
+        under *unit*."""
         import pythontk as ptk
 
         cmds.currentUnit(linear=unit)
@@ -736,10 +758,11 @@ class TestSpecularLights(MayaTkTestCase):
             cmds.currentUnit(linear="cm")
 
     def test_the_lights_ship_the_same_whatever_the_working_unit(self):
-        # An export switches Maya's working unit (the Scene Exporter's
-        # set_linear_unit) before the manifest is produced. Measured on a
-        # production export in meters: centimeter positions labeled meters,
-        # every light 100x too far and the tray rims' highlights gone.
+        # A scene's working unit may be any (the Scene Exporter's Units row
+        # switches it for an export). Measured on a production export in
+        # meters, when the lightmap record carried these lights: centimeter
+        # positions labeled meters, every light 100x too far and the tray
+        # rims' highlights gone.
         _arnold_loadable()
         spot = self._light(
             "spotLight", (40, 300, -20), rot=(-90, 0, 0), intensity=2.0, coneAngle=40.0

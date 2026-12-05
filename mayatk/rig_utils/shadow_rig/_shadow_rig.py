@@ -110,8 +110,6 @@ class ShadowRig(ptk.LoggingMixin):
     DEFAULT_SOURCE_NAME = "shadow_source"
     #: Where a new source stands when there is nothing to measure (:meth:`source_position`).
     DEFAULT_SOURCE_POSITION = (5, 10, 5)
-    # Lift above the ground plane to avoid z-fighting (build + expression).
-    GROUND_OFFSET = 0.01
     # The RenderOpacity preset's attr: the plane's authored opacity, which the
     # material multiplies the silhouette by (with the preview fade).
     OPACITY_ATTR = "opacity"
@@ -896,7 +894,7 @@ class ShadowRig(ptk.LoggingMixin):
         cmds.setAttr(
             f"{self.shadow_plane}.translate",
             center_x,
-            self.ground_height + self.GROUND_OFFSET,
+            self.ground_height + self._ground_lift(Units.working()),
             center_z,
             type="double3",
         )
@@ -1479,7 +1477,7 @@ float $cw = 0.5 * ($w0 + $w1) * $wid;
 
 {self.shadow_plane}.translateX = $Sx + $ux * $cu + $wx * $cw;
 {self.shadow_plane}.translateZ = $Sz + $uz * $cu + $wz * $cw;
-{self.shadow_plane}.translateY = $Gy + {self.GROUND_OFFSET};
+{self.shadow_plane}.translateY = $Gy + {self._ground_lift(Units.working())!r};
 {self.shadow_plane}.rotateY = rad_to_deg(atan2($ux, $uz));
 {self.shadow_plane}.scaleZ = max(1e-4, ($uHi - $uLo) / $size);
 {self.shadow_plane}.scaleX = max(1e-4, ($w1 - $w0) * $wid / $size);
@@ -1493,14 +1491,15 @@ float $cw = 0.5 * ($w0 + $w1) * $wid;
         return f"""
 // Opacity: a shadow lightens as it elongates past its footprint (more
 // penumbra, more fill light), vanishes when the source drops below the
-// target, and fades as the target rises off the ground.
+// target (ramping in over the record's source_ramp, in the rig's unit), and
+// fades as the target rises off the ground.
 float $intensity = {self.shadow_plane}.shadowIntensity;
 float $power = {self.shadow_plane}.falloffPower;
 float $fadeH = {self.shadow_plane}.fadeHeight;
 
 float $stretch = max(1.0, $len / max(1e-4, 2.0 * $r));
 float $distOpacity = $intensity / max(0.001, pow($stretch, $power));
-float $heightFade = clamp(0.0, 1.0, $Ly - $Cy);
+float $heightFade = clamp(0.0, 1.0, ($Ly - $Cy) / {self._source_ramp(Units.working())!r});
 float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH));
 
 {self._fade_plug(self.shadow_plane)} = clamp(0.0, 1.0, $distOpacity * $heightFade * $riseFade);
@@ -2544,7 +2543,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         """The ``shadows`` record for this scene, or ``None`` when it
         has no shadow planes -- the ``ptk.SceneRecords.SHADOWS`` producer
         (``FbxUtils.PRODUCERS``).  It reads the planes' stamps, and writes one
-        kind of file: every plane carries its horizon map (v3), so a plane with
+        kind of file: every plane carries its horizon map, so a plane with
         none has it baked here, and an export re-bakes one whose targets'
         geometry changed (:meth:`bake_horizon_maps`).  A plane that still has
         none (its targets gone) is left out, and one whose map could not be
@@ -2555,7 +2554,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         :meth:`retire_v2_fade`).  The payload joins
         Unity-side by GameObject name (unitytk's ``ShadowPlaneImporter``):
 
-        ``{"version": 3, "unit_scale": <m per unit>, "planes": [...]}``
+        ``{"version": 4, "planes": [...]}``, every length in meters, +Y up
 
         with one :meth:`plane_record` per plane (the ``version`` is stamped by
         the declaration).  Warns about planes whose silhouette was rasterized
@@ -2607,9 +2606,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                 f"left: {', '.join(stale)}. Press Recalculate Silhouette (or "
                 "ShadowRig.refresh_silhouette) before exporting."
             )
-        return ptk.SceneRecords.SHADOWS.make(
-            {"unit_scale": ctx.unit(cls.unit_scale), "planes": records}
-        )
+        return ptk.SceneRecords.SHADOWS.make({"planes": records})
 
     @classmethod
     def _left_out_note(cls, plane, cause=None):
@@ -2656,11 +2653,26 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
 
     @staticmethod
     def unit_scale():
-        """Metres per unit of the record (its ``unit_scale``): the working
-        unit -- the one an export writes the file in, since the Scene Exporter
-        switches to its target before producing the records. Each stamp is
-        converted to it from its rig's own unit (:meth:`rig_unit`)."""
+        """Meters per working unit now: what turns a point read in the
+        working unit (``xform -t``) into the record's meters
+        (:meth:`plane_fade`). The record's own lengths are meters, each stamp
+        converted from its rig's unit (:meth:`rig_unit`)."""
         return Units.metres_per("working")
+
+    @staticmethod
+    def _ground_lift(unit):
+        """How far over its ground the quad sits, in *unit* (a rig's): the
+        record's ``ptk.ShadowRecord.GROUND_LIFT`` (meters), which every
+        reader lifts by."""
+        return ptk.ShadowRecord.GROUND_LIFT / Units.metres_per(unit)
+
+    @staticmethod
+    def _source_ramp(unit):
+        """The source's rise over the contact the preview's fade ramps in
+        over, in *unit* (a rig's): the record's
+        ``ptk.ShadowRecord.SOURCE_RAMP`` (meters), which every reader ramps
+        over."""
+        return ptk.ShadowRecord.SOURCE_RAMP / Units.metres_per(unit)
 
     @classmethod
     def rig_unit(cls, plane):
@@ -2701,11 +2713,12 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
 
     @classmethod
     def plane_record(cls, plane):
-        """One plane's ``shadows`` v3 record (the engine contract in
-        ``mayatk/docs/shadow_rig_morphing.md``): the join key, the source and
-        contact nodes the engine reads at runtime, the projection model's
-        inputs and the canvas it places, the fade's terms (the source's ramp
-        the preview's: one rig unit), the horizon map, and the silhouette (its
+        """One plane's ``shadows`` v4 record (the engine contract in
+        ``mayatk/docs/shadow_rig_morphing.md``), every length in meters: the
+        join key, the source and contact nodes the engine reads at runtime,
+        the projection model's inputs and the canvas it places, the fade's
+        terms (the source's ramp ``ptk.ShadowRecord.SOURCE_RAMP``, which the
+        preview ramps over too), the horizon map, and the silhouette (its
         image, atlas tile and whether a reader draws it: the rig's type). Works off the stamps, so it needs no Python instance and
         survives a rig built in an earlier session.  One entry of the scene
         record :meth:`export_record` produces; a plane not yet baked has no
@@ -2716,21 +2729,26 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         contact = cls._plane_contact(plane)
         directional = bool(source) and cls.source_is_directional(source)
         size = float(attr(plane, "sourceSize", 0.0) or 0.0)
-        # The stamps' unit -> the record's (the working one, :meth:`unit_scale`).
-        factor = Units.convert(1.0, cls.rig_unit(plane), "working")
+        # The stamps' unit (the rig's) -> the record's meters, to the
+        # nanometer: a centimeter rig keeps the precision its stamps have.
+        factor = Units.metres_per(cls.rig_unit(plane))
+
+        def metres(value):
+            return round(float(value) * factor, 9)
+
         height = float(attr(plane, "objectHeight", 0.0))
         record = {
             "name": CoreUtils.leaf_name(plane),
             "intensity": round(float(attr(plane, "shadowIntensity", 1.0)), 4),
             "source": CoreUtils.leaf_name(source) if source else "",
             "source_type": "directional" if directional else "point",
-            "source_size": 0.0 if directional else round(size * factor, 6),
+            "source_size": 0.0 if directional else metres(size),
             "source_angle": round(size, 6) if directional else 0.0,
             "follow_source": bool(attr(plane, cls.FOLLOW_ATTR, True)),
             "contact": CoreUtils.leaf_name(contact) if contact else "",
-            "ground": round(float(attr(plane, "groundHeight", 0.0)) * factor, 6),
-            "radius": round(float(attr(plane, "footprintRadius", 0.0)) * factor, 6),
-            "height": round(height * factor, 6),
+            "ground": metres(attr(plane, "groundHeight", 0.0)),
+            "radius": metres(attr(plane, "footprintRadius", 0.0)),
+            "height": metres(height),
             "max_stretch": round(
                 float(
                     attr(plane, "maxStretch", ptk.ShadowProjection.DEFAULT_MAX_STRETCH)
@@ -2745,11 +2763,9 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
                 ),
                 6,
             ),
-            "fade_height": round(
-                float(attr(plane, "fadeHeight", 2.0 * height)) * factor, 6
-            ),
-            # The preview ramps the source in over one unit of the rig.
-            "source_ramp": round(factor, 6),
+            "fade_height": metres(attr(plane, "fadeHeight", 2.0 * height)),
+            # The preview ramps the source in over it too (the expression).
+            "source_ramp": ptk.ShadowRecord.SOURCE_RAMP,
         }
         record["canvas"] = [
             round(float(attr(plane, a, d)), 6)
@@ -3085,9 +3101,10 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             texture=atlas or cls._plane_attr(plane, cls._HORIZON_TEX_ATTR, ""),
             size=ints[0],
             spans=ints[1],
-            # Baked in Maya's internal unit (:meth:`bake_horizon`).
-            bounds=Units.convert(floats[:4], "internal", "working"),
-            height_scale=Units.convert(floats[4], "internal", "working"),
+            # Baked in Maya's internal unit (:meth:`bake_horizon`); the
+            # record states meters.
+            bounds=Units.convert(floats[:4], "internal", "m"),
+            height_scale=Units.convert(floats[4], "internal", "m"),
             frame_a=cls.HORIZON_FRAME[0],
             frame_b=cls.HORIZON_FRAME[1],
             rect=cls._read_rect(plane, cls._HORIZON_RECT_ATTRS),
@@ -3776,8 +3793,8 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
     @classmethod
     def set_ground_height(cls, planes, value):
         """World Y of the floor under *planes*: the ``groundHeight`` stamp (the
-        record's ``ground``) a live expression lays the plane on, plus
-        :attr:`GROUND_OFFSET` -- for a floor that is not at 0.
+        record's ``ground``) a live expression lays the plane on, plus the
+        record's lift (:meth:`_ground_lift`) -- for a floor that is not at 0.
 
         A plane the expression no longer drives is laid on it too: a held
         ``translateY`` is set to the floor plus the offset (the stamp may be
@@ -3797,7 +3814,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
             if how == "keys":
                 cmds.keyframe(plug, edit=True, relative=True, valueChange=value - old)
             elif how is None:
-                cmds.setAttr(plug, value + cls.GROUND_OFFSET)
+                cmds.setAttr(plug, value + cls._ground_lift(cls.rig_unit(plane)))
 
         return cls._retune(
             planes,
@@ -4103,12 +4120,23 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         Returns:
             ShadowRig instance
 
+        Raises:
+            ValueError: An unknown *rig_type*, or a Z-up scene (the rig reads
+                height along Y, and its record states +Y up).
+
         Note: a failed build rolls itself back — every node created up to
         the failure (including a source locator this call created) and any
         half-written texture are removed before the exception re-raises.
         """
         if rig_type not in cls.RIG_TYPES:
             raise ValueError(f"rig_type {rig_type!r} is not one of {cls.RIG_TYPES}.")
+        if str(cmds.upAxis(query=True, axis=True)).lower() != "y":
+            # The rig reads height along Y, and its record states +Y up.
+            raise ValueError(
+                "No shadow rig: the scene is Z up, and the rig builds its plane "
+                "on a Y-up ground. Set the scene's up axis to Y (Preferences > "
+                "Settings > World Coordinate System) and build it again."
+            )
         shadow = cls(
             targets=targets,
             mode=mode,

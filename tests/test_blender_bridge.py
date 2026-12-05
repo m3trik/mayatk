@@ -542,6 +542,50 @@ class TestBlenderBridgeUsdCarrier(MayaTkTestCase):
         )
         self.assertEqual(set(cmds.ls(long=True)) - before, set())  # no residue
 
+    def test_lights_off_leaves_each_light_its_transform_on_usd(self):
+        """REGRESSION (2026-12-05 review): Include Lights off still shipped every
+        light on the USD route (blendertk's maps it to ``export_lights``). Off,
+        each light's shape is left out and its transform crosses as a plain
+        Xform, its children kept: the FBX route's null. mayaUsd's own
+        ``excludeExportTypes`` ``Lights`` drops the transform and everything
+        under it (measured on 0.30), so the bridge filters the light types."""
+        from pxr import Usd, UsdLux
+
+        from mayatk.env_utils.usd import UsdUtils
+
+        UsdUtils.load_plugin()
+        lamp = cmds.listRelatives(cmds.pointLight(), parent=True, fullPath=True)[0]
+        lamp = cmds.ls(cmds.rename(lamp, "bb_lamp"), long=True)[0]
+        cmds.rename(cmds.listRelatives(lamp, shapes=True, fullPath=True)[0], "bb_lampShape")
+        cmds.parent(cmds.polyCube(name="bb_bulb")[0], lamp)
+        roots = [lamp]
+        try:  # an Arnold light too, where Arnold loads
+            cmds.loadPlugin("mtoa", quiet=True)
+            import mtoa.utils as mutils
+
+            disk = mutils.createLocator("aiAreaLight", asLight=True)[1]
+            roots.append(cmds.ls(cmds.rename(disk, "bb_disk"), long=True)[0])
+        except (RuntimeError, ImportError):
+            pass
+        store = ptk.TempArtifacts("mtk_bb_lights_off", policy="scoped")
+        self.addCleanup(store.cleanup)
+        for on in (True, False):
+            path = store.path(extension=".usda")
+            self.bridge._export_usd(roots, path, {"CARRIER": "usd", "INCLUDE_LIGHTS": on})
+            stage = Usd.Stage.Open(path)
+            lit = [str(p.GetPath()) for p in stage.Traverse() if p.HasAPI(UsdLux.LightAPI)]
+            with self.subTest(include_lights=on):
+                if on:
+                    self.assertIn("/bb_lamp/bb_lampShape", lit)
+                    continue
+                self.assertEqual(lit, [])
+                self.assertEqual(stage.GetPrimAtPath("/bb_lamp").GetTypeName(), "Xform")
+                self.assertEqual(stage.GetPrimAtPath("/bb_lamp/bb_bulb").GetTypeName(), "Mesh")
+                if len(roots) > 1:
+                    disk = stage.GetPrimAtPath("/bb_disk")
+                    self.assertEqual(disk.GetTypeName(), "Xform")
+                    self.assertEqual(list(disk.GetChildren()), [])
+
     def test_animation_send_samples_the_scene_range(self):
         cube = cmds.polyCube(name="bb_usd_anim")[0]
         cmds.setKeyframe(cube, attribute="translateX", time=1, value=0)
@@ -906,7 +950,7 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
             for applier in (
                 "_apply_texture_manifest(",
                 "_tag_maya_node_types(",
-                "_rebuild_lights(",
+                "build_lights(",  # ``MayaSceneImport.build_lights``, the lights applier
             ):
                 self.assertNotIn(applier, text, f"{name} re-sequences {applier}")
         text = (_TEMPLATE_DIR / "import.py").read_text(encoding="utf-8")
@@ -2515,9 +2559,9 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
         importer sets ``lamp.cycles.cast_shadow`` (removed in Cycles 5.x), so ONE
         light aborts the entire import, geometry and all (measured on 5.1.2). Its
         transform still ships as a null the importer places correctly, so the
-        manifest carries only the parameters -- the same division of labor the
-        material section uses, and the only route that can carry an ``aiAreaLight``
-        at all.
+        manifest carries the light's statement keyed by the null's path
+        (``ptk.LightTransfer``) -- the only route that can carry an
+        ``aiAreaLight`` at all.
         """
         self.assertIs(BlenderBridge().params_defaults()["INCLUDE_LIGHTS"], True)
         self.assertIs(BlenderBridge()._fbx_options({})["FBXExportLights"], False)
@@ -2529,28 +2573,25 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
         cmds.setAttr(f"{transform}.rotateX", -90)  # aim straight down
         cmds.setAttr(f"{cmds.ls(spot, long=True)[0]}.coneAngle", 60)
 
-        records = BlenderBridge()._manifest_lights([transform])
-        self.assertEqual(len(records), 1)
-        record = records[0]
-        self.assertEqual(record["name"], "bb_key")
-        self.assertEqual(record["type"], "SPOT")
-        self.assertAlmostEqual(record["spot_size"], math.radians(60), places=6)
+        entries = BlenderBridge()._manifest_lights([transform])
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry["path"], ["bb_key"])
+        self.assertEqual(entry["light"]["type"], "SphereLight")
+        self.assertAlmostEqual(entry["light"]["shaping:cone:angle"], 30.0, places=6)
         # AIM is load-bearing and measured: Maya's exporter reconciles light nodes
         # against FBX's light-axis convention, so the arriving null's ROTATION is
         # just the importer's up-axis fix -- a spot aimed down would bake sideways.
         # Maya aims down local -Z, and rotateX=-90 turns that into world -Y.
-        self.assertEqual([round(v, 6) for v in record["aim"]], [0.0, -1.0, 0.0])
-        self.assertEqual(record["axis_up"], "Y")
+        self.assertEqual([round(v, 6) for v in entry["aim"]], [0.0, -1.0, 0.0])
+        self.assertEqual(entry["axis_up"], "Y")
+        # The entry is the one pythontk declares: it reads back whole.
+        self.assertEqual(ptk.LightTransfer.read([entry]), ([entry], []))
 
-    def test_light_type_map_and_energy_anchor(self):
-        """Types Cycles cannot express are skipped, not silently approximated."""
-        self.assertEqual(BlenderBridge.LIGHT_TYPES["aiAreaLight"], "AREA")
-        for unsupported in ("ambientLight", "volumeLight"):
-            self.assertNotIn(unsupported, BlenderBridge.LIGHT_TYPES)
-
-        # A SUN is exempt from the wattage anchor: Maya directional intensity and
-        # Blender sun irradiance are both "1.0 = full", so it maps 1:1. Everything
-        # else converts, because Maya intensity is unitless.
+    def test_each_light_crosses_as_its_statement_through_the_factor_table(self):
+        """No wattage anchor: each light's intensity is the factor table's, in
+        UsdLux's terms (``ptk.LightFactors``), and a light the statement cannot
+        hold is named, never dropped silently."""
         sun = cmds.directionalLight(name="bb_sun")
         sun_xf = cmds.listRelatives(
             cmds.ls(sun, long=True)[0], parent=True, fullPath=True
@@ -2561,31 +2602,91 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
             cmds.ls(point, long=True)[0], parent=True, fullPath=True
         )[0]
         cmds.setAttr(f"{cmds.ls(point, long=True)[0]}.intensity", 2.0)
+        ambient = cmds.ambientLight(name="bb_amb")
+        ambient_xf = cmds.listRelatives(
+            cmds.ls(ambient, long=True)[0], parent=True, fullPath=True
+        )[0]
 
-        by_name = {
-            r["name"]: r for r in BlenderBridge()._manifest_lights([sun_xf, point_xf])
-        }
-        self.assertEqual(by_name["bb_sun"]["energy"], 2.0)
-        self.assertEqual(
-            by_name["bb_pt"]["energy"], 2.0 * BlenderBridge.WATTS_PER_INTENSITY
+        bridge = BlenderBridge()
+        with self.assertLogs(bridge.logger, level="WARNING") as caught:
+            entries = bridge._manifest_lights([sun_xf, point_xf, ambient_xf])
+        by_name = {e["path"][-1]: e["light"] for e in entries}
+        self.assertEqual(set(by_name), {"bb_sun", "bb_pt"})
+        self.assertIn("bb_amb", "\n".join(caught.output))
+        self.assertEqual(by_name["bb_sun"]["type"], "DistantLight")
+        self.assertAlmostEqual(by_name["bb_sun"]["intensity"], 2.0)
+        self.assertEqual(by_name["bb_pt"]["type"], "SphereLight")
+        self.assertAlmostEqual(
+            by_name["bb_pt"]["intensity"],
+            ptk.LightFactors.to_statement("maya", "pointLight", 2.0, normalize=True).intensity,
         )
 
-    def test_exposure_stops_fold_into_energy(self):
-        """Arnold puts most of its range in EXPOSURE, not intensity.
-
-        Reading intensity alone is off by 2**exposure -- a factor of 32 at a routine
-        exposure 5. Probed by attribute rather than node type so it is not tied to
-        one plugin's naming; a Maya-native light simply has no such attr.
-        """
+    def test_exposure_rides_the_statement_unfolded(self):
+        """Arnold puts most of its range in EXPOSURE, not intensity: the statement
+        carries both, as UsdLux does, never one folded into the other."""
         shape = cmds.ls(cmds.pointLight(name="bb_exp"), long=True)[0]
         transform = cmds.listRelatives(shape, parent=True, fullPath=True)[0]
         cmds.setAttr(f"{shape}.intensity", 1.0)
-        base = BlenderBridge()._manifest_lights([transform])[0]["energy"]
+        base = BlenderBridge()._manifest_lights([transform])[0]["light"]
 
-        cmds.addAttr(shape, longName="exposure", attributeType="double")
-        cmds.setAttr(f"{shape}.exposure", 5.0)
-        lifted = BlenderBridge()._manifest_lights([transform])[0]["energy"]
-        self.assertEqual(lifted, base * 32.0)
+        if not cmds.attributeQuery("aiExposure", node=shape, exists=True):
+            cmds.addAttr(shape, longName="exposure", attributeType="double")
+        attr = "aiExposure" if cmds.attributeQuery("aiExposure", node=shape, exists=True) else "exposure"
+        cmds.setAttr(f"{shape}.{attr}", 5.0)
+        lifted = BlenderBridge()._manifest_lights([transform])[0]["light"]
+        self.assertEqual(lifted["intensity"], base["intensity"])
+        self.assertEqual((base["exposure"], lifted["exposure"]), (0.0, 5.0))
+
+    def test_the_usd_route_spells_prims_and_keeps_the_rotation(self):
+        """Keyed by the node's path as each route's exporter writes it: FBX keeps
+        the namespace, maya-usd sanitizes every name (``lgt:key`` -> ``lgt_key``);
+        a USD prim keeps the light's rotation, so no aim rides."""
+        group = cmds.group(empty=True, name="bb_rig")
+        cmds.namespace(add="lgt")
+        point = cmds.pointLight(name="lgt:key")
+        transform = cmds.listRelatives(
+            cmds.ls(point, long=True)[0], parent=True, fullPath=True
+        )[0]
+        transform = cmds.ls(cmds.parent(transform, group)[0], long=True)[0]
+        bridge = BlenderBridge()
+        fbx = bridge._manifest_lights([transform])[0]
+        usd = bridge._manifest_lights(
+            [transform], bridge._manifest_spelling("usd"), aim=False
+        )[0]
+        self.assertEqual(fbx["path"], ["bb_rig", "lgt:key"])
+        self.assertEqual(usd["path"], ["bb_rig", "lgt_key"])
+        for key in ("aim", "right", "axis_up"):
+            self.assertIn(key, fbx)
+            self.assertNotIn(key, usd)
+
+    def test_the_usd_route_keys_each_light_by_the_prim_mayausd_writes(self):
+        """REGRESSION (2026-12-05, the light proof): mayaUsd writes a light
+        whose transform holds another child as a prim of its own beneath the
+        transform's (``/hub/hubShape``); keyed by the transform, the entry met
+        an empty in Blender and the light mayaUsd wrote went unclaimed. Every
+        entry of a USD send names a light prim of its payload, merged or not."""
+        hub = cmds.listRelatives(
+            cmds.pointLight(name="bb_hub"), parent=True, fullPath=True
+        )[0]
+        cmds.parent(cmds.group(empty=True, name="bb_hub_child"), hub)
+        solo = cmds.listRelatives(
+            cmds.spotLight(name="bb_solo"), parent=True, fullPath=True
+        )[0]
+        hub_shape = cmds.listRelatives(hub, shapes=True)[0]
+        request = types.SimpleNamespace(template="import", params={"CARRIER": "usd"})
+        payload = BlenderBridge()._produce([hub, solo], request)
+        self.addCleanup(lambda: Path(payload.primary).unlink(missing_ok=True))
+        from pxr import Usd, UsdLux
+
+        stage = Usd.Stage.Open(payload.primary)
+        lights = ptk.HandoffManifest.read(payload.primary).get("lights") or []
+        self.assertEqual(
+            sorted(entry["path"] for entry in lights),
+            [["bb_hub", hub_shape], ["bb_solo"]],
+        )
+        for entry in lights:
+            prim = stage.GetPrimAtPath("/" + "/".join(entry["path"]))
+            self.assertTrue(prim and prim.HasAPI(UsdLux.LightAPI), entry["path"])
 
     def test_light_params_get_panel_rows(self):
         """A knob that changes what the FBX carries must be visible, not implicit.
@@ -3258,10 +3359,14 @@ class TestBridgeLightManifest(MayaTkTestCase):
         return cmds.ls(transform, long=True)[0], shape
 
     def _record(self, transform):
-        records = self.bridge._manifest_lights([transform])
-        return records[0] if records else None
+        """The light's entry (``ptk.LightTransfer``), or None."""
+        entries = self.bridge._manifest_lights([transform])
+        return entries[0] if entries else None
 
-    def test_ai_exposure_on_a_native_maya_light_reaches_the_energy(self):
+    def _stated(self, transform):
+        return self._record(transform)["light"]
+
+    def test_ai_exposure_on_a_native_maya_light_reaches_the_statement(self):
         """mtoa spells it ``aiExposure`` on a NATIVE light, not ``exposure``.
 
         Exposure is in STOPS, so probing only Arnold's own spelling reads a native
@@ -3273,122 +3378,90 @@ class TestBridgeLightManifest(MayaTkTestCase):
         # either way what this test needs is its value (see _set_attr).
         self._set_attr(shape, "aiExposure", 5.0)
 
-        record = self._record(transform)
-        self.assertAlmostEqual(
-            record["energy"],
-            2.0 * 32.0 * BlenderBridge.WATTS_PER_INTENSITY,
-            places=3,
-        )
+        light = self._stated(transform)
+        self.assertEqual(light["exposure"], 5.0)
+        self.assertAlmostEqual(light["intensity"], 2.0 * 4e-4)
 
-    def test_spot_penumbra_widens_the_cone_rather_than_eating_it(self):
-        """Maya's positive penumbra falls off OUTSIDE the cone; Blender blends inward.
+    def test_a_spots_cone_is_its_half_angle_and_its_penumbra_rides_mayas_attrs(self):
+        """UsdLux's cone is the half angle; Maya's penumbra (outside the cone when
+        positive, inside when negative) has no measured counterpart yet, so it
+        rides ``attrs["maya"]`` and the far side reads the cone alone."""
+        for penumbra in (10.0, -10.0):
+            with self.subTest(penumbra=penumbra):
+                transform, _shape = self._light(
+                    "spotLight", coneAngle=40.0, penumbraAngle=penumbra
+                )
+                light = self._stated(transform)
+                self.assertAlmostEqual(light["shaping:cone:angle"], 20.0, places=5)
+                self.assertAlmostEqual(
+                    light["attrs"]["maya"]["penumbraAngle"], penumbra, places=5
+                )
 
-        Publishing the bare cone as ``spot_size`` and adding a blend carves the
-        penumbra out of the lit core instead of appending it, so every softened
-        spot bakes a smaller hotspot than Maya renders.
-        """
-        transform, _shape = self._light("spotLight", coneAngle=40.0, penumbraAngle=10.0)
-        record = self._record(transform)
-        # 40 + 2*10 = 60 degrees lit, of which the outer 20 (2*10) is the blend.
-        self.assertAlmostEqual(record["spot_size"], math.radians(60.0), places=5)
-        self.assertAlmostEqual(record["spot_blend"], 20.0 / 60.0, places=5)
-
-    def test_a_negative_penumbra_softens_inward_and_keeps_the_cone(self):
-        """Blender's own model -- the cone is unchanged, only the falloff moves in."""
-        transform, _shape = self._light(
-            "spotLight", coneAngle=40.0, penumbraAngle=-10.0
-        )
-        record = self._record(transform)
-        self.assertAlmostEqual(record["spot_size"], math.radians(40.0), places=5)
-        self.assertAlmostEqual(record["spot_blend"], 20.0 / 40.0, places=5)
-
-    def test_a_non_normalized_area_light_travels_as_radiance_not_watts(self):
-        """Maya's areaLight emits PER UNIT AREA, and the area is NOT knowable here.
-
-        Blender's ``energy`` is total watts, so the emitting area does have to ride
-        the power -- but area is a SQUARED length, and this side only has a scale in
-        Maya's working units. Multiplying here put a cm scene out by 1e4 (2500x after
-        the 2x2 local square), so what travels is the unit-independent quantity:
-        radiance, which the far side turns into watts against the lamp's real meters.
-
-        No ``energy`` at all, deliberately -- the two are alternatives, and a record
-        carrying both would let a reader pick the wrong one silently.
-        """
+    def test_a_non_normalized_area_light_states_its_radiance_and_world_plate(self):
+        """Maya's areaLight emits PER UNIT AREA with ``aiNormalize`` off: its
+        intensity is the statement's own (radiance), and the plate Arnold renders
+        -- 2 cm by the transform's world scale, measured -- is stated in meters,
+        so no squared unit is ever guessed (a cm scene once shipped 2500x)."""
         transform, shape = self._light("areaLight", intensity=1.0)
         cmds.setAttr(f"{transform}.scaleX", 5.0)
         cmds.setAttr(f"{transform}.scaleY", 4.0)
         # Pinned explicitly: with mtoa loaded a native areaLight ALSO carries
-        # aiNormalize (default ON), and that is the other branch -- so leaving it
-        # to the plugin's presence would silently test whichever one this process
-        # happened to get.
+        # aiNormalize (default ON), and that is the other branch.
         self._set_attr(shape, "aiNormalize", 0, attr_type="bool")
 
-        record = self._record(transform)
-        self.assertEqual(record["type"], "AREA")
-        self.assertNotIn("energy", record)
-        self.assertAlmostEqual(record["radiance"], 1.0, places=6)
-        # The scale is what the far side sizes the lamp from; it must not have been
-        # folded into the power on the way out.
-        self.assertEqual(record["local_size"], [2.0, 2.0])
+        light = self._stated(transform)
+        self.assertEqual(light["type"], "RectLight")
+        self.assertIs(light["normalize"], False)
+        self.assertAlmostEqual(light["intensity"], 1.0, places=6)
+        self.assertAlmostEqual(light["width"], 0.10, places=6)
+        self.assertAlmostEqual(light["height"], 0.08, places=6)
 
     def test_a_production_ceiling_fixture_does_not_bake_at_half_a_gigawatt(self):
         """Regression, pinned to the rig that produced a fully saturated lightmap.
 
         ROOM_ENV (2026-08-29): four ``areaLight`` fixtures, ``aiNormalize`` off,
         intensity 100, transform scale 179.15872 x 29.967792 in a CENTIMETER scene --
-        a 3.58 m x 0.60 m luminaire. The old path shipped
-        ``100 * 1000 W * (179.15872 * 29.967792)`` = 5.37e8 W per fixture; the return
-        manifest recorded 536899136.0 and every atlas came back pinned at 65504, the
-        half-float ceiling. The lamp's real emitting area is 2.147 m2, so the honest
-        figure is ``100 * pi * 2.147`` ~ 674 W -- and that conversion happens where
-        the meters are, which is why this side must ship radiance and nothing else.
+        a 3.58 m x 0.60 m luminaire. The old path shipped 5.37e8 W per fixture and
+        every atlas came back pinned at the half-float ceiling. Stated, the fixture
+        is its radiance and its plate in meters.
         """
         transform, shape = self._light("areaLight", intensity=100.0)
         cmds.setAttr(f"{transform}.scaleX", 179.15872)
         cmds.setAttr(f"{transform}.scaleY", 29.967792)
         self._set_attr(shape, "aiNormalize", 0, attr_type="bool")
 
-        record = self._record(transform)
-        self.assertAlmostEqual(record["radiance"], 100.0, places=6)
-        # The specific number that shipped, named so the regression cannot come back
-        # wearing a different constant.
-        self.assertNotIn("energy", record)
-        for value in record.values():
+        light = self._stated(transform)
+        self.assertAlmostEqual(light["intensity"], 100.0, places=6)
+        self.assertAlmostEqual(light["width"], 3.5831744, places=6)
+        self.assertAlmostEqual(light["height"], 0.59935584, places=6)
+        for value in light.values():
             if isinstance(value, (int, float)):
                 self.assertLess(
                     abs(value),
                     1e6,
-                    f"a light record carries {value!r}: no per-light quantity in "
-                    "this schema is legitimately that large",
+                    f"a light statement carries {value!r}: no value in it is "
+                    "legitimately that large",
                 )
 
-    def test_a_normalized_area_light_keeps_its_energy_under_scale(self):
-        """``aiNormalize`` on IS Blender's model -- total power, constant under resize.
-
-        The complement of the tests above, and the reason radiance is conditional
-        rather than unconditional: a normalized light's intensity is already a
-        total-emission figure, so re-deriving it from an area would over-brighten it
-        by exactly the factor the non-normalized case would otherwise be dim by.
-        """
+    def test_a_normalized_area_light_keeps_its_power_under_scale(self):
+        """``aiNormalize`` on: the table's factor, whatever the plate's size."""
         transform, shape = self._light("areaLight", intensity=1.0)
         cmds.setAttr(f"{transform}.scaleX", 5.0)
         cmds.setAttr(f"{transform}.scaleY", 4.0)
         self._set_attr(shape, "aiNormalize", 1, attr_type="bool")
 
-        record = self._record(transform)
-        self.assertNotIn("radiance", record)
-        self.assertAlmostEqual(
-            record["energy"], 1.0 * BlenderBridge.WATTS_PER_INTENSITY, places=3
-        )
+        light = self._stated(transform)
+        self.assertIs(light["normalize"], True)
+        self.assertAlmostEqual(light["intensity"], 1e-4, places=10)
 
     def test_a_hidden_light_is_recorded_as_hidden_not_dropped(self):
         """The reader honors the scope it is given; the BAKE owns the bake's rule.
 
         Visibility is INHERITED, so a light whose own flag is on is still off under a
-        hidden group -- the exact shape that cost a production room a full bake. What
-        changed 2026-09-17 is WHERE that is acted on: a scene transfer reads these
-        same records and must keep the light (the artist may have hidden it only to
-        clear the viewport), so the reader tags it and the bake drops it.
+        hidden group -- the exact shape that cost a production room a full bake. A
+        scene transfer reads these same entries and must keep the light (the artist
+        may have hidden it only to clear the viewport), so the reader tags it and
+        the bake drops it.
         """
         transform, _shape = self._light("pointLight", intensity=100.0)
         group = cmds.group(transform, name="bb_hidden_rig")
@@ -3396,12 +3469,19 @@ class TestBridgeLightManifest(MayaTkTestCase):
         # Re-resolve: grouping REPARENTED the light, so its old path is stale.
         transform = cmds.listRelatives(group, children=True, fullPath=True)[0]
 
-        records = self.bridge._manifest_lights([transform])
-        self.assertEqual(len(records), 1)
-        self.assertTrue(records[0]["hidden"])
+        entries = self.bridge._manifest_lights([transform])
+        self.assertEqual(len(entries), 1)
+        self.assertIs(entries[0]["hidden"], True)
+        self.assertEqual(entries[0]["path"], ["bb_hidden_rig", transform.rsplit("|", 1)[-1]])
         # ...and the bake still refuses it, with the explanation that a room
         # which baked dark needs.
-        self.assertEqual(self.bridge._contributing_lights(records), [])
+        with self.assertLogs(self.bridge.logger, level="WARNING") as caught:
+            self.assertEqual(self.bridge._contributing_lights(entries), [])
+        self.assertIn("bb_hidden_rig", "\n".join(caught.output))
+        # Include Hidden Lights: it crosses switched on.
+        on = self.bridge._contributing_lights(entries, include_hidden=True)
+        self.assertEqual(len(on), 1)
+        self.assertNotIn("hidden", on[0])
 
     def test_an_area_light_carries_its_roll_as_right(self):
         """The FBX strips a light's rotation and ``aim`` fixes only where it
@@ -3425,66 +3505,71 @@ class TestBridgeLightManifest(MayaTkTestCase):
         for got, want in zip(record["right"], (0.0, 0.0, -1.0)):
             self.assertAlmostEqual(got, want, places=5)
 
+    def test_a_z_up_scene_states_its_aim_with_its_up_axis(self):
+        """REGRESSION (2026-12-05 review): the aim and roll are the light's
+        world rows in the scene's own axes, but ``axis_up`` was always ``Y``,
+        so a Z-up scene's spot aimed straight down arrived aimed sideways
+        (turned 90 degrees about X). It arrives aimed down in a Z-up scene
+        and in a Y-up one."""
+        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
+
+        self.addCleanup(cmds.upAxis, axis="y")
+        cmds.upAxis(axis="z")
+        transform, _shape = self._light("spotLight", intensity=1.0)  # its -Z: world down
+        record = self._record(transform)
+        self.assertEqual(record["axis_up"], "Z")
+        for got, want in zip(record["aim"], (0.0, 0.0, -1.0)):
+            self.assertAlmostEqual(got, want, places=5)
+        node = cmds.ls(cmds.createNode("transform", name="bb_landed"), long=True)[0]
+        for up, down in (("z", (0.0, 0.0, -1.0)), ("y", (0.0, -1.0, 0.0))):
+            cmds.upAxis(axis=up)
+            BlenderSceneImport._orient_light(node, record)
+            m = cmds.xform(node, query=True, matrix=True, worldSpace=True)
+            for got, want in zip(m[8:11], down):
+                self.assertAlmostEqual(-got, want, places=5, msg=up)
+
     def test_a_zero_intensity_light_is_recorded_as_hidden_not_dropped(self):
         transform, _shape = self._light("pointLight", intensity=0.0)
-        records = self.bridge._manifest_lights([transform])
-        self.assertEqual(len(records), 1)
-        self.assertTrue(records[0]["hidden"])
-        self.assertEqual(self.bridge._contributing_lights(records), [])
+        entries = self.bridge._manifest_lights([transform])
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(entries[0]["hidden"])
+        self.assertEqual(
+            self.bridge._contributing_lights(entries, include_hidden=True), [],
+            "a light at zero power lights nothing, switched on or not",
+        )
 
     def test_a_contributing_light_carries_no_hidden_key_at_all(self):
-        """An absent key means "contributes", so a reader that predates the field
-        is unaffected and the common case adds nothing to the document."""
+        """An absent key means "contributes", so the common case adds nothing."""
         transform, _shape = self._light("pointLight", intensity=3.0)
         record = self.bridge._manifest_lights([transform])[0]
         self.assertNotIn("hidden", record)
         self.assertEqual(self.bridge._contributing_lights([record]), [record])
 
-    def test_a_hidden_light_is_not_counted_in_the_decay_warning(self):
-        """Recording a hidden light must not put it in the BAKE's diagnostics.
-
-        The falloff warning is about a bake's fidelity -- Cycles lights are
-        always inverse-square -- so a light the bake drops cannot get it wrong.
-        It is also deliberately ONE line for the whole send, because Maya's
-        default IS decayRate 0 and a per-light warning reads as noise; counting
-        lights that never reach the bake puts that noise straight back.
-        """
+    def test_decay_rides_mayas_attrs_without_a_warning(self):
+        """Arnold renders every light inverse-square whatever ``decayRate`` says,
+        so a decay is Maya's own setting: it rides ``attrs["maya"]`` where it is
+        not Maya's default, and no crossing warns about it."""
         transform, shape = self._light("pointLight", intensity=100.0)
-        cmds.setAttr(f"{shape}.decayRate", 0)  # Maya's default: no decay
-        group = cmds.group(transform, name="bb_decay_hidden")
-        cmds.setAttr(f"{group}.visibility", 0)
-        transform = cmds.listRelatives(group, children=True, fullPath=True)[0]
-
         with self.assertNoLogs(self.bridge.logger, level="WARNING"):
-            records = self.bridge._manifest_lights([transform])
-        self.assertTrue(records[0]["hidden"])
-
-        # ...and a VISIBLE one with the same falloff still warns, so the guard
-        # above is the hidden-ness and not a broken check.
-        lit, lit_shape = self._light("pointLight", intensity=100.0)
-        cmds.setAttr(f"{lit_shape}.decayRate", 0)
-        with self.assertLogs(self.bridge.logger, level="WARNING") as caught:
-            self.bridge._manifest_lights([lit])
-        self.assertIn("decay", "\n".join(caught.output))
+            light = self._stated(transform)
+        self.assertNotIn("attrs", light)
+        cmds.setAttr(f"{shape}.decayRate", 2)
+        self.assertEqual(self._stated(transform)["attrs"]["maya"]["decayRate"], 2)
 
     def test_a_lit_visible_light_still_crosses(self):
         """The guard must never stand between a working rig and its bake."""
         transform, _shape = self._light("pointLight", intensity=3.0)
         record = self._record(transform)
         self.assertIsNotNone(record)
-        self.assertAlmostEqual(
-            record["energy"], 3.0 * BlenderBridge.WATTS_PER_INTENSITY, places=3
-        )
+        self.assertAlmostEqual(record["light"]["intensity"], 3.0 * 4e-4)
 
-    def test_maya_shadow_flags_ride_the_record(self):
-        """Maya lights default to shadows OFF; a Cycles light always casts unless told."""
+    def test_a_shadowless_light_says_so(self):
+        """Arnold casts unless ``aiCastShadows`` is off (Maya's depth-map and
+        raytrace flags are its own renderer's): the statement's ``shadow:enable``."""
         transform, shape = self._light("pointLight", intensity=1.0)
-        cmds.setAttr(f"{shape}.useDepthMapShadows", 0)
-        cmds.setAttr(f"{shape}.useRayTraceShadows", 0)
-        self.assertIs(self._record(transform)["cast_shadow"], False)
-
-        cmds.setAttr(f"{shape}.useRayTraceShadows", 1)
-        self.assertIs(self._record(transform)["cast_shadow"], True)
+        self.assertNotIn("shadow:enable", self._stated(transform))
+        self._set_attr(shape, "aiCastShadows", 0, attr_type="bool")
+        self.assertIs(self._stated(transform)["shadow:enable"], False)
 
 
 class TestBridgeSceneLighting(MayaTkTestCase):
@@ -3553,7 +3638,7 @@ class TestBridgeSceneLighting(MayaTkTestCase):
             if manifest.exists()
             else []
         )
-        return {record["name"]: record for record in lights}, exported
+        return {entry["path"][-1]: entry for entry in lights}, exported
 
     def _module(self):
         group = cmds.group(empty=True, name="bbsl_module")
@@ -3808,6 +3893,25 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
         cmds.xform(transform, rotation=(0.0, 75.0, 0.0))
         with self.assertNoLogs(self.bridge.logger, level="WARNING"):
             self.assertIsNotNone(self.bridge._manifest_world())
+
+    def test_a_z_up_scene_states_its_world_with_its_up_axis(self):
+        """REGRESSION (2026-12-05 review): ``center`` is a world direction in
+        the scene's axes, but ``axis_up`` was always ``Y`` and the tilt was read
+        off world Y. In a Z-up scene a dome turned upright (its image's up, its
+        local Y, on world Z) is level and says so."""
+        self.addCleanup(cmds.upAxis, axis="y")
+        cmds.upAxis(axis="z")
+        transform, _shape = self._dome(intensity=1.0)
+        cmds.setAttr(f"{transform}.rotateX", 90.0)
+        with self.assertNoLogs(self.bridge.logger, level="WARNING"):
+            world = self.bridge._manifest_world()
+        self.assertEqual(world["axis_up"], "Z")
+        for got, want in zip(world["center"], (0.0, -1.0, 0.0)):
+            self.assertAlmostEqual(got, want, places=5)
+        cmds.setAttr(f"{transform}.rotateX", 0.0)  # its image's up lies on world Y
+        with self.assertLogs(self.bridge.logger, level="WARNING") as caught:
+            self.bridge._manifest_world()
+        self.assertIn("tilted", "\n".join(caught.output))
 
     def test_the_manifest_carries_the_world_only_when_asked(self):
         """Only the bake's template reads a world, and its Include Environment
@@ -4498,7 +4602,10 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
     # it the flag table -- and runs one plain pass where mayatk is missing.
 
     def _export_usd(self):
-        export = self._template_function("_import_scene_usd.py", "export_usd")
+        # With what the plain pass calls: it drops the carriers itself.
+        export = self._template_namespace(
+            "_import_scene_usd.py", "export_usd", "drop_carriers"
+        )["export_usd"]
         export.__globals__["OUT_USD"] = "X:/pull/out.usd"
         return export
 
@@ -4531,6 +4638,7 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
         from mayatk.env_utils.usd import UsdUtils
 
         fake = mock.MagicMock()
+        fake.ls.return_value = []  # no data_export carrier to drop
         with mock.patch.dict(sys.modules, {"mayatk.env_utils.usd": None}):
             self._export_usd()(fake, (1.0, 30.0))
         fake.mayaUSDExport.assert_called_once_with(

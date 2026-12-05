@@ -8029,6 +8029,138 @@ class TestTexturePathPipeline(MayaTkTestCase):
             self.tm.create_glb(fbx_path="ignored.fbx")
         self.assertEqual(seen.get("lightmap_dirs"), [maps])
 
+    def test_an_fbx_glb_run_keeps_its_fbxs_lights_and_its_glb_names_each_it_leaves_out(self):
+        """The delivered FBX keeps the native lights its writer writes
+        (Unity's importer builds them); its GLB carries none, each light of
+        the export set named once by the build, and its node kept (a shadow
+        cast from a light follows that node); a light outside the set is not
+        the file's. Changed: 2026-12-05 (the FBX was written without its
+        lights, and the exporter named them itself)"""
+        if not ptk.MeshConvert.resolve_binary(required=False, auto_install=False):
+            self.skipTest("FBX2glTF is not installed")
+        group = cmds.group(self.cube, name="lit_module")
+        key = cmds.rename(cmds.shadingNode("pointLight", asLight=True), "lit_key")
+        cmds.parent(key, group)
+        cmds.rename(cmds.shadingNode("spotLight", asLight=True), "elsewhere")
+        out = os.path.join(self.temp_dir, "out")
+        os.makedirs(out)
+        with self.assertLogs(self.tm.logger, level="DEBUG") as caught:
+            self.assertTrue(
+                self.exporter.perform_export(
+                    export_dir=out,
+                    objects=cmds.ls(group, long=True),
+                    output_name="lit",
+                    tasks={"output_format": "fbx_glb", "smart_bake": False},
+                )
+            )
+        fbx = ptk.FbxFile.load(os.path.join(out, "lit.fbx"), raw_payloads=False)
+        kinds = [r["props"][2] for r in fbx.iter_objects() if r["name"] == "NodeAttribute"]
+        self.assertIn(b"Light", kinds, "the FBX keeps its native light")
+        with ptk.MeshConvert.open_glb(os.path.join(out, "lit.glb")) as edit:
+            gltf = edit.gltf
+        self.assertNotIn("KHR_lights_punctual", gltf.get("extensionsUsed") or [])
+        for node in gltf.get("nodes") or []:
+            self.assertNotIn("KHR_lights_punctual", node.get("extensions") or {})
+        self.assertIn("lit_key", [n.get("name") for n in gltf["nodes"]])
+        named = [line for line in caught.output if "carries no light" in line]
+        self.assertEqual(len(named), 1, caught.output)
+        self.assertIn("lit_key", named[0])
+        self.assertNotIn("elsewhere", named[0])
+
+    def test_an_fbx_glb_run_keeps_the_camera_the_viewer_starts_from_in_both_files(self):
+        """The viewer opens its views through the start camera (the
+        deliverer's ``user_pos``) and the highlight pass aims its eye from it,
+        so a camera in the export set ships in the FBX and in the GLB, as the
+        preview's does; blendertk's exporter keeps it in both alike.
+        Added: 2026-12-05 (the GLB run dropped every camera)"""
+        if not ptk.MeshConvert.resolve_binary(required=False, auto_install=False):
+            self.skipTest("FBX2glTF is not installed")
+        group = cmds.group(self.cube, name="viewed_module")
+        start = cmds.rename(cmds.camera()[0], "user_pos")
+        cmds.parent(start, group)
+        out = os.path.join(self.temp_dir, "out")
+        os.makedirs(out)
+        self.assertTrue(
+            self.exporter.perform_export(
+                export_dir=out,
+                objects=cmds.ls(group, long=True),
+                output_name="viewed",
+                tasks={"output_format": "fbx_glb", "smart_bake": False},
+            )
+        )
+        fbx = ptk.FbxFile.load(os.path.join(out, "viewed.fbx"), raw_payloads=False)
+        kinds = [r["props"][2] for r in fbx.iter_objects() if r["name"] == "NodeAttribute"]
+        self.assertIn(b"Camera", kinds, "the FBX keeps its camera")
+        with ptk.MeshConvert.open_glb(os.path.join(out, "viewed.glb")) as edit:
+            gltf = edit.gltf
+        self.assertEqual(len(gltf.get("cameras") or []), 1, "the GLB keeps its camera")
+        (node,) = [n for n in gltf["nodes"] if n.get("name") == "user_pos"]
+        self.assertIn("camera", node)
+
+    def test_create_glb_hands_the_build_the_lights_the_bake_used(self):
+        """The highlight pass's input, read once a run and handed to the GLB
+        build in memory (lightmaps 4: the record carries no light).
+        Added: 2026-12-05"""
+        from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
+
+        fake_glb = os.path.join(self.temp_dir, "lit.glb")
+        with open(fake_glb, "wb") as fh:
+            fh.write(b"GLBDATA")
+        lights = [{"name": "key", "light": {"type": "SphereLight"}, "matrix": [0.0] * 16}]
+        seen = []
+        with (
+            patch.object(
+                ptk.GlbPipeline,
+                "build",
+                side_effect=lambda src, **kw: seen.append(kw) or {"glb": fake_glb},
+            ),
+            patch.object(LightmapRecords, "highlight_lights", return_value=lights) as read,
+        ):
+            self.tm.create_glb(fbx_path="ignored.fbx")
+            self.tm.create_glb(fbx_path="ignored.fbx")
+        self.assertEqual([kw.get("lights") for kw in seen], [lights, lights])
+        read.assert_called_once()
+
+    def test_the_preview_hands_its_build_the_lights_the_exporter_reads(self):
+        """The WebXR preview's GLB draws the highlights the exporter's does:
+        its bridge answers the deliverer's hook (``PreviewBridge.
+        highlight_lights``) with the same read (lightmaps 4 names no light).
+        Added: 2026-12-05 (the preview drew none)"""
+        from mayatk.env_utils.webxr_preview import WebXrPreview
+        from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
+
+        lights = [{"name": "key", "light": {"type": "SphereLight"}, "matrix": [0.0] * 16}]
+        with patch.object(LightmapRecords, "highlight_lights", return_value=lights) as read:
+            got = WebXrPreview.__new__(WebXrPreview).highlight_lights()
+        self.assertEqual(got, lights)
+        read.assert_called_once_with()
+
+    def test_the_fbx_pass_is_handed_the_lights_the_bake_used(self):
+        """The delivered FBX's probe gets its highlights from the same lights,
+        in memory. Added: 2026-12-05"""
+        from mayatk.env_utils.fbx_utils import FbxUtils
+        from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
+
+        lights = [{"name": "key", "light": {"type": "SphereLight"}, "matrix": [0.0] * 16}]
+        seen = {}
+        out = os.path.join(self.temp_dir, "out")
+        os.makedirs(out)
+        with (
+            patch.object(
+                FbxUtils, "finish_deliverable", side_effect=lambda path, **kw: seen.update(kw)
+            ),
+            patch.object(LightmapRecords, "highlight_lights", return_value=lights),
+        ):
+            self.assertTrue(
+                self.exporter.perform_export(
+                    export_dir=out,
+                    objects=[self.cube_long],
+                    output_name="lit_fbx",
+                    tasks={"output_format": "fbx", "smart_bake": False},
+                )
+            )
+        self.assertEqual(seen.get("lights"), lights)
+
     def test_create_glb_runs_texture_delivery_last(self):
         """The stamped format overrides the shared web-delivery container while
         leaving its ceiling in place; a delivery failure fails the deliverable
@@ -8594,13 +8726,15 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
     def test_a_glb_run_matches_the_preview_mixin_flag_for_flag(self):
         """The parity requirement, expressed against the writer it must match.
 
-        Measured on a production assembly, the last difference between the two
-        deliverables was a scene camera (`USER_POS_GEO`) that reached the
-        exporter's GLB and not the preview's -- 1926 nodes against 1925 -- and
-        it was there because the factory value for `FBXExportCameras` is ON
-        while the mixin pins it off.
+        Measured on a production assembly, a scene camera once reached one
+        deliverable and not the other (1926 nodes against 1925). The preview
+        lets cameras through (the viewer opens through the start camera), and
+        so does this run: neither flag is pinned to the factory value's
+        opposite. Lights are not pinned: the delivered FBX keeps them, and the
+        GLB build strips each from the GLB, naming it, keeping its node.
+        Changed: 2026-12-05 (lights, then cameras, were pinned off)
         """
-        from mayatk.env_utils.handoff_export import MayaExportMixin
+        from mayatk.env_utils.webxr_preview import WebXrPreview
 
         options = self.exporter._default_fbx_options(glb_deliverable=True)
         self.assertEqual(
@@ -8610,14 +8744,13 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
                 "FBXExportSmoothingGroups": True,
                 "FBXExportEmbeddedTextures": True,
                 "FBXExportTangents": True,
-                "FBXExportCameras": False,
-                "FBXExportLights": False,
             },
         )
-        mixin = MayaExportMixin()._fbx_options({"EMBED_TEXTURES": True})
+        preview = WebXrPreview.__new__(WebXrPreview)._fbx_options({"EMBED_TEXTURES": True})
+        self.assertIs(preview["FBXExportCameras"], True)
         for flag, value in options.items():
             self.assertEqual(
-                value, mixin[flag], f"{flag} disagrees with the preview's writer"
+                value, preview[flag], f"{flag} disagrees with the preview's writer"
             )
 
     def test_fbx_glb_shapes_the_shared_write_for_the_GLB(self):
@@ -8647,10 +8780,8 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
 
     def test_an_fbx_run_embeds_its_media_and_keeps_its_content_choices(self):
         """An FBX deliverable carries its maps -- nothing ships beside it (the
-        user's rule, 2026-10-05) -- and its cameras are ordinary content. Only
-        the GLB, whose viewer owns the camera and lights the asset by its
-        published recipe rather than by scene lights, makes those losses
-        rather than choices."""
+        user's rule, 2026-10-05) -- and its cameras and lights are content
+        the writer's own value decides."""
         options = self.exporter._default_fbx_options(glb_deliverable=False)
         self.assertIs(options["FBXExportEmbeddedTextures"], True)
         self.assertIs(options["FBXExportInstances"], True)
@@ -8668,6 +8799,16 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
         self.assertTrue(mel.eval("FBXExportInstances -q"))
         self.assertTrue(mel.eval("FBXExportSmoothingGroups -q"))
         self.assertTrue(mel.eval("FBXExportEmbeddedTextures -q"))
+
+    def test_a_glb_runs_fbx_keeps_its_lights_whatever_a_prior_writer_left(self):
+        """A GLB run's FBX is the delivered FBX of an FBX + GLB run, which
+        keeps its native lights: the reset leaves the writer's factory value
+        (on), whatever a hand-off before it pinned. Added: 2026-12-05"""
+        import maya.mel as mel
+
+        mel.eval("FBXExportLights -v false")  # what the hand-off mixin pins
+        self.exporter._apply_default_fbx_options(glb_deliverable=True)
+        self.assertTrue(mel.eval("FBXExportLights -q"))
 
     def test_an_animated_export_that_will_carry_no_animation_says_so(self):
         """The half ``apply_takes`` cannot own: no shots, or the takes task off.
@@ -9371,11 +9512,12 @@ class TestPresetDirectoryScan(QuickTestCase):
 
     def test_a_presets_summary_reads_its_file_in_the_dialogs_words(self):
         """The panel's FBX Preset tooltip lists what the chosen preset decides
-        (2026-11-27, the maintainer's call). Its Units are left out: the plug-in
-        writes the working unit whatever they say (measured, FBX 2020.3.6). So
-        is Embed Media, which every export sets itself, and a bake range while
-        Bake Animation is off (found in review: the tooltip said "decides"
-        of values the run overrides)."""
+        (2026-11-27, the maintainer's call). Its Units are the file's unit: a
+        unit chosen with Automatic off is the one the FBX states; Automatic
+        states the one the plug-in last read, an earlier write's (measured
+        2026-12-05, FBX 2020.3.6). Embed Media is left out, which every export
+        sets itself, and so is a bake range while Bake Animation is off (found
+        in review: the tooltip said "decides" of values the run overrides)."""
         path = os.path.join(self.preset_dir, "summary.fbxexportpreset")
         with open(path, "w", encoding="utf-8") as f:
             f.write(
@@ -9385,23 +9527,32 @@ class TestPresetDirectoryScan(QuickTestCase):
                 '  <EmbedTextureGrp><EmbedTexture dt="Bool" v="1"/></EmbedTextureGrp>\n'
                 '  <BakeComplexAnimation dt="Bool" v="{bake}"/>\n'
                 '  <BakeFrameStart dt="Integer" v="12"/>\n'
-                '  <UnitsGrp><UnitsSelector dt="Enum" enumSelected="Meters" v="3"/></UnitsGrp>\n'
+                '  <UnitsGrp><DynamicScaleConversion dt="Bool" v="{auto}"/>'
+                '<UnitsSelector dt="Enum" enumSelected="Meters" v="3"/></UnitsGrp>\n'
                 '  <AxisConvGrp><UpAxis dt="Enum" enumSelected="Y" v="0"/></AxisConvGrp>\n'
                 "</Export>\n"
             )
         template = open(path, encoding="utf-8").read()
 
-        def summary(bake):
+        def summary(bake, auto="0"):
             with open(path, "w", encoding="utf-8") as f:
-                f.write(template.replace("{bake}", bake))
+                f.write(template.replace("{bake}", bake).replace("{auto}", auto))
             return self.exporter.fbx_preset_summary(path)
 
         self.assertEqual(
             summary("1"),
-            ["Animation: on", "Bake Animation: on", "Bake Start: 12", "Audio: off", "Up Axis: Y"],
+            [
+                "Animation: on",
+                "Bake Animation: on",
+                "Bake Start: 12",
+                "Audio: off",
+                "Units: Meters",
+                "Up Axis: Y",
+            ],
         )
         self.assertEqual(
-            summary("0"), ["Animation: on", "Bake Animation: off", "Audio: off", "Up Axis: Y"]
+            summary("0", auto="1"),
+            ["Animation: on", "Bake Animation: off", "Audio: off", "Units: Automatic", "Up Axis: Y"],
         )
         self.assertEqual(self.exporter.fbx_preset_summary(None), [])
         self.assertEqual(self.exporter.fbx_preset_summary(self._write_preset("not_xml")), [])

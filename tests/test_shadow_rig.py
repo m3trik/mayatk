@@ -200,7 +200,7 @@ class TestShadowRig(_ShadowCase):
         self.assertAlmostEqual(state["translateZ"], cz, places=places)
         self.assertAlmostEqual(
             state["translateY"],
-            rig.ground_height + ShadowRig.GROUND_OFFSET,
+            rig.ground_height + ShadowRig._ground_lift(ShadowRig.rig_unit(plane)),
             places=places,
         )
         self.assertAlmostEqual(state["scaleZ"], du / rig.plane_size, places=places)
@@ -595,7 +595,7 @@ class TestShadowRig(_ShadowCase):
         plane = rig.shadow_plane
         cmds.setAttr(f"{plane}.groundHeight", 2.0)
         self.assertAlmostEqual(
-            cmds.getAttr(f"{plane}.translateY"), 2.0 + ShadowRig.GROUND_OFFSET, places=3
+            cmds.getAttr(f"{plane}.translateY"), 2.0 + ShadowRig._ground_lift("cm"), places=3
         )
         model = self.assertPlaneMatchesModel(plane)
         self.assertAlmostEqual(model.k_base, 8.0 / 11.0, places=4)
@@ -645,7 +645,7 @@ class TestShadowRig(_ShadowCase):
             return ((a > 12) & (a < 243)).sum()
 
         self.assertGreater(partial(soft), partial(sharp) * 1.3)
-        self.assertEqual(ShadowRig.plane_record(plane)["source_size"], 3.0)
+        self.assertEqual(ShadowRig.plane_record(plane)["source_size"], 0.03)  # m
         # 0 is sharp again, still an override; a stranger is refused
         ShadowRig.set_source_softness("shadow_source", 0.0)
         self.assertEqual(ShadowRig.source_softness("shadow_source"), 0.0)
@@ -1143,10 +1143,10 @@ class TestShadowRig(_ShadowCase):
     def test_the_live_fade_is_the_shared_models(self):
         """The expression's fade (the viewport preview) equals
         ``ptk.ShadowProjection.fade`` evaluated in metres from the record's
-        terms at every frame within 1e-6 -- a point source and a sun, the
-        source dropping under the contact (the ramp of one rig unit: a
-        centimetre here, its ``source_ramp``) and the target rising (the rise
-        fade). Measured 2026-11-07
+        terms (meters since version 4) at every frame within 1e-6 -- a point
+        source and a sun, the source dropping under the contact (the ramp of
+        ``source_ramp``, a centimeter) and the target rising (the rise fade).
+        Measured 2026-11-07
         against a v2 bake's keys too: 3.4e-8 over 240 keys. Added: 2026-11-07."""
         cmds.setAttr(f"{self.cube}.translateY", 1)
         for kind in ("point", "sun"):
@@ -1180,15 +1180,15 @@ class TestShadowRig(_ShadowCase):
                         max_stretch=rec["max_stretch"],
                         intensity=rec["intensity"],
                         falloff_power=rec["falloff_power"],
-                        fade_height=rec["fade_height"] * unit,
-                        source_ramp=rec["source_ramp"] * unit,
+                        fade_height=rec["fade_height"],
+                        source_ramp=rec["source_ramp"],
                     )
                     args = (
                         [c * unit for c in C],
                         None,
-                        rec["ground"] * unit,
-                        rec["radius"] * unit,
-                        rec["height"] * unit,
+                        rec["ground"],
+                        rec["radius"],
+                        rec["height"],
                     )
                     if kind == "sun":
                         m = cmds.xform(rig.light, q=True, ws=True, matrix=True)
@@ -1356,6 +1356,68 @@ class TestShadowRig(_ShadowCase):
             cmds.currentUnit(linear="cm" if unit == "m" else "m")
             self.assertEqual(ShadowRig.rig_unit(rig.shadow_plane), unit)
 
+    def test_the_record_states_meters_whatever_unit_the_rig_or_the_export_works_in(self):
+        """Shadows version 4: every length in meters, no ``unit_scale``; a
+        rig's stamps (in the unit it was built in) are turned into meters, and
+        the export's working unit changes nothing. Changed: 2026-12-05 (the
+        record's lengths were in the working unit, beside its unit_scale)"""
+        cm_rig = self._make()  # the 2 cm box
+        cmds.currentUnit(linear="m")
+        self.addCleanup(cmds.currentUnit, linear="cm")
+        box = cmds.polyCube(name="MeterBox", width=2, height=2, depth=2)[0]
+        m_rig = ShadowRig.create([box], light_pos=(5, 10, 5), texture_res=32)
+        self._textures.append(m_rig.texture_path)
+        for unit in ("m", "cm"):
+            cmds.currentUnit(linear=unit)
+            record = ShadowRig.export_record(ptk.ExportContext())
+            self.assertEqual(record.payload["version"], ptk.SceneRecords.SHADOWS.version)
+            self.assertNotIn("unit_scale", record.payload)
+            planes = {p["name"]: p for p in record.payload["planes"]}
+            for plane, size in ((cm_rig.shadow_plane, 0.02), (m_rig.shadow_plane, 2.0)):
+                with self.subTest(unit=unit, rig=plane):
+                    rec = planes[plane.split("|")[-1]]
+                    self.assertAlmostEqual(rec["height"], size, places=6)
+                    self.assertAlmostEqual(rec["radius"], math.hypot(size, size) / 2, places=6)
+                    self.assertEqual(rec["source_ramp"], ptk.ShadowRecord.SOURCE_RAMP)
+            self.assertEqual(ptk.ShadowRecord.validate(record.payload).errors, [])
+
+    def test_a_meter_rig_lifts_and_ramps_by_the_records_lengths(self):
+        """The quad sits ``GROUND_LIFT`` (0.1 mm) over its ground, and the
+        preview ramps the source in over ``SOURCE_RAMP`` (1 cm), as every
+        reader does, in a rig of any unit. Bug: a meter rig lifted its quad
+        1 cm and ramped over 1 m, where the readers lift 0.1 mm and ramp over
+        1 cm. Fixed: 2026-12-05"""
+        cmds.currentUnit(linear="m")
+        self.addCleanup(cmds.currentUnit, linear="cm")
+        rig = self._make()
+        plane = rig.shadow_plane
+        self.assertAlmostEqual(
+            cmds.getAttr(f"{plane}.translateY"),
+            rig.ground_height + ptk.ShadowRecord.GROUND_LIFT,
+            places=9,
+        )
+        cmds.setAttr(f"{plane}.falloffPower", 0.0)  # the ramp alone decides
+        C = cmds.xform(rig.contact_locator, q=True, ws=True, t=True)
+        cmds.xform(rig.light, ws=True, t=(C[0] + 0.3, C[1] + 0.005, C[2]))
+        self.assertAlmostEqual(ShadowRig.viewport_fade(plane), 0.5, places=6)
+        L = cmds.xform(rig.light, q=True, ws=True, t=True)
+        rec = ShadowRig.plane_record(plane)
+        self.assertAlmostEqual(ptk.ShadowRecord.fade(rec, 1.0, C, L), 0.5, places=6)
+
+    def test_a_z_up_scene_is_refused_naming_its_up_axis(self):
+        """The rig reads height along Y, and its record states +Y up: in a
+        Z-up scene it built its plane standing on end, and the readers placed
+        it meters off the quad the scene drew. It is refused, naming the up
+        axis, and builds nothing. Fixed: 2026-12-05 (BACKLOG: Maya's Shadow
+        Rig in a Z-up scene builds its plane along Y and says nothing)"""
+        cmds.upAxis(axis="z", rotateView=False)
+        self.addCleanup(cmds.upAxis, axis="y", rotateView=False)
+        before = set(cmds.ls(long=True))
+        with self.assertRaises(ValueError) as caught:
+            ShadowRig.create([self.cube], light_pos=(5, 5, 10), texture_res=16)
+        self.assertIn("Z up", str(caught.exception))
+        self.assertEqual(set(cmds.ls(long=True)) - before, set())
+
     # ------------------------------------------------------------------ export metadata
     def test_export_metadata(self):
         """create()/bake() publish the shadows channel on the
@@ -1366,7 +1428,7 @@ class TestShadowRig(_ShadowCase):
         rig = self._make()
         payload = ptk.SceneRecords.SHADOWS.load(DataNodes)
         self.assertEqual(payload["version"], ShadowRig.METADATA_VERSION)
-        self.assertAlmostEqual(payload["unit_scale"], 0.01, places=6)  # cm scene
+        self.assertNotIn("unit_scale", payload)  # v4: meters
         recs = {r["name"]: r for r in payload["planes"]}
         self.assertIn("Box_shadow", recs)
         rec = recs["Box_shadow"]
@@ -1380,17 +1442,17 @@ class TestShadowRig(_ShadowCase):
         self.assertEqual(rec["horizon"]["texture"], "Box_horizon.png")
         self._textures.append(rig.horizon_path)
         self.assertAlmostEqual(rec["falloff_power"], 1.2, places=6)
-        self.assertAlmostEqual(rec["fade_height"], 4.0, places=3)  # 2 x height
+        self.assertAlmostEqual(rec["fade_height"], 0.04, places=5)  # 2 x height, m
         self.assertEqual(rec["source"], ShadowRig.DEFAULT_SOURCE_NAME)
         self.assertEqual(rec["source_type"], "point")
         self.assertTrue(rec["follow_source"])
         self.assertEqual(rec["contact"], "Box_contact_loc")
-        self.assertAlmostEqual(rec["radius"], math.hypot(2, 2) / 2, places=3)
-        self.assertAlmostEqual(rec["height"], 2.0, places=3)
+        self.assertAlmostEqual(rec["radius"], math.hypot(0.02, 0.02) / 2, places=5)
+        self.assertAlmostEqual(rec["height"], 0.02, places=5)
         self.assertAlmostEqual(rec["max_stretch"], 6.0, places=3)
         self.assertEqual(len(rec["canvas"]), 4)
         self.assertNotIn("canvas", rec["silhouette"])
-        self.assertAlmostEqual(rec["source_ramp"], 1.0, places=6)  # one cm, in cm
+        self.assertEqual(rec["source_ramp"], ptk.ShadowRecord.SOURCE_RAMP)  # one cm, in m
         self.assertNotIn("atlas", rec["silhouette"])
         self.assertEqual(ptk.ShadowRecord.validate(payload).errors, [])
         # Classmethod texture resolution (feeds the record) works off the plane.
@@ -1471,13 +1533,14 @@ class TestShadowRig(_ShadowCase):
         self.assertFalse({"mapping", "encoding", "levels"} & set(hz), hz)
         self.assertEqual((hz["size"], hz["spans"]), (32, 2))
         a0, a1, b0, b1 = hz["bounds"]
-        # The 2 x 2 x 2 cube's footprint, padded, in the contact's frame.
-        self.assertLess(a0, -1.0)
-        self.assertGreater(a1, 1.0)
-        self.assertLess(b0, -1.0)
-        self.assertGreater(b1, 1.0)
-        # The 2 m cube straddles the world ground: 1 m of it stands above.
-        self.assertAlmostEqual(hz["height_scale"], 1.0, delta=0.01)
+        # The 2 x 2 x 2 cm cube's footprint, padded, in the contact's frame,
+        # in meters (shadows v4).
+        self.assertLess(a0, -0.01)
+        self.assertGreater(a1, 0.01)
+        self.assertLess(b0, -0.01)
+        self.assertGreater(b1, 0.01)
+        # The 2 cm cube straddles the world ground: 1 cm of it stands above.
+        self.assertAlmostEqual(hz["height_scale"], 0.01, delta=0.0001)
         self.assertEqual((hz["frame_a"], hz["frame_b"]), ([1, 0, 0], [0, 0, 1]))
         self.assertEqual(hz["rect"], [1.0, 1.0, 0.0, 0.0])
         # The PNG holds the K + 2 tiles, S texels square, side by side.
@@ -1497,7 +1560,7 @@ class TestShadowRig(_ShadowCase):
             height_scale=hz["height_scale"],
         )
         self.assertAlmostEqual(float(hmap.lo[0, 16, 16]), 0.0, places=3)
-        self.assertAlmostEqual(float(hmap.hi[0, 16, 16]), 1.0, delta=0.01)
+        self.assertAlmostEqual(float(hmap.hi[0, 16, 16]), 0.01, delta=0.0001)
         self.assertTrue(np.isnan(hmap.hi[1, 16, 16]))
         # from_plane restores the type and the map path.
         again = ShadowRig.from_plane(rig.shadow_plane)
@@ -1515,7 +1578,7 @@ class TestShadowRig(_ShadowCase):
         ShadowRig.refresh_silhouette([rig.shadow_plane])
         self.assertGreater(os.path.getmtime(rig.horizon_path), before)
         rec = self._record("Box_shadow")
-        self.assertAlmostEqual(rec["horizon"]["height_scale"], 2.0, delta=0.02)
+        self.assertAlmostEqual(rec["horizon"]["height_scale"], 0.02, delta=0.0002)
         # maxStretch is the plane's placement cap, not a scale the map is
         # encoded against: retuning it leaves the map alone.
         after = os.path.getmtime(rig.horizon_path)
@@ -1663,7 +1726,7 @@ class TestShadowRig(_ShadowCase):
         self.assertGreater(os.path.getmtime(rig.horizon_path), baked)
         record = self._record(plane.split("|")[-1])
         a0, a1, _, _ = record["horizon"]["bounds"]
-        self.assertGreater(a1 - a0, 8.0, "the map covers the moved crate")
+        self.assertGreater(a1 - a0, 0.08, "the map covers the moved crate (m)")
 
     def test_a_set_scaled_to_nothing_is_not_an_error_for_the_stale_check(self):
         """A set popping in from scale 0 scales the contact with it. Maya clamps
@@ -2186,9 +2249,9 @@ class TestIntensityAndGround(_ShadowCase):
         ShadowRig.set_ground_height([self.plane], 2.0)
         self.assertAlmostEqual(self._get("groundHeight"), 2.0)
         self.assertAlmostEqual(
-            self._get("translateY"), 2.0 + ShadowRig.GROUND_OFFSET, places=5
+            self._get("translateY"), 2.0 + ShadowRig._ground_lift("cm"), places=5
         )
-        self.assertAlmostEqual(ShadowRig.plane_record(self.plane)["ground"], 2.0)
+        self.assertAlmostEqual(ShadowRig.plane_record(self.plane)["ground"], 0.02)
 
     def test_a_static_plane_is_laid_on_the_ground(self):
         """Absolute: a plane moved by hand has a stale stamp (the production
@@ -2197,7 +2260,7 @@ class TestIntensityAndGround(_ShadowCase):
         cmds.setAttr(f"{self.plane}.translateY", 0.25)
         ShadowRig.set_ground_height([self.plane], 1.5)
         self.assertAlmostEqual(
-            self._get("translateY"), 1.5 + ShadowRig.GROUND_OFFSET, places=5
+            self._get("translateY"), 1.5 + ShadowRig._ground_lift("cm"), places=5
         )
 
     def test_keyed_heights_shift(self):
@@ -2225,7 +2288,7 @@ class TestIntensityAndGround(_ShadowCase):
 
         self.assertAlmostEqual(self._get("groundHeight"), 2.0, places=5)
         self.assertAlmostEqual(
-            self._get("translateY"), 0.02 + ShadowRig.GROUND_OFFSET / 100, places=6
+            self._get("translateY"), 0.02 + ptk.ShadowRecord.GROUND_LIFT, places=6
         )
         self.assertAlmostEqual(ShadowRig.plane_record(self.plane)["ground"], 0.02, places=6)
 

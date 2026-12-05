@@ -4,7 +4,7 @@ from pythontk.core_utils.module_resolver import bootstrap_package
 
 
 __package__ = "mayatk"
-__version__ = "0.37.0"
+__version__ = "0.38.0"
 
 """Dynamic Attribute Resolver for Module-based Packages
 
@@ -228,6 +228,8 @@ DEFAULT_INCLUDE = {
     "mat_utils.bake_sets": ["BakeSourceSet", "LightmapExcludeSet", "LightmapIsolateSet"],
     "light_utils.lightmap_baker.lightmap_records": "LightmapRecords",
     "light_utils.light_rig": "LightRig",
+    # Maya's light read and build, in UsdLux's terms (pythontk.LightStatement).
+    "light_utils.light_statements": "LightStatements",
     "light_utils.light_layer_baker": "LightLayerBaker",
     # UI utils
     "ui_utils.calculator": "CalculatorController",
@@ -277,6 +279,23 @@ MOVED_NAMES = {
     "UsdUtils.author_lod_variants": ("pythontk.UsdLayers.author_lod_variants", "0.37.0"),
     "UsdUtils.expand_lod_variants": ("pythontk.UsdLayers.expand_lod_variants", "0.37.0"),
     "UsdUtils.skinning_methods": ("pythontk.UsdLayers.skinning_methods", "0.37.0"),
+    # A light crosses the bridge as one statement in UsdLux's terms (sidecar
+    # version 5, 2026-12-05): the factor table replaces the wattage anchor, and
+    # the lights a statement holds are the table's.
+    "BlenderBridge.WATTS_PER_INTENSITY": ("pythontk.LightFactors", "0.38.0"),
+    "BlenderBridge.LIGHT_TYPES": ("mayatk.LightStatements", "0.38.0"),
+    # The light rig is version 2 (2026-12-05): a light is its statement in
+    # UsdLux's terms, read and built by mayatk.LightStatements.
+    "MayaLightRigHost.defaults": ("pythontk.LightStatement.fallback (a key left out is UsdLux's fallback)", "0.38.0"),
+    "MayaLightRigHost.gobo_filter": ("pythontk.LightRigPayload.upgrade (a version 2 light holds no gobo; the upgrade names one)", "0.38.0"),
+    "LightRig.HOST_TYPES": ("pythontk.LightStatement.TYPES (a version 2 light's type)", "0.38.0"),
+    "LightRig.KELVIN_ATTRS": ("pythontk.LightStatement (enableColorTemperature, colorTemperature)", "0.38.0"),
+    # Lightmaps version 4 (2026-12-05): the record carries no light; the
+    # export hands its lights to the highlight pass, which draws the strongest.
+    "LightmapRecords.SPECULAR_LIGHT_LIMIT": ("pythontk.MeshConvert.HIGHLIGHT_MAX_LIGHTS", "0.38.0"),
+    # Shadows version 4 states meters (2026-12-05): the quad's lift is the
+    # record's, which every reader lifts by, in the rig's unit.
+    "ShadowRig.GROUND_OFFSET": ("pythontk.ShadowRecord.GROUND_LIFT (meters)", "0.38.0"),
     # An alias of the manifest's own name that nothing read (2026-12-03).
     "BlenderSceneImport.SHOTS_SECTION": ("pythontk.HandoffManifest.SHOTS", "0.37.0"),
     # A shader template is a ``ptk.MaterialGraph`` document (2026-12-02): the

@@ -409,6 +409,9 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                     ),
                     light_proxies=proxies,
                     include_hidden_lights=hidden_lights,
+                    # Each light keyed by its path in the payload, aimed where
+                    # the carrier loses its rotation (FBX's, measured).
+                    carrier=self.carrier(request),
                 )
             except Exception as error:  # noqa: BLE001
                 if bake:
@@ -455,6 +458,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         include_animation: bool = False,
         light_proxies: Optional[Dict[str, str]] = None,
         include_hidden_lights: bool = False,
+        carrier: str = "fbx",
     ) -> None:
         """Write ``<fbx>.manifest.json`` for *objects* (no-op when there is nothing to say).
 
@@ -510,10 +514,12 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
 
         *light_proxies* (``{light transform: null}``, :meth:`_light_proxies`)
         are the bake's lights that ride a null of their own: each is recorded
-        under its null's name instead of its own. *include_hidden_lights*
+        under its null's path instead of its own. *include_hidden_lights*
         keeps a hidden light -- and a hidden dome -- at a non-zero power,
         switched on (:meth:`_contributing_lights`): the bake's Include Hidden
-        Lights.
+        Lights. *carrier* is the payload's: each light is keyed by its path
+        in it, with its aim where it loses the rotation
+        (:meth:`_manifest_lights`).
         """
         import maya.cmds as cmds
 
@@ -525,18 +531,19 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         if not transforms:
             return
 
-        _leaf = spell or self._manifest_spelling()
+        _leaf = spell or self._manifest_spelling(carrier)
         node_types = self._manifest_node_types(transforms, _leaf)
         proxies = light_proxies or {}
         lights = (
-            self._manifest_lights([t for t in transforms if t not in proxies], _leaf)
+            self._manifest_lights(
+                [t for t in transforms if t not in proxies] + list(proxies),
+                _leaf,
+                placed=proxies,
+                carrier=carrier,
+            )
             if include_lights
             else []
         )
-        if include_lights and proxies:
-            lights += self._manifest_lights(
-                list(proxies), lambda transform: _leaf(proxies[transform])
-            )
         lights = self._contributing_lights(lights, include_hidden=include_hidden_lights)
         world = (
             self._manifest_world(_leaf, include_hidden=include_hidden_lights)
@@ -762,34 +769,6 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             del out[leaf]
         return out
 
-    #: Maya light node type -> Blender light type. Ambient and volume lights have no
-    #: Cycles equivalent and are reported rather than silently approximated.
-    LIGHT_TYPES: Dict[str, str] = {
-        "pointLight": "POINT",
-        "spotLight": "SPOT",
-        "directionalLight": "SUN",
-        "areaLight": "AREA",
-        "aiAreaLight": "AREA",
-    }
-    #: Watts per unit of Maya light intensity, for the light types whose intensity
-    #: really is unitless: POINT, SPOT, and an area light with Arnold's ``normalize``
-    #: ON (whose intensity is a total-emission figure independent of size).
-    #:
-    #: An anchoring CONVENTION, not a derivation -- for those types Maya intensity is
-    #: unitless, so no exact conversion exists. 1000 W per unit puts a default
-    #: (intensity 1.0) Maya light in the same range as Blender's own default point
-    #: light, which makes the first bake land somewhere usable;
-    #: ``SCENE_LIGHT_STRENGTH`` is the dial from there, and the bake log prints the
-    #: resulting wattage so it is tuned from a number.
-    #:
-    #: TWO types are exempt because a real unit exists and a convention would only
-    #: get in its way. A SUN: Maya's directional intensity and Blender's sun
-    #: irradiance are both "1.0 = full", so that one maps 1:1. And a NON-normalized
-    #: area light, whose intensity is radiance (W/m2/sr) -- converted exactly by
-    #: ``energy = radiance * pi * area``, on the Blender side where the area is
-    #: known in meters (see ``_manifest_lights``).
-    WATTS_PER_INTENSITY: float = 1000.0
-
     #: The bake round trip's template. Named here because two code paths have to
     #: agree on it: ``bake_lightmaps`` (the API) and ``_produce`` (which defaults
     #: the map directory for the panel, whose ``round_trip`` call skips the API).
@@ -837,19 +816,23 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         with the explanation filtered out of the log. Same level, and for the
         same reason, as the hidden-mesh gate in :meth:`_bakeable`.
         """
+        transfer = ptk.LightTransfer
         kept = []
-        for record in lights or []:
-            if record.get("hidden"):
-                power = record.get("radiance", record.get("energy")) or 0.0
-                if include_hidden and float(power) != 0.0:
-                    record = {k: v for k, v in record.items() if k != "hidden"}
+        for entry in lights or []:
+            if entry.get(transfer.HIDDEN):
+                light = entry[transfer.LIGHT]
+                power = float(light.get("intensity", 1.0)) * 2.0 ** float(
+                    light.get("exposure", 0.0)
+                )
+                if include_hidden and power != 0.0:
+                    entry = {k: v for k, v in entry.items() if k != transfer.HIDDEN}
                 else:
                     self.logger.warning(
                         "Light %s is hidden or at intensity 0; not sent.",
-                        record.get("name"),
+                        transfer.spelled(entry[transfer.PATH]),
                     )
                     continue
-            kept.append(record)
+            kept.append(entry)
         return kept
 
     #: Appended to a light's name for the null it rides when that name is taken
@@ -897,8 +880,9 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         sent = set(self._subtree(objects))
         taken = {_leaf(node) for node in sent}
         wanted: List[str] = []
+        statable = ptk.LightFactors.lights("maya")
         for shape in LightUtils.all_lights():
-            if cmds.nodeType(shape) not in self.LIGHT_TYPES:
+            if cmds.nodeType(shape) not in statable:
                 continue
             parents = cmds.listRelatives(shape, parent=True, fullPath=True)
             if not parents:
@@ -966,202 +950,121 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             if gone:
                 cmds.delete(gone)
 
+    @staticmethod
+    def _carrier_path(node: str, spell=None) -> List[str]:
+        """*node*'s path in the carrier, root to node: each name of its DAG
+        path as *spell* (:meth:`_manifest_spelling`) spells it. Both exporters
+        write a node's ancestors with it (Maya's FBX export of a selection
+        ships them; maya-usd writes the prim at its DAG path)."""
+        spell = spell or BlenderBridge._manifest_spelling()
+        names = [name for name in str(node).split("|") if name]
+        return [spell("|".join(names[: i + 1])) for i in range(len(names))]
+
     def _manifest_lights(
-        self, transforms: List[str], spell=None
+        self,
+        transforms: List[str],
+        spell=None,
+        aim: Optional[bool] = None,
+        placed: Optional[Dict[str, str]] = None,
+        carrier: str = "fbx",
     ) -> List[Dict[str, Any]]:
-        """Light parameters for the sidecar -- ``[{name, type, color, energy, ...}]``.
+        """The sidecar's ``lights`` section: one ``ptk.LightTransfer`` entry per
+        light under *transforms*, its statement read by ``LightStatements``.
 
-        **Why the sidecar and not the FBX.** The light OBJECT deliberately never
-        travels: Blender 5.1's bundled importer sets ``lamp.cycles.cast_shadow``,
-        which Cycles 5.x removed, so a single light in the FBX raises inside
-        ``IMPORT_SCENE_OT_fbx.execute`` and aborts the ENTIRE import -- geometry and
-        all (measured on 5.1.2). Its *transform* does still ship as a null, though
-        (probe-measured), so the FBX keeps doing the placement it is good at --
-        including the Y-up/cm to Z-up/m conversion -- and this carries only what FBX
-        drops. That is the same division of labor the material section already uses.
+        **Why the sidecar and not the carrier.** The light OBJECT never travels
+        in the FBX: Blender 5.1's bundled importer sets
+        ``lamp.cycles.cast_shadow``, which Cycles 5.x removed, so a single light
+        in the FBX raises inside ``IMPORT_SCENE_OT_fbx.execute`` and aborts the
+        ENTIRE import (measured on 5.1.2). Its transform ships as a null, so
+        the carrier keeps doing the placement (the Y-up/cm to Z-up/m crossing
+        included), and the entry states the light, in UsdLux's terms and
+        meters, through the factor table: no unit is guessed on either side.
+        An ``aiAreaLight``, which FBX cannot represent, is read like any other.
 
-        It also buys what FBX could never do: ``aiAreaLight`` is a plugin node type
-        FBX cannot represent at all, and it is read here like any other.
+        Each entry is keyed by its light's path in *carrier*, root to node, as
+        the route's exporter writes it, so two lights sharing a leaf name under
+        different parents stay apart: on FBX the transform's
+        (:meth:`_carrier_path` through *spell*, default the carrier's
+        :meth:`_manifest_spelling`), on USD the light prim mayaUsd writes
+        (``UsdUtils.light_prim_path``), which is the shape's own beneath the
+        transform's where the transform holds another child (measured on
+        0.30: ``/hub/hubShape``). A light in *placed* (``{light transform:
+        null}``, :meth:`_light_proxies`) is keyed by the null it rides.
 
-        Keyed by leaf name, matching the ``transforms`` section, because that is what
-        Blender sees on the empty it creates.
-
-        **Power travels as one of two mutually exclusive fields**, per
-        :meth:`blendertk.LightUtils.lights_from_records`: ``energy`` (watts, for the
-        types whose Maya intensity is unitless -- see :attr:`WATTS_PER_INTENSITY`) or
-        ``radiance`` (W/m2/sr, for a non-normalized area light, whose intensity IS
-        radiance). Only the second needs the lamp's real size, which is why it is
-        finished on the far side rather than here.
-
-        Scoped BY ITS ARGUMENT, and honors it: every light under *transforms* is
-        recorded, exactly like meshes. The send passes the artist's sent roots,
-        and a bake with Include Scene Lighting (its default) the scene's other
-        lights besides, each named after the null it rides
-        (:meth:`_light_proxies`); the scene pull passes the whole scene, and gets
-        the whole scene.
+        *aim* adds the light's aim (its -Z, world row 2 negated) and its roll
+        (its local X, world row 0, normalized), in the scene's world axes, and
+        ``axis_up``, the scene's up axis; by default where the carrier loses
+        the rotation, FBX's. Measured on the
+        FBX route: Maya's exporter reconciles light nodes against FBX's own
+        light-axis convention, so the null arrives with the importer's Y-up ->
+        Z-up turn alone (a spot aimed straight down came out aiming sideways).
+        A USD prim keeps it.
 
         A light that CONTRIBUTES NOTHING -- hidden, or at intensity 0 -- is
-        recorded with ``hidden: True`` rather than dropped. Deciding what to do
-        about it belongs to the caller, because the answer differs by purpose and
-        not by scope: a bake must skip it (it cannot light anything, and a rig
-        whose lights all sit under one hidden group needs to be told why it baked
-        dark -- :meth:`_write_manifest` does that), while a scene transfer must
-        carry it (the artist may have hidden it only to clear the viewport, and
-        losing authored content is not a filter, it is a loss). Until 2026-09-17
-        this reader applied the bake's rule to both, so a hidden light simply
-        stopped existing on the far side of a scene pull.
+        recorded with ``hidden`` rather than dropped: the bake skips it
+        (:meth:`_contributing_lights`), a scene transfer carries it (the artist
+        may have hidden it only to clear the viewport). A light the statement
+        cannot hold (a sky dome, a mesh or photometric light) is named in the
+        log, as is anything the read says about a light it stated.
         """
         import maya.cmds as cmds
 
         # Deferred and module-level (mayatk subpackage __init__ files are
         # docstring-only) -- the same idiom the other deferred imports here use.
         from mayatk.light_utils._light_utils import LightUtils
+        from mayatk.light_utils.light_statements import LightStatements
 
-        lights: List[Dict[str, Any]] = []
-        no_decay: List[str] = []
-        for transform in transforms:
-            for shape in (
-                cmds.listRelatives(transform, shapes=True, fullPath=True) or []
-            ):
-                blender_type = self.LIGHT_TYPES.get(cmds.nodeType(shape))
-                if blender_type is None:
-                    continue
-                # Whether this light can light anything. ``LightUtils`` owns the
-                # definition (the Arnold bake path gates its refusal on the same
-                # predicate); a second spelling here would eventually disagree
-                # with it about which lights a bake sees. Visibility is
-                # INHERITED, so a light under a hidden group is off however its
-                # own flag reads. Recorded, not acted on -- see the docstring.
-                contributes = LightUtils.light_contributes(shape)
-                intensity = self._exposed_intensity(shape)
-                record: Dict[str, Any] = {
-                    "name": (spell or self._manifest_spelling())(transform),
-                    "type": blender_type,
-                    # Only ever True: an absent key means "contributes", so a
-                    # reader that predates this field is unaffected, and the
-                    # common case adds nothing to the document.
-                    **({} if contributes else {"hidden": True}),
-                    "color": list(cmds.getAttr(f"{shape}.color")[0]),
-                    "energy": float(intensity)
-                    * (1.0 if blender_type == "SUN" else self.WATTS_PER_INTENSITY),
-                }
-                # AIM travels here even though POSITION does not need to: measured,
-                # the light transform's rotation does NOT survive the crossing. Maya's
-                # exporter reconciles light nodes against FBX's own light-axis
-                # convention, so the null that arrives carries only the importer's
-                # Y-up -> Z-up rotation -- identical to a mesh that was never rotated
-                # at all (a spot aimed straight down came out aiming sideways, and the
-                # bake was black with nothing to say why). Translation is unaffected,
-                # so the empty is still the source of position.
-                #
-                # A Maya light aims down its local -Z: that is world-space row 2 of
-                # the transform's matrix, negated. Sent in MAYA axes and converted on
-                # arrival, so the axis convention is stated once, on the side that
-                # knows both.
-                matrix = cmds.xform(transform, query=True, matrix=True, worldSpace=True)
-                record["aim"] = [-matrix[8], -matrix[9], -matrix[10]]
-                # ...and the light's local X (world row 0), the ROLL about that aim.
-                # Only a rectangle can show it, and the aim alone leaves it to the
-                # receiver's guess: the production office's fixture strips sit under
-                # a group turned 90 degrees, and crossed turned 90 degrees from the
-                # fixtures they light. Normalized: the size rides the empty's scale.
-                length = math.sqrt(sum(v * v for v in matrix[0:3])) or 1.0
-                record["right"] = [v / length for v in matrix[0:3]]
-                record["axis_up"] = "Y"
-                if blender_type == "SPOT":
-                    # Maya cone angle is the FULL angle in degrees, and Blender's
-                    # spot_size is the full angle in radians -- so this is a unit
-                    # change, not a half-angle conversion.
-                    cone = float(cmds.getAttr(f"{shape}.coneAngle"))
-                    penumbra = float(cmds.getAttr(f"{shape}.penumbraAngle"))
-                    # Blender blends INWARD from ``spot_size``; Maya's POSITIVE
-                    # penumbra falls off OUTSIDE the cone, so the lit angle is
-                    # ``cone + 2*penumbra`` and the blend has to be measured against
-                    # THAT. Publishing the bare cone as spot_size and adding a blend
-                    # carved the penumbra out of the hotspot instead of appending it
-                    # to the falloff -- every positive-penumbra spot baked a smaller
-                    # bright core than Maya renders. A negative penumbra already
-                    # softens inward, which is Blender's own model.
-                    full = cone + 2.0 * max(penumbra, 0.0)
-                    record["spot_size"] = math.radians(full)
-                    record["spot_blend"] = max(
-                        0.0, min(1.0, 2.0 * abs(penumbra) / (full or 1.0))
-                    )
-                elif blender_type == "AREA":
-                    # Maya's area light is a 2x2 square in the transform's LOCAL space;
-                    # Blender sizes the light datablock in world units instead. Ship
-                    # the local extent and let the Blender side scale it by the empty
-                    # the FBX placed -- that empty already carries whatever scale and
-                    # cm-to-m conversion the import applied to the geometry, so the
-                    # light cannot end up in different units from the room it lights.
-                    record["shape"] = "RECTANGLE"
-                    record["local_size"] = [2.0, 2.0]
-                    # ...but SIZE alone is not the whole story. Blender's ``energy``
-                    # is total emitted power, constant as the lamp is resized, while
-                    # a NON-normalized Maya/Arnold area light emits PER UNIT AREA --
-                    # its intensity is radiance (W/m2/sr), so the emitting area has to
-                    # ride the energy: ``energy = radiance * pi * area``. An
-                    # aiAreaLight with aiNormalize ON (Arnold's default) already uses
-                    # Blender's total-power model and keeps the plain ``energy``
-                    # above; with it off it behaves like the native light.
-                    #
-                    # The area is applied on the BLENDER side, for exactly the reason
-                    # the ``local_size`` comment above gives: the emitting area is a
-                    # SQUARED length, so reading it here -- from a Maya world scale in
-                    # Maya's working units -- puts it in cm2 for a cm scene while the
-                    # lamp it multiplies is sized in m2. That is a silent 1e4 (a 2x2
-                    # local square makes it 2500x), and it is what turned a production
-                    # office rig into 5.4e8 W per fixture and a lightmap pinned at the
-                    # half-float ceiling. Radiance is a per-unit-area quantity that
-                    # survives the crossing untouched, so it is what travels, and the
-                    # side that knows the lamp's real meters finishes the conversion.
-                    normalized = cmds.attributeQuery(
-                        "aiNormalize", node=shape, exists=True
-                    ) and bool(cmds.getAttr(f"{shape}.aiNormalize"))
-                    if not normalized:
-                        record["radiance"] = float(intensity)
-                        record.pop("energy", None)
-                # Maya lights default to shadows OFF; a Cycles light always casts
-                # unless told not to, so a deliberately shadowless fill would arrive
-                # casting. Only meaningful for the native types (Arnold lights have
-                # no depth-map flag and always cast).
-                casts = [
-                    bool(cmds.getAttr(f"{shape}.{attr}"))
-                    for attr in ("useDepthMapShadows", "useRayTraceShadows")
-                    if cmds.attributeQuery(attr, node=shape, exists=True)
-                ]
-                if casts:
-                    record["cast_shadow"] = any(casts)
-                # Maya's default decayRate is 0 (NO falloff); Cycles is always
-                # inverse-square and has no switch. That is a falloff SHAPE
-                # mismatch, which no energy scale can correct.
-                if (
-                    blender_type in ("POINT", "SPOT")
-                    # Only what will actually LIGHT something: this warns about
-                    # a bake's falloff fidelity, and a light the bake drops
-                    # cannot get it wrong. Counting hidden lights here would put
-                    # noise in the one line that was deliberately kept to one.
-                    and contributes
-                    and cmds.attributeQuery("decayRate", node=shape, exists=True)
-                    and int(cmds.getAttr(f"{shape}.decayRate")) != 2
-                ):
-                    no_decay.append(transform.rsplit("|", 1)[-1])
-                lights.append(record)
-
-        if no_decay:
-            # ONE line for the whole send, not one per light: Maya's DEFAULT is
-            # decayRate 0, so a per-light warning fires for essentially every
-            # light in a normal rig and reads as noise rather than as the one
-            # thing about this crossing that cannot be corrected downstream.
-            self.logger.warning(
-                "%d light(s) do not use quadratic decay (%s). Cycles lights are "
-                "always inverse-square, so surfaces far from them will bake "
-                "darker than the Maya render shows -- no intensity or "
-                "SCENE_LIGHT_STRENGTH value can correct a falloff SHAPE.",
-                len(no_decay),
-                ", ".join(no_decay[:8]) + (", ..." if len(no_decay) > 8 else ""),
+        usd = str(carrier).lower() == "usd"
+        spell = spell or self._manifest_spelling(carrier)
+        aim = not usd if aim is None else aim
+        placed = placed or {}
+        pairs, notices = LightStatements.read(transforms)
+        for notice in notices:
+            self.logger.warning(notice)
+        lit = set(LightUtils.all_lights())
+        up = cmds.upAxis(query=True, axis=True).upper()  # the axes the rows are in
+        entries: List[Dict[str, Any]] = []
+        for transform, statement in pairs:
+            shape = next(
+                (
+                    s
+                    for s in cmds.listRelatives(transform, shapes=True, fullPath=True)
+                    or []
+                    if s in lit
+                ),
+                transform,
             )
-        return lights
+            # Whether this light can light anything: ``LightUtils`` owns the
+            # definition (the Arnold bake gates on it too). Visibility is
+            # INHERITED, so a light under a hidden group is off however its own
+            # flag reads. Recorded, not acted on -- see the docstring.
+            hidden = not LightUtils.light_contributes(shape)
+            turn: Dict[str, Any] = {}
+            if aim:
+                m = cmds.xform(transform, query=True, matrix=True, worldSpace=True)
+                length = math.sqrt(sum(v * v for v in m[0:3])) or 1.0
+                turn = {
+                    "aim": [-m[8], -m[9], -m[10]],
+                    "right": [v / length for v in m[0:3]],
+                    "axis_up": up,
+                }
+            if usd and transform not in placed:
+                from mayatk.env_utils.usd import UsdUtils
+
+                path = UsdUtils.light_prim_path(
+                    transform, UsdUtils.INTERCHANGE_EXPORT_OPTIONS
+                ).strip("/").split("/")
+            else:
+                path = self._carrier_path(placed.get(transform, transform), spell)
+            entries.append(
+                ptk.LightTransfer.entry(
+                    path,
+                    statement,
+                    hidden=hidden,
+                    **turn,
+                )
+            )
+        return entries
 
     #: ``aiSkyDomeLight.format`` for a latitude-longitude image: the one panorama
     #: layout a Blender world (an equirect Environment Texture) reads.
@@ -1186,9 +1089,10 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         - ``strength``: ``intensity * 2**aiExposure``. A world is radiance on both
           sides, so it maps 1:1, with no wattage anchor.
         - ``center``: the world direction the image's center (latlong u = 0.5)
-          faces, in Maya axes (``axis_up``) -- the dome's local +Z, measured with
-          kick against a u-ramp. A direction rather than a rotation, so the side
-          that owns Blender's panorama convention converts it.
+          faces, in the scene's axes (``axis_up``, its up axis) -- the dome's
+          local +Z, measured with kick against a u-ramp. A direction rather than
+          a rotation, so the side that owns Blender's panorama convention
+          converts it.
 
         None, having said why, when there is no dome, or the dome is switched off,
         is not a latlong, is fed by something other than an image, or reads an
@@ -1237,12 +1141,14 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         matrix = cmds.xform(transform, query=True, matrix=True, worldSpace=True)
         length = math.sqrt(sum(v * v for v in matrix[8:11])) or 1.0
         center = [v / length for v in matrix[8:11]]
-        # Read off the dome's UP axis: the record carries only where the center
-        # faces, so a roll about that direction keeps ``center`` level while
-        # Arnold renders the horizon tilted, and an upside-down dome keeps it
-        # level with its sky rendered below.
+        # Read off the dome's UP axis (its local Y, the image's up) against the
+        # scene's: the record carries only where the center faces, so a roll
+        # about that direction keeps ``center`` level while Arnold renders the
+        # horizon tilted, and an upside-down dome keeps it level with its sky
+        # rendered below.
+        up = cmds.upAxis(query=True, axis=True).upper()
         up_length = math.sqrt(sum(v * v for v in matrix[4:7])) or 1.0
-        if matrix[5] / up_length < 1.0 - 1e-3:
+        if matrix[4 + "XYZ".index(up)] / up_length < 1.0 - 1e-3:
             self.logger.warning(
                 "Sky dome %s is tilted; only its turn about the up axis reaches "
                 "the bake.",
@@ -1252,7 +1158,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             "name": name,
             "strength": self._exposed_intensity(shape),
             "center": center,
-            "axis_up": "Y",
+            "axis_up": up,
         }
         sources = (
             cmds.listConnections(
@@ -1408,9 +1314,9 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
 
         **Lighting: every scene light is used by default** -- the Lightmap Baker
         panels' three switches, same meaning. *scene_lights* (on) brings the Maya
-        lights across and bakes with them, rebalanced by *light_strength* because
-        Maya intensity is unitless -- the returned summary reports each light's
-        final wattage so that dial is tuned from a number. ``INCLUDE_SCENE_LIGHTS``
+        lights across, each stated in UsdLux's terms through the factor table
+        (``LightStatements``, ``ptk.LightFactors``), and bakes with them;
+        *light_strength* scales their power. ``INCLUDE_SCENE_LIGHTS``
         (on) sends every light in the scene, wherever it sits (one outside the
         send rides a null of its own, :meth:`_light_proxies`); off, only the
         lights inside the sent hierarchy travel, exactly like meshes.
@@ -1454,7 +1360,6 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                 manifest, not the FBX, see ``_manifest_lights``). ``False`` for
                 a bake lit purely by *environment_hdr*.
             light_strength: Multiplier on the imported lights' power (default 1.0).
-                The units do not survive the crossing intact; this is the one dial.
 
         Returns the deliverer result (``output`` / ``duration`` / ``returncode``), with
         ``reassembled`` (``{object: map}``) added when the return leg ran, or ``None`` on

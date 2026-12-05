@@ -107,10 +107,12 @@ class _SceneTasksMixin(_TaskDataMixin):
     def set_linear_unit(self, linear_unit):
         """Set Maya's working linear unit for the export.
 
-        **Staged** -- same reason as :meth:`set_workspace`: the FBX plugin
-        stamps the file's unit from the working unit at WRITE time (proven:
-        exporting the same cube under ``cm`` vs ``m`` yields different files),
-        so the restore is deferred past the write.
+        **Staged** -- the restore is deferred past the write, so the tasks,
+        checks and write all run in this unit. The delivery is the same size
+        in any: Maya's FBX writer converts every length and the records state
+        meters. The file's own unit is the FBX preset's Units; on Automatic,
+        the plug-in states the unit it last read, an earlier write's (measured
+        2026-12-05, FBX 2020.3.6).
         """
         original_linear_unit = cmds.currentUnit(query=True, linear=True)
 

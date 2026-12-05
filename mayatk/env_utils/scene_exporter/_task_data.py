@@ -139,6 +139,9 @@ class _TaskDataMixin:
         # The lightmap manifest this run's GLB build corrected to what the GLB
         # ships (``GlbPipeline.build``'s report), for the scene's record.
         self._glb_lightmap_manifest = None
+        # The lights this run's deliverables draw as highlights, read at the
+        # first (``_highlight_lights``).
+        self._highlight_lights_read = None
         self._required_range_coverage = None
         self._delivery_only_clamp_said = False
         self._home_workspace = None

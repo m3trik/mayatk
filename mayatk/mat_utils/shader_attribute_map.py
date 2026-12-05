@@ -1060,6 +1060,17 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
     # cutout connected, and every fragment kept.
     _TOGGLE_OVERRIDES = {"TEX_mask_map": ("use_opacity_map", 0)}
 
+    #: A channel a shader samples off ANOTHER slot's image, by a selector and
+    #: with no plug of its own: ``{(shader type, channel): (the selector, the
+    #: value that selects it, the slot whose image is read, the output read)}``.
+    #: Both ShaderFX opacity graphs read the color map's alpha while
+    #: ``use_opacity_map`` is 1, and pass their own opacity slots by (above).
+    #: The one statement of it: a reader's table states the channel by this
+    #: row (``MatManifest.NODE_TABLE``) and :meth:`select_color_alpha` sets it.
+    SELECTED_SOURCES: Dict[Tuple[str, str], Tuple[str, int, str, str]] = {
+        ("StingrayPBS", "opacity"): ("use_opacity_map", 1, "TEX_color_map", "a"),
+    }
+
     @classmethod
     def resolve_live_slot(
         cls, shader: str, logical: str, shader_type: Optional[str] = None
@@ -1163,14 +1174,13 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
         """
         import maya.cmds as cmds
 
+        selector, selects, slot, _ = cls.SELECTED_SOURCES[("StingrayPBS", "opacity")]
         try:
-            if not cmds.attributeQuery(
-                "use_opacity_map", node=str(shader), exists=True
-            ):
+            if not cmds.attributeQuery(selector, node=str(shader), exists=True):
                 return False
             colour = (
                 cmds.listConnections(
-                    f"{shader}.TEX_color_map", source=True, destination=False
+                    f"{shader}.{slot}", source=True, destination=False
                 )
                 or []
             )
@@ -1178,8 +1188,44 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
             return False
         if str(file_node) not in colour:
             return False
-        cmds.setAttr(f"{shader}.use_opacity_map", 1)
+        cmds.setAttr(f"{shader}.{selector}", selects)
         return True
+
+    @classmethod
+    def multiply_into(cls, shader: str, attr: str, source: str) -> Optional[str]:
+        """Multiply *source* into what ``shader.attr`` shows: how a shader
+        with no occlusion input takes an occlusion, in its base color.
+
+        A ``multiplyDivide`` goes between the input and what fed it, or over
+        white where nothing did (never the node's default black).
+
+        Parameters:
+            shader: The shader node.
+            attr: Its color input to multiply into.
+            source: The plug to multiply in: a color, or one component, which
+                then drives each of the three.
+
+        Returns:
+            The multiply node; None, with nothing left behind, where a
+            connection is refused.
+        """
+        import maya.cmds as cmds
+
+        target = f"{shader}.{attr}"
+        fed = cmds.listConnections(target, source=True, destination=False, plugs=True)
+        node = cmds.shadingNode("multiplyDivide", asUtility=True)
+        try:
+            if fed:
+                cmds.connectAttr(fed[0], f"{node}.input1", force=True)
+            else:
+                cmds.setAttr(f"{node}.input1", 1.0, 1.0, 1.0, type="double3")
+            if not cls._connect_plug(source, node, "input2"):
+                raise RuntimeError(f"{source} does not drive a multiply")
+            cmds.connectAttr(f"{node}.output", target, force=True)
+        except RuntimeError:
+            cmds.delete(node)
+            return None
+        return node
 
     @classmethod
     def _enable_map_toggle(cls, shader: str, attr: str) -> bool:

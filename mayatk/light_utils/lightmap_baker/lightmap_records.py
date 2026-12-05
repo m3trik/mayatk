@@ -88,6 +88,10 @@ class LightmapRecords(ptk.LoggingMixin):
     # FBX as a user property. Non-destructive
     # bookkeeping (the material and UVs are untouched) -- it records what the
     # engine should composite and what to republish into the export manifest.
+    # Its name is the deliverable's, declared once in pythontk
+    # (``ptk.MeshConvert.LIGHTMAP_INFO_KEY``) and restated here, held to it by
+    # test_restated_names: read at class level, the mesh converter (and numpy)
+    # loaded with this module.
     LIGHTMAP_INFO_ATTR: str = "lightmapInfo"
 
     # ``data_export`` channel: a scene-wide JSON manifest of every lighting-only
@@ -1008,11 +1012,11 @@ class LightmapRecords(ptk.LoggingMixin):
 
         ``{"map", "position", "box", "unit_scale"}``: the HDR's file name, the
         point it was captured from and the box its reflections project onto
-        (``[[min], [max]]``, or ``None`` for an open scene), in scene units
-        with ``unit_scale`` meters per unit beside them -- what
-        :meth:`commit_probe` recorded, the unit read at the moment the
-        position was. The manifest publishes it in the file's unit
-        (:meth:`_in_working_unit`).
+        (``[[min], [max]]``, or ``None`` for an open scene), in the scene's
+        axes and units with ``unit_scale`` meters per unit beside them --
+        what :meth:`commit_probe` recorded, the unit read at the moment the
+        position was. The record states it in the frame, meters and +Y up
+        (:meth:`_record`).
         """
         if cmds is None:
             return None
@@ -1022,20 +1026,20 @@ class LightmapRecords(ptk.LoggingMixin):
         return {k: data.get(k) for k in ("map", "position", "box", "unit_scale")}
 
     @staticmethod
-    def _in_working_unit(probe: Dict[str, Any]) -> Dict[str, Any]:
-        """*probe* (:meth:`probe`, in the unit its bake read it in) in the
-        working unit, with that unit's ``unit_scale`` -- the unit an export
-        writes the file in, as every record it ships."""
+    def _upright(probe: Dict[str, Any]) -> Dict[str, Any]:
+        """*probe* (:meth:`probe`) in the frame's axes, +Y up
+        (``Units.upright``): its box's corners turned, then its min and max
+        taken again. Its lengths keep their unit."""
         from mayatk.core_utils.units import Units
 
-        unit = Units.metres_per("working")
-        factor = float(probe.get("unit_scale") or unit) / unit
-        out = dict(probe, unit_scale=unit)
+        out = dict(probe)
         if probe.get("position") is not None:
-            out["position"] = [float(c) * factor for c in probe["position"]]
+            out["position"] = Units.upright(list(probe["position"]))
         if probe.get("box"):
+            corners = Units.upright([list(corner) for corner in probe["box"]])
             out["box"] = [
-                [float(c) * factor for c in corner] for corner in probe["box"]
+                [min(pair) for pair in zip(*corners)],
+                [max(pair) for pair in zip(*corners)],
             ]
         return out
 
@@ -1061,9 +1065,10 @@ class LightmapRecords(ptk.LoggingMixin):
 
         Parameters:
             path: The probe's EXR.
-            position: Where it was captured, in scene units.
-            box: ``[[min], [max]]`` its reflections project onto, in scene
-                units; ``None`` for an open scene, read as distant.
+            position: Where it was captured, in the scene's axes and working
+                unit.
+            box: ``[[min], [max]]`` its reflections project onto, as
+                *position*; ``None`` for an open scene, read as distant.
 
         Returns:
             The record (see :meth:`probe`).
@@ -1630,26 +1635,19 @@ class LightmapRecords(ptk.LoggingMixin):
         (``FbxUtils.PRODUCERS``). Pure: it reads the markers and never writes.
 
         Parameters:
-            ctx: The export's decisions; its ``scope`` and its writer's unit
-                are read. A scoped export names the export set's objects alone
-                (the record is ``export_scoped``): a marker outside it -- a
-                hidden group of stale copies -- would ship its map with
-                nothing to bind it to. The record's ``unit_scale`` is the
-                writer's (``ctx.unit``), the scene's without one.
+            ctx: The export's decisions; its ``scope`` is read. A scoped
+                export names the export set's objects alone (the record is
+                ``export_scoped``): a marker outside it -- a hidden group of
+                stale copies -- would ship its map with nothing to bind it
+                to. The record states meters whatever unit the writer writes.
 
         A record refused -- some object's lightmap set off the second UV set
         (:meth:`_record`) -- is said on *ctx* with its fix and none ships:
         the snapshot clears the delivered record. Raised, it failed the
         producer, and the stale stored record shipped.
         """
-        from mayatk.core_utils.units import Units
-
         return ptk.LightmapRecord.unless_refused(
-            lambda: cls._record(
-                ctx.scope, unit_scale=ctx.unit(lambda: Units.metres_per("working"))
-            ),
-            cls.logger,
-            note=ctx.note,
+            lambda: cls._record(ctx.scope), cls.logger, note=ctx.note
         )
 
     @classmethod
@@ -1706,10 +1704,6 @@ class LightmapRecords(ptk.LoggingMixin):
         FbxUtils.publish_authored({ptk.SceneRecords.LIGHTMAPS: record})
         return record.text if record is not None else None
 
-    #: The most lights a manifest carries for their highlights: each is drawn
-    #: into the probe and every copy of it a delivery ships.
-    SPECULAR_LIGHT_LIMIT = 16
-
     #: What a refused record's message tells its user to do with a lightmap
     #: set off the second slot (``ptk.LightmapRecord.check_uv_sets``):
     #: ``UvUtils.create_lightmap_uvs`` moves the set it reuses to index 1, its
@@ -1723,21 +1717,18 @@ class LightmapRecords(ptk.LoggingMixin):
     )
 
     @classmethod
-    def _record(
-        cls, objects: Optional[List[str]] = None, unit_scale: Optional[float] = None
-    ) -> Optional[ptk.Record]:
+    def _record(cls, objects: Optional[List[str]] = None) -> Optional[ptk.Record]:
         """(Re)build the lightmap manifest record from the scene's markers.
 
         One entry per marked TRANSFORM (one per instance, each with its own
         atlas ``scaleOffset``), legacy shape markers included, in the one
         marker enumeration's order (:meth:`_marker_records`, sorted by path);
         *objects* scopes it like that enumeration (``None`` = the scene).
-        *unit_scale* labels its lengths, which stay in the working unit (the
-        writer's meters per unit, ``ExportContext.unit``); ``None`` labels
-        them with the working unit's own.
-        Its shape -- one ``unit_scale`` for every length, the version stamped
-        -- is the record's model's (``ptk.LightmapRecord.payload``), which
-        blendertk's producer publishes through too. The unitytk package's
+        Its shape -- the probe in the frame (meters, +Y up), no light, the
+        version stamped -- is the record's model's
+        (``ptk.LightmapRecord.payload``), which blendertk's producer
+        publishes through too: the lights reach the highlight pass in memory
+        (:meth:`highlight_lights`). The unitytk package's
         Lightmaps importer reads it and binds Unity's native lightmap slots
         (``renderer.lightmapScaleOffset`` per entry). Returns ``None`` when no
         lightmapped mesh remains (the publisher then clears the channel).
@@ -1812,37 +1803,75 @@ class LightmapRecords(ptk.LoggingMixin):
         # build-time hint that does not belong in a deliverable. Before
         # 0.17.0 this published the ABSOLUTE authoring folders (``dir`` /
         # ``dirs``). The bake's reflection probe rides beside them, by file
-        # name like a map (``ptk.MeshConvert.apply_glb_lightmaps`` embeds it).
+        # name like a map (``ptk.MeshConvert.apply_glb_lightmaps`` embeds it),
+        # in the frame: turned upright here, stated in meters by the payload
+        # from the unit it was committed in (the unit an older probe record
+        # did not keep is the working unit's).
         from mayatk.core_utils.units import Units
 
         probe = cls.probe()
-        # The highlights a lightmap cannot hold: the lights, which the
-        # delivery draws into the probe and its copies (LightUtils.
-        # specular_lights; ptk.MeshConvert.embed_fbx_highlight_probes), the
-        # strongest at the middle of what is baked when there are many.
-        baked = [transform for transform, _info in markers]
-        near = None
-        if baked:
-            box = cmds.exactWorldBoundingBox(baked)
-            near = [(box[i] + box[i + 3]) / 2.0 for i in range(3)]
-        # The probe and the lights both in the working unit, so one
-        # unit_scale -- the writer's, else the working unit's -- states them
-        # all; nothing here converts to the writer's.
         payload = ptk.LightmapRecord.payload(
             entries,
-            probe=cls._in_working_unit(probe) if probe else None,
-            # The lights in the record's form: a light's name is the scene's
-            # bookkeeping (``LightUtils.specular_lights``), which no reader of
-            # the record uses.
-            lights=[
-                {k: v for k, v in light.items() if k != "name"}
-                for light in cls._baked_lights(baked, near)
-            ],
-            unit_scale=(
-                unit_scale if unit_scale is not None else Units.metres_per("working")
-            ),
+            probe=cls._upright(probe) if probe else None,
+            unit_scale=(probe or {}).get("unit_scale") or Units.metres_per("working"),
         )
         return ptk.SceneRecords.LIGHTMAPS.make(payload) if payload else None
+
+    @classmethod
+    def highlight_lights(cls, objects: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """The lights an export draws into the probe as highlights: the
+        highlight pass's input (``lights=`` on ``ptk.MeshConvert.fbx_to_glb``
+        and ``finish_fbx_deliverable``), read now and handed over in memory.
+
+        A lightmap holds no highlight, and the record no light (lightmaps 4).
+        The lights are the bake's own, as its baseline recorded them
+        (``ptk.BakeBaseline.lights_used``): a light Include Scene Lighting
+        left out draws none, and a hidden one Include Hidden Lights switched
+        on for the bake -- hidden again by now -- draws one. A map whose
+        lights the baseline does not hold (baked before it did, or brought
+        in) leaves it to every light that contributes now. The pass draws
+        the strongest of them (``ptk.MeshConvert.HIGHLIGHT_MAX_LIGHTS``).
+
+        Parameters:
+            objects: The baked objects whose lights are read, as
+                :meth:`_marker_records` scopes them (``None``: the scene's).
+
+        Returns:
+            ``[{"name", "light", "matrix"}]``: each light's leaf name, its
+            ``ptk.LightStatement`` (``LightStatements.read``; a light the
+            statement cannot hold is left out, said at DEBUG) and its node's
+            world matrix in the frame (``Units.frame_matrix``: meters, +Y up,
+            16 floats). Empty with no lightmap.
+        """
+        if cmds is None:
+            return []
+        from mayatk.core_utils.units import Units
+        from mayatk.light_utils._light_utils import LightUtils
+        from mayatk.light_utils.light_statements import LightStatements
+
+        baked = [transform for transform, _info in cls._marker_records(objects)]
+        if not baked:
+            return []
+        used = ptk.BakeBaseline.lights_used(cls.bake_state(), baked)
+        if used is None:
+            nodes = LightUtils.contributing_lights()
+        else:
+            nodes = [node for node in used if cmds.objExists(node)]
+        if not nodes:
+            return []
+        pairs, notices = LightStatements.read(nodes)
+        for notice in notices:
+            cls.logger.debug("Probe highlights: %s", notice)
+        return [
+            {
+                "name": transform.rsplit("|", 1)[-1],
+                "light": statement,
+                "matrix": Units.frame_matrix(
+                    cmds.xform(transform, query=True, worldSpace=True, matrix=True)
+                ),
+            }
+            for transform, statement in pairs
+        ]
 
     @staticmethod
     def _uv_placements(
@@ -1872,38 +1901,6 @@ class LightmapRecords(ptk.LoggingMixin):
                 )
             )
         return placed
-
-    @classmethod
-    def _baked_lights(
-        cls, baked: List[str], near: Optional[List[float]] = None
-    ) -> List[Dict[str, Any]]:
-        """The manifest's ``lights``: the lights the bake of *baked* used.
-
-        Each map's own, as the bake baseline recorded them
-        (``ptk.BakeBaseline.lights_used``): a light Include Scene Lighting
-        left out ships no highlight, and a hidden one Include Hidden Lights
-        switched on for the bake -- hidden again by now -- ships one, read as
-        lit. A map whose lights the baseline does not hold (baked before it
-        did, or brought in) leaves it to every light that contributes now,
-        as before. In ``LightUtils.specular_lights``' form, at most
-        :attr:`SPECULAR_LIGHT_LIMIT` -- the strongest at *near*.
-        """
-        from mayatk.light_utils._light_utils import LightUtils
-
-        used = ptk.BakeBaseline.lights_used(cls.bake_state(), baked)
-        if used is None:
-            return LightUtils.specular_lights(limit=cls.SPECULAR_LIGHT_LIMIT, near=near)
-        ids = set(used)
-        shapes = [
-            shape
-            for shape in LightUtils.all_lights()
-            if (cmds.listRelatives(shape, parent=True, fullPath=True) or [shape])[0]
-            in ids
-        ]
-        # Every one lit the bake, whatever it shows now.
-        return LightUtils.specular_lights(
-            shapes, limit=cls.SPECULAR_LIGHT_LIMIT, near=near, lit=shapes
-        )
 
     # ------------------------------------------------------------------
     # Dependencies -- the maps the markers name, on disk NOW

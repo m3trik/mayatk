@@ -268,6 +268,130 @@ class TestUsdExportImport(MayaTkTestCase):
         self.assertTrue(cmds.ls(created, type="transform"))
 
 
+class TestUsdExportStatesTheScene(MayaTkTestCase):
+    """What every USD write states: the scene's geometry in its own unit and
+    up axis, no ``data_export`` carrier (its records ride the FBX; mayaUsd
+    wrote it as an empty Xform no USD reader reads, 2026-12-04), and a layer
+    ``usdchecker`` passes."""
+
+    def setUp(self):
+        super().setUp()
+        UsdUtils.load_plugin()
+        self.tempdir = tempfile.mkdtemp(prefix="usd_states_")
+        self.addCleanup(shutil.rmtree, self.tempdir, ignore_errors=True)
+        unit, up = cmds.currentUnit(query=True, linear=True), cmds.upAxis(query=True, axis=True)
+        self.addCleanup(cmds.upAxis, axis=up, rotateView=True)
+        self.addCleanup(cmds.currentUnit, linear=unit)
+
+    @staticmethod
+    def _carrier(name, parent=None):
+        """A ``data_export``-shaped carrier: a transform over a locator."""
+        node = cmds.createNode("transform", name=name, parent=parent) if parent else cmds.createNode("transform", name=name)
+        cmds.createNode("locator", parent=node)
+        return node
+
+    @staticmethod
+    def _prims(path):
+        from pxr import Usd
+
+        stage = Usd.Stage.Open(path)
+        return sorted(str(p.GetPath()) for p in stage.Traverse())
+
+    def _scene_with_carriers(self):
+        """A group (moved) of two cubes holding a referenced module's carrier,
+        and the scene's own carrier at the root."""
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        group = cmds.group(empty=True, name="kit")
+        cmds.setAttr(f"{group}.translate", 5, 0, 0)
+        for name in ("part_a", "part_b"):
+            cmds.parent(cmds.polyCube(name=name)[0], group)
+        cmds.namespace(add="MOD")
+        self._carrier("MOD:data_export", parent=group)
+        DataNodes.ensure_export()
+        self.assertEqual(len(DataNodes.get_export_nodes()), 2)
+        return group
+
+    def test_a_selected_carrier_is_left_out_of_every_container(self):
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        cube = cmds.polyCube(name="crate")[0]
+        carrier = DataNodes.ensure_export()
+        for ext in (".usda", ".usdz"):
+            out = UsdUtils.export(os.path.join(self.tempdir, f"sel{ext}"), objects=[cube, carrier])
+            prims = self._prims(out)
+            self.assertIn("/crate", prims, ext)
+            self.assertFalse([p for p in prims if "data_export" in p], f"{ext}: {prims}")
+            self.assertEqual(sorted(cmds.ls(selection=True)), sorted([cube, carrier]), "the selection is put back")
+
+    def test_a_whole_scene_export_writes_what_it_would_without_the_carriers(self):
+        from pxr import Usd, UsdGeom
+
+        group = self._scene_with_carriers()
+        out = UsdUtils.export(os.path.join(self.tempdir, "whole.usda"), selection_only=False)
+        written = self._prims(out)
+        self.assertFalse([p for p in written if "data_export" in p], written)
+        stage = Usd.Stage.Open(out)
+        translate = UsdGeom.Xformable(stage.GetPrimAtPath("/kit")).GetLocalTransformation().ExtractTranslation()
+        self.assertEqual(tuple(translate), (5.0, 0.0, 0.0), "the group a carrier sat under keeps its transform")
+        cmds.delete(cmds.ls("data_export", "*:data_export", type="transform"))
+        bare = UsdUtils.export(os.path.join(self.tempdir, "bare.usda"), selection_only=False)
+        self.assertEqual(written, self._prims(bare))
+        self.assertTrue(cmds.objExists(group))
+
+    def test_a_selected_group_holding_a_carrier_ships_the_rest_of_it(self):
+        group = self._scene_with_carriers()
+        written = self._prims(UsdUtils.export(os.path.join(self.tempdir, "group.usda"), objects=[group]))
+        self.assertFalse([p for p in written if "data_export" in p], written)
+        self.assertTrue({"/kit/part_a", "/kit/part_b"} <= set(written), written)
+        cmds.delete("MOD:data_export")
+        bare = UsdUtils.export(os.path.join(self.tempdir, "group_bare.usda"), objects=[group])
+        self.assertEqual(written, self._prims(bare))
+
+    def test_the_stage_states_the_scenes_unit_and_up_axis(self):
+        """A one-meter cube is one meter by extent x metersPerUnit, whatever
+        the working unit and up axis. Maya's internal unit is the centimeter,
+        and mayaUsd writes it (0.01) in a meter scene too: converting would
+        leave skeleton bind transforms and camera clipping in centimeters
+        (measured, mayaUsd 0.30), so the stage keeps one unit throughout."""
+        from pxr import Usd, UsdGeom
+
+        for unit, size, up in (("cm", 100.0, "y"), ("m", 1.0, "y"), ("cm", 100.0, "z")):
+            cmds.file(new=True, force=True)
+            cmds.currentUnit(linear=unit)
+            cmds.upAxis(axis=up, rotateView=True)
+            cube = cmds.polyCube(name="meter", width=size, height=size, depth=size)[0]
+            out = UsdUtils.export(os.path.join(self.tempdir, f"unit_{unit}_{up}.usda"), objects=[cube])
+            stage = Usd.Stage.Open(out)
+            mpu = UsdGeom.GetStageMetersPerUnit(stage)
+            box = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_]).ComputeWorldBound(stage.GetPrimAtPath("/meter"))
+            for edge in box.ComputeAlignedRange().GetSize():
+                self.assertAlmostEqual(edge * mpu, 1.0, places=6, msg=f"{unit} {up}")
+            self.assertEqual(UsdGeom.GetStageUpAxis(stage), up.upper(), f"{unit} {up}")
+
+    def test_usdchecker_passes_each_export(self):
+        """``usdchecker`` (Maya 2025's USD has no UsdValidation: its
+        ComplianceChecker) finds no error in a deliverable or a payload."""
+        from pxr import UsdUtils as PxrUsdUtils
+
+        cube = cmds.polyCube(name="crate")[0]
+        shader = cmds.shadingNode("standardSurface", asShader=True, name="crate_mat")
+        cmds.select(cube)
+        cmds.hyperShade(assign=shader)
+        cmds.setKeyframe(cube, attribute="translateY", time=1, value=0)
+        cmds.setKeyframe(cube, attribute="translateY", time=10, value=5)
+        exports = {
+            "deliverable.usda": dict(options=dict(UsdUtils.DELIVERABLE_EXPORT_OPTIONS, frameRange=(1, 10)), single_root=True),
+            "deliverable.usdz": dict(options=dict(UsdUtils.DELIVERABLE_EXPORT_OPTIONS), single_root=True),
+            "payload.usdc": dict(options=dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, frameRange=(1, 10))),
+        }
+        for name, kwargs in exports.items():
+            out = UsdUtils.export(os.path.join(self.tempdir, name), objects=[cube], **kwargs)
+            checker = PxrUsdUtils.ComplianceChecker()
+            checker.CheckCompliance(out)
+            self.assertEqual(checker.GetErrors() + checker.GetFailedChecks(), [], name)
+
+
 class TestBridgeUsdFastPath(MayaTkTestCase):
     """import_blender_scene(.usd) must import natively — no headless Blender."""
 

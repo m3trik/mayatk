@@ -49,6 +49,7 @@ unlike the reverse direction, the conversion is free and fast).
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import shutil
@@ -1124,7 +1125,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
 
         manifest = ptk.HandoffManifest.read(payload_path)
         if manifest.refused:
-            # A hand-off from a toolkit newer than this one: a setup to fix,
+            # A hand-off from a toolkit newer or older than this one (the refusal
+            # names the side that updates): a setup to fix,
             # never a scene landed without what its manifest held.
             raise RuntimeError(manifest.refused)
         if via == "usd" and manifest.unreadable:
@@ -1176,6 +1178,17 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             lambda: self._apply_visibility_manifest(manifest_path, imported, via),
             best_effort=True,
         )
+        # Each light built once, by the adapter, on the node that arrived on its
+        # path -- whatever the importer made of it. Gated on the section being
+        # there, empty or not: an empty one still names the importer's lights
+        # that no statement claims.
+        plan.add(
+            None,
+            "Building the lights",
+            lambda: self._apply_lights(manifest, landed, carrier=via),
+            when=manifest.LIGHTS in manifest,
+            best_effort=True,
+        )
         # Memberships and claims name what every step above rebuilt. Gated on
         # either section the records ride (``pythontk.RecordTransfer``).
         plan.add(
@@ -1212,6 +1225,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                     "(Maya cannot undo an import, so a stop would leave half of it)."
                 )
 
+        # Each transform the import lands, by its path as the importer made it
+        # (``_landed_paths``): what the lights section's paths name.
+        landed: List[Tuple[Any, Tuple[str, ...]]] = []
         with CoreUtils.undo_disabled():
             report(0, f"Importing the {via.upper()}")
             ns = ""
@@ -1233,13 +1249,24 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                         material_names="shading_group",
                         conform=False,  # the conversion wrote it in this scene's frame
                     )
+                    # In the isolation namespace, before any replay renames,
+                    # merges or collapses: the prims' own names.
+                    landed = self._landed_paths(new_nodes)
+                    # A stated light whose prim mayaUsd reads as nothing (a
+                    # DiskLight) lands as a transform at its prim, for the build:
+                    # first, so its parent reads as the group it is.
+                    made = self._land_unread_lights(maya_path, manifest, landed, ns)
                     # Empties -> correct node types, the USD way round: every
                     # Empty arrives SHAPELESS (Xform prims), so the point markers
                     # get their locator shapes back from the manifest's ``empties``
-                    # section / the children heuristic (see the method).
+                    # section / the children heuristic (see the method). The
+                    # landed lights are no Empties.
                     self._restore_usd_locators(new_nodes, manifest_path)
+                    new_nodes = list(new_nodes) + made
+                    landed += self._landed_paths(made)
                 else:
                     new_nodes = self._import_fbx(maya_path, fbx_options)
+                    landed = self._landed_paths(new_nodes)
                     # Empties -> correct node types (the importer makes every FBX
                     # null a locator; see the method). The manifest's ``empties``
                     # section, when the conversion wrote one, overrides the
@@ -1785,6 +1812,235 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             + (f" ({len(ctx.notes)} note(s) above)." if ctx.notes else ".")
         )
         return ctx
+
+    @staticmethod
+    def _landed_paths(nodes: List[str]) -> List[Tuple[Any, Tuple[str, ...]]]:
+        """``(handle, path)`` for each transform among *nodes*: its DAG path as
+        the importer landed it, each name's namespace dropped (the USD route's
+        isolation namespace; an import namespace never travels), its handle
+        (``CoreUtils.node_handles``) tracking it through the renames, merges and
+        collapses the replay makes after."""
+        import maya.cmds as cmds
+
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        out = []
+        for node in cmds.ls(nodes, long=True, type="transform") or []:
+            handles = CoreUtils.node_handles([node])
+            if handles:
+                path = tuple(n.rsplit(":", 1)[-1] for n in node.split("|") if n)
+                out.append((handles[0], path))
+        return out
+
+    @staticmethod
+    def _orient_light(node: str, entry: Mapping[str, Any]) -> None:
+        """Turn *node* so its -Z is the entry's ``aim`` and its X its ``right``
+        (``ptk.LightTransfer``), from the sender's axes (``axis_up``) into this
+        scene's, keeping its world position and scale, and its children where
+        they stand (mirror of blendertk's ``_aim_light``): the carrier lost the
+        light's rotation."""
+        import maya.cmds as cmds
+
+        def unit(v):
+            length = math.sqrt(sum(c * c for c in v)) or 1.0
+            return [c / length for c in v]
+
+        up = str(entry.get(ptk.LightTransfer.AXIS_UP) or "Y").upper()
+        here = cmds.upAxis(query=True, axis=True).upper()
+
+        def axes(v):
+            x, y, z = (float(c) for c in v)
+            if up == "Z" and here == "Y":
+                return [x, z, -y]
+            if up == "Y" and here == "Z":
+                return [x, -z, y]
+            return [x, y, z]
+
+        z = unit([-c for c in axes(entry[ptk.LightTransfer.AIM])])
+        right = entry.get(ptk.LightTransfer.RIGHT)
+        x = axes(right) if right else ([0.0, 1.0, 0.0] if abs(z[1]) < 0.9 else [1.0, 0.0, 0.0])
+        if not right:  # any X square to the aim: a roll the entry does not state
+            x = [x[1] * z[2] - x[2] * z[1], x[2] * z[0] - x[0] * z[2], x[0] * z[1] - x[1] * z[0]]
+        dot = sum(a * b for a, b in zip(x, z))
+        x = unit([a - dot * b for a, b in zip(x, z)])
+        y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]]
+        m = cmds.xform(node, query=True, matrix=True, worldSpace=True)
+        sx, sy, sz = (math.sqrt(sum(v * v for v in m[i : i + 3])) for i in (0, 4, 8))
+        children = [
+            (child, cmds.xform(child, query=True, matrix=True, worldSpace=True))
+            for child in cmds.listRelatives(node, children=True, type="transform", fullPath=True)
+            or []
+        ]
+        cmds.xform(
+            node,
+            worldSpace=True,
+            matrix=[c * sx for c in x] + [0.0]
+            + [c * sy for c in y] + [0.0]
+            + [c * sz for c in z] + [0.0]
+            + list(m[12:15]) + [1.0],
+        )
+        for child, world in children:
+            cmds.xform(child, worldSpace=True, matrix=world)
+
+    def _land_unread_lights(
+        self,
+        usd_path: str,
+        manifest: Any,
+        landed: List[Tuple[Any, Tuple[str, ...]]],
+        namespace: str = "",
+    ) -> List[str]:
+        """A transform for each light the manifest states whose prim is in the
+        layer at *usd_path* but landed as no node; return them (long names).
+
+        mayaUsd 0.30 reads no ``DiskLight`` or ``DomeLight`` prim, not even its
+        transform (measured 2026-12-05, with or without MtoA), so the build
+        (:meth:`_apply_lights`) met no node for the statement. The build makes
+        the carrier's node the light whatever the importer made of it, nothing
+        included: each such prim gets a transform of its name, in *namespace*
+        (the import's isolation namespace), under the node its parent prim
+        landed as (a prim whose parent did not land is left to the build's
+        notice), at the prim's local transform in the layer's own numbers, as
+        mayaUsd reads every other prim (``conform`` off), and hidden where the
+        prim is. A prim whose transform moves is placed at its default time,
+        and said."""
+        import maya.api.OpenMaya as om
+        import maya.cmds as cmds
+        from pxr import Usd, UsdGeom
+
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        transfer = ptk.LightTransfer
+        entries, _notices = transfer.read(manifest)
+        if not entries:
+            return []
+        spell = self._carrier_spelling("usd")
+        nodes = CoreUtils.resolve_handles([h for h, _ in landed], drop_dead=False)
+        at = {path: node for node, (_h, path) in zip(nodes, landed) if node}
+        stage = None
+        made: List[str] = []
+        for entry in entries:
+            path = tuple(spell(str(name)) for name in entry[transfer.PATH])
+            if path in at:
+                continue
+            if stage is None:
+                stage = Usd.Stage.Open(str(usd_path))
+            prim = stage.GetPrimAtPath("/" + "/".join(path))
+            parent = at.get(path[:-1]) if len(path) > 1 else None
+            if not (prim and prim.IsA(UsdGeom.Xformable)) or (len(path) > 1 and not parent):
+                continue
+            name = f"{namespace}:{path[-1]}" if namespace else path[-1]
+            node = cmds.createNode(
+                "transform", name=name, skipSelect=True, **({"parent": parent} if parent else {})
+            )
+            node = cmds.ls(node, long=True)[0]
+            xformable = UsdGeom.Xformable(prim)
+            local = xformable.GetLocalTransformation(Usd.TimeCode.Default())
+            om.MFnTransform(om.MSelectionList().add(node).getDagPath(0)).setTransformation(
+                om.MTransformationMatrix(om.MMatrix([local[r][c] for r in range(4) for c in range(4)]))
+            )
+            if UsdGeom.Imageable(prim).ComputeVisibility() == UsdGeom.Tokens.invisible:
+                cmds.setAttr(node + ".visibility", False)
+            if xformable.TransformMightBeTimeVarying():
+                self.logger.warning(
+                    f"The light {transfer.spelled(path)} was placed where it starts; "
+                    "its motion did not cross (mayaUsd reads nothing of its prim)."
+                )
+            at[path] = node
+            made.append(node)
+        if made:
+            self.logger.info(
+                f"{len(made)} light prim(s) mayaUsd reads as nothing landed for the build."
+            )
+        return made
+
+    def _apply_lights(
+        self,
+        manifest: Any,
+        landed: List[Tuple[Any, Tuple[str, ...]]],
+        carrier: str = "fbx",
+    ) -> int:
+        """Make each node the manifest's ``lights`` section names the light its
+        statement states (``LightStatements.build``); return how many statements
+        met their node (what was not built of them is in the notices).
+
+        Mirror of blendertk's lights build. Each entry's path, spelled by the
+        sender as its exporter writes the carrier, is spelled again as this
+        importer lands it (:meth:`_carrier_spelling`), and met with the
+        transform that landed on it (*landed*, :meth:`_landed_paths`; a name
+        Maya renamed on a clash with a node from before the import reads as the
+        name it took, ``_landed_as``) through ``ptk.LightTransfer.match``. So
+        each light is built once, keyed by its path, on both routes, whatever
+        the importer made of it; where the carrier lost its rotation the entry's
+        aim turns it first. A ``hidden`` entry is built hidden, as blendertk's
+        build hides the light object: its light shape, so the node's children
+        stay as they are. Every notice is logged by name: a statement whose
+        node did not arrive, a light the importer made that no statement
+        claims, a light Maya cannot build.
+
+        Parameters:
+            manifest: The ``ptk.HandoffManifest``.
+            landed: ``(handle, path)`` for each transform the import landed.
+            carrier: ``"fbx"`` / ``"usd"`` -- how this importer spells names.
+        """
+        import maya.cmds as cmds
+
+        from mayatk.core_utils._core_utils import CoreUtils
+        from mayatk.light_utils._light_utils import LightUtils
+        from mayatk.light_utils.light_statements import LightStatements
+
+        transfer = ptk.LightTransfer
+        entries, notices = transfer.read(manifest)
+        spell = self._carrier_spelling(carrier)
+        entries = [
+            dict(e, **{transfer.PATH: [spell(str(n)) for n in e[transfer.PATH]]})
+            for e in entries
+        ]
+        nodes = CoreUtils.resolve_handles([h for h, _ in landed], drop_dead=False)
+        live = [n for n in nodes if n]
+        wanted = {name for e in entries for name in e[transfer.PATH]}
+        taken = self._taken_before(live)
+
+        def as_sent(name: str) -> str:
+            if name in wanted:
+                return name
+            hits = [w for w in wanted if self._landed_as(name, w, taken)]
+            return hits[0] if len(hits) == 1 else name
+
+        arrived = {
+            node: [as_sent(name) for name in path]
+            for node, (_h, path) in zip(nodes, landed)
+            if node
+        }
+        lit = set(LightUtils.all_lights())
+        lights = [
+            node
+            for node in arrived
+            if lit.intersection(
+                cmds.listRelatives(node, shapes=True, fullPath=True) or []
+            )
+        ]
+        match = transfer.match(entries, arrived, lights)
+        notices += match.notices
+        hidden = []
+        for node, entry in match.pairs:
+            if entry.get(transfer.AIM):
+                self._orient_light(node, entry)
+            built, said = LightStatements.build(node, entry[transfer.LIGHT])
+            notices += said
+            if entry.get(transfer.HIDDEN):
+                hidden.append(built)
+        if hidden:
+            lit = set(LightUtils.all_lights())  # a build that refused made none
+            for shape in lit.intersection(
+                cmds.listRelatives(hidden, shapes=True, fullPath=True) or []
+            ):
+                cmds.setAttr(f"{shape}.visibility", False)
+        for notice in notices:
+            self.logger.warning(notice)
+        self.logger.info(
+            f"Lights: {len(match.pairs)} of {len(entries)} statement(s) met their node."
+        )
+        return len(match.pairs)
 
     def _apply_shots_manifest(
         self, manifest_path: Optional[str], nodes: List[str], carrier: str = "fbx"
@@ -2610,12 +2866,13 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 data = json.load(fh)
         except (OSError, ValueError):
             return rules
-        empties = data.get("empties") if isinstance(data, dict) else []
+        manifest_cls = ptk.HandoffManifest
+        empties = data.get(manifest_cls.EMPTIES) if isinstance(data, dict) else []
         for entry in empties or []:
             if not isinstance(entry, dict) or not entry.get("name"):
                 continue
             name = spell(entry["name"])
-            node_type = str(entry.get("maya_node_type") or "").lower()
+            node_type = str(entry.get(manifest_cls.NODE_TYPE_KEY) or "").lower()
             if node_type:
                 rules[name] = node_type == "locator"
             elif str(entry.get("display_type") or "PLAIN_AXES") != "PLAIN_AXES":
@@ -2776,7 +3033,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         except (OSError, ValueError) as e:
             self.logger.warning(f"Visibility manifest unreadable ({e}); skipped.")
             return 0
-        vis = data.get("visibility") if isinstance(data, dict) else None
+        vis = data.get(ptk.HandoffManifest.VISIBILITY) if isinstance(data, dict) else None
         if not isinstance(vis, dict) or not vis:
             return 0
         spell = _BlenderSceneImportInternal._carrier_spelling(carrier)
@@ -3430,8 +3687,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
 
         The FBX carries only the classic-model approximation (color / normal /
         emissive); the manifest carries each material as its source read it (a
-        ``ptk.MaterialReading`` and what binds it; the shape hand-offs wrote
-        before is read too, ``MaterialReading.from_entry``): its maps, and the
+        ``ptk.MaterialReading`` and what binds it, ``MaterialReading.entry``;
+        an older manifest is refused whole): its maps, and the
         values its shader holds beside them (``props``), which are set on the
         rebuilt shader wherever no map placed here drives the channel
         (``MatManifest.set_values``). A material of values alone is rebuilt
@@ -3448,7 +3705,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         preparation -- the packed game-engine maps FBX has no slot for
         (``Metallic_Smoothness``, ``MSAO``, ``ORM``), a normal map's
         orientation, opacity into the color map's alpha; any other stated map
-        is still handed to ``wire``, which says why it cannot be built. The
+        is still handed to ``wire``, which multiplies an occlusion into the
+        base color as the engine does, and says why where it builds none. The
         entry's unstated ``files`` are classified by
         name, as a folder of textures is. What cannot be placed is logged by
         material: what the source's reader could not read, a file left
@@ -3518,12 +3776,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             short = node.split("|")[-1].split(":")[-1]
             by_short.setdefault(spell(short), []).append(node)
 
-        # Each entry as a reading; one of the older shape remembers it was:
-        # its slot names a file and no more (``MatManifest.slot_maps``).
         entries = [
-            (ptk.MaterialReading.from_entry(e), "maps" not in e)
-            for e in manifest.get(ptk.HandoffManifest.MATERIALS) or []
-            if isinstance(e, dict)
+            e for e in manifest.get(ptk.HandoffManifest.MATERIALS) or [] if isinstance(e, dict)
         ]
 
         def carried(entry) -> str:
@@ -3533,7 +3787,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         # Every entry's exact FBX-spelled target. The clash-rename suffix match
         # below must never claim a name that is ANOTHER entry's exact target --
         # "M_test" (renamed by the importer) must not steal "M_test2"'s SGs.
-        wants = {carried(entry) for entry, _ in entries}
+        wants = {carried(entry) for entry in entries}
         # Nor a name that truly exists in the .blend at all: the importer only
         # renames on CLASH, so an exact .blend spelling seen among the imported
         # SGs is its own material -- an UNTEXTURED "Mat2" beside textured "Mat"
@@ -3541,7 +3795,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         # to Mat2" and get repainted with Mat's rebuilt textures. Older
         # manifests lack the key; the entries-only guard above still applies.
         wants |= {
-            spell(n) for n in manifest.get("scene_materials", []) if isinstance(n, str)
+            spell(n)
+            for n in manifest.get(ptk.HandoffManifest.SCENE_MATERIALS, [])
+            if isinstance(n, str)
         }
 
         # A material's name clashes with any node's, not only a material's.
@@ -3559,7 +3815,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 and short not in wants
             }
 
-        for entry, older in entries:
+        for entry in entries:
             name = entry.get("name") or "?"
             # What the rebuilt network should END UP called: the source
             # material's own name, in the spelling _rebuild_material asks for.
@@ -3578,8 +3834,6 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 missing = [f for f in listed if not os.path.isfile(f)]
                 files = [f for f in placed["named"] if os.path.isfile(f)]
                 maps = [m for m in placed["stated"] if os.path.isfile(m["file"])]
-                if older:
-                    maps = MatManifest.slot_maps({m["channel"]: m["file"] for m in maps})
                 for file in placed["left"]:
                     self.logger.info(
                         f"{name}: {file} is left unwired: it is named for a "

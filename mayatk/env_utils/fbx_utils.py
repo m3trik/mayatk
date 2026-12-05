@@ -573,6 +573,7 @@ class FbxUtils(ptk.HelpMixin):
         logger: Optional[logging.Logger] = None,
         walk_root: Optional[str] = None,
         files: Optional[Iterable[Any]] = None,
+        lights: Optional[Iterable[Dict[str, Any]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """The passes a written FBX deliverable takes, in place.
 
@@ -599,6 +600,9 @@ class FbxUtils(ptk.HelpMixin):
                 ``None`` takes the scene's texture root, ``""`` none.
             files: Further files to embed; ``None`` takes the events' audio.
             logger: Where the outcome is said; this module's otherwise.
+            lights: The lights drawn into the probe and its copies as
+                highlights, in memory (``LightmapRecords.highlight_lights``,
+                read by the export that wrote the file); ``None`` draws none.
 
         Returns:
             ``ptk.MeshConvert.finish_fbx_deliverable``'s report (an ASCII
@@ -610,6 +614,7 @@ class FbxUtils(ptk.HelpMixin):
         report = ptk.MeshConvert.finish_fbx_deliverable(
             file_path, glb, search_dirs=search_dirs, walk_root=walk_root, files=files,
             logger=logger or logging.getLogger(__name__), inputs=FbxUtils._dependency_inputs,
+            lights=None if lights is None else list(lights),
         )
         return report or None
 
@@ -2370,9 +2375,10 @@ class FbxUtils(ptk.HelpMixin):
         :meth:`_shipped_nodes`), what the snapshot
         narrows each export-scoped record by -- once, here, so no producer
         walks the export set again. The *writer* (``"fbx"``, ``"usd"``) and
-        its *writer_options* state the unit every record is labeled with
-        (``unit_scale``: ``ptk.ExportContext.WRITER_UNITS``), so no producer
-        reads the scene's unit for it, and whether it carries animation at all
+        its *writer_options* state the meters one scene unit is in the file,
+        which a producer turns its lengths into meters by (``unit_scale``:
+        ``ptk.ExportContext.WRITER_UNITS``), so no producer reads the scene's
+        unit for it, and whether it carries animation at all
         (``animated``: :meth:`animation_export_enabled`, the FBX plug-in's
         Animation include group as the loaded preset left it; ``None`` for
         another writer, with the plug-in unloaded -- no FBX write is under

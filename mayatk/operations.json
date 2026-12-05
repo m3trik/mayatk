@@ -30,7 +30,7 @@
     {
       "id": "maya.scene.view",
       "title": "An image of the scene",
-      "summary": "An image of the scene: a playblast of the current frame to a PNG in pythontk's temp root, with the scene left as it was (the persp camera, the selection, the undo queue and the unsaved-changes flag).",
+      "summary": "An image of the scene as a viewport shows it: a hardware render of the current frame to a PNG in pythontk's temp root, with the scene left as it was (the persp camera, the selection, the render settings, the undo queue and the unsaved-changes flag).",
       "effect": "read",
       "host": "maya",
       "target": "mayatk:CamUtils.capture_view",

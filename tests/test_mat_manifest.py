@@ -307,17 +307,37 @@ class TestReading(MayaTkTestCase):
     def test_the_table_names_every_slot_the_attribute_map_declares(self):
         from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
 
+        def held(answer):
+            """The channel a slot holds where no selector says otherwise: the
+            first of a slot that holds two, a choice's ``else``."""
+            if isinstance(answer, list):
+                answer = answer[0]
+            if isinstance(answer, dict) and "by" in answer:
+                answer = answer["else"]
+            return answer["name"] if isinstance(answer, dict) else answer
+
         for node_type, attrs in ShaderAttributeMap.SHADER_ATTRS.items():
             row = MatManifest.NODE_TABLE[node_type]
             self.assertEqual(row["kind"], "shader")
             for channel, slot in attrs._asdict().items():
                 if slot is None:
                     continue
-                named = row["inputs"][slot[0]]
-                self.assertEqual(named["name"] if isinstance(named, dict) else named, channel, (node_type, slot))
+                self.assertEqual(held(row["inputs"][slot[0]]), channel, (node_type, slot))
         for (node_type, channel), slots in ShaderAttributeMap.SLOT_ALTERNATES.items():
             for attr, _ in slots:
-                self.assertEqual(MatManifest.NODE_TABLE[node_type]["inputs"][attr], channel)
+                self.assertEqual(held(MatManifest.NODE_TABLE[node_type]["inputs"][attr]), channel)
+        # A channel sampled off another slot's image: that slot holds it too,
+        # where the selector says so, and the channel's own slots pass by.
+        for (node_type, channel), (selector, selects, slot, output) in ShaderAttributeMap.SELECTED_SOURCES.items():
+            inputs = MatManifest.NODE_TABLE[node_type]["inputs"]
+            self.assertEqual(
+                inputs[slot][1], {"by": selector, "when": {str(selects): {"name": channel, "output": output}}}
+            )
+            own = [attr for attr, answer in inputs.items() if attr != slot and held(answer) == channel]
+            self.assertTrue(own)
+            for attr in own:
+                self.assertEqual(inputs[attr], {"by": selector, "when": {str(selects): None}, "else": channel})
+            self.assertIn(selector, MatManifest._ASKED)
 
 
 class TestTheDeliveryStatesHowAMapIsRead(MayaTkTestCase):
@@ -645,7 +665,6 @@ class TestWire(MayaTkTestCase):
 
     def test_what_a_shader_does_not_build_is_left_to_its_engine_or_refused(self):
         refusals = [
-            self._map("ambientOcclusion", "ao.png"),  # no input for it
             self._map("roughness", "rough.png", scale=2.0, bias=0.5),  # no node makes it
             self._map("normal", "crate_n.png", output="g"),  # a normal map is read whole
         ]
@@ -658,6 +677,13 @@ class TestWire(MayaTkTestCase):
         for stated in (self._map("baseColor", "crate.png"), self._map("roughness", "pack.png", output="g")):
             self.assertFalse(MatManifest.builds("StingrayPBS", stated), stated)
         self.assertFalse(MatManifest.builds("useBackground", self._map("baseColor", "crate.png")))
+        # An occlusion is the engine's where its name places it: the shader has
+        # no input for one. Where no name does, it is wired all the same.
+        occlusion = self._map("ambientOcclusion", "ao.png")
+        self.assertFalse(MatManifest.builds("standardSurface", occlusion))
+        cmds.file(new=True, force=True)
+        shader = cmds.shadingNode("standardSurface", asShader=True, name="wr_built")
+        self.assertEqual(MatManifest.wire(shader, [occlusion]), [])
 
     def test_a_shader_of_no_known_type_refuses_every_map(self):
         weird = cmds.shadingNode("useBackground", asShader=True, name="wr_weird")
@@ -980,6 +1006,49 @@ class TestLiveSlotCapture(MayaTkTestCase):
         manifest = MatManifest.build([self.cube])
         self.assertTrue(self._same_path(manifest["materials"][shader]["opacity"]))
 
+    def test_a_stingray_that_takes_its_opacity_off_the_color_maps_alpha_reads_it(self):
+        """With ``use_opacity_map`` at 1 a ShaderFX opacity graph samples the
+        color map's alpha and passes its own opacity slot by. No link says
+        so, and a cutout built that way read back as no opacity map, so the
+        next hop and a delivery carried it opaque (2026-12-03). With the
+        selector at 0 the graph's own slot is read; the opaque graph has no
+        selector."""
+        from mayatk.mat_utils._mat_utils import MatUtils
+
+        def channels(shader):
+            reading = MatManifest.reading(shader)
+            self.assertNotIn("unread", reading)
+            return {stated["channel"]: stated for stated in reading["maps"]}
+
+        for mode in ("transparent", "masked", None):
+            with self.subTest(mode=mode):
+                try:
+                    shader = MatUtils.create_stingray_shader(f"ls_alpha_{mode}", opacity_mode=mode)
+                except RuntimeError as error:  # no shaderFX plugin on this install
+                    self.skipTest(f"StingrayPBS unavailable: {error}")
+                _connect_file_to(shader, "TEX_color_map", self.tex_path)
+                self.assertEqual(list(channels(shader)), ["baseColor"])
+                if mode is None:
+                    self.assertFalse(cmds.attributeQuery("use_opacity_map", node=shader, exists=True))
+                    continue
+                cmds.setAttr(f"{shader}.use_opacity_map", 1)
+                read = channels(shader)
+                self.assertEqual(list(read), ["baseColor", "opacity"])
+                self.assertTrue(self._same_path(read["opacity"]["file"]))
+                self.assertEqual(read["opacity"].get("output"), "a")
+                self.assertEqual(read["baseColor"]["file"], read["opacity"]["file"])
+
+        # The masked graph's own sampler, bound and passed by: the selector
+        # reads the color map's alpha, and the mask map is no second opacity.
+        mask_path = self.tex_path.replace("ls_test", "ls_mask")
+        shader = "ls_alpha_masked"
+        mask = cmds.shadingNode("file", asTexture=True, isColorManaged=True)
+        cmds.setAttr(f"{mask}.fileTextureName", mask_path, type="string")
+        cmds.connectAttr(f"{mask}.outColor", f"{shader}.TEX_mask_map", force=True)
+        self.assertTrue(self._same_path(channels(shader)["opacity"]["file"]))
+        cmds.setAttr(f"{shader}.use_opacity_map", 0)
+        self.assertFalse(self._same_path(channels(shader)["opacity"]["file"]))
+
 
 class TestFindOrCreateFileNode(MayaTkTestCase):
     """_find_or_create_file_node — dedupe before creating new file nodes."""
@@ -1013,6 +1082,284 @@ class TestFindOrCreateFileNode(MayaTkTestCase):
         other = self.tex_path.replace("fc_test", "fc_other")
         b = MatManifest._find_or_create_file_node(other)
         self.assertNotEqual(a, b)
+
+
+class TestAnOcclusionMultipliedIntoBaseColor(MayaTkTestCase):
+    """A surface shader has no occlusion input: this toolkit's engine gives it
+    one by multiplying the occlusion into the base color (a ``multiplyDivide``).
+    Read back, that left the base color unread ("two images mixed into one
+    channel"), or, from a packed set, the occlusion unseen: the image Maya
+    reads as data (``Raw``) is the occlusion, the other the base color.
+    Fixed: 2026-12-04."""
+
+    def setUp(self):
+        super().setUp()
+        self.artifacts = ptk.TempArtifacts("mtk_occlusion_tex", policy="scoped")
+
+    def tearDown(self):
+        self.artifacts.cleanup()
+        super().tearDown()
+
+    def _set(self, case):
+        """The images of a corpus *case* on disk: ``{name: path}``."""
+        folder = os.path.join(self.artifacts.dir_path(), case).replace("\\", "/")
+        written = ptk.MaterialCorpus.write_images(ptk.MaterialCorpus.case(case), folder)
+        return {name: path.replace("\\", "/") for name, path in written.items()}
+
+    def _built(self, case, shader_type, only=None, **config):
+        """The shader the engine builds of *case*'s images (*only*: those
+        named), by *config* of the engine's."""
+        from mayatk.mat_utils.game_shader import GameShader
+
+        files = self._set(case)
+        name = f"occ_{case}_{shader_type}_{len(only or files)}_{len(config)}"
+        GameShader(log_level="WARNING").create_network(
+            [path for file, path in files.items() if only is None or file in only],
+            name=name,
+            shader_type=shader_type,
+            **config,
+        )
+        self.assertTrue(cmds.objExists(name), f"the engine built no {name}")
+        return name, files
+
+    @staticmethod
+    def _image(path):
+        """An image's name as the tests compare it: the engine writes a map
+        it prepares under its type's own spelling (``Base_Color``)."""
+        return os.path.basename(path).replace("_", "").lower()
+
+    def _channels(self, reading):
+        return {stated["channel"]: (self._image(stated["file"]), stated.get("output")) for stated in reading["maps"]}
+
+    def test_the_table_reads_a_multiply_and_an_images_color_space(self):
+        row = MatManifest.NODE_TABLE["multiplyDivide"]
+        self.assertEqual(row["kind"], {"by": "operation", "when": {"1": "multiply"}})
+        self.assertEqual(row["values"], {"input1": "a", "input2": "b"})
+        self.assertEqual(MatManifest.NODE_TABLE["file"]["data"], {"by": "colorspace", "when": {"Raw": True}})
+        arnold = MatManifest.NODE_TABLE["aiMultiply"]
+        self.assertEqual(arnold["kind"], "multiply")
+        self.assertEqual((arnold["inputs"], arnold["outputs"]), ({"input1": "a", "input2": "b"}, {"outColor": "out"}))
+        self.assertEqual(arnold["values"], row["values"])
+        for asked in ("operation", "input1", "input2"):
+            self.assertIn(asked, MatManifest._ASKED)
+
+    def test_the_engines_occlusion_reads_back_beside_its_base_color(self):
+        for shader_type in ("standard_surface", "open_pbr"):
+            with self.subTest(shader_type):
+                mat, _ = self._built("occlusion_into_base_color", shader_type)
+                reading = MatManifest.reading(mat)
+                self.assertEqual(
+                    self._channels(reading),
+                    {
+                        "baseColor": ("toccludedbasecolor.png", None),
+                        "ambientOcclusion": ("toccludedao.png", None),
+                    },
+                )
+                self.assertNotIn("unread", reading)
+                self.assertEqual(ptk.MaterialReading.check(reading), [])
+
+    def test_the_engines_packed_occlusion_reads_back_too(self):
+        """The engine feeds a packed image's red into each component of the
+        multiply's second input: one input, fed whole."""
+        for shader_type in ("standard_surface", "open_pbr"):
+            with self.subTest(shader_type):
+                mat, _ = self._built("packed_occlusion", shader_type, orm_map=True)
+                reading = MatManifest.reading(mat)
+                self.assertEqual(
+                    self._channels(reading),
+                    {
+                        "baseColor": ("tlitbasecolor.png", None),
+                        "roughness": ("tlitorm.png", "g"),
+                        "metallic": ("tlitorm.png", "b"),
+                        "ambientOcclusion": ("tlitorm.png", "r"),
+                    },
+                )
+                self.assertNotIn("unread", reading)
+
+    def test_a_packed_set_the_engine_takes_apart_reads_back_map_for_map(self):
+        """By default the engine writes a packed image's channels out as
+        images of their own: four maps, the occlusion among them."""
+        mat, _ = self._built("packed_occlusion", "standard_surface")
+        reading = MatManifest.reading(mat)
+        self.assertEqual(
+            sorted(stated["channel"] for stated in reading["maps"]),
+            ["ambientOcclusion", "baseColor", "metallic", "roughness"],
+        )
+        self.assertNotIn("unread", reading)
+
+    def test_a_delivery_states_both_textures(self):
+        mat, _ = self._built("occlusion_into_base_color", "standard_surface")
+        statement = ptk.MaterialFamilies.statement(MatManifest.reading(mat))
+        self.assertEqual(self._image(statement["baseColorTexture"]), "toccludedbasecolor.png")
+        self.assertEqual(self._image(statement["occlusionTexture"]), "toccludedao.png")
+
+    def test_a_flat_color_under_an_occlusion_is_the_base_colors_value(self):
+        """The color the surface shows is on the multiply, the shader's own
+        base color being fed: it is read there, and set there. It was not set
+        (a fed attribute is left as it is), so a color crossed white, and the
+        occlusion image read back as the base color map."""
+        for shader_type in ("standard_surface", "open_pbr"):
+            with self.subTest(shader_type):
+                mat, _ = self._built("occlusion_into_base_color", shader_type, only=("T_Occluded_AO.png",))
+                reading = MatManifest.reading(mat)
+                self.assertEqual(self._channels(reading), {"ambientOcclusion": ("toccludedao.png", None)})
+                self.assertEqual(reading["props"]["base_color"], [1.0, 1.0, 1.0])
+                self.assertNotIn("unread", reading)
+
+                done = MatManifest.set_values(mat, {"base_color": [0.2, 0.4, 0.6], "metallic": 0.35})
+                multiply = cmds.listConnections(f"{mat}.baseColor", source=True, destination=False)[0]
+                self.assertEqual(cmds.nodeType(multiply), "multiplyDivide")
+                self.assertIn(f"{multiply}.input1", done)
+                for held, wanted in zip(cmds.getAttr(f"{multiply}.input1")[0], (0.2, 0.4, 0.6)):
+                    self.assertAlmostEqual(held, wanted, delta=1e-6)
+                after = MatManifest.reading(mat)
+                self.assertEqual(self._channels(after), {"ambientOcclusion": ("toccludedao.png", None)})
+                for held, wanted in zip(after["props"]["base_color"], (0.2, 0.4, 0.6)):
+                    self.assertAlmostEqual(held, wanted, delta=1e-6)
+                self.assertAlmostEqual(after["props"]["metallic"], 0.35, delta=1e-6)
+
+    def test_a_base_color_a_map_drives_under_an_occlusion_is_not_set(self):
+        mat, _ = self._built("occlusion_into_base_color", "standard_surface")
+        multiply = cmds.listConnections(f"{mat}.baseColor", source=True, destination=False)[0]
+        before = cmds.listConnections(f"{multiply}.input1", plugs=True)
+        done = MatManifest.set_values(mat, {"base_color": [0.2, 0.4, 0.6]})
+        self.assertEqual(done, [])
+        self.assertEqual(cmds.listConnections(f"{multiply}.input1", plugs=True), before)
+
+    def test_two_color_images_multiplied_stay_unread(self):
+        """Never by position: with nothing to tell them by, neither is stated."""
+        mat = cmds.shadingNode("standardSurface", asShader=True)
+        multiply = cmds.shadingNode("multiplyDivide", asUtility=True)
+        for index, name in enumerate(("one", "two"), 1):
+            tex = cmds.shadingNode("file", asTexture=True, isColorManaged=True)
+            cmds.setAttr(f"{tex}.fileTextureName", f"C:/maps/{name}.png", type="string")
+            cmds.connectAttr(f"{tex}.outColor", f"{multiply}.input{index}")
+        cmds.connectAttr(f"{multiply}.output", f"{mat}.baseColor")
+        reading = MatManifest.reading(mat)
+        self.assertEqual(reading["maps"], [])
+        self.assertIn("baseColor", reading["unread"][0])
+
+    # -- wired: a stated occlusion no name places ---------------------------
+
+    def _wired(self, mat, maps):
+        """*maps* wired on *mat* (a shader, or the type of a new one): the
+        shader, once its reading states the maps it was given, and no more."""
+        if not cmds.objExists(mat):
+            mat = cmds.shadingNode(mat, asShader=True)
+        self.assertEqual(MatManifest.wire(mat, maps), [])
+        reading = MatManifest.reading(mat)
+        self.assertNotIn("unread", reading)
+        by_channel = lambda stated: stated["channel"]  # noqa: E731
+        read = [dict(stated, file=stated["file"].replace("\\", "/")) for stated in reading["maps"]]
+        self.assertEqual(sorted(read, key=by_channel), sorted(maps, key=by_channel))
+        return mat, reading
+
+    def test_a_stated_occlusion_is_multiplied_into_the_base_color(self):
+        """On a shader with no occlusion input a stated occlusion was refused
+        by name ("this standardSurface has no input for it"), so one whose
+        file no name places did not cross. It is wired as the engine builds a
+        named one, whichever map comes first. Decided: 2026-12-04."""
+        files = self._set("occlusion_into_base_color")
+        base = {"channel": "baseColor", "file": files["T_Occluded_BaseColor.png"]}
+        occlusion = {"channel": "ambientOcclusion", "file": files["T_Occluded_AO.png"]}
+        for node_type in ("standardSurface", "openPBRSurface"):
+            for maps in ([base, occlusion], [occlusion, base]):
+                with self.subTest(node_type, first=maps[0]["channel"]):
+                    cmds.file(new=True, force=True)
+                    mat, _ = self._wired(node_type, maps)
+                    self.assertEqual(len(cmds.ls(type="multiplyDivide")), 1)
+
+    def test_a_stated_packed_occlusion_is_wired_from_its_component(self):
+        files = self._set("packed_occlusion")
+        packed = files["T_Lit_ORM.png"]
+        maps = [
+            {"channel": "baseColor", "file": files["T_Lit_BaseColor.png"]},
+            {"channel": "roughness", "file": packed, "output": "g"},
+            {"channel": "metallic", "file": packed, "output": "b"},
+            {"channel": "ambientOcclusion", "file": packed, "output": "r"},
+        ]
+        for node_type in ("standardSurface", "openPBRSurface"):
+            with self.subTest(node_type):
+                cmds.file(new=True, force=True)
+                self._wired(node_type, maps)
+
+    def test_an_occlusion_wired_alone_is_over_white(self):
+        """Never times the multiply's default black; a color set after it goes
+        under it (``set_values``)."""
+        files = self._set("occlusion_into_base_color")
+        occlusion = {"channel": "ambientOcclusion", "file": files["T_Occluded_AO.png"]}
+        mat, reading = self._wired("standardSurface", [occlusion])
+        self.assertEqual(reading["props"]["base_color"], [1.0, 1.0, 1.0])
+        MatManifest.set_values(mat, {"base_color": [0.2, 0.4, 0.6]})
+        for held, wanted in zip(MatManifest.reading(mat)["props"]["base_color"], (0.2, 0.4, 0.6)):
+            self.assertAlmostEqual(held, wanted, delta=1e-6)
+
+    def test_an_occlusion_whose_image_the_scene_reads_as_color_is_wired_on_a_node_of_its_own(self):
+        """A scene that already holds the occlusion's image on a file node
+        read as color (the usual state of one on a StingrayPBS's occlusion
+        slot): ``wire`` reused that node, so the multiply held two color
+        images, which nothing tells apart, and neither read back. Found on a
+        real project's scene, 2026-12-04."""
+        files = self._set("occlusion_into_base_color")
+        held = cmds.shadingNode("file", asTexture=True, isColorManaged=True)
+        cmds.setAttr(f"{held}.fileTextureName", files["T_Occluded_AO.png"], type="string")
+        cmds.setAttr(f"{held}.colorSpace", "sRGB", type="string")
+        maps = [
+            {"channel": "baseColor", "file": files["T_Occluded_BaseColor.png"]},
+            {"channel": "ambientOcclusion", "file": files["T_Occluded_AO.png"]},
+        ]
+        self._wired("standardSurface", maps)
+        self.assertEqual(cmds.getAttr(f"{held}.colorSpace"), "sRGB", "the scene's own node is left as it was")
+        # One that is there and read as data is the node used: no second one.
+        cmds.setAttr(f"{held}.colorSpace", "Raw", type="string")
+        count = len(cmds.ls(type="file"))
+        self._wired("standardSurface", maps)
+        self.assertEqual(len(cmds.ls(type="file")), count)
+
+    def test_a_map_wired_onto_what_the_engine_placed_keeps_both(self):
+        """A hand-off places by name what a name tells, then wires the rest:
+        an occlusion over the base color the engine placed, and a base color
+        under the occlusion it placed, never in its place."""
+        both = {"baseColor": ("toccludedbasecolor.png", None), "ambientOcclusion": ("toccludedao.png", None)}
+        for placed, wired in (("T_Occluded_BaseColor.png", "ambientOcclusion"), ("T_Occluded_AO.png", "baseColor")):
+            with self.subTest(wired=wired):
+                cmds.file(new=True, force=True)
+                mat, files = self._built("occlusion_into_base_color", "standard_surface", only=(placed,))
+                (other,) = (path for file, path in files.items() if file != placed)
+                self.assertEqual(MatManifest.wire(mat, [{"channel": wired, "file": other}]), [])
+                reading = MatManifest.reading(mat)
+                self.assertEqual(self._channels(reading), both)
+                self.assertNotIn("unread", reading)
+                self.assertEqual(len(cmds.ls(type="multiplyDivide")), 1)
+
+    def test_the_arnold_bridges_occlusion_reads_back_too(self):
+        """The Arnold bridge gives its ``aiStandardSurface`` the occlusion the
+        same way, by Arnold's own node (``aiMultiply``). The table had no row
+        for it, so a bridge read no base color ("it passes through a node this
+        reading has no kind for")."""
+        from mayatk.mat_utils.arnold_bridge import ArnoldBridge
+
+        try:
+            cmds.loadPlugin("mtoa", quiet=True)
+        except RuntimeError:
+            pass
+        if not cmds.pluginInfo("mtoa", query=True, loaded=True):
+            self.skipTest("mtoa (Arnold) is not available in this session")
+        mat, _ = self._built("occlusion_into_base_color", "stingray")
+        if cmds.nodeType(mat) != "StingrayPBS":
+            self.skipTest("StingrayPBS unavailable in this session")
+        (bridge,) = ArnoldBridge().add(materials=mat)
+        (multiply,) = cmds.listConnections(f"{bridge}.baseColor", source=True, destination=False)
+        self.assertEqual(cmds.nodeType(multiply), "aiMultiply")
+        reading = MatManifest.reading(bridge)
+        self.assertEqual(
+            {channel: self._channels(reading).get(channel) for channel in ("baseColor", "ambientOcclusion")},
+            {
+                "baseColor": ("toccludedbasecolor.png", None),
+                "ambientOcclusion": ("toccludedao.png", None),
+            },
+        )
+        self.assertFalse([said for said in reading.get("unread") or () if "baseColor" in said])
 
 
 class TestValues(MayaTkTestCase):

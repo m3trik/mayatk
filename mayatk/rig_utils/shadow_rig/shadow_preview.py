@@ -788,7 +788,8 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
         # The ground plane's height along that up: (0, groundHeight, 0) minus
         # the origin, dotted with up. The map's intervals were baked as
         # elevations seen FROM that plane; the body projects each fragment
-        # onto it, and the plane's own lift (GROUND_OFFSET) must not enter.
+        # onto it, and the plane's own lift (``ShadowRecord.GROUND_LIFT``) must not
+        # enter.
         pma = cls._node("plusMinusAverage", f"{base}{cls.INFIX}ground_pma")
         cmds.setAttr(f"{pma}.operation", 2)  # subtract
         cmds.setAttr(f"{pma}.input3D[0]", 0.0, 0.0, 0.0, type="double3")

@@ -397,6 +397,84 @@ def _narrow_frame_range(bpy):
     return True
 
 
+def drop_carriers(bpy):
+    """Remove every ``data_export`` carrier and its subtree from this disposable
+    scene; return how many carriers.
+
+    No USD write ships a carrier: its records cross as the manifest's sections
+    (:func:`scene_data_sections`, read before the export) and Maya reads none
+    off a prim. blendertk names the carriers; without it, an object named
+    exactly ``data_export`` is one (its rule), as the sections are then not
+    carried at all.
+    """
+    _extend_sys_path()
+    try:
+        from blendertk.node_utils.data_nodes import DataNodes
+
+        carriers = list(DataNodes.get_export_nodes())
+    except Exception:  # noqa: BLE001 -- degrade, never fail the conversion
+        carriers = [o for o in bpy.data.objects if o.name == "data_export"]
+    doomed = {}
+    for carrier in carriers:
+        for obj in [carrier] + list(carrier.children_recursive):
+            doomed[obj.name] = obj
+    for obj in doomed.values():
+        bpy.data.objects.remove(obj, do_unlink=True)
+    return len(carriers)
+
+
+#: Meters in one unit of the layer Maya reads: its centimeter.
+MAYA_UNIT = 0.01
+
+#: Each ``convert_scene_units`` item of Blender's USD writer and the meters per
+#: unit it writes the stage in. Copy of ``btk.UsdUtils.WRITER_UNITS`` (pinned
+#: equal).
+WRITER_UNITS = {
+    "METERS": 1.0,
+    "KILOMETERS": 1000.0,
+    "CENTIMETERS": 0.01,
+    "MILLIMETERS": 0.001,
+    "INCHES": 0.0254,
+    "FEET": 0.3048,
+    "YARDS": 0.9144,
+}
+
+
+def _scene_meters(bpy):
+    """The meters one Blender unit is: the scene's ``scale_length``, 1 under a
+    unit system of None (``btk.Units.metres_per("internal")``)."""
+    units = bpy.context.scene.unit_settings
+    return 1.0 if units.system == "NONE" else float(units.scale_length or 1.0)
+
+
+def _unit_options(scene_meters, stage_meters):
+    """``wm.usd_export``'s unit options that write a scene whose Blender unit is
+    *scene_meters* meters into a stage of *stage_meters* meters per unit.
+    Dependency-free copy of ``btk.UsdUtils._unit_options`` (pinned by AST
+    identity), where the measurement is."""
+    ratio = float(f"{stage_meters:.7g}") / float(f"{scene_meters:.7g}")
+    for item, meters in WRITER_UNITS.items():
+        if abs(ratio - meters) <= 1e-9 * meters:
+            return {"convert_scene_units": item}
+    return {"convert_scene_units": "CUSTOM", "meters_per_unit": ratio}
+
+
+def _state_stage_unit(filepath, meters):
+    """State *meters* as the ``metersPerUnit`` of the layer at *filepath*.
+    Dependency-free copy of ``btk.UsdUtils._state_stage_unit`` (pinned by AST
+    identity)."""
+    from pxr import Usd, UsdGeom
+
+    meters = float(f"{meters:.7g}")
+    stage = Usd.Stage.Open(str(filepath), Usd.Stage.LoadNone)
+    if stage.HasAuthoredMetadata(UsdGeom.Tokens.metersPerUnit) and (
+        UsdGeom.GetStageMetersPerUnit(stage) == meters
+    ):
+        return
+    UsdGeom.SetStageMetersPerUnit(stage, meters)
+    stage.GetRootLayer().Save()
+
+
 def export_usd(bpy):
     """Whole-scene USD export with per-kwarg tolerance across Blender versions.
 
@@ -405,7 +483,8 @@ def export_usd(bpy):
     call retried -- the same tolerance loop as the FBX template.
     ``relative_paths=False`` is the load-bearing one: the USD lives in the temp
     dir, so relative texture refs would be unresolvable in Maya (the FBX
-    route's ``path_mode='ABSOLUTE'`` mirror).
+    route's ``path_mode='ABSOLUTE'`` mirror). Returns whether the export
+    was animated.
     """
     kwargs = {
         "filepath": OUT_USD,
@@ -437,10 +516,13 @@ def export_usd(bpy):
         "merge_parent_xform": True,
         "root_prim_path": "",
         # Maya reads a USD layer in its own cm without converting (mayaUsd 0.30
-        # has no unit conversion on import -- probed), so the layer is written
-        # in centimeters: a scale of 100 on the ROOT prims, exactly how the FBX
-        # route lands (apply_unit_scale), world bounds correct.
-        "convert_scene_units": "CENTIMETERS",
+        # has no unit conversion on import -- probed), so the layer is in
+        # centimeters, exactly how the FBX route lands (apply_unit_scale).
+        # Blender's writer reads one BU as one meter whatever the scene's
+        # scale_length (a 1 BU = 1 cm scene's meter wrote 10000 under
+        # CENTIMETERS, its stage saying 0.01: 2026-12-05), so it is asked for
+        # the ratio, and the stage states centimeters after the write.
+        **_unit_options(_scene_meters(bpy), MAYA_UNIT),
         # ...and in Maya's Y-up: mayaUsd reads a layer WITHOUT converting
         # (``upAxis`` is inert on import -- probed), so a Z-up stage landed a
         # production module rotated +90 about X (2026-08-22). The exporter
@@ -456,6 +538,11 @@ def export_usd(bpy):
     fold = bool(kwargs["export_animation"])
     if fold:
         kwargs["merge_parent_xform"] = False
+    # No carrier rides the payload (drop_carriers). First: a carrier is hidden,
+    # and nothing below may hold a removed object.
+    dropped = drop_carriers(bpy)
+    if dropped:
+        print("USD export: {} data_export carrier(s) left out".format(dropped))
     # The hidden set travels hidden, as it does through FBX. Blender's exporter
     # has no such mode: it skips an object by ``hide_render`` in its RENDER
     # evaluation and by ``hide_viewport`` / the eye in VIEWPORT evaluation
@@ -479,6 +566,8 @@ def export_usd(bpy):
     while True:
         try:
             bpy.ops.wm.usd_export(**kwargs)
+            if "convert_scene_units" in kwargs:  # first: the passes below read it
+                _state_stage_unit(OUT_USD, MAYA_UNIT)
             if fold:
                 fold_single_mesh_xforms(OUT_USD)
             # After the fold, which RENAMES prims; both address them by path.
@@ -507,7 +596,7 @@ def export_usd(bpy):
                         mark_invisible(OUT_USD, hidden)
                     )
                 )
-            return
+            return fold
         except TypeError as e:
             match = re.search(r'"(\w+)"', str(e))
             key = match.group(1) if match else None
@@ -1132,6 +1221,7 @@ def write_manifest(
     scene_data=None,
     rig=None,
     visibility=None,
+    lights=None,
 ):
     """Sidecar beside the USD carrying what the flat export cannot: instance
     groups, and the scene's time setup (*scene* -- read BEFORE the export, since
@@ -1145,7 +1235,9 @@ def write_manifest(
     a payload that would import silently flattened. *scene_data* is
     ``scene_data_sections``' sections (``shots``, ``records``), merged in.
     *visibility* is ``collect_visibility``'s show/hide keys, which neither
-    exporter carries; only a scene that keys one writes the section.
+    exporter carries; only a scene that keys one writes the section. *lights*
+    is ``lights_section``'s statements, which the Maya side builds on the light
+    prims the USD carries.
     """
     import json
 
@@ -1171,6 +1263,8 @@ def write_manifest(
         data["rig"] = rig
     if visibility:  # only scenes that key a show/hide carry the section
         data["visibility"] = visibility
+    if lights:  # only scenes with a light blendertk could state carry the section
+        data["lights"] = lights
     with open(OUT_USD + ".manifest.json", "w", encoding="utf-8") as fh:
         json.dump(data, fh)
     print(
@@ -1225,6 +1319,79 @@ def scene_data_sections(bpy, spell):
         print("scene data: could not read the scene's records; not carried:")
         traceback.print_exc()
         return {}
+
+
+def lights_section(**route):
+    """The scene's lights as statements (the sidecar's ``lights``), or ``None``.
+
+    Each carrier writes a light in its exporter's own conversion, which Maya's
+    importer reads back off by a factor; blendertk states each light once
+    (``LightStatements.entries``), keyed to its path as the carrier writes it.
+    *route* says how: the FBX route keys the object names ``sanitize_names``
+    made and sends each light's aim and roll in Blender's world axes, since
+    Maya's importer reconciles a light's axis (``aim=True``); the USD route
+    keys the prim path ``export_usd`` writes (``path=``), and the USD keeps the
+    rotation. Read before the export, which clears the hide flags a hidden
+    light's entry states. An optional toolkit import like
+    ``scene_data_sections``': without blendertk no light is stated, and a
+    printed line says so.
+    """
+    _extend_sys_path()
+    try:
+        from blendertk.light_utils.light_statements import LightStatements
+    except Exception as error:  # noqa: BLE001 -- degrade, never fail the conversion
+        print("lights: blendertk unavailable ({}); not stated.".format(error))
+        return None
+    try:
+        entries, notices = LightStatements.entries(**route)
+    except Exception:  # noqa: BLE001
+        print("lights: could not state the scene's lights; not carried:")
+        traceback.print_exc()
+        return None
+    for notice in notices:
+        print("lights: " + notice)
+    return entries or None
+
+
+def usd_lights(bpy, entries, names, animated):
+    """The payload's lights stated in UsdLux's terms, and the sidecar's
+    *entries* keyed to the prims Blender's writer gave them; returns the entries.
+
+    Each entry was keyed before the export by its object's prim
+    (``export_prim_path``, *names* mapping each path to its object). An
+    animated export is written unmerged (see ``fold_single_mesh_xforms``),
+    its light a prim beneath its object's, so the entry moves there
+    (``btk.UsdUtils.light_prim_path``): keyed to the transform, Maya built a
+    second light on it. Then ``btk.UsdUtils.state_lights`` makes each light
+    prim the light its statement states (pythontk's ``UsdLightPass``), as
+    every ``btk.UsdUtils.export`` does, and what it reports is printed.
+    blendertk is there: the entries are its (``lights_section``).
+    """
+    if not entries:
+        return entries
+    from pxr import Usd
+
+    from blendertk.env_utils.usd import UsdUtils
+
+    stage = Usd.Stage.Open(OUT_USD)
+    for entry in entries:
+        obj = bpy.data.objects.get(names.get(tuple(entry["path"]), ""))
+        path = UsdUtils.light_prim_path(obj, stage) if obj is not None else None
+        if path:
+            entry["path"] = path.strip("/").split("/")
+    del stage
+    scene = bpy.context.scene
+    try:
+        notices = UsdUtils.state_lights(
+            OUT_USD, None, "", (scene.frame_start, scene.frame_end) if animated else None
+        )
+    except Exception:  # noqa: BLE001 -- the payload stands, its lights as written
+        print("lights: the USD's lights stay as Blender wrote them:")
+        traceback.print_exc()
+        return entries
+    for notice in notices:
+        print("lights: " + notice)
+    return entries
 
 
 def _transfer_rig(bpy, frames):
@@ -1365,6 +1532,14 @@ def main():
     scene_data = scene_data_sections(bpy, _sanitize_prim_name)
     # Before the export too, which clears every hide flag for the writer.
     visibility = collect_visibility(bpy)
+    names = {}
+
+    def light_path(obj):
+        path = export_prim_path(obj).strip("/").split("/")
+        names[tuple(path)] = obj.name
+        return path
+
+    lights = lights_section(path=light_path)
     _progress(1, 5, "Collecting materials")
     materials, scene_materials = collect_texture_manifest(bpy)
     rig = {}
@@ -1373,7 +1548,8 @@ def main():
         _progress(2, 5, "Carrying the rig")
         rig = _transfer_rig(bpy, (scene["frame_start"], scene["frame_end"]))
     _progress(3, 5, "Writing the USD")
-    export_usd(bpy)
+    animated = export_usd(bpy)
+    lights = usd_lights(bpy, lights, names, animated)
     _progress(4, 5, "Writing the manifest")
     # AFTER the export: the sidecar describes the scene the USD was written
     # from. A failure in either withholds both (`_withhold`): a USD without its
@@ -1386,6 +1562,7 @@ def main():
         scene_data=scene_data,
         rig=rig,
         visibility=visibility,
+        lights=lights,
     )
     _progress(5, 5, "Converted")
 

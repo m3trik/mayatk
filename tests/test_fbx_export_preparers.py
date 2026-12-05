@@ -108,9 +108,7 @@ class TestSessionHook(MayaTkTestCase):
             DataNodes,
             {"objects": [{"name": "KEEP_cube", "map": "K.exr"}, {"name": "DROP_cube", "map": "D.exr"}]},
         )
-        SR.SHADOWS.save(
-            DataNodes, {"unit_scale": 0.01, "planes": [{"name": "DROP_cube_shadow"}]}
-        )
+        SR.SHADOWS.save(DataNodes, {"planes": [{"name": "DROP_cube_shadow"}]})
         FbxUtils.enable_auto_takes()  # the hook, as any opted-in tool installs it
         out = os.path.join(tempfile.gettempdir(), "mtk_raw_selection.fbx")
         self.addCleanup(lambda: os.path.exists(out) and os.remove(out))
@@ -530,9 +528,7 @@ class TestProducerContract(MayaTkTestCase):
             DataNodes,
             {"objects": [{"name": "KEEP_cube", "map": "K.exr"}, {"name": "DROP_cube", "map": "D.exr"}]},
         )
-        SR.SHADOWS.save(
-            DataNodes, {"unit_scale": 0.01, "planes": [{"name": "DROP_cube_shadow"}]}
-        )
+        SR.SHADOWS.save(DataNodes, {"planes": [{"name": "DROP_cube_shadow"}]})
         ctx = FbxUtils.export_context(
             mode=ptk.ExportContext.HANDOFF, scope=tuple(cmds.ls(keep, long=True))
         )
@@ -545,10 +541,11 @@ class TestProducerContract(MayaTkTestCase):
             SR.SHADOWS.load(DataNodes)["planes"][0]["name"], "DROP_cube_shadow"
         )
 
-    def test_every_record_is_labelled_with_the_writers_unit(self):
+    def test_a_frame_record_states_meters_whatever_the_writers_unit(self):
         """The writer states its unit once (``ExportContext.unit_scale``); a
-        producer labels its record with it and converts nothing -- the scene's
-        unit only when no writer stated one. Added: 2026-10-31"""
+        record in glTF's frame (shadows v4) states meters whatever it says,
+        with no ``unit_scale`` beside them. Added: 2026-10-31; v4: 2026-12-05
+        (the record was labeled with the writer's unit)"""
         from mayatk.core_utils.units import Units
         from mayatk.rig_utils.shadow_rig._shadow_rig import ShadowRig
 
@@ -558,9 +555,9 @@ class TestProducerContract(MayaTkTestCase):
         self.assertEqual(FbxUtils.export_context().unit_scale, scene)
         self.assertEqual(FbxUtils.export_context(writer="usd").unit_scale, scene)
         stated = ShadowRig.export_record(FbxUtils.export_context(unit_scale=1.0))
-        self.assertEqual(stated.payload["unit_scale"], 1.0, "the writer's label")
         bare = ShadowRig.export_record(ptk.ExportContext())
-        self.assertEqual(bare.payload["unit_scale"], scene, "no writer: the scene's")
+        self.assertNotIn("unit_scale", stated.payload)
+        self.assertEqual(stated.payload, bare.payload, "the writer's unit changes nothing")
 
     def test_a_session_stager_stages_before_the_producers_read(self):
         """Producers see the staged scene even outside a bracket: a preview
