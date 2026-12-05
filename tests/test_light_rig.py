@@ -151,12 +151,16 @@ class TestLightRigPayload(unittest.TestCase):
         for got, want in zip(_emits(light["rotateXYZ"]), (0, -1, 0)):  # at its aim
             self.assertAlmostEqual(got, want, places=6)
 
-    def test_unknown_light_keys_are_refused_by_name(self):
-        with self.assertRaises(ValueError) as ctx:
-            self.LightRig.normalize(
-                {"host": "maya", "lights": [{"name": "L", "type": "spot", "konus": 30}]}
+    def test_unknown_light_keys_are_named(self):
+        """A version 1 light with a key version 1 does not declare is left
+        out of the upgrade and named; a version 2 light with one is refused."""
+        with self.assertLogs(self.LightRig.logger, "WARNING") as upgraded:
+            normalized = self.LightRig.normalize(
+                {"host": "maya", "lights": [{"name": "L_KONUS", "type": "spot", "konus": 30}]},
+                name="unknown_key",
             )
-        self.assertIn("konus", str(ctx.exception))
+        self.assertEqual(normalized["lights"], [])
+        self.assertTrue(any("L_KONUS" in line and "konus" in line for line in upgraded.output), upgraded.output)
         with self.assertRaises(ValueError) as ctx:
             self.LightRig.normalize(_rig(_sphere("L", konus=30)))
         self.assertIn("konus", str(ctx.exception))
@@ -494,7 +498,8 @@ class TestLightRig(_SceneCase):
 
     def test_a_gobo_is_said_and_left_out(self):
         """A version 2 light holds no filter: a save names the light whose
-        gobo it leaves out, and a version 1 rig with one is refused with its cure."""
+        gobo it leaves out, and a version 1 rig with one upgrades without it,
+        naming it with its cure."""
         tf = self._light("spotLight", "L_GOBO", (0, 100, 0), (-90, 0, 0))
         cmds.group(tf, name="TEST_RIG", world=True)
         self._gobo("TEST_RIG|L_GOBO")
@@ -505,15 +510,22 @@ class TestLightRig(_SceneCase):
         )
         (light,) = self.store.load("G")["lights"]
         self.assertNotIn("filters", light)
-        with self.assertRaises(ValueError) as ctx:
-            self.LightRig.normalize(
+        with self.assertLogs(self.LightRig.logger, "WARNING") as upgraded:
+            normalized = self.LightRig.normalize(
                 {
                     "version": 1,
                     "host": "maya",
-                    "lights": [{"name": "L", "type": "spot", "gobo": "C:/g.png"}],
-                }
+                    "lights": [
+                        {"name": "L_PATTERN", "type": "spot", "gobo": "C:/g.png"},
+                        {"name": "L_KEY", "type": "point"},
+                    ],
+                },
+                name="gobo_left_out",
             )
-        self.assertIn("gobo", str(ctx.exception))
+        self.assertEqual([light["name"] for light in normalized["lights"]], ["L_KEY"])
+        self.assertTrue(
+            any("L_PATTERN" in line and "gobo" in line for line in upgraded.output), upgraded.output
+        )
 
     def test_replacing_a_rig_leaves_no_orphaned_filters(self):
         """A rig built by version 1 may hold a gobo: replacing it takes its
