@@ -463,15 +463,79 @@ class TestUsdRootRegistration(MayaTkTestCase):
 
 
 class TestDualQuaternionImportGuard(MayaTkTestCase):
-    """mayaUsd 0.30 SEGFAULTS importing a UsdSkel skin whose ``skinningMethod``
-    is ``dualQuaternion`` -- on stages mayaUsd itself wrote, since its exporter
-    authors exactly that value for a DQ skinCluster.
+    """Maya SEGFAULTS when its USD import wires a ``dualQuaternion`` skin onto a
+    mesh it has just given a normal per face corner -- which is what its own
+    exporter writes for every polygon mesh (:meth:`UsdUtils.dq_safe_source`).
 
     Maya dies; nothing raises, so nothing can catch it and no test can assert on
     the crash without taking the process down. What IS assertable is the guard:
     the source handed to the importer must never carry the value, the caller's
-    own file must never be touched, and the real method must be restored after.
+    own file must never be touched, and the real method must be restored after;
+    and the real case, end to end: the file Maya's own import dies on comes in
+    with its skin, its method and its normals.
     """
+
+    def test_a_dual_quaternion_skin_with_normals_comes_in_whole(self):
+        # The file Maya 2025's own import dies on (a skinned cylinder a plain
+        # mayaUSDExport wrote crashes a plain mayaUSDImport): were the guard
+        # gone, this test would take the process down, not fail.
+        try:
+            from pxr import Usd, UsdGeom, UsdSkel
+        except ImportError:
+            self.skipTest("pxr not bundled with this Maya")
+        cmds.file(new=True, force=True)
+        limb = cmds.polyCylinder(height=4, subdivisionsHeight=6, name="limb")[0]
+        cmds.select(clear=True)
+        joints = [
+            cmds.joint(position=(0, y, 0), name=f"limb_jnt_{i}")
+            for i, y in enumerate((-2, 0, 2))
+        ]
+        cluster = cmds.skinCluster(*joints, limb, toSelectedBones=True)[0]
+        cmds.setAttr(f"{cluster}.skinningMethod", 1)
+        rig = cmds.group(limb, joints[0], name="rig")
+        path = os.path.join(self.tmp, "dq_with_normals.usda")
+        UsdUtils.export(path, objects=[rig], options=UsdUtils.INTERCHANGE_EXPORT_OPTIONS)
+
+        # The premise, read from the file: both halves of what crashes.
+        stage = Usd.Stage.Open(path)
+        skinned = [
+            prim
+            for prim in stage.Traverse()
+            if UsdSkel.BindingAPI(prim).GetSkinningMethodAttr().Get() == "dualQuaternion"
+        ]
+        self.assertEqual(len(skinned), 1, "the export states no dual-quaternion skin")
+        mesh = UsdGeom.Mesh(skinned[0])
+        self.assertEqual(mesh.GetNormalsInterpolation(), "faceVarying")
+        self.assertEqual(
+            len(mesh.GetNormalsAttr().Get() or []),
+            len(mesh.GetFaceVertexIndicesAttr().Get()),
+            "the export states no normal per face corner",
+        )
+        del stage
+
+        cmds.file(new=True, force=True)
+        UsdUtils.import_scene(path)
+        clusters = cmds.ls(type="skinCluster") or []
+        self.assertEqual(len(clusters), 1, "the skin did not come in")
+        self.assertEqual(
+            cmds.getAttr(f"{clusters[0]}.skinningMethod"), 1, "the method was lost"
+        )
+        shape = cmds.ls(type="mesh", noIntermediate=True, long=True)[0]
+        self.assertEqual(
+            cmds.polyNormalPerVertex(
+                f"{shape}.vtxFace[0][0]", query=True, freezeNormal=True
+            ),
+            [True],
+            "the authored normals were dropped",
+        )
+        # The skin recomputes under its real method: the crash's own trigger.
+        tip = f"{shape}.vtx[{cmds.polyEvaluate(shape, vertex=True) - 1}]"
+        rest = cmds.xform(tip, query=True, worldSpace=True, translation=True)
+        bend = sorted(cmds.ls(type="joint"))[1]
+        cmds.setAttr(f"{bend}.rotateZ", 55)
+        bent = cmds.xform(tip, query=True, worldSpace=True, translation=True)
+        moved = sum((a - b) ** 2 for a, b in zip(rest, bent)) ** 0.5
+        self.assertGreater(moved, 0.5, "the imported skin does not deform")
 
     def setUp(self):
         super().setUp()

@@ -1486,7 +1486,7 @@ class UsdUtils(ptk.HelpMixin):
         layer.Save()
         return f"/{name}"
 
-    #: The ``skinningMethod`` value mayaUsd 0.30's importer CRASHES on -- see
+    #: The ``skinningMethod`` value Maya's USD import can CRASH on -- see
     #: :meth:`dq_safe_source`. Maya segfaults; there is no exception to catch.
     _CRASHING_SKINNING_METHOD = "dualQuaternion"
 
@@ -1502,7 +1502,7 @@ class UsdUtils(ptk.HelpMixin):
 
     @classmethod
     def crashing_skins(cls, usd_path: str) -> List[str]:
-        """Prim paths of the stage whose skin mayaUsd 0.30's reader crashes on
+        """Prim paths of the stage whose skin Maya's USD reader can crash on
         (``skinningMethod = dualQuaternion`` -- see :meth:`dq_safe_source`).
 
         Parameters:
@@ -1586,16 +1586,26 @@ class UsdUtils(ptk.HelpMixin):
     def dq_safe_source(cls, usd_path: str) -> Tuple[str, Dict[str, str]]:
         """``(path safe to hand mayaUsd, {prim path: real skinning method})``.
 
-        mayaUsd 0.30 SEGFAULTS importing a UsdSkel skin whose ``skinningMethod``
-        is ``dualQuaternion`` -- measured on a production module, and on a stage
-        mayaUsd ITSELF wrote (its exporter authors that value for a DQ
-        skinCluster, so it cannot read back its own output). Maya dies; nothing
-        raises, so nothing can catch it.
+        Maya SEGFAULTS when its USD import wires a ``dualQuaternion`` skin onto
+        a mesh whose normals it has just set from the file, a normal per face
+        corner -- which is what its own exporter writes for every polygon mesh
+        (``defaultMeshScheme='none'``). Measured on Maya 2025.3 / mayaUsd 0.30
+        with a skinned cylinder a plain ``mayaUSDExport`` wrote: dual quaternion
+        with those normals dies; without them, or classic linear with them, it
+        imports. Maya dies; nothing raises, so nothing can catch it. The fault
+        is Maya's, and its plugin's source says so: Maya 2027.3 fixes it, and
+        mayaUsd 0.38 avoids it on an older Maya by DROPPING those meshes'
+        authored normals. The file is right, so the exporter goes on stating
+        both.
 
         The source is therefore composed through a temporary OVERLAY layer that
         sublayers it and overrides the token to ``classicLinear``, and
         :meth:`apply_skinning_methods` puts the real method back on the
-        skinClusters afterwards. An overlay rather than a rewritten copy for two
+        skinClusters afterwards, which keeps the normals and the method both
+        (setting the method on a built skin is safe: measured). Every
+        dual-quaternion skin is neutralized, not only one whose mesh states
+        such normals: the method is put back either way, and a case this missed
+        would kill the session. An overlay rather than a rewritten copy for two
         reasons: a caller's own ``.usd`` is never modified, and the overlay is
         ~1.7 KB whatever the stage weighs (measured against a 24 MB payload).
 
@@ -1627,7 +1637,7 @@ class UsdUtils(ptk.HelpMixin):
         layer.Save()
         logger.info(
             f"{len(risky)} dual-quaternion skin(s) neutralized for the import "
-            "(mayaUsd 0.30 crashes on them); the method is restored afterwards."
+            "(Maya's USD import can crash on them); the method is restored afterwards."
         )
         return overlay, methods
 
@@ -1637,8 +1647,9 @@ class UsdUtils(ptk.HelpMixin):
         (``{prim path: method}``, from :meth:`skinning_methods`). Returns the
         number changed.
 
-        mayaUsd writes the attribute but never reads it back, so without this an
-        incoming skin binds ``classicLinear`` whatever the layer says -- measured
+        The import read the layer through :meth:`dq_safe_source`'s overlay,
+        which states ``classicLinear`` for every dual-quaternion skin, so without
+        this an incoming skin binds linear whatever the layer says -- measured
         at 4.03 mm of SHAPE error against 0.22 mm of placement on a production
         module, worst where the rig bends.
 
