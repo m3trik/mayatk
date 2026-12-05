@@ -10,7 +10,8 @@ Maya 2025 ships ``mayaUsdPlugin`` (``mayaUSDExport`` / the *USD Import* file
 translator), which already handles the conversions the FBX pipeline needs
 side-channels for: materials → ``UsdPreviewSurface``, Maya instances →
 instanceable prims. This module only configures and drives that native
-runtime — it does not re-author USD itself. No write ships a ``data_export``
+runtime, then states each light through ``ptk.UsdLightPass`` (mayaUsd writes
+Maya's light values, not UsdLux's). No write ships a ``data_export``
 carrier: mayaUsd writes it as an empty prim no USD reader reads (its records
 ride the FBX).
 The zero-dep floor (format sniffing, USDZ packaging) is shared upstream in
@@ -228,7 +229,9 @@ class UsdUtils(ptk.HelpMixin):
         selection put back after (:meth:`_carriers_left_out`). The stage states
         the scene's up axis and Maya's internal unit, the centimeter
         (``metersPerUnit`` 0.01, a meter scene's too: every value, skeleton
-        and camera included, stays in one unit).
+        and camera included, stays in one unit). Each light is then written
+        as its ``LightStatement`` states it, in UsdLux's terms
+        (:meth:`_state_lights`).
 
         Parameters:
             file_path: Destination path (``.usd`` appended when no USD
@@ -364,6 +367,9 @@ class UsdUtils(ptk.HelpMixin):
     ) -> str:
         """:meth:`export`'s write of *file_path* (a ``.usdz`` through a text
         layer), the scene already selected as it ships."""
+        # The lights the write carries, read before it: MtoA's chaser selects
+        # its own options node on a session's first Arnold write.
+        shipped = cmds.ls(selection=True, dag=True, long=True) if selection_only else None
         if ext == ".usdz":
             # Native mayaUSDExport has no self-contained usdz path; compose
             # the shared packager over a temp TEXT layer (its asset refs are
@@ -375,6 +381,7 @@ class UsdUtils(ptk.HelpMixin):
                 cls._maya_usd_export(tmp_layer, selection_only, opts, prune_static)
                 if material_names == "shader":
                     cls.name_materials_after_shaders(tmp_layer)
+                cls._state_lights(tmp_layer, shipped, opts, file_path)
                 if single_root:  # named after the package, not the scratch layer
                     cls.single_root(
                         tmp_layer, os.path.splitext(os.path.basename(file_path))[0]
@@ -388,10 +395,140 @@ class UsdUtils(ptk.HelpMixin):
         cls._maya_usd_export(file_path, selection_only, opts, prune_static)
         if material_names == "shader":
             cls.name_materials_after_shaders(file_path)
+        cls._state_lights(file_path, shipped, opts)
         if single_root:
             cls.single_root(file_path)
         logger.info(f"Exported USD: {file_path}")
         return file_path
+
+    @classmethod
+    def _state_lights(
+        cls,
+        layer_path: str,
+        nodes: Optional[List[str]],
+        opts: Dict[str, Any],
+        named: Optional[str] = None,
+    ) -> None:
+        """:meth:`state_lights` on the layer :meth:`export` just wrote, for
+        the lights the write carried (*nodes*: the selection as it shipped and
+        the nodes under it; None, the whole scene), what it reports logged
+        once for the file (*named*: the file it ships as, a package's scratch
+        layer's). A pass that fails is logged and leaves the lights as mayaUsd
+        wrote them: the export stands.
+        """
+        excluded = opts.get("excludeExportTypes") or ()
+        if "Lights" in ([excluded] if isinstance(excluded, str) else excluded):
+            return
+        named = named or layer_path
+        try:
+            notices = cls.state_lights(layer_path, nodes, opts) if nodes != [] else []
+        except Exception as error:  # the export stands; its lights as mayaUsd wrote them
+            logger.error(f"The lights of {named} were left as mayaUsd wrote them: {error}")
+            return
+        if notices:
+            logger.warning(f"The lights of {named}:\n  " + "\n  ".join(notices))
+
+    @classmethod
+    def state_lights(
+        cls,
+        file_path: str,
+        nodes: Optional[List[str]] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
+        """Make each light of the USD layer at *file_path*, as mayaUsd wrote
+        it, the light its ``LightStatement`` states (``ptk.UsdLightPass``),
+        in place; return what the read and the pass report. :meth:`export`
+        runs it on every layer it writes.
+
+        mayaUsd writes Maya's numbers (an intensity unscaled, Arnold's radius
+        dropped, an area light's plate as half its scale, an ``aiAreaLight``
+        as a bare transform: measured on 0.30), so each light is read by
+        ``LightStatements.read`` and its prim set from the statement, keyed
+        by the path mayaUsd wrote for it (:meth:`_light_prim_path`). A light
+        whose shape is animated (keys, an expression) carries its statement
+        at each frame of ``frameRange`` as samples (:meth:`_light_samples`).
+
+        Parameters:
+            file_path: The layer (not a ``.usdz``: pxr cannot save into a package).
+            nodes: The exported DAG nodes whose lights to state (transforms or
+                light shapes); default every light in the scene.
+            options: The ``mayaUSDExport`` options the layer was written with
+                (:attr:`_DEFAULT_EXPORT_OPTIONS` beneath them): where each prim
+                is, and the frames sampled.
+
+        Returns:
+            list: A sentence per light not stated, or stated with something to say.
+        """
+        from mayatk.light_utils.light_statements import LightStatements
+
+        opts = dict(cls._DEFAULT_EXPORT_OPTIONS, **(options or {}))
+        pairs, notices = LightStatements.read(nodes)
+        frames = opts.get("frameRange")
+        samples = (
+            cls._light_samples([t for t, _ in pairs], frames, opts.get("frameStride") or 1.0)
+            if frames
+            else {}
+        )
+        entries = [
+            ptk.LightTransfer.entry(
+                cls._light_prim_path(transform, opts).strip("/").split("/"),
+                statement,
+                samples=samples.get(transform),
+            )
+            for transform, statement in pairs
+        ]
+        return notices + ptk.UsdLightPass.apply(file_path, entries)
+
+    @staticmethod
+    def _light_samples(
+        transforms: List[str], frame_range: Tuple[float, float], stride: float = 1.0
+    ) -> Dict[str, Dict[str, List[List[Any]]]]:
+        """``{transform: samples}`` for each light of *transforms* whose shape
+        is animated (keys, an expression): its statement read at each frame of
+        *frame_range* (``ptk.UsdLightPass.samples_of``), the scene's time put
+        back after. A light whose statement holds still has none."""
+        from mayatk.light_utils.light_statements import LightStatements
+
+        animated = [
+            t
+            for t in transforms
+            for s in (cmds.listRelatives(t, shapes=True, fullPath=True) or [])[:1]
+            if cmds.keyframe(s, query=True, name=True)
+            or cmds.listConnections(s, source=True, destination=False, type="expression")
+        ]
+        if not animated:
+            return {}
+        start, end = (float(v) for v in frame_range)
+        at: Dict[str, Dict[float, Dict[str, Any]]] = {t: {} for t in animated}
+        now = cmds.currentTime(query=True)
+        try:
+            frame = start
+            while frame <= end + 1e-6:
+                cmds.currentTime(frame, update=True)
+                for transform, statement in LightStatements.read(animated)[0]:
+                    at[transform][frame] = statement
+                frame += float(stride)
+        finally:
+            cmds.currentTime(now, update=True)
+        return {t: ptk.UsdLightPass.samples_of(by) for t, by in at.items() if by}
+
+    @classmethod
+    def _light_prim_path(cls, transform: str, opts: Dict[str, Any]) -> str:
+        """The prim path mayaUsd (0.30) writes for the light under *transform*
+        (a full DAG path) with export *opts*: the transform's own, the shape
+        merged into it, unless the transform has another child (then the
+        shape is a prim of its own beneath it), or ``mergeTransformAndShape``
+        is off. ``stripNamespaces`` drops each name's namespace; ``rootPrim``
+        (``parentScope``, its older name) puts it under that prim."""
+        children = cmds.listRelatives(transform, children=True, fullPath=True) or []
+        dag = transform
+        if len(children) != 1 or not opts.get("mergeTransformAndShape", True):
+            shapes = cmds.listRelatives(transform, shapes=True, fullPath=True, noIntermediate=True) or []
+            dag = shapes[0] if shapes else transform
+        if opts.get("stripNamespaces"):
+            dag = "|".join(s.rsplit(":", 1)[-1] for s in dag.split("|"))
+        root = opts.get("rootPrim") or opts.get("parentScope")
+        return ("/" + cls.sanitize_prim_name(root.strip("/")) if root else "") + cls._prim_path(dag)
 
     @classmethod
     def name_materials_after_shaders(

@@ -431,7 +431,8 @@ def export_usd(bpy):
     call retried -- the same tolerance loop as the FBX template.
     ``relative_paths=False`` is the load-bearing one: the USD lives in the temp
     dir, so relative texture refs would be unresolvable in Maya (the FBX
-    route's ``path_mode='ABSOLUTE'`` mirror).
+    route's ``path_mode='ABSOLUTE'`` mirror). Returns whether the export
+    was animated.
     """
     kwargs = {
         "filepath": OUT_USD,
@@ -538,7 +539,7 @@ def export_usd(bpy):
                         mark_invisible(OUT_USD, hidden)
                     )
                 )
-            return
+            return fold
         except TypeError as e:
             match = re.search(r'"(\w+)"', str(e))
             key = match.group(1) if match else None
@@ -1295,6 +1296,47 @@ def lights_section(**route):
     return entries or None
 
 
+def usd_lights(bpy, entries, names, animated):
+    """The payload's lights stated in UsdLux's terms, and the sidecar's
+    *entries* keyed to the prims Blender's writer gave them; returns the entries.
+
+    Each entry was keyed before the export by its object's prim
+    (``export_prim_path``, *names* mapping each path to its object). An
+    animated export is written unmerged (see ``fold_single_mesh_xforms``),
+    its light a prim beneath its object's, so the entry moves there
+    (``btk.UsdUtils.light_prim_path``): keyed to the transform, Maya built a
+    second light on it. Then ``btk.UsdUtils.state_lights`` makes each light
+    prim the light its statement states (pythontk's ``UsdLightPass``), as
+    every ``btk.UsdUtils.export`` does, and what it reports is printed.
+    blendertk is there: the entries are its (``lights_section``).
+    """
+    if not entries:
+        return entries
+    from pxr import Usd
+
+    from blendertk.env_utils.usd import UsdUtils
+
+    stage = Usd.Stage.Open(OUT_USD)
+    for entry in entries:
+        obj = bpy.data.objects.get(names.get(tuple(entry["path"]), ""))
+        path = UsdUtils.light_prim_path(obj, stage) if obj is not None else None
+        if path:
+            entry["path"] = path.strip("/").split("/")
+    del stage
+    scene = bpy.context.scene
+    try:
+        notices = UsdUtils.state_lights(
+            OUT_USD, None, "", (scene.frame_start, scene.frame_end) if animated else None
+        )
+    except Exception:  # noqa: BLE001 -- the payload stands, its lights as written
+        print("lights: the USD's lights stay as Blender wrote them:")
+        traceback.print_exc()
+        return entries
+    for notice in notices:
+        print("lights: " + notice)
+    return entries
+
+
 def _transfer_rig(bpy, frames):
     """Rig mode (schema 15.2): extract the RigGraph, plan it against the
     CONSUMER's capability (``RIG_CAPABILITY``, sent into this template) and
@@ -1433,7 +1475,14 @@ def main():
     scene_data = scene_data_sections(bpy, _sanitize_prim_name)
     # Before the export too, which clears every hide flag for the writer.
     visibility = collect_visibility(bpy)
-    lights = lights_section(path=lambda obj: export_prim_path(obj).strip("/").split("/"))
+    names = {}
+
+    def light_path(obj):
+        path = export_prim_path(obj).strip("/").split("/")
+        names[tuple(path)] = obj.name
+        return path
+
+    lights = lights_section(path=light_path)
     _progress(1, 5, "Collecting materials")
     materials, scene_materials = collect_texture_manifest(bpy)
     rig = {}
@@ -1442,7 +1491,8 @@ def main():
         _progress(2, 5, "Carrying the rig")
         rig = _transfer_rig(bpy, (scene["frame_start"], scene["frame_end"]))
     _progress(3, 5, "Writing the USD")
-    export_usd(bpy)
+    animated = export_usd(bpy)
+    lights = usd_lights(bpy, lights, names, animated)
     _progress(4, 5, "Writing the manifest")
     # AFTER the export: the sidecar describes the scene the USD was written
     # from. A failure in either withholds both (`_withhold`): a USD without its
