@@ -10,6 +10,7 @@ Tests for CamUtils class functionality including:
 - Current camera queries
 """
 
+import os
 import struct
 import unittest
 import maya.cmds as cmds
@@ -493,6 +494,78 @@ class TestCaptureView(MayaTkTestCase):
     def test_an_unknown_camera_raises(self):
         with self.assertRaises(ValueError):
             mtk.CamUtils.capture_view(camera="no_such_camera")
+
+    def _card(self, color):
+        """A card of one flat *color* (a surface shader: no light changes it),
+        and a camera looking straight at it."""
+        card = cmds.polyPlane(name="capture_card", width=50, height=50, subdivisionsX=1, subdivisionsY=1)[0]
+        shader = cmds.shadingNode("surfaceShader", asShader=True, name="capture_card_mat")
+        cmds.setAttr(f"{shader}.outColor", *color, type="double3")
+        group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name="capture_card_SG")
+        cmds.connectAttr(f"{shader}.outColor", f"{group}.surfaceShader")
+        cmds.sets(card, edit=True, forceElement=group)
+        camera = cmds.camera(name="capture_card_cam")[0]
+        cmds.setAttr(f"{camera}.t", 0, 10, 0)
+        cmds.setAttr(f"{camera}.r", -90, 0, 0)
+        return camera
+
+    @staticmethod
+    def center(path):
+        from PIL import Image
+
+        with Image.open(path) as image:
+            return image.convert("RGB").getpixel((image.width // 2, image.height // 2))
+
+    def test_a_capture_holds_the_colors_the_display_shows(self):
+        """A capture is what a viewport shows: the scene's values through its
+        view transform. It held the scene's linear values, so it read darker
+        and more saturated than the scene looks (a 0.5 gray card read 128
+        where its display value is 188), and a before/after sheet showed a
+        part as repainted (2026-11-29)."""
+        if not cmds.colorManagementPrefs(query=True, cmEnabled=True):
+            self.skipTest("color management is off in this Maya")
+        color = (0.5, 0.25, 0.05)
+        camera = self._card(color)
+        views = cmds.colorManagementPrefs(query=True, viewTransformNames=True) or []
+        for view in [v for v in views if v.startswith(("Un-tone-mapped", "ACES 1.0 SDR-video"))] or views[:1]:
+            with self.subTest(view=view):
+                cmds.colorManagementPrefs(edit=True, viewTransformName=view)
+                shown = [round(255 * min(max(v, 0.0), 1.0)) for v in cmds.colorManagementConvert(toDisplaySpace=color)]
+                self.assertNotEqual(shown, [round(255 * v) for v in color], "the view changes this color")
+                got = self.center(mtk.CamUtils.capture_view(camera=camera, width=64, height=36))
+                for channel, (was, now) in enumerate(zip(shown, got)):
+                    self.assertLessEqual(abs(was - now), 1, (view, channel, shown, got))
+
+    def test_a_capture_leaves_the_render_settings_and_the_project_as_they_were(self):
+        """The capture is a hardware render with the view transform on its
+        output: the scene's render settings, the renderer's output transform
+        and the project's images folder are as they were after it."""
+        camera = self._card((0.5, 0.25, 0.05))
+        cmds.setAttr("defaultRenderGlobals.imageFilePrefix", "shots/<Scene>", type="string")
+        cmds.setAttr("defaultRenderGlobals.imageFormat", 7)
+        cmds.setAttr("defaultRenderGlobals.animation", 1)
+        cmds.colorManagementPrefs(edit=True, outputTarget="renderer", outputTransformEnabled=False)
+
+        def state():
+            images = os.path.join(cmds.workspace(query=True, rootDirectory=True), "images")
+            return (
+                cmds.getAttr("defaultRenderGlobals.imageFilePrefix"),
+                cmds.getAttr("defaultRenderGlobals.imageFormat"),
+                cmds.getAttr("defaultRenderGlobals.animation"),
+                cmds.colorManagementPrefs(query=True, outputTarget="renderer", outputTransformEnabled=True),
+                cmds.colorManagementPrefs(query=True, outputTarget="renderer", outputUseViewTransform=True),
+                sorted(os.listdir(images)) if os.path.isdir(images) else [],
+            )
+
+        before = state()
+        cmds.file(modified=False)
+        path = mtk.CamUtils.capture_view(camera=camera, width=64, height=36)
+        self.assertEqual(self.png_size(path), (64, 36))
+        self.assertTrue(ptk.TempArtifacts.contains(path))
+        self.assertEqual(state(), before)
+        self.assertFalse(cmds.file(query=True, modified=True))
+        self.assertEqual(os.listdir(os.path.dirname(path)).count(os.path.basename(path)), 1)
+        self.assertEqual([n for n in os.listdir(os.path.dirname(path)) if n.startswith(os.path.basename(path) + ".")], [])
 
 
 if __name__ == "__main__":

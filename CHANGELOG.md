@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: a capture of the scene holds the colors the display shows (`cam_utils/_cam_utils.py` `CamUtils.capture_view`; the `maya.scene.view` operation).** The capture was a playblast written to an image, which holds the scene's linear values: a mid-gray card read 128 where the display shows 188, so a capture looked darker and more saturated than the viewport, and the playblast's own output transform changed nothing. It is a hardware render of the current frame now (`ogsRender`) with the renderer's output transform on while it runs: the view's colors, and otherwise the same pixels. The render settings and the project it touches are put back as they were.
+  - Tests: `tests/test_cam_utils.py` `TestCaptureView` `test_a_capture_holds_the_colors_the_display_shows` (two views, each within 1 of 255; red first) and `test_a_capture_leaves_the_render_settings_and_the_project_as_they_were`; the file passes headless (45, 2 skipped) and `TestCaptureView` in a fresh hidden GUI Maya (6).
+
 - **2026-12-04 -- Fixed: a Marmoset or Substance script not saved as UTF-8 no longer breaks the script list, and a send names the fix (`mat_utils/substance_bridge/_substance_engine.py`, `mat_utils/marmoset_bridge/_marmoset_engine.py`).** `parse_template` raised `UnicodeDecodeError` out of every listing; a header is ASCII, so it reads past a character that does not decode. A send of such a script (`_preflight`, `render_template`) logs one error that says to save it as UTF-8, where it raised.
   - Tests: `tests/test_substance_bridge.py` (two cases) and `tests/mock_tests/test_marmoset_bridge.py` (one) failed on the old code (`UnicodeDecodeError`); with `test_toolbag_helpers.py` the three files pass (272).
 

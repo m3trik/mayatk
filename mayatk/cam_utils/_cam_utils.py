@@ -2,6 +2,7 @@
 # coding=utf-8
 from __future__ import annotations
 
+import os
 from typing import List, Optional
 
 try:
@@ -608,11 +609,18 @@ class CamUtils(ptk.HelpMixin):
         width: int = 960,
         height: int = 540,
     ) -> str:
-        """An image of the scene: a playblast of the current frame to a PNG in
-        pythontk's temp root, with the scene left as it was (the persp camera,
-        the selection, the undo queue and the unsaved-changes flag). It needs
-        no window, so it works in mayapy. Twin of blendertk's
-        ``CamUtils.capture_view`` (a Workbench render there).
+        """An image of the scene as a viewport shows it: a hardware render of
+        the current frame to a PNG in pythontk's temp root, with the scene left
+        as it was (the persp camera, the selection, the render settings, the
+        undo queue and the unsaved-changes flag). It needs no window, so it
+        works in mayapy. Twin of blendertk's ``CamUtils.capture_view`` (a
+        Workbench render there).
+
+        Its colors are the display's: the render (``ogsRender``, Viewport 2.0
+        as a playblast draws it, pixel for pixel) writes through the scene's
+        view transform, which a playblast to an image leaves out (it writes
+        the scene's linear values, darker and more saturated than the scene
+        looks). With color management off the values are written as they are.
 
         Not ``PlayblastExporter``'s still capture
         (``MayaPlayblastHost.capture_still``): its camera override retargets a
@@ -655,7 +663,12 @@ class CamUtils(ptk.HelpMixin):
         selection = cmds.ls(selection=True, long=True) or []
         matrix = cmds.xform(persp, query=True, worldSpace=True, matrix=True)
         lens = {a: cmds.getAttr(f"{shape}.{a}") for a in CamUtils.CAPTURE_ATTRS}
-        panel = panel_camera = None
+        render = {a: cmds.getAttr(f"defaultRenderGlobals.{a}") for a in ("imageFilePrefix", "imageFormat")}
+        managed = cmds.colorManagementPrefs(query=True, cmEnabled=True)
+        output = {
+            flag: cmds.colorManagementPrefs(query=True, outputTarget="renderer", **{flag: True})
+            for flag in ("outputTransformEnabled", "outputUseViewTransform")
+        }
         cmds.undoInfo(stateWithoutFlush=False)  # a read: nothing to undo
         try:
             if source is not None:
@@ -672,44 +685,41 @@ class CamUtils(ptk.HelpMixin):
                 cmds.viewFit(persp, fitFactor=0.9)
             else:
                 cmds.viewFit(persp, allObjects=True, fitFactor=0.9)
-            options = {}
-            if not cmds.about(
-                batch=True
-            ):  # a GUI Maya blasts a panel: look through persp there
-                panel = next(
-                    (
-                        p
-                        for p in cmds.getPanel(visiblePanels=True) or []
-                        if cmds.getPanel(typeOf=p) == "modelPanel"
-                    ),
-                    None,
-                )
-                if panel:
-                    panel_camera = cmds.modelPanel(panel, query=True, camera=True)
-                    cmds.modelPanel(panel, edit=True, camera=persp)
-                    options.update(editorPanelName=panel, offScreen=True)
-            cmds.playblast(
-                frame=[cmds.currentTime(query=True)],
-                format="image",
-                compression="png",
-                completeFilename=path,
-                forceOverwrite=True,
-                viewer=False,
-                showOrnaments=False,
-                widthHeight=(int(width), int(height)),
-                percent=100,
-                **options,
+            # The render names its file by the scene's render settings: an
+            # absolute prefix puts it in the temp root, never the project's.
+            cmds.setAttr(
+                "defaultRenderGlobals.imageFilePrefix",
+                os.path.splitext(path)[0].replace("\\", "/"),
+                type="string",
             )
+            cmds.setAttr("defaultRenderGlobals.imageFormat", 32)  # PNG
+            if managed:
+                for flag in output:
+                    cmds.colorManagementPrefs(edit=True, outputTarget="renderer", **{flag: True})
+            written = cmds.ogsRender(
+                camera=persp,
+                width=int(width),
+                height=int(height),
+                currentFrame=True,
+                noRenderView=True,
+            )
+            if not written or not os.path.isfile(written):
+                raise RuntimeError("Maya's hardware render wrote no image.")
+            if os.path.normcase(os.path.abspath(written)) != os.path.normcase(os.path.abspath(path)):
+                os.replace(written, path)  # a scene set to render frames numbers the file
         finally:
             # Each put back on its own: one that fails (a locked attribute)
             # never keeps the undo queue off or the scene marked changed.
             restores = [
-                lambda: (
-                    cmds.modelPanel(panel, edit=True, camera=panel_camera)
-                    if panel and panel_camera
-                    else None
-                ),
                 lambda: cmds.xform(persp, worldSpace=True, matrix=matrix),
+                lambda: cmds.setAttr(
+                    "defaultRenderGlobals.imageFilePrefix", render["imageFilePrefix"] or "", type="string"
+                ),
+                lambda: cmds.setAttr("defaultRenderGlobals.imageFormat", render["imageFormat"]),
+            ]
+            restores += [
+                lambda f=flag, v=value: cmds.colorManagementPrefs(edit=True, outputTarget="renderer", **{f: v})
+                for flag, value in output.items()
             ]
             restores += [
                 lambda a=attr, v=value: cmds.setAttr(f"{shape}.{a}", v)
