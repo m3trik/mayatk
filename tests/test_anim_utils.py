@@ -6039,6 +6039,23 @@ class TestSceneHasAnimation(MayaTkTestCase):
         cmds.setKeyframe(cam_shape, attribute="focalLength", time=10, value=80)
         self.assertTrue(AnimUtils.scene_has_animation())
 
+    def test_an_expression_that_reads_time_is_animation(self):
+        """Motion with no curve at all: an expression that reads time is wired to
+        the scene's time node, and a playblast captures what it moves."""
+        cube = cmds.polyCube(name="expr_cube")[0]
+        cmds.expression(s=f"{cube}.translateY = sin(time);")
+        self.assertFalse(
+            cmds.ls(type=["animCurveTL", "animCurveTA", "animCurveTU", "animCurveTT"])
+        )
+        self.assertTrue(AnimUtils.scene_has_animation())
+
+    def test_a_constraint_alone_is_not_animation(self):
+        """A driver with nothing behind it that reads time holds one pose."""
+        target = cmds.spaceLocator(name="target_LOC")[0]
+        cube = cmds.polyCube(name="pinned_cube")[0]
+        cmds.parentConstraint(target, cube)
+        self.assertFalse(AnimUtils.scene_has_animation())
+
     def test_driven_key_only_is_not_time_animation(self):
         """A set-driven key (animCurveU*) is driver-based, not time-based, so it does
         not count as animation a playblast would capture."""

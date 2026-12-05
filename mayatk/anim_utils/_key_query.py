@@ -1237,8 +1237,13 @@ class _KeyQueryInternal:
         """Body of :meth:`AnimUtils.scene_has_animation`."""
         if cmds is None:
             return False
-        return bool(
-            cmds.ls(type=["animCurveTL", "animCurveTA", "animCurveTU", "animCurveTT"])
+        if cmds.ls(type=list(_KeyQueryInternal.TIME_CURVE_TYPES)):
+            return True
+        # Motion with no curve: an expression that reads time, a simulation, a
+        # cache. Each is wired to a time node, which is how Maya re-evaluates it.
+        return any(
+            cmds.listConnections(clock, source=False, destination=True)
+            for clock in cmds.ls(type="time") or []
         )
 
     @staticmethod

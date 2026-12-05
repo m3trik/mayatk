@@ -4595,6 +4595,36 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
         cmds.parentConstraint(cube, follower)
         self.assertEqual(_same("unkeyed driver"), (1.0, 50.0))  # the full range
 
+    def test_time_probe_copy_matches_scene_has_animation(self):
+        """Both templates' "does anything read time" against the engine's, on each
+        of its outcomes: a wrong False drops a scene's animation, a wrong True bakes
+        a still over its whole playback range (measured on a rig with no animation:
+        595 objects on 11,251 frames, a 166 MB FBX that is 4.7 MB as a still)."""
+        from mayatk.anim_utils._anim_utils import AnimUtils
+
+        copies = [
+            self._template_function(template, "_reads_time")
+            for template in ("_import_scene.py", "_import_scene_usd.py")
+        ]
+
+        def _same(label):
+            want = AnimUtils.scene_has_animation()
+            for copy in copies:
+                self.assertIs(copy(cmds), want, f"time probe drifted ({label})")
+            return want
+
+        self.assertFalse(_same("empty scene"))
+        cube, follower = cmds.polyCube()[0], cmds.polyCube()[0]
+        cmds.parentConstraint(cube, follower)
+        self.assertFalse(_same("a constraint alone"))
+        cmds.expression(string=f"{cube}.translateY = sin(time);")
+        self.assertTrue(_same("an expression that reads time"))
+
+        cmds.file(new=True, force=True)
+        cube = cmds.polyCube()[0]
+        cmds.setKeyframe(cube, attribute="translateX", time=5, value=0.0)
+        self.assertTrue(_same("a key"))
+
     # ---- the USD export: ONE implementation, mayatk's -------------------------
     # The split export (blendshape gate, visibility resampled, static subtrees
     # left out of the sampled pass) lives in ``UsdUtils._maya_usd_export``, pinned

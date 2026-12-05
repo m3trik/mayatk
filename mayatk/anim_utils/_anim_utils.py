@@ -1233,20 +1233,24 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
 
     @staticmethod
     def scene_has_animation() -> bool:
-        """True if the scene contains any time-based animation a playblast would capture.
+        """True if anything in the scene can change with the frame.
 
-        Looks for time-input animation curves (``animCurveTL/TA/TU/TT``) — keyed
-        attributes driven by the timeline. This deliberately covers *all* keyed
-        content (transforms, cameras, blendshape morphs, visibility, lights,
-        materials, …), not just transforms, and excludes driven keys
-        (``animCurveU*``), whose motion depends on a driver rather than time.
+        Looks for what reads time: a time-input animation curve
+        (``animCurveTL/TA/TU/TT``, a keyed attribute driven by the timeline), or
+        any node wired to a time node (an expression that reads time, a
+        simulation, a cache), which move things with no curve at all. This
+        deliberately covers *all* such content (transforms, cameras, blendshape
+        morphs, visibility, lights, materials, …), not just transforms. A driven
+        key (``animCurveU*``), a constraint or an IK handle is not on the list:
+        its motion is its driver's, and a driver nothing animates holds one pose.
 
         Unlike :meth:`ShotStore.has_animation` (transform-scoped, for shot
-        detection), this is the canonical "does anything move over time?" check —
-        used to early-out of playblast/preview captures on a static scene.
+        detection), this is the canonical "does anything move over time?" check:
+        a playblast or preview capture leaves early on a scene that fails it, and
+        a bake samples one frame of it (:class:`SmartBake`).
 
-        It is intentionally lightweight: it checks for the *existence* of time
-        curves, not whether they carry meaningful (non-flat) motion. Returns
+        It is intentionally lightweight: it checks that a reader of time
+        *exists*, not that it carries meaningful (non-flat) motion. Returns
         ``False`` when Maya is unavailable.
         """
         return AnimUtils._scene_has_animation()

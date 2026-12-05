@@ -799,6 +799,37 @@ def stand_in_dropped_objects(bpy):
     return replaced
 
 
+def _reads_time(bpy):
+    """Whether anything in the scene changes with the frame: Blender's own answer,
+    the data-blocks its dependency graph re-evaluates when only the frame moves (a
+    keyed channel, a driver that reads the frame, a simulation, a cache, a modifier
+    that runs on time). A constraint, a driver between two properties and an
+    armature with no key are not among them: where nothing reads time each holds
+    one pose, and the scene crosses as a still, however long its playback range.
+
+    The mirror of the rule blendertk's Maya half applies (its ``_reads_time``); the
+    same text in both conversion templates. Measured on a skinned rig with no key:
+    the FBX bake keyed every bone, 90 curves on 10 joints in Maya. It steps one
+    frame and returns: this scene is a throwaway process, never saved. A graph
+    that cannot be asked counts as moving.
+    """
+    scene = bpy.context.scene
+    here = scene.frame_current
+    seen = []
+
+    def note(_scene, depsgraph=None):
+        seen.append(len(depsgraph.updates) if depsgraph is not None else 1)
+
+    scene.frame_set(here)  # current before the step that is measured
+    bpy.app.handlers.frame_change_post.append(note)
+    try:
+        scene.frame_set(here + 1)
+    finally:
+        bpy.app.handlers.frame_change_post.remove(note)
+        scene.frame_set(here)
+    return not seen or any(seen)
+
+
 def export_fbx(bpy):
     """Full-fidelity FBX export with per-flag tolerance across Blender versions.
 
@@ -1050,6 +1081,12 @@ def main():
 
     _progress(0, 5, "Opening the scene")
     open_source(bpy)
+    # A scene nothing reads time in holds one pose, whatever constraints and drivers
+    # it holds and however long its playback range: it crosses as a still.
+    global INCLUDE_ANIMATION
+    if INCLUDE_ANIMATION and not _reads_time(bpy):
+        INCLUDE_ANIMATION = False
+        print("animation: nothing in the scene reads time; it crosses as a still.")
     # Names Maya can hold, before ANY reader: every section below then records the
     # spelling the carrier really writes, and the payload carries nothing Maya has
     # to escape (see sanitize_names).

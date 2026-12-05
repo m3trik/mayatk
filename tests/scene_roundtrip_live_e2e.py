@@ -220,7 +220,16 @@ out = {
     "images": len(cmds.ls(type="file") or []),
     "bones": by["joint"],
     "by_type": by,
-    "deformed_meshes": len(cmds.ls(type="skinCluster") or []),
+    # A skin that deforms a MESH: one on the rig's own spline curve is apparatus the
+    # bake drops by design, and counting it read a real tube rig as a lost skin.
+    "deformed_meshes": sum(
+        1
+        for sc in cmds.ls(type="skinCluster") or []
+        if any(
+            cmds.nodeType(g) == "mesh"
+            for g in cmds.skinCluster(sc, query=True, geometry=True) or []
+        )
+    ),
     "anim_curves": len(cmds.ls(type="animCurve") or []),
     "visibility_curves": len(
         [
@@ -484,6 +493,24 @@ def main(argv=None):
                     f"hop {hop}: the scene clock is the source's, in whole frames",
                     _whole(got["clock"]) == _whole(src_census["clock"]),
                     f"{got['clock'][:2]} vs source {src_census['clock'][:2]}",
+                )
+        # The first hop is lossy by design, but never of a mesh's skin: both carriers
+        # hold a skeleton and its weights whatever the rig mode drops around them.
+        if src_census and censuses.get(2):
+            ok &= check(
+                "hop 2: every skinned mesh of the source is still skinned",
+                censuses[2].get("deformed_meshes", 0)
+                >= src_census.get("deformed_meshes", 0),
+                f"{censuses[2].get('deformed_meshes')} vs source "
+                f"{src_census.get('deformed_meshes')}",
+            )
+            # A bake that keys what does not move hands back a keyed scene: an
+            # unkeyed skinned rig returned with 90 curves on its 10 joints.
+            if not src_census.get("anim_curves"):
+                ok &= check(
+                    "hop 2: a source with no animation returns with none",
+                    not censuses[2].get("anim_curves"),
+                    f"{censuses[2].get('anim_curves')} curve(s)",
                 )
         # A hop that carried nothing settles at once: an unassigned material and no
         # mesh (a real scene's whole content) made every check below pass on nothing.

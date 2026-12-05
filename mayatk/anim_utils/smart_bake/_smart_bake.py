@@ -846,6 +846,7 @@ class _TimeDependency:
         self._constraint_cache: Dict[str, bool] = {}
         self._long_cache: Dict[str, str] = {}
         self._ik_handles: Optional[Dict[str, List[str]]] = None
+        self._scene_reads_time: Optional[bool] = None
         self._visiting: Set[str] = set()
 
     # -- primitives ---------------------------------------------------------
@@ -1228,7 +1229,27 @@ class _TimeDependency:
             for node in nodes
         ]
         parts.append(self.combine(self.local(a) for a in self.ancestors_of(obj)))
-        return self.combine(parts)
+        found = self.combine(parts)
+        if found[0] == "unknown" and not self.scene_reads_time():
+            # Whatever the walk could not rule on, nothing behind it varies.
+            return self.STATIC
+        return found
+
+    def scene_reads_time(self) -> bool:
+        """Whether anything in the scene can change with the frame
+        (``AnimUtils.scene_has_animation``), asked once.
+
+        The floor under every "unknown": a node type nobody vetted, a cycle or
+        a solver is a function of its inputs, and where no curve and no node
+        reads time there is no input that varies. Measured on a real tube rig
+        with no animation: 305 such objects baked over 11,251 frames, 2,745
+        constant curves, 160 MB of a 166 MB FBX.
+        """
+        if self._scene_reads_time is None:
+            from mayatk.anim_utils._anim_utils import AnimUtils
+
+            self._scene_reads_time = bool(AnimUtils.scene_has_animation())
+        return self._scene_reads_time
 
 
 class SmartBake(_SmartBakeInternal):

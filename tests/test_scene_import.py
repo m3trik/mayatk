@@ -5191,6 +5191,29 @@ class TestConversionRoutes(unittest.TestCase):
         self.assertIn("ob.constraints", txt)
         self.assertIn("nla_tracks", txt)
 
+    def test_a_scene_nothing_reads_time_in_crosses_as_a_still(self):
+        """Both routes ask Blender whether anything changes with the frame before
+        they bake or sample: an unkeyed skinned rig came back with 90 curves on its
+        10 joints, and a constraint alone sampled the whole playback range. The
+        probe runs in real Blender in blendertk's ``test_bridges``; here, that both
+        templates hold it, as one text, and that ``main`` asks it."""
+        import ast
+
+        probes = []
+        for name in ("_import_scene.py", "_import_scene_usd.py"):
+            txt = (si._TEMPLATE_DIR / name).read_text(encoding="utf-8")
+            fns = {
+                n.name: ast.get_source_segment(txt, n)
+                for n in ast.parse(txt).body
+                if isinstance(n, ast.FunctionDef)
+            }
+            self.assertIn("_reads_time", fns, name)
+            self.assertIn(
+                "if INCLUDE_ANIMATION and not _reads_time(bpy):", fns["main"], name
+            )
+            probes.append(fns["_reads_time"])
+        self.assertEqual(probes[0], probes[1])
+
     def test_convert_scrubs_the_ocio_handoff(self):
         """The conversion Blender is launched FROM Maya and inherits its env; an
         OCIO pointing inside Maya's install would override Blender's color
