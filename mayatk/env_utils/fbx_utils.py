@@ -2375,9 +2375,10 @@ class FbxUtils(ptk.HelpMixin):
         :meth:`_shipped_nodes`), what the snapshot
         narrows each export-scoped record by -- once, here, so no producer
         walks the export set again. The *writer* (``"fbx"``, ``"usd"``) and
-        its *writer_options* state the unit every record is labeled with
-        (``unit_scale``: ``ptk.ExportContext.WRITER_UNITS``), so no producer
-        reads the scene's unit for it, and whether it carries animation at all
+        its *writer_options* state the meters one scene unit is in the file,
+        which a producer turns its lengths into meters by (``unit_scale``:
+        ``ptk.ExportContext.WRITER_UNITS``), so no producer reads the scene's
+        unit for it, and whether it carries animation at all
         (``animated``: :meth:`animation_export_enabled`, the FBX plug-in's
         Animation include group as the loaded preset left it; ``None`` for
         another writer, with the plug-in unloaded -- no FBX write is under
