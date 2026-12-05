@@ -991,9 +991,10 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         0.30: ``/hub/hubShape``). A light in *placed* (``{light transform:
         null}``, :meth:`_light_proxies`) is keyed by the null it rides.
 
-        *aim* adds the light's aim (its -Z, world row 2 negated), its roll (its
-        local X, world row 0, normalized) and ``axis_up``, in Maya's axes; by
-        default where the carrier loses the rotation, FBX's. Measured on the
+        *aim* adds the light's aim (its -Z, world row 2 negated) and its roll
+        (its local X, world row 0, normalized), in the scene's world axes, and
+        ``axis_up``, the scene's up axis; by default where the carrier loses
+        the rotation, FBX's. Measured on the
         FBX route: Maya's exporter reconciles light nodes against FBX's own
         light-axis convention, so the null arrives with the importer's Y-up ->
         Z-up turn alone (a spot aimed straight down came out aiming sideways).
@@ -1021,6 +1022,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         for notice in notices:
             self.logger.warning(notice)
         lit = set(LightUtils.all_lights())
+        up = cmds.upAxis(query=True, axis=True).upper()  # the axes the rows are in
         entries: List[Dict[str, Any]] = []
         for transform, statement in pairs:
             shape = next(
@@ -1044,7 +1046,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                 turn = {
                     "aim": [-m[8], -m[9], -m[10]],
                     "right": [v / length for v in m[0:3]],
-                    "axis_up": "Y",
+                    "axis_up": up,
                 }
             if usd and transform not in placed:
                 from mayatk.env_utils.usd import UsdUtils
@@ -1087,9 +1089,10 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         - ``strength``: ``intensity * 2**aiExposure``. A world is radiance on both
           sides, so it maps 1:1, with no wattage anchor.
         - ``center``: the world direction the image's center (latlong u = 0.5)
-          faces, in Maya axes (``axis_up``) -- the dome's local +Z, measured with
-          kick against a u-ramp. A direction rather than a rotation, so the side
-          that owns Blender's panorama convention converts it.
+          faces, in the scene's axes (``axis_up``, its up axis) -- the dome's
+          local +Z, measured with kick against a u-ramp. A direction rather than
+          a rotation, so the side that owns Blender's panorama convention
+          converts it.
 
         None, having said why, when there is no dome, or the dome is switched off,
         is not a latlong, is fed by something other than an image, or reads an
@@ -1138,12 +1141,14 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         matrix = cmds.xform(transform, query=True, matrix=True, worldSpace=True)
         length = math.sqrt(sum(v * v for v in matrix[8:11])) or 1.0
         center = [v / length for v in matrix[8:11]]
-        # Read off the dome's UP axis: the record carries only where the center
-        # faces, so a roll about that direction keeps ``center`` level while
-        # Arnold renders the horizon tilted, and an upside-down dome keeps it
-        # level with its sky rendered below.
+        # Read off the dome's UP axis (its local Y, the image's up) against the
+        # scene's: the record carries only where the center faces, so a roll
+        # about that direction keeps ``center`` level while Arnold renders the
+        # horizon tilted, and an upside-down dome keeps it level with its sky
+        # rendered below.
+        up = cmds.upAxis(query=True, axis=True).upper()
         up_length = math.sqrt(sum(v * v for v in matrix[4:7])) or 1.0
-        if matrix[5] / up_length < 1.0 - 1e-3:
+        if matrix[4 + "XYZ".index(up)] / up_length < 1.0 - 1e-3:
             self.logger.warning(
                 "Sky dome %s is tilted; only its turn about the up axis reaches "
                 "the bake.",
@@ -1153,7 +1158,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             "name": name,
             "strength": self._exposed_intensity(shape),
             "center": center,
-            "axis_up": "Y",
+            "axis_up": up,
         }
         sources = (
             cmds.listConnections(

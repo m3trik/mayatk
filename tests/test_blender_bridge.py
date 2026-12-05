@@ -3461,6 +3461,29 @@ class TestBridgeLightManifest(MayaTkTestCase):
         for got, want in zip(record["right"], (0.0, 0.0, -1.0)):
             self.assertAlmostEqual(got, want, places=5)
 
+    def test_a_z_up_scene_states_its_aim_with_its_up_axis(self):
+        """REGRESSION (2026-12-05 review): the aim and roll are the light's
+        world rows in the scene's own axes, but ``axis_up`` was always ``Y``,
+        so a Z-up scene's spot aimed straight down arrived aimed sideways
+        (turned 90 degrees about X). It arrives aimed down in a Z-up scene
+        and in a Y-up one."""
+        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
+
+        self.addCleanup(cmds.upAxis, axis="y")
+        cmds.upAxis(axis="z")
+        transform, _shape = self._light("spotLight", intensity=1.0)  # its -Z: world down
+        record = self._record(transform)
+        self.assertEqual(record["axis_up"], "Z")
+        for got, want in zip(record["aim"], (0.0, 0.0, -1.0)):
+            self.assertAlmostEqual(got, want, places=5)
+        node = cmds.ls(cmds.createNode("transform", name="bb_landed"), long=True)[0]
+        for up, down in (("z", (0.0, 0.0, -1.0)), ("y", (0.0, -1.0, 0.0))):
+            cmds.upAxis(axis=up)
+            BlenderSceneImport._orient_light(node, record)
+            m = cmds.xform(node, query=True, matrix=True, worldSpace=True)
+            for got, want in zip(m[8:11], down):
+                self.assertAlmostEqual(-got, want, places=5, msg=up)
+
     def test_a_zero_intensity_light_is_recorded_as_hidden_not_dropped(self):
         transform, _shape = self._light("pointLight", intensity=0.0)
         entries = self.bridge._manifest_lights([transform])
@@ -3826,6 +3849,25 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
         cmds.xform(transform, rotation=(0.0, 75.0, 0.0))
         with self.assertNoLogs(self.bridge.logger, level="WARNING"):
             self.assertIsNotNone(self.bridge._manifest_world())
+
+    def test_a_z_up_scene_states_its_world_with_its_up_axis(self):
+        """REGRESSION (2026-12-05 review): ``center`` is a world direction in
+        the scene's axes, but ``axis_up`` was always ``Y`` and the tilt was read
+        off world Y. In a Z-up scene a dome turned upright (its image's up, its
+        local Y, on world Z) is level and says so."""
+        self.addCleanup(cmds.upAxis, axis="y")
+        cmds.upAxis(axis="z")
+        transform, _shape = self._dome(intensity=1.0)
+        cmds.setAttr(f"{transform}.rotateX", 90.0)
+        with self.assertNoLogs(self.bridge.logger, level="WARNING"):
+            world = self.bridge._manifest_world()
+        self.assertEqual(world["axis_up"], "Z")
+        for got, want in zip(world["center"], (0.0, -1.0, 0.0)):
+            self.assertAlmostEqual(got, want, places=5)
+        cmds.setAttr(f"{transform}.rotateX", 0.0)  # its image's up lies on world Y
+        with self.assertLogs(self.bridge.logger, level="WARNING") as caught:
+            self.bridge._manifest_world()
+        self.assertIn("tilted", "\n".join(caught.output))
 
     def test_the_manifest_carries_the_world_only_when_asked(self):
         """Only the bake's template reads a world, and its Include Environment
