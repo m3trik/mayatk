@@ -22,6 +22,7 @@ import re
 import glob
 import json
 import logging
+import math
 import os
 import shutil
 import tempfile
@@ -5718,7 +5719,7 @@ class TestUsdPullRouteContracts(unittest.TestCase):
             '"convert_orientation": True',
             '"export_global_forward_selection": "NEGATIVE_Z"',
             '"export_global_up_selection": "Y"',
-            '"convert_scene_units": "CENTIMETERS"',
+            "**_unit_options(_scene_meters(bpy), MAYA_UNIT),",
             "hidden = [o for o in hidden_objects(bpy) if not hide_is_animated(o)]",
             "obj.hide_render = False",  # the exporter's RENDER evaluation skips these
             "mark_invisible(OUT_USD, hidden)",
@@ -6058,7 +6059,32 @@ class TestUsdPullRouteContracts(unittest.TestCase):
             "_CoreUtilsInternal",
             "_slot_fcurves",
         ),
+        ("_unit_options", "env_utils/usd.py", "_UsdUtilsInternal", "_unit_options"),
+        (
+            "_state_stage_unit",
+            "env_utils/usd.py",
+            "_UsdUtilsInternal",
+            "_state_stage_unit",
+        ),
     )
+
+    def test_the_writer_units_are_blendertk_s(self):
+        """The table ``_unit_options`` reads, equal to blendertk's."""
+        package = si._TEMPLATE_DIR.parents[4] / "blendertk" / "blendertk"
+        if not package.is_dir():
+            self.skipTest(f"sibling blendertk checkout missing: {package}")
+
+        def table(tree):
+            return next(
+                ast.literal_eval(node.value)
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Assign)
+                and any(getattr(t, "id", None) == "WRITER_UNITS" for t in node.targets)
+            )
+
+        source = ast.parse((package / "env_utils" / "usd.py").read_text(encoding="utf-8"))
+        copy = ast.parse(self.TEMPLATE.read_text(encoding="utf-8"))
+        self.assertEqual(table(copy), table(source))
 
     def test_the_copies_are_blendertk_s_source(self):
         """AST identity with the blendertk originals, docstrings and the class
@@ -6123,9 +6149,36 @@ class TestUsdPullRouteContracts(unittest.TestCase):
 
     def test_template_writes_centimeters_for_maya(self):
         """mayaUsd 0.30 has no unit conversion on import (probed): a Maya-bound
-        layer is written in cm, landing exactly as the FBX route does."""
+        layer is in cm, landing exactly as the FBX route does, whatever the
+        scene's ``scale_length``. Blender's writer reads one BU as one meter,
+        so a 1 BU = 1 cm scene's ``CENTIMETERS`` layer stated 0.01 over values
+        100 times Maya's (2026-12-05): the writer is asked for the ratio and the
+        stage states centimeters before any pass reads it."""
+        from types import SimpleNamespace
+
         text = self.TEMPLATE.read_text(encoding="utf-8")
-        self.assertIn('"convert_scene_units": "CENTIMETERS"', text)
+        self.assertIn("MAYA_UNIT = 0.01", text)
+        body = text[text.index("def export_usd(") : text.index("def hidden_objects(")]
+        self.assertIn("**_unit_options(_scene_meters(bpy), MAYA_UNIT),", body)
+        self.assertLess(
+            body.index("_state_stage_unit(OUT_USD, MAYA_UNIT)"),
+            body.index("fold_single_mesh_xforms(OUT_USD)"),
+        )
+        options = _template_function(self.TEMPLATE, "_unit_options", deps=("WRITER_UNITS",))
+        meters = _template_function(self.TEMPLATE, "_scene_meters")
+
+        def bpy(system, scale):
+            units = SimpleNamespace(system=system, scale_length=scale)
+            return SimpleNamespace(context=SimpleNamespace(scene=SimpleNamespace(unit_settings=units)))
+
+        for system, scale, want in (
+            ("METRIC", 1.0, {"convert_scene_units": "CENTIMETERS"}),
+            ("METRIC", 0.009999999776482582, {"convert_scene_units": "METERS"}),
+            ("NONE", 0.01, {"convert_scene_units": "CENTIMETERS"}),
+            ("METRIC", 0.001, {"convert_scene_units": "CUSTOM", "meters_per_unit": 10.0}),
+        ):
+            with self.subTest(system=system, scale=scale):
+                self.assertEqual(options(meters(bpy(system, scale)), 0.01), want)
 
     def test_template_records_empties_for_the_locator_repair(self):
         text = self.TEMPLATE.read_text(encoding="utf-8")
@@ -7525,6 +7578,149 @@ class TestLightsBuildFromTheirStatements(MayaTkTestCase):
             (path, h) for h, path in BlenderSceneImport._landed_paths(cmds.ls([top, child], long=True))
         )
         self.assertIn(("root", "Light"), landed)
+
+
+class TestUsdLightPrimsTheImporterLeaves(MayaTkTestCase):
+    """A light prim mayaUsd reads as nothing still becomes its light.
+
+    mayaUsd 0.30 imports nothing for a UsdLux ``DiskLight`` (nor a
+    ``DomeLight``): no transform, no light, with or without MtoA (measured
+    2026-12-05, the light proof's disk case: the USD route logged "The light
+    key did not arrive" and rendered black while the FBX route built it within
+    0.01 percent). The build makes the carrier's node the light whatever the
+    importer made of it, nothing included: a transform lands at the prim's
+    path and place, and the statement is built on it."""
+
+    def setUp(self):
+        super().setUp()
+        from mayatk.env_utils.usd import UsdUtils
+
+        UsdUtils.load_plugin()
+        if not cmds.pluginInfo("mtoa", query=True, loaded=True):
+            try:
+                cmds.loadPlugin("mtoa", quiet=True)
+            except RuntimeError:
+                self.skipTest("mtoa does not load: no aiAreaLight to build")
+        self._store = ptk.TempArtifacts("mtk_usd_disk_test", policy="scoped")
+        self.addCleanup(self._store.cleanup)
+
+    def _payload(self):
+        """Blender's writer's shape of a disk 1 m up under a rig, and one at
+        the root, in a centimeter stage (the bridge's), with their entries."""
+        from pxr import Gf, Usd, UsdGeom, UsdLux
+
+        path = os.path.join(self._store.dir_path(), "payload.usda")
+        stage = Usd.Stage.CreateNew(path)
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+        UsdGeom.SetStageMetersPerUnit(stage, 0.01)
+        rig = UsdGeom.Xform.Define(stage, "/key_rig")
+        rig.AddTranslateOp().Set(Gf.Vec3d(0.0, 100.0, 0.0))
+        for prim_path, at in (("/key_rig/key", (0.0, 0.0, 0.0)), ("/solo", (50.0, 30.0, 0.0))):
+            disk = UsdLux.DiskLight.Define(stage, prim_path)
+            disk.AddTranslateOp().Set(Gf.Vec3d(*at))
+            disk.AddRotateXYZOp().Set(Gf.Vec3f(-90.0, 0.0, 0.0))
+            disk.CreateRadiusAttr(25.0)
+        stage.GetRootLayer().Save()
+        disk = {"type": "DiskLight", "intensity": 1.0, "normalize": True, "radius": 0.25}
+        with open(path + ".manifest.json", "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "version": ptk.HandoffManifest.VERSION,
+                    "format": "names",
+                    "instances": [],
+                    "lights": [
+                        ptk.LightTransfer.entry(["key_rig", "key"], disk),
+                        ptk.LightTransfer.entry(["solo"], disk),
+                    ],
+                },
+                fh,
+            )
+        return path
+
+    def test_a_disk_light_arrives_as_its_light_at_its_prims_place(self):
+        imported = BlenderSceneImport().import_payload(self._payload(), via="usd")
+        for node, at in (("|key_rig|key", [0.0, 100.0, 0.0]), ("|solo", [50.0, 30.0, 0.0])):
+            with self.subTest(node=node):
+                self.assertTrue(cmds.objExists(node), f"{node} did not land")
+                shapes = cmds.listRelatives(node, shapes=True, fullPath=True) or []
+                self.assertEqual([cmds.nodeType(s) for s in shapes], ["aiAreaLight"])
+                self.assertEqual(cmds.getAttr(shapes[0] + ".aiTranslator"), "disk")
+                got = cmds.xform(node, query=True, worldSpace=True, translation=True)
+                for g, w in zip(got, at):
+                    self.assertAlmostEqual(g, w, places=4)
+                aim = cmds.xform(node, query=True, worldSpace=True, matrix=True)[8:11]
+                self.assertAlmostEqual(-aim[1] / math.sqrt(sum(v * v for v in aim)), -1.0, places=4)
+                self.assertIn(node, cmds.ls(imported, long=True))
+
+
+class TestUsdPullLandsTheScenesUnit(MayaTkTestCase):
+    """A Blender scene pulled on USD lands at its size whatever its unit.
+
+    REGRESSION (2026-12-05, the light proof): a ``scale_length`` 0.01 scene's
+    layer stated 0.01 over values 100 times Maya's centimeters (Blender's
+    writer reads one BU as one meter), so a meter landed as 100 m and every
+    local light lit the card at 1e-4. A 1 m box 1 m up, and a light 1 m over
+    and 2 m up, land so in Maya at ``scale_length`` 1 and 0.01."""
+
+    _MAKE = r"""
+import sys
+import bpy
+out = sys.argv[sys.argv.index("--") + 1]
+for scale in (1.0, 0.01):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    units = bpy.context.scene.unit_settings
+    units.system, units.scale_length = "METRIC", scale
+    bu = 1.0 / scale
+    bpy.ops.mesh.primitive_cube_add(size=bu, location=(0.0, 0.0, bu))
+    bpy.context.active_object.name = "box"
+    light = bpy.data.objects.new("key", bpy.data.lights.new("key", "POINT"))
+    bpy.context.scene.collection.objects.link(light)
+    light.location = (bu, 0.0, 2.0 * bu)
+    bpy.ops.wm.save_as_mainfile(filepath=out + "/units_%g.blend" % scale)
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        import subprocess
+
+        blender = BlenderSceneImport().blender_path
+        if not blender or not os.path.isfile(blender):
+            raise unittest.SkipTest("no Blender installed to write .blend fixtures")
+        cls._store = ptk.TempArtifacts("mtk_usd_pull_units", policy="scoped")
+        cls.dir = cls._store.dir_path()
+        script = os.path.join(cls.dir, "make.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(cls._MAKE)
+        subprocess.run(
+            [blender, "-b", "--factory-startup", "--python", script, "--", cls.dir],
+            check=True,
+            capture_output=True,
+            timeout=300,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._store.cleanup()
+        super().tearDownClass()
+
+    def test_a_meter_lands_as_a_meter_at_every_scale_length(self):
+        for scale in (1.0, 0.01):
+            with self.subTest(scale_length=scale):
+                cmds.file(new=True, force=True)
+                cmds.currentUnit(linear="cm")
+                BlenderSceneImport().import_scene(
+                    os.path.join(self.dir, "units_%g.blend" % scale),
+                    via="usd",
+                    use_cache=False,
+                    scene_settings=False,
+                )
+                box = cmds.exactWorldBoundingBox("|box")
+                self.assertAlmostEqual(box[3] - box[0], 100.0, places=2)
+                self.assertAlmostEqual((box[1] + box[4]) / 2.0, 100.0, places=2)
+                key = cmds.xform("|key", query=True, worldSpace=True, translation=True)
+                for got, want in zip(key, (100.0, 200.0, 0.0)):
+                    self.assertAlmostEqual(got, want, places=2)
 
 
 if __name__ == "__main__":

@@ -1251,11 +1251,18 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                     # In the isolation namespace, before any replay renames,
                     # merges or collapses: the prims' own names.
                     landed = self._landed_paths(new_nodes)
+                    # A stated light whose prim mayaUsd reads as nothing (a
+                    # DiskLight) lands as a transform at its prim, for the build:
+                    # first, so its parent reads as the group it is.
+                    made = self._land_unread_lights(maya_path, manifest, landed, ns)
                     # Empties -> correct node types, the USD way round: every
                     # Empty arrives SHAPELESS (Xform prims), so the point markers
                     # get their locator shapes back from the manifest's ``empties``
-                    # section / the children heuristic (see the method).
+                    # section / the children heuristic (see the method). The
+                    # landed lights are no Empties.
                     self._restore_usd_locators(new_nodes, manifest_path)
+                    new_nodes = list(new_nodes) + made
+                    landed += self._landed_paths(made)
                 else:
                     new_nodes = self._import_fbx(maya_path, fbx_options)
                     landed = self._landed_paths(new_nodes)
@@ -1865,6 +1872,77 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             + [c * sz for c in z] + [0.0]
             + list(m[12:15]) + [1.0],
         )
+
+    def _land_unread_lights(
+        self,
+        usd_path: str,
+        manifest: Any,
+        landed: List[Tuple[Any, Tuple[str, ...]]],
+        namespace: str = "",
+    ) -> List[str]:
+        """A transform for each light the manifest states whose prim is in the
+        layer at *usd_path* but landed as no node; return them (long names).
+
+        mayaUsd 0.30 reads no ``DiskLight`` or ``DomeLight`` prim, not even its
+        transform (measured 2026-12-05, with or without MtoA), so the build
+        (:meth:`_apply_lights`) met no node for the statement. The build makes
+        the carrier's node the light whatever the importer made of it, nothing
+        included: each such prim gets a transform of its name, in *namespace*
+        (the import's isolation namespace), under the node its parent prim
+        landed as (a prim whose parent did not land is left to the build's
+        notice), at the prim's local transform in the layer's own numbers, as
+        mayaUsd reads every other prim (``conform`` off), and hidden where the
+        prim is. A prim whose transform moves is placed at its default time,
+        and said."""
+        import maya.api.OpenMaya as om
+        import maya.cmds as cmds
+        from pxr import Usd, UsdGeom
+
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        transfer = ptk.LightTransfer
+        entries, _notices = transfer.read(manifest)
+        if not entries:
+            return []
+        spell = self._carrier_spelling("usd")
+        nodes = CoreUtils.resolve_handles([h for h, _ in landed], drop_dead=False)
+        at = {path: node for node, (_h, path) in zip(nodes, landed) if node}
+        stage = None
+        made: List[str] = []
+        for entry in entries:
+            path = tuple(spell(str(name)) for name in entry[transfer.PATH])
+            if path in at:
+                continue
+            if stage is None:
+                stage = Usd.Stage.Open(str(usd_path))
+            prim = stage.GetPrimAtPath("/" + "/".join(path))
+            parent = at.get(path[:-1]) if len(path) > 1 else None
+            if not (prim and prim.IsA(UsdGeom.Xformable)) or (len(path) > 1 and not parent):
+                continue
+            name = f"{namespace}:{path[-1]}" if namespace else path[-1]
+            node = cmds.createNode(
+                "transform", name=name, skipSelect=True, **({"parent": parent} if parent else {})
+            )
+            node = cmds.ls(node, long=True)[0]
+            xformable = UsdGeom.Xformable(prim)
+            local = xformable.GetLocalTransformation(Usd.TimeCode.Default())
+            om.MFnTransform(om.MSelectionList().add(node).getDagPath(0)).setTransformation(
+                om.MTransformationMatrix(om.MMatrix([local[r][c] for r in range(4) for c in range(4)]))
+            )
+            if UsdGeom.Imageable(prim).ComputeVisibility() == UsdGeom.Tokens.invisible:
+                cmds.setAttr(node + ".visibility", False)
+            if xformable.TransformMightBeTimeVarying():
+                self.logger.warning(
+                    f"The light {transfer.spelled(path)} was placed where it starts; "
+                    "its motion did not cross (mayaUsd reads nothing of its prim)."
+                )
+            at[path] = node
+            made.append(node)
+        if made:
+            self.logger.info(
+                f"{len(made)} light prim(s) mayaUsd reads as nothing landed for the build."
+            )
+        return made
 
     def _apply_lights(
         self,

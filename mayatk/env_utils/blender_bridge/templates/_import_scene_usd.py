@@ -423,6 +423,58 @@ def drop_carriers(bpy):
     return len(carriers)
 
 
+#: Meters in one unit of the layer Maya reads: its centimeter.
+MAYA_UNIT = 0.01
+
+#: Each ``convert_scene_units`` item of Blender's USD writer and the meters per
+#: unit it writes the stage in. Copy of ``btk.UsdUtils.WRITER_UNITS`` (pinned
+#: equal).
+WRITER_UNITS = {
+    "METERS": 1.0,
+    "KILOMETERS": 1000.0,
+    "CENTIMETERS": 0.01,
+    "MILLIMETERS": 0.001,
+    "INCHES": 0.0254,
+    "FEET": 0.3048,
+    "YARDS": 0.9144,
+}
+
+
+def _scene_meters(bpy):
+    """The meters one Blender unit is: the scene's ``scale_length``, 1 under a
+    unit system of None (``btk.Units.metres_per("internal")``)."""
+    units = bpy.context.scene.unit_settings
+    return 1.0 if units.system == "NONE" else float(units.scale_length or 1.0)
+
+
+def _unit_options(scene_meters, stage_meters):
+    """``wm.usd_export``'s unit options that write a scene whose Blender unit is
+    *scene_meters* meters into a stage of *stage_meters* meters per unit.
+    Dependency-free copy of ``btk.UsdUtils._unit_options`` (pinned by AST
+    identity), where the measurement is."""
+    ratio = float(f"{stage_meters:.7g}") / float(f"{scene_meters:.7g}")
+    for item, meters in WRITER_UNITS.items():
+        if abs(ratio - meters) <= 1e-9 * meters:
+            return {"convert_scene_units": item}
+    return {"convert_scene_units": "CUSTOM", "meters_per_unit": ratio}
+
+
+def _state_stage_unit(filepath, meters):
+    """State *meters* as the ``metersPerUnit`` of the layer at *filepath*.
+    Dependency-free copy of ``btk.UsdUtils._state_stage_unit`` (pinned by AST
+    identity)."""
+    from pxr import Usd, UsdGeom
+
+    meters = float(f"{meters:.7g}")
+    stage = Usd.Stage.Open(str(filepath), Usd.Stage.LoadNone)
+    if stage.HasAuthoredMetadata(UsdGeom.Tokens.metersPerUnit) and (
+        UsdGeom.GetStageMetersPerUnit(stage) == meters
+    ):
+        return
+    UsdGeom.SetStageMetersPerUnit(stage, meters)
+    stage.GetRootLayer().Save()
+
+
 def export_usd(bpy):
     """Whole-scene USD export with per-kwarg tolerance across Blender versions.
 
@@ -464,10 +516,13 @@ def export_usd(bpy):
         "merge_parent_xform": True,
         "root_prim_path": "",
         # Maya reads a USD layer in its own cm without converting (mayaUsd 0.30
-        # has no unit conversion on import -- probed), so the layer is written
-        # in centimeters: a scale of 100 on the ROOT prims, exactly how the FBX
-        # route lands (apply_unit_scale), world bounds correct.
-        "convert_scene_units": "CENTIMETERS",
+        # has no unit conversion on import -- probed), so the layer is in
+        # centimeters, exactly how the FBX route lands (apply_unit_scale).
+        # Blender's writer reads one BU as one meter whatever the scene's
+        # scale_length (a 1 BU = 1 cm scene's meter wrote 10000 under
+        # CENTIMETERS, its stage saying 0.01: 2026-12-05), so it is asked for
+        # the ratio, and the stage states centimeters after the write.
+        **_unit_options(_scene_meters(bpy), MAYA_UNIT),
         # ...and in Maya's Y-up: mayaUsd reads a layer WITHOUT converting
         # (``upAxis`` is inert on import -- probed), so a Z-up stage landed a
         # production module rotated +90 about X (2026-08-22). The exporter
@@ -511,6 +566,8 @@ def export_usd(bpy):
     while True:
         try:
             bpy.ops.wm.usd_export(**kwargs)
+            if "convert_scene_units" in kwargs:  # first: the passes below read it
+                _state_stage_unit(OUT_USD, MAYA_UNIT)
             if fold:
                 fold_single_mesh_xforms(OUT_USD)
             # After the fold, which RENAMES prims; both address them by path.

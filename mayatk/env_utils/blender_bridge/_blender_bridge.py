@@ -409,9 +409,9 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                     ),
                     light_proxies=proxies,
                     include_hidden_lights=hidden_lights,
-                    # Maya's FBX exporter loses a light's rotation (measured);
-                    # a USD prim keeps it.
-                    light_aim=self.carrier(request) != "usd",
+                    # Each light keyed by its path in the payload, aimed where
+                    # the carrier loses its rotation (FBX's, measured).
+                    carrier=self.carrier(request),
                 )
             except Exception as error:  # noqa: BLE001
                 if bake:
@@ -458,7 +458,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         include_animation: bool = False,
         light_proxies: Optional[Dict[str, str]] = None,
         include_hidden_lights: bool = False,
-        light_aim: bool = True,
+        carrier: str = "fbx",
     ) -> None:
         """Write ``<fbx>.manifest.json`` for *objects* (no-op when there is nothing to say).
 
@@ -517,8 +517,9 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         under its null's path instead of its own. *include_hidden_lights*
         keeps a hidden light -- and a hidden dome -- at a non-zero power,
         switched on (:meth:`_contributing_lights`): the bake's Include Hidden
-        Lights. *light_aim* carries each light's aim (:meth:`_manifest_lights`):
-        the FBX carrier's, which loses a light's rotation.
+        Lights. *carrier* is the payload's: each light is keyed by its path
+        in it, with its aim where it loses the rotation
+        (:meth:`_manifest_lights`).
         """
         import maya.cmds as cmds
 
@@ -530,15 +531,15 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         if not transforms:
             return
 
-        _leaf = spell or self._manifest_spelling()
+        _leaf = spell or self._manifest_spelling(carrier)
         node_types = self._manifest_node_types(transforms, _leaf)
         proxies = light_proxies or {}
         lights = (
             self._manifest_lights(
                 [t for t in transforms if t not in proxies] + list(proxies),
                 _leaf,
-                aim=light_aim,
                 placed=proxies,
+                carrier=carrier,
             )
             if include_lights
             else []
@@ -963,8 +964,9 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         self,
         transforms: List[str],
         spell=None,
-        aim: bool = True,
+        aim: Optional[bool] = None,
         placed: Optional[Dict[str, str]] = None,
+        carrier: str = "fbx",
     ) -> List[Dict[str, Any]]:
         """The sidecar's ``lights`` section: one ``ptk.LightTransfer`` entry per
         light under *transforms*, its statement read by ``LightStatements``.
@@ -979,18 +981,23 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         meters, through the factor table: no unit is guessed on either side.
         An ``aiAreaLight``, which FBX cannot represent, is read like any other.
 
-        Each entry is keyed by its node's path in the carrier, root to node, as
-        the route's exporter spells it (:meth:`_carrier_path` through *spell*),
-        so two lights sharing a leaf name under different parents stay apart.
-        A light in *placed* (``{light transform: null}``, :meth:`_light_proxies`)
-        is keyed by the null it rides.
+        Each entry is keyed by its light's path in *carrier*, root to node, as
+        the route's exporter writes it, so two lights sharing a leaf name under
+        different parents stay apart: on FBX the transform's
+        (:meth:`_carrier_path` through *spell*, default the carrier's
+        :meth:`_manifest_spelling`), on USD the light prim mayaUsd writes
+        (``UsdUtils.light_prim_path``), which is the shape's own beneath the
+        transform's where the transform holds another child (measured on
+        0.30: ``/hub/hubShape``). A light in *placed* (``{light transform:
+        null}``, :meth:`_light_proxies`) is keyed by the null it rides.
 
         *aim* adds the light's aim (its -Z, world row 2 negated), its roll (its
-        local X, world row 0, normalized) and ``axis_up``, in Maya's axes: only
-        where the carrier loses the rotation. Measured on the FBX route: Maya's
-        exporter reconciles light nodes against FBX's own light-axis convention,
-        so the null arrives with the importer's Y-up -> Z-up turn alone (a spot
-        aimed straight down came out aiming sideways). A USD prim keeps it.
+        local X, world row 0, normalized) and ``axis_up``, in Maya's axes; by
+        default where the carrier loses the rotation, FBX's. Measured on the
+        FBX route: Maya's exporter reconciles light nodes against FBX's own
+        light-axis convention, so the null arrives with the importer's Y-up ->
+        Z-up turn alone (a spot aimed straight down came out aiming sideways).
+        A USD prim keeps it.
 
         A light that CONTRIBUTES NOTHING -- hidden, or at intensity 0 -- is
         recorded with ``hidden`` rather than dropped: the bake skips it
@@ -1006,7 +1013,9 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         from mayatk.light_utils._light_utils import LightUtils
         from mayatk.light_utils.light_statements import LightStatements
 
-        spell = spell or self._manifest_spelling()
+        usd = str(carrier).lower() == "usd"
+        spell = spell or self._manifest_spelling(carrier)
+        aim = not usd if aim is None else aim
         placed = placed or {}
         pairs, notices = LightStatements.read(transforms)
         for notice in notices:
@@ -1037,9 +1046,17 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                     "right": [v / length for v in m[0:3]],
                     "axis_up": "Y",
                 }
+            if usd and transform not in placed:
+                from mayatk.env_utils.usd import UsdUtils
+
+                path = UsdUtils.light_prim_path(
+                    transform, UsdUtils.INTERCHANGE_EXPORT_OPTIONS
+                ).strip("/").split("/")
+            else:
+                path = self._carrier_path(placed.get(transform, transform), spell)
             entries.append(
                 ptk.LightTransfer.entry(
-                    self._carrier_path(placed.get(transform, transform), spell),
+                    path,
                     statement,
                     hidden=hidden,
                     **turn,

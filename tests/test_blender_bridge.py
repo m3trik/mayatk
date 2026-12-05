@@ -2615,6 +2615,35 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
             self.assertIn(key, fbx)
             self.assertNotIn(key, usd)
 
+    def test_the_usd_route_keys_each_light_by_the_prim_mayausd_writes(self):
+        """REGRESSION (2026-12-05, the light proof): mayaUsd writes a light
+        whose transform holds another child as a prim of its own beneath the
+        transform's (``/hub/hubShape``); keyed by the transform, the entry met
+        an empty in Blender and the light mayaUsd wrote went unclaimed. Every
+        entry of a USD send names a light prim of its payload, merged or not."""
+        hub = cmds.listRelatives(
+            cmds.pointLight(name="bb_hub"), parent=True, fullPath=True
+        )[0]
+        cmds.parent(cmds.group(empty=True, name="bb_hub_child"), hub)
+        solo = cmds.listRelatives(
+            cmds.spotLight(name="bb_solo"), parent=True, fullPath=True
+        )[0]
+        hub_shape = cmds.listRelatives(hub, shapes=True)[0]
+        request = types.SimpleNamespace(template="import", params={"CARRIER": "usd"})
+        payload = BlenderBridge()._produce([hub, solo], request)
+        self.addCleanup(lambda: Path(payload.primary).unlink(missing_ok=True))
+        from pxr import Usd, UsdLux
+
+        stage = Usd.Stage.Open(payload.primary)
+        lights = ptk.HandoffManifest.read(payload.primary).get("lights") or []
+        self.assertEqual(
+            sorted(entry["path"] for entry in lights),
+            [["bb_hub", hub_shape], ["bb_solo"]],
+        )
+        for entry in lights:
+            prim = stage.GetPrimAtPath("/" + "/".join(entry["path"]))
+            self.assertTrue(prim and prim.HasAPI(UsdLux.LightAPI), entry["path"])
+
     def test_light_params_get_panel_rows(self):
         """A knob that changes what the FBX carries must be visible, not implicit.
 

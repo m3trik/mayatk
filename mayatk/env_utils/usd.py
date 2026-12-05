@@ -444,7 +444,7 @@ class UsdUtils(ptk.HelpMixin):
         dropped, an area light's plate as half its scale, an ``aiAreaLight``
         as a bare transform: measured on 0.30), so each light is read by
         ``LightStatements.read`` and its prim set from the statement, keyed
-        by the path mayaUsd wrote for it (:meth:`_light_prim_path`). A light
+        by the path mayaUsd wrote for it (:meth:`light_prim_path`). A light
         whose shape is animated (keys, an expression) carries its statement
         at each frame of ``frameRange`` as samples (:meth:`_light_samples`).
 
@@ -471,7 +471,7 @@ class UsdUtils(ptk.HelpMixin):
         )
         entries = [
             ptk.LightTransfer.entry(
-                cls._light_prim_path(transform, opts).strip("/").split("/"),
+                cls.light_prim_path(transform, opts).strip("/").split("/"),
                 statement,
                 samples=samples.get(transform),
             )
@@ -513,13 +513,19 @@ class UsdUtils(ptk.HelpMixin):
         return {t: ptk.UsdLightPass.samples_of(by) for t, by in at.items() if by}
 
     @classmethod
-    def _light_prim_path(cls, transform: str, opts: Dict[str, Any]) -> str:
+    def light_prim_path(
+        cls, transform: str, options: Optional[Dict[str, Any]] = None
+    ) -> str:
         """The prim path mayaUsd (0.30) writes for the light under *transform*
-        (a full DAG path) with export *opts*: the transform's own, the shape
+        (a full DAG path) with export *options* (over
+        :attr:`_DEFAULT_EXPORT_OPTIONS`): the transform's own, the shape
         merged into it, unless the transform has another child (then the
         shape is a prim of its own beneath it), or ``mergeTransformAndShape``
         is off. ``stripNamespaces`` drops each name's namespace; ``rootPrim``
-        (``parentScope``, its older name) puts it under that prim."""
+        (``parentScope``, its older name) puts it under that prim. What a
+        light is keyed by wherever a layer mayaUsd writes is read: the light
+        pass (:meth:`state_lights`) and a bridge's sidecar."""
+        opts = dict(cls._DEFAULT_EXPORT_OPTIONS, **(options or {}))
         children = cmds.listRelatives(transform, children=True, fullPath=True) or []
         dag = transform
         if len(children) != 1 or not opts.get("mergeTransformAndShape", True):
