@@ -112,20 +112,30 @@ class LightLayerBaker(ptk.LoggingMixin):
 
     # ------------------------------------------------------------------ payloads
     @staticmethod
-    def _canonical(payload: Mapping[str, Any]) -> Dict[str, Any]:
-        """*payload* as a version 2 rig in the canonical form (``LightRig.normalize``).
+    def _canonical(
+        payload: Mapping[str, Any], name: str = "a layer"
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
+        """``(payload as a version 2 rig in the canonical form, what its upgrade
+        left out or None)`` (``LightRig.normalize``).
 
         A layer's payload naming no version is version 1 as Maya spells it
         (a look match's bake job writes it so): it is read as Maya saved it,
-        as ``LookMatch.to_rig`` reads the same spec, and without a notice --
-        it is a job's own spelling, not a library rig.
+        as ``LookMatch.to_rig`` reads the same spec. Its upgrade's notice,
+        which calls it *name*, is returned only where the upgrade left a light
+        out (one the light statement does not hold yet: a gobo, filters, a
+        photometric light), naming each with why and the cure; the rest of
+        it describes a job's own spelling, not a library rig.
         """
         payload = dict(payload)
+        left_out = None
         if "version" not in payload:
-            payload, _notice = ptk.LightRigPayload.upgrade(
-                dict({"version": 1, "host": "maya"}, **payload), "a layer"
+            given = len(payload.get("lights") or [])
+            payload, notice = ptk.LightRigPayload.upgrade(
+                dict({"version": 1, "host": "maya"}, **payload), name
             )
-        return LightRig.normalize(payload)
+            if len(payload["lights"]) < given:
+                left_out = notice
+        return LightRig.normalize(payload), left_out
 
     def layer_payload(
         self,
@@ -140,7 +150,8 @@ class LightLayerBaker(ptk.LoggingMixin):
         layer; ``ptk.LightRigStatement.whitened``) and *gain* times as strong;
         every other light is off; *base*'s overrides (``existing``,
         ``materials``: say, the panels' emission off for a light layer) and
-        then the payload's own apply on top.
+        then the payload's own apply on top. A light a version 1 payload's
+        upgrade leaves out is not in it (:meth:`bake` says which).
 
         Parameters:
             payload: A ``LightRig`` payload, or a layer's (no version: see
@@ -152,7 +163,19 @@ class LightLayerBaker(ptk.LoggingMixin):
                 strengths, no gain: a whole rig (look-match's ``to_rig``
                 carries the gain already), to hold the sum of its layers to.
         """
-        canon = self._canonical(payload)
+        return self._layer(payload, base, others, white)[0]
+
+    def _layer(
+        self,
+        payload: Mapping[str, Any],
+        base: Optional[Mapping[str, Any]],
+        others: Optional[List[str]],
+        white: bool,
+        name: str = "a layer",
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
+        """:meth:`layer_payload`'s rig and what its upgrade left out (None:
+        nothing), the notice calling the layer *name*."""
+        canon, left_out = self._canonical(payload, name)
         if white:
             canon["lights"] = [
                 ptk.LightRigStatement.whitened(light, self.gain) for light in canon["lights"]
@@ -167,7 +190,7 @@ class LightLayerBaker(ptk.LoggingMixin):
                     target.setdefault(node, {}).update(attrs)
         canon["existing"], canon["materials"] = existing, materials
         canon["group"] = self.GROUP
-        return canon
+        return canon, left_out
 
     @staticmethod
     def emission_target(payload: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -184,7 +207,7 @@ class LightLayerBaker(ptk.LoggingMixin):
         from mayatk.mat_utils.arnold_bridge import ArnoldBridge
         from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
 
-        landed, _yielded = LightRig.landed_overrides(LightLayerBaker._canonical(payload))
+        landed, _yielded = LightRig.landed_overrides(LightLayerBaker._canonical(payload)[0])
         found: Dict[str, Tuple[str, str, float]] = {}
         for node, attrs in (landed.get("materials") or {}).items():
             for attr, value in attrs.items():
@@ -267,8 +290,10 @@ class LightLayerBaker(ptk.LoggingMixin):
             white: False bakes each payload as it is (see :meth:`layer_payload`).
 
         Returns:
-            ``{name: {"folder", "files", "seconds"}}``, or ``{"refused": why}``
-            for a layer the baker refused.
+            ``{name: {"folder", "files", "seconds"}}``, with ``"notices"``
+            where a version 1 layer's upgrade left a light out (each named,
+            with why and the cure, and logged), or ``{"refused": why}`` for a
+            layer the baker refused or whose every light was left out.
         """
         with self._rig_record_kept():
             if objects is None:
@@ -298,7 +323,12 @@ class LightLayerBaker(ptk.LoggingMixin):
             ]
             results: Dict[str, Dict[str, Any]] = {}
             for name, payload in layers.items():
-                canon = self.layer_payload(payload, base, others, white=white)
+                canon, left_out = self._layer(payload, base, others, white, f"layer {name}")
+                if left_out:
+                    self.logger.warning(left_out)
+                    if not canon["lights"]:  # not an emission layer: the room unlit
+                        results[name] = {"refused": left_out}
+                        continue
                 folder = os.path.join(output_dir, name)
                 started = time.time()
                 target = None if canon["lights"] else self.emission_target(payload)
@@ -366,6 +396,8 @@ class LightLayerBaker(ptk.LoggingMixin):
                     "files": info["files"],
                     "seconds": seconds,
                 }
+                if left_out:
+                    results[name]["notices"] = [left_out]
                 self.logger.info(f"Layer {name!r} baked in {seconds:.0f}s.")
             return results
 

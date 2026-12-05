@@ -290,6 +290,35 @@ class TestLightLayerBaker(MayaTkTestCase):
         self.assertAlmostEqual(cmds.getAttr(f"{self.office}.intensity"), 1.5)
         self.assertFalse(cmds.objExists(self.Baker.GROUP))
 
+    def test_a_light_its_upgrade_leaves_out_is_named(self):
+        """REGRESSION (2026-12-05): a version 1 light the statement does not hold
+        (a gobo) is left out of the upgrade, which refused the whole layer
+        before (pythontk 329c152); the bake dropped its notice, so the light
+        went missing unsaid. The layer bakes the rest and names it."""
+        gobo = dict(KEY["lights"][0], name="GOBO", gobo="C:/g.png")
+        out = os.path.join(self.dir, "layers")
+        baker = self.baker()
+        with self.assertLogs(baker.logger, "WARNING") as said:
+            results = baker.bake(
+                {"key": {"lights": KEY["lights"] + [gobo]}}, out, objects=[self.floor]
+            )
+        self.assertTrue(any("GOBO" in line and "gobo" in line for line in said.output), said.output)
+        (notice,) = results["key"]["notices"]  # what the job's submitter reads
+        self.assertIn("GOBO", notice)
+        layer = [s for s in self.seen[0]["lights"] if s.startswith(f"|{self.Baker.GROUP}|")]
+        self.assertEqual(len(layer), 1)  # KEY alone
+
+    def test_a_layer_whose_every_light_is_left_out_is_refused_naming_them(self):
+        """Not baked as an emission layer, every light at 0: the room unlit."""
+        gobo = dict(KEY["lights"][0], name="GOBO", gobo="C:/g.png")
+        out = os.path.join(self.dir, "layers")
+        baker = self.baker()
+        with self.assertLogs(baker.logger, "WARNING"):
+            results = baker.bake({"key": {"lights": [gobo]}}, out, objects=[self.floor])
+        self.assertIn("GOBO", results["key"]["refused"])
+        self.assertEqual(self.seen, [])  # nothing baked
+        self.assertFalse(os.path.exists(os.path.join(out, "key")))
+
     @unittest.skipUnless(_arnold_loadable(), "mtoa unavailable")
     def test_a_real_layer_is_lit_by_its_own_light_alone(self):
         os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
