@@ -445,8 +445,19 @@ class UsdUtils(ptk.HelpMixin):
         as a bare transform: measured on 0.30), so each light is read by
         ``LightStatements.read`` and its prim set from the statement, keyed
         by the path mayaUsd wrote for it (:meth:`light_prim_path`). A light
-        whose shape is animated (keys, an expression) carries its statement
-        at each frame of ``frameRange`` as samples (:meth:`_light_samples`).
+        whose statement moves (its shape keyed or driven, or an area plate
+        under a moving scale) carries its statement at each frame of
+        ``frameRange`` as samples (:meth:`_light_samples`). A light whose
+        type the write's ``filterTypes`` left out is not stated: mayaUsd
+        wrote its transform alone.
+
+        Weighed and not adopted (CODE_STANDARD section 15): keeping mayaUsd's
+        own light values (up to 10,000 times off UsdLux's definition,
+        measured); switching its light writer off (``excludeExportTypes``
+        ``Lights``), which removes the light's transform too and everything
+        under it (measured on 0.30); and a mayaUsd export chaser, an export
+        hook per host, where one pass over the written file, pythontk's, is
+        one writer for both hosts.
 
         Parameters:
             file_path: The layer (not a ``.usdz``: pxr cannot save into a package).
@@ -462,10 +473,13 @@ class UsdUtils(ptk.HelpMixin):
         from mayatk.light_utils.light_statements import LightStatements
 
         opts = dict(cls._DEFAULT_EXPORT_OPTIONS, **(options or {}))
+        nodes = cls._written_lights(nodes, opts)
+        if nodes == []:
+            return []
         pairs, notices = LightStatements.read(nodes)
         frames = opts.get("frameRange")
         samples = (
-            cls._light_samples([t for t, _ in pairs], frames, opts.get("frameStride") or 1.0)
+            cls._light_samples(pairs, frames, opts.get("frameStride") or 1.0)
             if frames
             else {}
         )
@@ -480,21 +494,65 @@ class UsdUtils(ptk.HelpMixin):
         return notices + ptk.UsdLightPass.apply(file_path, entries)
 
     @staticmethod
+    def _written_lights(
+        nodes: Optional[List[str]], opts: Dict[str, Any]
+    ) -> Optional[List[str]]:
+        """*nodes* (None: the scene) as the lights the write wrote: *nodes*
+        themselves, unless its ``filterTypes`` names a type, then the light
+        shapes of *nodes* whose type, or a type it inherits, it does not name
+        (mayaUsd leaves a filtered shape out and writes its transform alone,
+        measured on 0.30)."""
+        types = opts.get("filterTypes") or ()
+        types = {types} if isinstance(types, str) else set(types)
+        if not types:
+            return nodes
+        from mayatk.light_utils._light_utils import LightUtils
+
+        lights = LightUtils.all_lights()
+        if nodes is not None:
+            given = cmds.ls(nodes, long=True) or []
+            given = set(given + (cmds.listRelatives(given, shapes=True, fullPath=True) or []))
+            lights = [s for s in lights if s in given]
+        return [s for s in lights if not types.intersection(cmds.nodeType(s, inherited=True) or [])]
+
+    #: Statement types whose sizes are their node's world scale in Maya (an
+    #: area light's plate, an Arnold quad or disk): a scale that moves moves
+    #: them, where the pass holds a still size's world size under it.
+    _SCALED_SIZES: Tuple[str, ...] = ("RectLight", "DiskLight")
+    #: The plugs a node's world scale moves through, keyed or driven.
+    _SCALE_PLUGS: Tuple[str, ...] = ("scale", "scaleX", "scaleY", "scaleZ", "offsetParentMatrix")
+
+    @classmethod
     def _light_samples(
-        transforms: List[str], frame_range: Tuple[float, float], stride: float = 1.0
+        cls,
+        pairs: List[Tuple[str, Dict[str, Any]]],
+        frame_range: Tuple[float, float],
+        stride: float = 1.0,
     ) -> Dict[str, Dict[str, List[List[Any]]]]:
-        """``{transform: samples}`` for each light of *transforms* whose shape
-        is animated (keys, an expression): its statement read at each frame of
+        """``{transform: samples}`` for each light of *pairs* (``(transform,
+        statement)``) whose statement may move -- its shape keyed or driven
+        by an expression, or a size its world scale sets (:attr:`_SCALED_SIZES`)
+        under a scale keyed or driven on its node or an ancestor
+        (:attr:`_SCALE_PLUGS`) -- its statement read at each frame of
         *frame_range* (``ptk.UsdLightPass.samples_of``), the scene's time put
         back after. A light whose statement holds still has none."""
         from mayatk.light_utils.light_statements import LightStatements
 
+        def scale_moves(transform: str) -> bool:
+            names = transform.split("|")
+            return any(
+                cmds.listConnections(f"{node}.{plug}", source=True, destination=False)
+                for node in ("|".join(names[:i]) for i in range(2, len(names) + 1))
+                for plug in cls._SCALE_PLUGS
+            )
+
         animated = [
             t
-            for t in transforms
+            for t, statement in pairs
             for s in (cmds.listRelatives(t, shapes=True, fullPath=True) or [])[:1]
             if cmds.keyframe(s, query=True, name=True)
             or cmds.listConnections(s, source=True, destination=False, type="expression")
+            or (statement["type"] in cls._SCALED_SIZES and scale_moves(t))
         ]
         if not animated:
             return {}
@@ -520,9 +578,11 @@ class UsdUtils(ptk.HelpMixin):
         (a full DAG path) with export *options* (over
         :attr:`_DEFAULT_EXPORT_OPTIONS`): the transform's own, the shape
         merged into it, unless the transform has another child (then the
-        shape is a prim of its own beneath it), or ``mergeTransformAndShape``
-        is off. ``stripNamespaces`` drops each name's namespace; ``rootPrim``
-        (``parentScope``, its older name) puts it under that prim. What a
+        shape is a prim of its own beneath it; an ``aiAreaLight``'s a typeless
+        one, which the light pass types: measured on 0.30), or
+        ``mergeTransformAndShape`` is off. ``stripNamespaces`` drops each
+        name's namespace; ``rootPrim`` (``parentScope``, its older name) puts
+        it under that prim. What a
         light is keyed by wherever a layer mayaUsd writes is read: the light
         pass (:meth:`state_lights`) and a bridge's sidecar."""
         opts = dict(cls._DEFAULT_EXPORT_OPTIONS, **(options or {}))

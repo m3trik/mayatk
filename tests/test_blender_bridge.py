@@ -542,6 +542,50 @@ class TestBlenderBridgeUsdCarrier(MayaTkTestCase):
         )
         self.assertEqual(set(cmds.ls(long=True)) - before, set())  # no residue
 
+    def test_lights_off_leaves_each_light_its_transform_on_usd(self):
+        """REGRESSION (2026-12-05 review): Include Lights off still shipped every
+        light on the USD route (blendertk's maps it to ``export_lights``). Off,
+        each light's shape is left out and its transform crosses as a plain
+        Xform, its children kept: the FBX route's null. mayaUsd's own
+        ``excludeExportTypes`` ``Lights`` drops the transform and everything
+        under it (measured on 0.30), so the bridge filters the light types."""
+        from pxr import Usd, UsdLux
+
+        from mayatk.env_utils.usd import UsdUtils
+
+        UsdUtils.load_plugin()
+        lamp = cmds.listRelatives(cmds.pointLight(), parent=True, fullPath=True)[0]
+        lamp = cmds.ls(cmds.rename(lamp, "bb_lamp"), long=True)[0]
+        cmds.rename(cmds.listRelatives(lamp, shapes=True, fullPath=True)[0], "bb_lampShape")
+        cmds.parent(cmds.polyCube(name="bb_bulb")[0], lamp)
+        roots = [lamp]
+        try:  # an Arnold light too, where Arnold loads
+            cmds.loadPlugin("mtoa", quiet=True)
+            import mtoa.utils as mutils
+
+            disk = mutils.createLocator("aiAreaLight", asLight=True)[1]
+            roots.append(cmds.ls(cmds.rename(disk, "bb_disk"), long=True)[0])
+        except (RuntimeError, ImportError):
+            pass
+        store = ptk.TempArtifacts("mtk_bb_lights_off", policy="scoped")
+        self.addCleanup(store.cleanup)
+        for on in (True, False):
+            path = store.path(extension=".usda")
+            self.bridge._export_usd(roots, path, {"CARRIER": "usd", "INCLUDE_LIGHTS": on})
+            stage = Usd.Stage.Open(path)
+            lit = [str(p.GetPath()) for p in stage.Traverse() if p.HasAPI(UsdLux.LightAPI)]
+            with self.subTest(include_lights=on):
+                if on:
+                    self.assertIn("/bb_lamp/bb_lampShape", lit)
+                    continue
+                self.assertEqual(lit, [])
+                self.assertEqual(stage.GetPrimAtPath("/bb_lamp").GetTypeName(), "Xform")
+                self.assertEqual(stage.GetPrimAtPath("/bb_lamp/bb_bulb").GetTypeName(), "Mesh")
+                if len(roots) > 1:
+                    disk = stage.GetPrimAtPath("/bb_disk")
+                    self.assertEqual(disk.GetTypeName(), "Xform")
+                    self.assertEqual(list(disk.GetChildren()), [])
+
     def test_animation_send_samples_the_scene_range(self):
         cube = cmds.polyCube(name="bb_usd_anim")[0]
         cmds.setKeyframe(cube, attribute="translateX", time=1, value=0)

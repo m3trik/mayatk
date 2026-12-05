@@ -109,6 +109,10 @@ class _LightScene(MayaTkTestCase):
             # A light whose transform holds another: mayaUsd writes its shape apart.
             hub = self.light("pointLight", "hub", intensity=1.0)
             cmds.group(empty=True, name="hub_child", parent=hub)
+            # An aiAreaLight's too: mayaUsd writes it a typeless prim, which the pass types.
+            ring = self.light("aiAreaLight", "ring", scale=(10.0, 10.0, 10.0), intensity=2.0,
+                              aiTranslator="disk")
+            cmds.group(empty=True, name="ring_child", parent=ring)
             # Two lights sharing a leaf name under different parents.
             a = cmds.group(empty=True, name="a")
             b = cmds.group(empty=True, name="b")
@@ -124,6 +128,7 @@ class _LightScene(MayaTkTestCase):
             sun: "/sun",
             warm: "/warm",
             hub: "/hub/hubShape",
+            ring: "/ring/ringShape",
             twin_a: "/a/twin",
             twin_b: "/b/twin",
         }
@@ -269,6 +274,47 @@ class TestUsdExportStatesEachLight(_LightScene):
         still = stage.GetPrimAtPath("/sun").GetAttribute("inputs:intensity")
         self.assertEqual(still.GetTimeSamples(), [])  # a light that holds still has none
 
+    def test_an_area_plate_scaled_over_the_range_keeps_its_size_at_each_frame(self):
+        """REGRESSION (2026-12-05 review): a Maya area light's plate is its world
+        scale, so a scale keyed 1 to 2 (on the light or an ancestor) grows it;
+        the export wrote frame 1's size at every frame (the pass holds a still
+        size's world size under an animated scale). Its sizes are stated at
+        each frame, so the written world size grows with the scale."""
+        from pxr import Usd, UsdGeom
+
+        from mayatk.light_utils.light_statements import LightStatements
+
+        with _Cm():
+            plate = self.light("areaLight", "plate", intensity=4.0)
+            rig = cmds.group(empty=True, name="rig")
+            disk = self.light("aiAreaLight", "spin", parent=rig, scale=(5.0, 5.0, 5.0),
+                              intensity=2.0, aiTranslator="disk")
+            for node in (plate, rig):
+                for attr in ("scaleX", "scaleY", "scaleZ"):
+                    cmds.setKeyframe(node, attribute=attr, time=1, value=1.0)
+                    cmds.setKeyframe(node, attribute=attr, time=10, value=2.0)
+        cmds.currentTime(1)
+        out = UsdUtils.export(
+            os.path.join(self.tempdir, "plates.usda"),
+            selection_only=False,
+            options=dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, frameRange=(1, 10)),
+        )
+        stage = Usd.Stage.Open(out)
+        mpu = UsdGeom.GetStageMetersPerUnit(stage)
+        for transform, path, key in ((plate, "/plate", "width"), (disk, "/rig/spin", "radius")):
+            prim = stage.GetPrimAtPath(path)
+            along = AXES[prim.GetTypeName()][key]
+            for frame in (1, 5, 10):
+                with self.subTest(light=path, frame=frame):
+                    cmds.currentTime(frame)
+                    stated = dict(LightStatements.read([transform])[0])[transform][key]
+                    time = Usd.TimeCode(frame)
+                    m = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(time)
+                    scale = sum(m.GetRow3(a).GetLength() for a in along) / len(along)
+                    got = prim.GetAttribute(f"inputs:{key}").Get(time) * mpu * scale
+                    self.assertAlmostEqual(got, stated, delta=1e-5 * stated)
+            cmds.currentTime(1)
+
     def test_what_it_cannot_state_is_said_once_per_file(self):
         """A sky dome is named in one warning for the file."""
         self.build()
@@ -331,6 +377,9 @@ class TestWhatMayaUsdWrites(_LightScene):
         self.assertEqual(attr("/sun", "inputs:intensity"), 1.5)
         self.assertFalse(stage.GetPrimAtPath("/warm").GetAttribute("inputs:enableColorTemperature").Get())
         self.assertEqual(stage.GetPrimAtPath("/hub/hubShape").GetTypeName(), "SphereLight")
+        ring = stage.GetPrimAtPath("/ring/ringShape")  # aiAreaLight beside a child: typeless
+        self.assertTrue(ring.IsDefined())
+        self.assertEqual(ring.GetTypeName(), "")
 
 
 if __name__ == "__main__":
