@@ -4,7 +4,7 @@ from pythontk.core_utils.module_resolver import bootstrap_package
 
 
 __package__ = "mayatk"
-__version__ = "0.37.0"
+__version__ = "0.38.0"
 
 """Dynamic Attribute Resolver for Module-based Packages
 
@@ -282,8 +282,8 @@ MOVED_NAMES = {
     # A light crosses the bridge as one statement in UsdLux's terms (sidecar
     # version 5, 2026-12-05): the factor table replaces the wattage anchor, and
     # the lights a statement holds are the table's.
-    "BlenderBridge.WATTS_PER_INTENSITY": ("pythontk.LightFactors", "0.37.0"),
-    "BlenderBridge.LIGHT_TYPES": ("mayatk.LightStatements", "0.37.0"),
+    "BlenderBridge.WATTS_PER_INTENSITY": ("pythontk.LightFactors", "0.38.0"),
+    "BlenderBridge.LIGHT_TYPES": ("mayatk.LightStatements", "0.38.0"),
     # An alias of the manifest's own name that nothing read (2026-12-03).
     "BlenderSceneImport.SHOTS_SECTION": ("pythontk.HandoffManifest.SHOTS", "0.37.0"),
     # A shader template is a ``ptk.MaterialGraph`` document (2026-12-02): the
