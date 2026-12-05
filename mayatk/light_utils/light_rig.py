@@ -14,35 +14,22 @@ and how each light fixture of the scene lights the room (``fixtures``:
 ``ptk.LightRigFixture`` -- glow, emissive or lamp). Rigs are plain JSON
 payloads in the rig library every host and tool shares
 (``ptk.LightRigPayload.library``), so a rig saved in one scene lights another,
-and a look match outside Maya saves into the same library.
+in Maya or Blender, and a look match outside Maya saves into the same library.
 
-Payload, version 1::
+A rig is version 2 (``ptk.LightRigPayload``): each light is its statement in
+UsdLux's terms, read and built by Maya's light statement adapter
+(:class:`~mayatk.light_utils.light_statements.LightStatements`), and where it
+stands -- meters, +Y up, ``rotateXYZ`` degrees, emitting along its local -Z,
+whatever units and up axis the scene works in. A version 1 rig is read as
+version 2 at the library's door (``ptk.LightRig.load``), its notice said once.
+What a statement does not hold is said by name when a rig is saved: a light
+the statement cannot hold (a sky dome, a mesh or photometric light) and a
+light's filters (a gobo) are left out.
 
-    {"version": 1,
-     "group": "MOODY_LIGHTS",                    # the scene group its lights live under
-     "lights": [{"name": ..., "type": "spotLight",
-                 "pos": [x, y, z], "rot": [x, y, z],        # world space: cm, degrees
-                 "scale": [...], "rotate_order": n, "visible": False,   # when not the default
-                 "attrs": {attr: value},          # what differs from a fresh light
-                 "textures": {attr: {"file": ..., "colorSpace": ..., "plug": "outColor"}},
-                 "user_attrs": {attr: {"type": ..., "value": ...}},
-                 "filters": [{"type": "aiGobo", "attrs": {...}, "textures": {...}}]}],
-     "existing": {node: {attr: value}},          # overrides on scene lights it does not own
-     "materials": {node: {attr: value}},         # overrides on materials
-     "fixtures": [{"name": ..., "mode": "lamp",  # glow | emissive | lamp: set as
-                   "meshes": [...], "lamps": {light: intensity}}],   # existing overrides
-     ...}                                        # anything else (viewer, source) is carried
-
-A light may also be spelled the way the look-match tool writes it -- ``type``
-``spot`` / ``point`` / ``area`` / ``aiArea``, ``aim``, ``cone``, ``exposure``,
-``radius``, ``gobo`` ... (:attr:`LightRig.FRIENDLY`); :meth:`LightRig.normalize`
-turns that into the form above.
-
-A payload's lengths are centimeters and its angles degrees, whatever units the
-scene works in (``ptk.LightRigPayload``): capture, apply, compare and save run
-under ``Units.working_as()``, so a rig saved in a meter scene lands in a
-centimeter one where it was. A driver an override took over is reconnected in
-the scene's own units, which size the unit conversion Maya inserts.
+The overrides keep version 1's terms: a plug's value in centimeters and
+degrees, under ``Units.working_as()``. A driver an override took over is
+reconnected in the scene's own units, which size the unit conversion Maya
+inserts.
 
 Applying a rig never deletes a light it does not own. Its overrides win: one
 on a driven plug takes it over -- the connection is broken, reported, and
@@ -53,7 +40,7 @@ Arnold bridge's emission lands on the material the bridge follows
 never bake one glow and ship another.
 """
 
-from typing import Any, ContextManager, Dict, List, Optional, Tuple
+from typing import Any, ContextManager, Dict, List, Optional, Set, Tuple
 
 try:
     import maya.cmds as cmds
@@ -67,16 +54,12 @@ from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.core_utils.plugins._plugins import Plugins
 from mayatk.core_utils.units import Units
 from mayatk.light_utils._light_utils import LightUtils
+from mayatk.light_utils.light_statements import LightStatements
 
 
 class _MayaLightRigHostInternal(object):
     """Maya reads and writes behind :class:`MayaLightRigHost`."""
 
-    #: node type -> ({attr: value of a fresh node}, {child attr: compound parent});
-    #: filled once per type and session, from a throwaway node.
-    _structure: Dict[str, Tuple[Dict[str, Any], Dict[str, str]]] = {}
-    #: Attributes every DAG node carries (display, bookkeeping): never part of a rig.
-    _base_attrs: Optional[set] = None
     #: Destinations that only register a node in a scene list (never "a user").
     _REGISTRIES = (
         "defaultRenderUtilityList",
@@ -85,139 +68,16 @@ class _MayaLightRigHostInternal(object):
     )
     #: User-attribute types a rig rebuilds.
     _USER_TYPES = ("bool", "long", "short", "byte", "float", "double", "string")
+    #: The Maya type a user attribute another host spelled is built as, by its
+    #: value's Python type (Blender writes ``int``, ``str``...).
+    _VALUE_TYPES = {bool: "bool", int: "long", float: "double", str: "string"}
+    #: A version 2 light's keys that are not its statement's.
+    _PLACEMENT = ("name", "translate", "rotateXYZ", "visible", "user_attrs")
 
-    # ------------------------------------------------------------- attributes
+    # ------------------------------------------------------------- user attributes
     @classmethod
-    def _bookkeeping(cls) -> set:
-        """Every attribute a plain dependency node and a plain DAG shape carry:
-        what a light inherits rather than defines (read from throwaway nodes)."""
-        if cls._base_attrs is None:
-            names = set()
-            with CoreUtils.undo_disabled():
-                for kind in ("network", "locator"):
-                    made = cmds.createNode(kind, skipSelect=True)
-                    try:
-                        names.update(cmds.listAttr(made) or [])
-                    finally:
-                        cmds.delete(
-                            cmds.listRelatives(made, parent=True, fullPath=True) or made
-                        )
-            cls._base_attrs = names
-        return cls._base_attrs
-
-    @staticmethod
-    def _is_light_type(kind: str) -> bool:
-        return kind in LightUtils.ARNOLD_LIGHT_TYPES or "light" in (
-            cmds.nodeType(kind, isTypeName=True, inherited=True) or []
-        )
-
-    @classmethod
-    def _structure_of(cls, kind: str) -> Tuple[Dict[str, Any], Dict[str, str]]:
-        """A node type's fresh attribute values and its compound children.
-
-        Read from a throwaway node made the way a rig makes one (a light through
-        ``shadingNode -asLight``), outside the undo queue: a capture is a query.
-        Read in centimeters and degrees, the payload's units, whatever the
-        scene's: the cache outlives a switch of them.
-        """
-        if kind not in cls._structure:
-            with CoreUtils.undo_disabled(), Units.working_as():
-                if cls._is_light_type(kind):
-                    made = cmds.shadingNode(kind, asLight=True, skipSelect=True)
-                    node = (
-                        cmds.listRelatives(made, shapes=True, fullPath=True) or [made]
-                    )[0]
-                else:
-                    made = node = cmds.createNode(kind, skipSelect=True)
-                try:
-                    skip = cls._bookkeeping()
-                    values, parents = {}, {}
-                    for attr in (
-                        cmds.listAttr(node, settable=True, scalar=True, write=True)
-                        or []
-                    ):
-                        if "." in attr or attr in skip:
-                            continue
-                        try:
-                            value = cmds.getAttr(f"{node}.{attr}")
-                        except (RuntimeError, ValueError):
-                            continue
-                        if not isinstance(value, (bool, int, float, str)):
-                            continue
-                        values[attr] = value
-                        parent = cmds.attributeQuery(attr, node=node, listParent=True)
-                        if parent:
-                            parents[attr] = parent[0]
-                    cls._structure[kind] = (values, parents)
-                finally:
-                    cmds.delete(made)
-        return cls._structure[kind]
-
-    @staticmethod
-    def _texture_of(source_plug: str) -> Optional[Dict[str, str]]:
-        """``{"file", "colorSpace", "plug"}`` when *source_plug* is a file texture's output."""
-        node, _, attr = source_plug.partition(".")
-        if cmds.nodeType(node) != "file":
-            return None
-        return {
-            "file": cmds.getAttr(node + ".fileTextureName") or "",
-            "colorSpace": cmds.getAttr(node + ".colorSpace") or "",
-            "plug": attr,
-        }
-
-    @classmethod
-    def _capture_attrs(cls, node: str) -> Dict[str, Any]:
-        """``attrs`` / ``textures`` / ``user_attrs`` of *node*: what differs from a fresh one."""
-        defaults, parents = cls._structure_of(cmds.nodeType(node))
-        incoming = (
-            cmds.listConnections(
-                node,
-                source=True,
-                destination=False,
-                connections=True,
-                plugs=True,
-                skipConversionNodes=True,
-            )
-            or []
-        )
-        textures, driven = {}, set()
-        for dst, src in zip(incoming[0::2], incoming[1::2]):
-            attr = dst.partition(".")[2].split("[")[0]
-            if attr not in defaults and attr not in parents.values():
-                continue  # aiFilters, light-set and linker plugs: rebuilt by other means
-            tex = cls._texture_of(src)
-            if tex:
-                textures[attr] = tex
-                driven.add(attr)
-        attrs, changed = {}, set()
-        for attr, default in defaults.items():
-            if parents.get(attr, attr) in driven:
-                continue
-            value = cmds.getAttr(f"{node}.{attr}")
-            if ptk.LightRig.same(value, default, 1e-6):
-                continue
-            if attr in parents:
-                changed.add(parents[attr])
-            else:
-                attrs[attr] = value
-        for parent in changed:
-            children = cmds.attributeQuery(parent, node=node, listChildren=True) or []
-            attrs[parent] = [cmds.getAttr(f"{node}.{c}") for c in children]
-        # Elements of multi attributes (an aiGobo's rotate[0]): a fresh node has none.
-        skip = cls._bookkeeping()
-        for attr in (
-            cmds.listAttr(node, multi=True, settable=True, scalar=True, write=True)
-            or []
-        ):
-            base = attr.split("[")[0]
-            if "[" not in attr or "." in attr or base in skip or base in driven:
-                continue
-            try:
-                value = cmds.getAttr(f"{node}.{attr}")
-            except (RuntimeError, ValueError):
-                continue
-            if isinstance(value, (bool, int, float, str)):
-                attrs[attr] = value
+    def _user_attrs(cls, node: str) -> Dict[str, Dict[str, Any]]:
+        """*node*'s user attributes a rig carries: ``{attr: {"type", "value"}}``."""
         user = {}
         for attr in cmds.listAttr(node, userDefined=True) or []:
             try:
@@ -227,15 +87,20 @@ class _MayaLightRigHostInternal(object):
                 continue
             if kind in cls._USER_TYPES:
                 user[attr] = {"type": kind, "value": value}
-        out = {}
-        for key, value in (
-            ("attrs", attrs),
-            ("textures", textures),
-            ("user_attrs", user),
-        ):
-            if value:
-                out[key] = value
-        return out
+        return user
+
+    @classmethod
+    def _set_user_attrs(cls, node: str, user_attrs: Dict[str, Dict[str, Any]]) -> None:
+        for attr, spec in user_attrs.items():
+            if not cmds.attributeQuery(attr, node=node, exists=True):
+                kind = spec.get("type")
+                if kind not in cls._USER_TYPES:
+                    kind = cls._VALUE_TYPES.get(type(spec["value"]), "string")
+                if kind == "string":
+                    cmds.addAttr(node, longName=attr, dataType="string")
+                else:
+                    cmds.addAttr(node, longName=attr, attributeType=kind)
+            cls._set(f"{node}.{attr}", spec["value"])
 
     # ------------------------------------------------------------- scene graph
     @staticmethod
@@ -434,70 +299,84 @@ class _MayaLightRigHostInternal(object):
                 out.setdefault(node, {})[attr] = value
         return out
 
+    # ------------------------------------------------------------- lights
     @staticmethod
-    def _connect_texture(tex: Dict[str, str], plug: str, name: str) -> str:
-        node = cmds.shadingNode("file", asTexture=True, isColorManaged=True, name=name)
-        cmds.setAttr(node + ".ignoreColorSpaceFileRules", 1)
-        cmds.setAttr(node + ".fileTextureName", tex["file"], type="string")
-        if tex.get("colorSpace"):
-            cmds.setAttr(node + ".colorSpace", tex["colorSpace"], type="string")
-        cmds.connectAttr(f"{node}.{tex.get('plug') or 'outColor'}", plug, force=True)
-        return node
+    def _up() -> str:
+        """The scene's up axis, ``"y"`` or ``"z"``."""
+        return cmds.upAxis(query=True, axis=True)
 
     @classmethod
-    def _apply_attrs(cls, node: str, entry: Dict[str, Any], label: str) -> List[str]:
-        skipped = []
-        for attr, value in (entry.get("attrs") or {}).items():
-            if not cmds.attributeQuery(attr.split("[")[0], node=node, exists=True):
-                skipped.append(
-                    f"{label}.{attr}: a {cmds.nodeType(node)} has no such attribute"
+    def _capture(cls, group: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """``(lights, notices)``: each light under *group* as Maya's light
+        statement adapter states it, and where it stands."""
+        shapes = cls._light_shapes(group)
+        shape_of = {
+            cmds.listRelatives(s, parent=True, fullPath=True)[0]: s for s in shapes
+        }
+        pairs, notices = LightStatements.read(shapes)
+        up, lights = cls._up(), []
+        with Units.working_as("cm", "deg"):
+            for tf, statement in pairs:
+                name = tf.split("|")[-1]
+                m = cmds.xform(tf, query=True, worldSpace=True, matrix=True)
+                light = dict({"name": name}, **statement)
+                light.update(
+                    ptk.LightRigStatement.from_world(
+                        [v / LightStatements.CM for v in m[12:15]],
+                        [[m[c * 4 + r] for c in range(3)] for r in range(3)],
+                        up,
+                    )
                 )
-                continue
-            cls._set(f"{node}.{attr}", value)
-        for attr, spec in (entry.get("user_attrs") or {}).items():
-            if not cmds.attributeQuery(attr, node=node, exists=True):
-                if spec["type"] == "string":
-                    cmds.addAttr(node, longName=attr, dataType="string")
-                else:
-                    cmds.addAttr(node, longName=attr, attributeType=spec["type"])
-            cls._set(f"{node}.{attr}", spec["value"])
-        for attr, tex in (entry.get("textures") or {}).items():
-            cls._connect_texture(tex, f"{node}.{attr}", f"{label}_{attr}_file")
-        return skipped
+                if not cmds.getAttr(tf + ".visibility"):
+                    light["visible"] = False
+                shape = shape_of.get(tf)
+                user = cls._user_attrs(shape) if shape else {}
+                if user:
+                    light["user_attrs"] = user
+                filters = sorted({cmds.nodeType(f) for f in cls._filters(shape)}) if shape else []
+                if filters:
+                    notices.append(
+                        f"The light {name}'s filters ({', '.join(filters)}) are not "
+                        "held by a version 2 rig; they were left out."
+                    )
+                lights.append(light)
+        return lights, notices
 
     @classmethod
-    def _build_light(cls, light: Dict[str, Any]) -> Tuple[str, List[str]]:
-        made = cmds.shadingNode(light["type"], asLight=True)
-        tf = (
-            made
-            if cmds.nodeType(made) == "transform"
-            else cmds.listRelatives(made, parent=True, fullPath=True)[0]
-        )
-        tf = cmds.rename(tf, light["name"])
-        shape = cmds.listRelatives(tf, shapes=True, fullPath=True)[0]
-        shape = cmds.rename(shape, light["name"] + "Shape")
-        skipped = (
-            []
-            if tf == light["name"]
-            else [f"{light['name']}: the name was taken, built as {tf}"]
-        )
-        if light.get("rotate_order"):
-            cmds.setAttr(tf + ".rotateOrder", light["rotate_order"])
-        cmds.xform(tf, worldSpace=True, translation=light.get("pos") or (0, 0, 0))
-        if light.get("rot"):
-            cmds.xform(tf, worldSpace=True, rotation=light["rot"])
-        if light.get("scale"):
-            cmds.xform(tf, scale=light["scale"])
+    def _build(cls, light: Dict[str, Any]) -> Tuple[Optional[str], List[str]]:
+        """Build version 2 *light* at the scene's root, where it stands:
+        ``(its transform, or None, what the build said)``."""
+        name = light["name"]
+        statement = {k: v for k, v in light.items() if k not in cls._PLACEMENT}
+        translate, rotation = ptk.LightRigStatement.to_world(light, cls._up())
+        with Units.working_as("cm", "deg"):
+            # Made under a name of its own, then named: a light of its name
+            # elsewhere in the scene must not be the one this path finds.
+            made = cmds.createNode("transform", name=f"{name}__light_rig", skipSelect=True)
+            tf = "|" + cmds.rename(cmds.ls(made, long=True)[0], name)
+            cmds.xform(
+                tf, worldSpace=True, translation=[v * LightStatements.CM for v in translate]
+            )
+            cmds.xform(
+                tf, worldSpace=True, rotation=ptk.Quaternion.matrix_euler("xyz", rotation)
+            )
         if light.get("visible") is False:
             cmds.setAttr(tf + ".visibility", 0)
-        skipped += cls._apply_attrs(shape, light, light["name"])
-        for i, filt in enumerate(light.get("filters") or []):
-            node = cmds.shadingNode(
-                filt["type"], asUtility=True, name=f"{light['name']}_{filt['type']}"
-            )
-            skipped += cls._apply_attrs(node, filt, f"{light['name']}.{filt['type']}")
-            cmds.connectAttr(node + ".message", f"{shape}.aiFilters[{i}]", force=True)
-        return tf, skipped
+        tf, notices = LightStatements.build(tf, statement)
+        lights = set(LightUtils.all_lights())
+        shape = next(
+            (s for s in cmds.listRelatives(tf, shapes=True, fullPath=True) or [] if s in lights),
+            None,
+        )
+        if shape is None:
+            cmds.delete(tf)
+            return None, notices or [f"{name}: Maya built no light for it, left out"]
+        leaf = tf.split("|")[-1]
+        if leaf != name:
+            notices.insert(0, f"{name}: the name was taken, built as {leaf}")
+        if light.get("user_attrs"):
+            cls._set_user_attrs(shape, light["user_attrs"])
+        return tf, notices
 
 
 class MayaLightRigHost(_MayaLightRigHostInternal):
@@ -507,7 +386,7 @@ class MayaLightRigHost(_MayaLightRigHostInternal):
     package = "mayatk"
 
     def payload_units(self) -> ContextManager:
-        """Centimeters and degrees, whatever the scene works in."""
+        """Centimeters and degrees, whatever the scene works in: the overrides' units."""
         return Units.working_as()
 
     def scene_units(self) -> Tuple[str, str]:
@@ -525,43 +404,21 @@ class MayaLightRigHost(_MayaLightRigHostInternal):
     def exists(self, node: str) -> bool:
         return bool(cmds.objExists(node))
 
-    def defaults(self, kind: str) -> Tuple[Dict[str, Any], Dict[str, str]]:
-        return self._structure_of(kind)
+    def source(self) -> Dict[str, Any]:
+        """``{"host": "maya", "version": MtoA's}`` (no version without MtoA)."""
+        out: Dict[str, Any] = {"host": LightStatements.HOST}
+        if Plugins.is_loaded("mtoa"):
+            out["version"] = cmds.pluginInfo("mtoa", query=True, version=True)
+        return out
 
-    def prepare(self, kinds: set, group: str) -> None:
-        """Load MtoA where it is installed (Arnold light types and ``ai*``
-        attributes exist only with it), and read each type's structure."""
+    def prepare(self, kinds: Set[str], group: str) -> None:
+        """Load MtoA where it is installed (Arnold's lights and ``ai*``
+        attributes exist only with it), outside the swap's undo step."""
         if Plugins.available("mtoa"):
             Plugins.load("mtoa")
-        for kind in kinds | {cmds.nodeType(s) for s in self._light_shapes(group)}:
-            self._structure_of(kind)
 
-    def capture_lights(self, group: str) -> List[Dict[str, Any]]:
-        lights = []
-        for shape in self._light_shapes(group):
-            tf = cmds.listRelatives(shape, parent=True, fullPath=True)[0]
-            entry = {
-                "name": tf.split("|")[-1],
-                "type": cmds.nodeType(shape),
-                "pos": cmds.xform(tf, query=True, worldSpace=True, translation=True),
-                "rot": cmds.xform(tf, query=True, worldSpace=True, rotation=True),
-            }
-            scale = cmds.xform(tf, query=True, relative=True, scale=True)
-            if any(abs(s - 1.0) > 1e-9 for s in scale):
-                entry["scale"] = scale
-            if cmds.getAttr(tf + ".rotateOrder"):
-                entry["rotate_order"] = cmds.getAttr(tf + ".rotateOrder")
-            if not cmds.getAttr(tf + ".visibility"):
-                entry["visible"] = False
-            entry.update(self._capture_attrs(shape))
-            filters = [
-                dict({"type": cmds.nodeType(f)}, **self._capture_attrs(f))
-                for f in self._filters(shape)
-            ]
-            if filters:
-                entry["filters"] = filters
-            lights.append(entry)
-        return lights
+    def capture_lights(self, group: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+        return self._capture(group)
 
     def remove_group(self, group: str) -> List[str]:
         """Delete *group*, its lights, and the filters and textures only they used."""
@@ -591,18 +448,7 @@ class MayaLightRigHost(_MayaLightRigHostInternal):
         return grp, [c.split("|")[-1] for c in cmds.listRelatives(grp, children=True) or []]
 
     def build_light(self, light: Dict[str, Any]) -> Tuple[Optional[str], List[str]]:
-        return self._build_light(light)
-
-    def gobo_filter(self, path: str, rotate: Optional[float]) -> Dict[str, Any]:
-        """An ``aiGobo`` with *path* on its slide map (raw color)."""
-        gobo = {
-            "type": "aiGobo",
-            "attrs": {},
-            "textures": {"slidemap": {"file": path, "colorSpace": "Raw"}},
-        }
-        if rotate is not None:
-            gobo["attrs"]["rotate[0]"] = rotate  # mtoa declares it a multi
-        return gobo
+        return self._build(light)
 
     def plug(self, node: str, attr: str) -> Optional[Tuple[str, str]]:
         return self._plug(node, attr)
@@ -639,14 +485,7 @@ class LightRig(ptk.LightRig):
     """
 
     HOST = MayaLightRigHost()
-    HOST_TYPES = {
-        "spot": "spotLight",
-        "point": "pointLight",
-        "area": "areaLight",
-        "aiArea": "aiAreaLight",
-        "directional": "directionalLight",
-        "photometric": "aiPhotometricLight",
-    }
+    #: The version 1 settings an override may name, onto Maya's attributes.
     HOST_SETTINGS = {
         "intensity": "intensity",
         "exposure": "aiExposure",
@@ -675,4 +514,3 @@ class LightRig(ptk.LightRig):
         "aiVisibleInDiffuseReflection",
         "aiVisibleInDiffuseTransmission",
     )
-    KELVIN_ATTRS = ("aiUseColorTemperature", "aiColorTemperature")

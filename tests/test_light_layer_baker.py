@@ -83,13 +83,20 @@ class TestLightLayerBaker(MayaTkTestCase):
 
     # ------------------------------------------------------------------ payloads
     def test_a_layer_light_is_white_and_gained_and_the_rest_is_off(self):
+        """A layer's spec names no version: it is read as Maya spells version 1
+        (as ``LookMatch.to_rig`` reads it) and whitened as the statement it is."""
         canon = self.Baker().layer_payload(KEY)
-        attrs = canon["lights"][0]["attrs"]
-        self.assertEqual(attrs["color"], [1.0, 1.0, 1.0])
-        self.assertEqual(attrs["aiUseColorTemperature"], 0)
-        self.assertNotIn("aiColorTemperature", attrs)
+        self.assertEqual(canon["version"], 2)
+        (light,) = canon["lights"]
+        self.assertEqual(light["type"], "SphereLight")
+        for key in ("color", "enableColorTemperature", "colorTemperature"):
+            self.assertNotIn(key, light)
         # At 1: the viewer draws a bake as stored, as Arnold renders it (2026-11-07).
-        self.assertAlmostEqual(attrs["intensity"], 2.0)
+        # A Maya spot of intensity 2 is 2 * 4e-4 nits (the factor table).
+        self.assertAlmostEqual(light["intensity"], 2.0 * 4e-4)
+        self.assertAlmostEqual(
+            self.Baker(gain=3.0).layer_payload(KEY)["lights"][0]["intensity"], 6.0 * 4e-4
+        )
         self.assertEqual(canon["existing"], {self.office: {"intensity": 0.0}})
         self.assertEqual(canon["group"], self.Baker.GROUP)
 
@@ -97,10 +104,15 @@ class TestLightLayerBaker(MayaTkTestCase):
         """Not a layer: its colors and strengths kept, no gain -- what applying
         the rig bakes, to hold the sum of its layers to (portability)."""
         canon = self.Baker().layer_payload(KEY, white=False)
-        attrs = canon["lights"][0]["attrs"]
-        self.assertEqual(attrs["color"], [1.0, 0.5, 0.2])
-        self.assertAlmostEqual(attrs["intensity"], 2.0)
+        (light,) = canon["lights"]
+        self.assertIn("color", light)
+        self.assertNotEqual(light["color"], [1.0, 1.0, 1.0])
+        self.assertAlmostEqual(light["intensity"], 2.0 * 4e-4)
         self.assertEqual(canon["existing"], {self.office: {"intensity": 0.0}})
+        rig = {"version": 2, "lights": [dict(light, name="K2")]}  # a to_rig's: as written
+        self.assertEqual(
+            self.Baker().layer_payload(rig, white=False)["lights"][0]["color"], light["color"]
+        )
 
     def test_shared_overrides_apply_under_the_layers_own(self):
         base = {"materials": {"panels": {"emission": 0.0, "use": 1}}}

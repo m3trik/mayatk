@@ -111,6 +111,22 @@ class LightLayerBaker(ptk.LoggingMixin):
         self._baker = baker
 
     # ------------------------------------------------------------------ payloads
+    @staticmethod
+    def _canonical(payload: Mapping[str, Any]) -> Dict[str, Any]:
+        """*payload* as a version 2 rig in the canonical form (``LightRig.normalize``).
+
+        A layer's payload naming no version is version 1 as Maya spells it
+        (a look match's bake job writes it so): it is read as Maya saved it,
+        as ``LookMatch.to_rig`` reads the same spec, and without a notice --
+        it is a job's own spelling, not a library rig.
+        """
+        payload = dict(payload)
+        if "version" not in payload:
+            payload, _notice = ptk.LightRigPayload.upgrade(
+                dict({"version": 1, "host": "maya"}, **payload), "a layer"
+            )
+        return LightRig.normalize(payload)
+
     def layer_payload(
         self,
         payload: Mapping[str, Any],
@@ -121,12 +137,14 @@ class LightLayerBaker(ptk.LoggingMixin):
         """The rig that lights the scene with *payload*'s lights alone, as a layer.
 
         Its lights are white (no color, no color temperature: a mix tints a
-        layer) and *gain* times as strong; every other light is off; *base*'s
-        overrides (``existing``, ``materials``: say, the panels' emission off
-        for a light layer) and then the payload's own apply on top.
+        layer; ``ptk.LightRigStatement.whitened``) and *gain* times as strong;
+        every other light is off; *base*'s overrides (``existing``,
+        ``materials``: say, the panels' emission off for a light layer) and
+        then the payload's own apply on top.
 
         Parameters:
-            payload: A ``LightRig`` payload (its spelling or look-match's).
+            payload: A ``LightRig`` payload, or a layer's (no version: see
+                :meth:`_canonical`).
             base: Overrides every layer of a job shares.
             others: The light shapes to switch off (default: every light in
                 the scene -- ``LightUtils.all_lights``).
@@ -134,13 +152,11 @@ class LightLayerBaker(ptk.LoggingMixin):
                 strengths, no gain: a whole rig (look-match's ``to_rig``
                 carries the gain already), to hold the sum of its layers to.
         """
-        canon = LightRig.normalize(dict(payload))
-        for light in canon["lights"] if white else ():
-            attrs = light.setdefault("attrs", {})
-            attrs["color"] = [1.0, 1.0, 1.0]
-            attrs["aiUseColorTemperature"] = 0
-            attrs.pop("aiColorTemperature", None)
-            attrs["intensity"] = float(attrs.get("intensity", 1.0)) * self.gain
+        canon = self._canonical(payload)
+        if white:
+            canon["lights"] = [
+                ptk.LightRigStatement.whitened(light, self.gain) for light in canon["lights"]
+            ]
         if others is None:
             others = LightUtils.all_lights() if cmds is not None else []
         existing = {shape: {"intensity": 0.0} for shape in others}
@@ -168,7 +184,7 @@ class LightLayerBaker(ptk.LoggingMixin):
         from mayatk.mat_utils.arnold_bridge import ArnoldBridge
         from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
 
-        landed, _yielded = LightRig.landed_overrides(LightRig.normalize(dict(payload)))
+        landed, _yielded = LightRig.landed_overrides(LightLayerBaker._canonical(payload))
         found: Dict[str, Tuple[str, str, float]] = {}
         for node, attrs in (landed.get("materials") or {}).items():
             for attr, value in attrs.items():

@@ -42,42 +42,35 @@ Which rig each group holds lives in the scene's private `ptk.SceneRecords.LIGHT_
 
 The record belongs to its scene, so Swap Back never rebuilds another scene's rig.
 
-## Payload (version 1)
+## Payload (version 2)
 
 ```json
-{"version": 1,
+{"version": 2,
  "group": "MOODY_LIGHTS",
- "lights": [{"name": "L_KEY", "type": "spotLight",
-             "pos": [0, 120, 80], "rot": [-35, 0, 0],
-             "scale": [1, 1, 1], "rotate_order": 0, "visible": false,
-             "attrs": {"intensity": 3.0, "color": [1.0, 0.8, 0.6], "aiExposure": 12, "coneAngle": 40},
-             "textures": {"color": {"file": "C:/maps/key.exr", "colorSpace": "Raw", "plug": "outColor"}},
-             "user_attrs": {"geoLightSource": {"type": "string", "value": "LAMP_A"}},
-             "filters": [{"type": "aiGobo", "attrs": {"rotate[0]": 30},
-                          "textures": {"slidemap": {"file": "C:/maps/tri.png", "colorSpace": "Raw"}}}]}],
+ "source": {"host": "maya", "version": "5.4.5", "table": 1},
+ "lights": [{"name": "L_KEY", "type": "SphereLight",
+             "translate": [0.0, 1.2, 0.8], "rotateXYZ": [-35.0, 0.0, 0.0], "visible": false,
+             "intensity": 0.0012, "exposure": 12.0, "color": [1.0, 0.8, 0.6], "normalize": true,
+             "radius": 0.05, "shaping:cone:angle": 20.0,
+             "attrs": {"maya": {"penumbraAngle": 5}},
+             "user_attrs": {"geoLightSource": {"type": "string", "value": "LAMP_A"}}}],
  "existing": {"LIGHT_A_areaLight": {"intensity": 0.0}},
  "materials": {"MAT_ROOM": {"emissive_intensity": 0.05}},
  "fixtures": [{"name": "DESK_LAMP", "mode": "lamp",
                "meshes": ["DESK_LAMP_bulb"], "lamps": {"DESK_LAMP_light": 4.0}}]}
 ```
 
-- **Units: centimeters and degrees**, whatever units the scene works in -- `pos`, `aim`, `radius`/`aiRadius` and any length an attribute or override holds; `rot`, `cone`, `penumbra`, `gobo_rotate` and any angle (`ptk.LightRigPayload`). An area light's `scale` scales its plate, 2 cm square. `capture`, `apply`, `compare` and `save` run under `mtk.Units.working_as()`, so a rig saved in a meter scene lands in a centimeter one where it was, and the scene keeps its own units. A driver an override took over is reconnected in the scene's own units: Maya sizes the unit conversion it inserts from them.
-- **`capture`** records each light's world placement and *what differs from a fresh light of its type*: any attribute, a multi's elements (an `aiGobo`'s `rotate[0]`), user attributes, file textures, and `aiFilters` light filters.
-- **Other top-level keys** (`viewer`, `source`, ...) are carried through untouched, for the tools that write them.
+- **A light is its statement** (`ptk.LightRigStatement`, a `ptk.LightStatement`): its type and inputs in UsdLux's terms -- intensity in nits through the measured light factor table (`ptk.LightFactors`), color linear Rec.709, sizes in meters, `shaping:cone:angle` the half angle -- read and built by `mtk.LightStatements`, the adapter the Blender bridge uses too. What only Maya states rides `attrs["maya"]`; another host's `attrs` are named in the report and not built.
+- **Where it stands**: `translate` in meters, +Y up, `rotateXYZ` in degrees (XYZ order), the light emitting along its local -Z, whatever units and up axis the scene works in. A rig saved in Blender is the same light here.
+- **`source`** names the host and renderer version whose adapter wrote the rig, and the factor table's version.
+- **`save`** names what a statement does not hold: a light it cannot state is left out, and a light's filters (an `aiGobo`) are not carried.
+- **Overrides** (`existing`, `materials`) set plugs by name in Maya's own terms, a length in centimeters and an angle in degrees whatever units the scene works in. A driver an override took over is reconnected in the scene's own units: Maya sizes the unit conversion it inserts from them.
+- **Other top-level keys** (`viewer`, ...) are carried through untouched, for the tools that write them.
 - **A newer `version`** is refused.
 - **`fixtures`** (`ptk.LightRigFixture`): how each light fixture of the scene lights the room, exactly one way -- `glow` (its emission is seen and lights nothing), `emissive` (its emission lights the room) or `lamp` (its lamps light it, each at its intensity). `normalize` turns a mode into `existing` overrides on the fixture's meshes (`aiVisibleInDiffuseReflection` / `aiVisibleInDiffuseTransmission`) and lamps (on at their intensity, or 0); an override the rig names outright wins.
 - **An Arnold bridge's emission** overridden by a rig lands on the material the bridge follows (`ArnoldBridge.authored_plug`), what the export ships. Where the rig names that material too, its own value wins and the difference is reported.
 
-**Look-match spelling.** A light may be written the way the look-match tool writes it:
-
-- `type`: `spot`, `point`, `area`, `aiArea`, `directional`, `photometric`.
-- Placement: `aim` (a point the light's -Z faces); an explicit `rot` wins over it.
-- Attributes: `cone`, `penumbra`, `dropoff`, `exposure`, `radius`, `spread`, `normalize`, `samples`, `decay`, `specular`, `diffuse`, `volume`, `roundness`, `camera`, `color`.
-- Color temperature: `kelvin` sets Arnold's color temperature when no `color` is given.
-- Gobo: `gobo` and `gobo_rotate` build an `aiGobo` filter.
-- Ignored notes: `kelvin_note`, `up`, `note`, `notes`.
-
-`LightRig.normalize` turns this spelling into the form above. An unknown key is refused by name. The spelling is pythontk's contract (`ptk.LightRigLight`); `LightRig.TYPES` and `LightRig.FRIENDLY` map it onto Maya's names.
+**Version 1.** A rig saved before (`"version": 1`: Maya's attributes by name and `pos`/`rot` in centimeters and degrees, or the look-match spelling: `spot`, `cone`, `kelvin`, `aim`...) is upgraded as it is read (`ptk.LightRigPayload.upgrade`), as the host that saved it built it: its `host` key, its light types or its source tool name the host. The upgrade's notice comes first in Apply's report and is logged once; the library file becomes version 2 when the rig is saved. A look-match `gobo` is refused, its cure named.
 
 ## API (scripts and agents)
 
@@ -87,7 +80,7 @@ import mayatk as mtk
 rig = mtk.LightRig(group="MOODY_LIGHTS")
 rig.save("moody_v1", description="first pass")   # the scene's rig -> the library
 rig.names()                                       # saved rigs
-report = rig.apply("moody_v2")                    # swap; report["skipped"] says what was left alone
+report = rig.apply("moody_v2")                    # swap; report["skipped"], ["notices"]: left out, noted
 rig.compare("moody_v1")                           # what applying it would change, one line each
 rig.applied()                                     # ("moody_v2", edited_since)
 rig.swap_back()                                   # back to moody_v1; again to toggle
@@ -109,5 +102,3 @@ The dropdown is the library: picking a rig only shows it.
 | **☰** | Rename, duplicate, edit description, lock or unlock, compare with the scene, delete. A double-click renames |
 
 The footer names the rig in the scene and flags it when it has been edited since.
-
-Blender has no twin yet (BACKLOG: *Light Rigs has no blendertk twin*); tentacle hides the button there.
