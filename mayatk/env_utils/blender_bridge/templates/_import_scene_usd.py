@@ -1163,6 +1163,7 @@ def write_manifest(
     scene_data=None,
     rig=None,
     visibility=None,
+    lights=None,
 ):
     """Sidecar beside the USD carrying what the flat export cannot: instance
     groups, and the scene's time setup (*scene* -- read BEFORE the export, since
@@ -1176,7 +1177,9 @@ def write_manifest(
     a payload that would import silently flattened. *scene_data* is
     ``scene_data_sections``' sections (``shots``, ``records``), merged in.
     *visibility* is ``collect_visibility``'s show/hide keys, which neither
-    exporter carries; only a scene that keys one writes the section.
+    exporter carries; only a scene that keys one writes the section. *lights*
+    is ``lights_section``'s statements, which the Maya side builds on the light
+    prims the USD carries.
     """
     import json
 
@@ -1202,6 +1205,8 @@ def write_manifest(
         data["rig"] = rig
     if visibility:  # only scenes that key a show/hide carry the section
         data["visibility"] = visibility
+    if lights:  # only scenes with a light blendertk could state carry the section
+        data["lights"] = lights
     with open(OUT_USD + ".manifest.json", "w", encoding="utf-8") as fh:
         json.dump(data, fh)
     print(
@@ -1256,6 +1261,38 @@ def scene_data_sections(bpy, spell):
         print("scene data: could not read the scene's records; not carried:")
         traceback.print_exc()
         return {}
+
+
+def lights_section(**route):
+    """The scene's lights as statements (the sidecar's ``lights``), or ``None``.
+
+    Each carrier writes a light in its exporter's own conversion, which Maya's
+    importer reads back off by a factor; blendertk states each light once
+    (``LightStatements.entries``), keyed to its path as the carrier writes it.
+    *route* says how: the FBX route keys the object names ``sanitize_names``
+    made and sends each light's aim and roll in Blender's world axes, since
+    Maya's importer reconciles a light's axis (``aim=True``); the USD route
+    keys the prim path ``export_usd`` writes (``path=``), and the USD keeps the
+    rotation. Read before the export, which clears the hide flags a hidden
+    light's entry states. An optional toolkit import like
+    ``scene_data_sections``': without blendertk no light is stated, and a
+    printed line says so.
+    """
+    _extend_sys_path()
+    try:
+        from blendertk.light_utils.light_statements import LightStatements
+    except Exception as error:  # noqa: BLE001 -- degrade, never fail the conversion
+        print("lights: blendertk unavailable ({}); not stated.".format(error))
+        return None
+    try:
+        entries, notices = LightStatements.entries(**route)
+    except Exception:  # noqa: BLE001
+        print("lights: could not state the scene's lights; not carried:")
+        traceback.print_exc()
+        return None
+    for notice in notices:
+        print("lights: " + notice)
+    return entries or None
 
 
 def _transfer_rig(bpy, frames):
@@ -1396,6 +1433,7 @@ def main():
     scene_data = scene_data_sections(bpy, _sanitize_prim_name)
     # Before the export too, which clears every hide flag for the writer.
     visibility = collect_visibility(bpy)
+    lights = lights_section(path=lambda obj: export_prim_path(obj).strip("/").split("/"))
     _progress(1, 5, "Collecting materials")
     materials, scene_materials = collect_texture_manifest(bpy)
     rig = {}
@@ -1417,6 +1455,7 @@ def main():
         scene_data=scene_data,
         rig=rig,
         visibility=visibility,
+        lights=lights,
     )
     _progress(5, 5, "Converted")
 
