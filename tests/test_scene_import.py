@@ -5737,6 +5737,42 @@ class TestUsdPullRouteContracts(unittest.TestCase):
             self.assertIn("import_visible_only=False", receiver, name)
             self.assertNotIn("UsdUtils.import_usd(", receiver, name)
 
+    def test_template_leaves_every_data_export_carrier_out_of_the_layer(self):
+        """No USD write ships a carrier (2026-12-04: the Blender-side payload
+        wrote the scene's carrier with its custom properties, which no reader
+        reads; its records cross as the manifest's sections). This Blender is
+        disposable: each carrier and its subtree is removed before the hidden
+        set is taken, so nothing after holds a removed object."""
+        import sys
+        from types import SimpleNamespace
+        from unittest import mock
+
+        drop = _template_function(self.TEMPLATE, "drop_carriers", deps=("_extend_sys_path",))
+        drop.__globals__.update(sys=sys, EXTRA_SYS_PATH=[])  # the rendered template's
+
+        def obj(name, children=()):
+            return SimpleNamespace(name=name, children_recursive=list(children))
+
+        proxy = obj("curve_proxy")
+        carrier, kept = obj("data_export", [proxy]), obj("crate")
+        objects = [carrier, proxy, kept]
+
+        def remove(target, do_unlink):
+            self.assertTrue(do_unlink)
+            objects.remove(target)
+
+        bpy = SimpleNamespace(data=SimpleNamespace(objects=mock.MagicMock()))
+        bpy.data.objects.__iter__.side_effect = lambda: iter(list(objects))
+        bpy.data.objects.remove.side_effect = remove
+        with mock.patch.dict(sys.modules, {"blendertk.node_utils.data_nodes": None}):
+            self.assertEqual(drop(bpy), 1)  # blendertk unreachable: its rule, by name
+        self.assertEqual([o.name for o in objects], ["crate"])
+        text = self.TEMPLATE.read_text(encoding="utf-8")
+        self.assertLess(
+            text.index("dropped = drop_carriers(bpy)"),
+            text.index("hidden = [o for o in hidden_objects(bpy)"),
+        )
+
     def test_template_mark_invisible_stamps_the_exported_prims(self):
         """The copy of ``btk.UsdUtils.mark_invisible`` (with its path spelling
         helpers) finds each hidden object's prim by the exporter's path --

@@ -703,8 +703,8 @@ class MayaExportMixin:
 
         The USD twin of :meth:`_export_fbx`. No strip path: ``INCLUDE_MATERIALS``
         off exports with ``shadingMode='none'``, so the originals are never
-        touched. The ``data_export`` carrier joins the export set exactly as it
-        does for FBX.
+        touched. No ``data_export`` carrier rides it (:meth:`UsdUtils.export`
+        leaves every one out): the records travel with the FBX route.
 
         Refuses an instanced selection unless :attr:`usd_flattens_instances`:
         the export is flat (see :attr:`UsdUtils._DEFAULT_EXPORT_OPTIONS`), so
@@ -746,13 +746,6 @@ class MayaExportMixin:
             stagers=self._export_stagers(),
         ):
             options = self._usd_options(params, transforms)
-            carrier = self._data_export_carrier()
-            if carrier:
-                self.logger.warning(
-                    "The data_export carrier rides the USD payload as custom attributes; "
-                    "whether the target reads them as userProperties is not yet verified "
-                    "on this route."
-                )
             prior = cmds.ls(selection=True, long=True) or []
 
             Path(usd_path).parent.mkdir(parents=True, exist_ok=True)
@@ -760,7 +753,7 @@ class MayaExportMixin:
             try:
                 UsdUtils.export(
                     file_path=usd_path,
-                    objects=list(transforms) + carrier,
+                    objects=list(transforms),
                     options=options,
                     selection_only=True,
                 )

@@ -397,6 +397,32 @@ def _narrow_frame_range(bpy):
     return True
 
 
+def drop_carriers(bpy):
+    """Remove every ``data_export`` carrier and its subtree from this disposable
+    scene; return how many carriers.
+
+    No USD write ships a carrier: its records cross as the manifest's sections
+    (:func:`scene_data_sections`, read before the export) and Maya reads none
+    off a prim. blendertk names the carriers; without it, an object named
+    exactly ``data_export`` is one (its rule), as the sections are then not
+    carried at all.
+    """
+    _extend_sys_path()
+    try:
+        from blendertk.node_utils.data_nodes import DataNodes
+
+        carriers = list(DataNodes.get_export_nodes())
+    except Exception:  # noqa: BLE001 -- degrade, never fail the conversion
+        carriers = [o for o in bpy.data.objects if o.name == "data_export"]
+    doomed = {}
+    for carrier in carriers:
+        for obj in [carrier] + list(carrier.children_recursive):
+            doomed[obj.name] = obj
+    for obj in doomed.values():
+        bpy.data.objects.remove(obj, do_unlink=True)
+    return len(carriers)
+
+
 def export_usd(bpy):
     """Whole-scene USD export with per-kwarg tolerance across Blender versions.
 
@@ -456,6 +482,11 @@ def export_usd(bpy):
     fold = bool(kwargs["export_animation"])
     if fold:
         kwargs["merge_parent_xform"] = False
+    # No carrier rides the payload (drop_carriers). First: a carrier is hidden,
+    # and nothing below may hold a removed object.
+    dropped = drop_carriers(bpy)
+    if dropped:
+        print("USD export: {} data_export carrier(s) left out".format(dropped))
     # The hidden set travels hidden, as it does through FBX. Blender's exporter
     # has no such mode: it skips an object by ``hide_render`` in its RENDER
     # evaluation and by ``hide_viewport`` / the eye in VIEWPORT evaluation

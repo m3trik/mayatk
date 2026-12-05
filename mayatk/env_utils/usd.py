@@ -9,8 +9,10 @@ ecosystem parity rule (``mtk.UsdUtils`` ↔ ``btk.UsdUtils``, name + behavior).
 Maya 2025 ships ``mayaUsdPlugin`` (``mayaUSDExport`` / the *USD Import* file
 translator), which already handles the conversions the FBX pipeline needs
 side-channels for: materials → ``UsdPreviewSurface``, Maya instances →
-instanceable prims, custom attributes → USD userProperties. This module only
-configures and drives that native runtime — it does not re-author USD itself.
+instanceable prims. This module only configures and drives that native
+runtime — it does not re-author USD itself. No write ships a ``data_export``
+carrier: mayaUsd writes it as an empty prim no USD reader reads (its records
+ride the FBX).
 The zero-dep floor (format sniffing, USDZ packaging) is shared upstream in
 ``pythontk.file_utils.usd``.
 
@@ -222,6 +224,11 @@ class UsdUtils(ptk.HelpMixin):
 
         An animated export (``frameRange`` in *options*) writes the layer one
         ``mayaUSDExport`` pass would, faster: see :meth:`_maya_usd_export`.
+        Every ``data_export`` carrier is left out, selected or not, the
+        selection put back after (:meth:`_carriers_left_out`). The stage states
+        the scene's up axis and Maya's internal unit, the centimeter
+        (``metersPerUnit`` 0.01, a meter scene's too: every value, skeleton
+        and camera included, stays in one unit).
 
         Parameters:
             file_path: Destination path (``.usd`` appended when no USD
@@ -277,6 +284,86 @@ class UsdUtils(ptk.HelpMixin):
         opts = dict(cls._DEFAULT_EXPORT_OPTIONS)
         opts.update(options or {})
 
+        with cls._carriers_left_out(selection_only, opts) as selection_only:
+            return cls._export_layer(
+                file_path, ext, selection_only, opts, material_names, prune_static, single_root
+            )
+
+    @classmethod
+    @contextlib.contextmanager
+    def _carriers_left_out(cls, selection_only: bool, opts: Dict[str, Any]):
+        """Select what the write carries but each ``data_export`` carrier and its
+        subtree; yield the ``selection`` flag the write then takes, and put the
+        selection back after it.
+
+        A carrier holds the scene's records for the FBX hand-off and the Scene
+        Exporter; mayaUsd writes it as an empty Xform (its attributes are not
+        user-exported) that no USD reader reads, so no USD write ships one.
+        mayaUsd has no per-node exclusion (``intermediateObject`` would be a
+        reference edit on a referenced module's carrier), so the selection is
+        refined: a node above a carrier is replaced by its other children
+        (``ptk.LodChain.refine_selection``), its ancestors still written with
+        their transforms. A whole-scene write becomes that of every root but
+        the startup cameras, which it leaves out unless ``defaultCameras``.
+        """
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        carriers = DataNodes.get_export_nodes()
+        if not carriers:
+            yield selection_only
+            return
+        prior = cmds.ls(selection=True, long=True) or []
+        if selection_only:
+            selected = prior
+        else:
+            selected = [
+                root
+                for root in cmds.ls(assemblies=True, long=True) or []
+                if opts.get("defaultCameras")
+                or not any(
+                    cmds.camera(shape, query=True, startupCamera=True)
+                    for shape in cmds.listRelatives(root, shapes=True, type="camera", fullPath=True) or []
+                )
+            ]
+        # The children of the nodes above a carrier: the only ones the
+        # refinement opens (shapes included, as the writer carries them).
+        above = {c[:i] for c in carriers for i in range(1, len(c)) if c[i] == "|"}
+        children = {
+            node: cmds.listRelatives(node, children=True, fullPath=True) or []
+            for node in above
+        }
+        kept = ptk.LodChain.refine_selection(selected, carriers, children)
+        if not kept and selection_only:
+            raise RuntimeError(
+                "Export requested for selection, but the selection holds only "
+                "data_export carriers, which no USD write ships."
+            )
+        try:
+            if kept:  # noExpand: a selected set stays the set
+                cmds.select(kept, replace=True, noExpand=True)
+            else:
+                cmds.select(clear=True)
+            yield True
+        finally:
+            existing = cmds.ls(prior, long=True) if prior else []
+            if existing:
+                cmds.select(existing, replace=True, noExpand=True)
+            else:
+                cmds.select(clear=True)
+
+    @classmethod
+    def _export_layer(
+        cls,
+        file_path: str,
+        ext: str,
+        selection_only: bool,
+        opts: Dict[str, Any],
+        material_names: str,
+        prune_static: bool,
+        single_root: bool,
+    ) -> str:
+        """:meth:`export`'s write of *file_path* (a ``.usdz`` through a text
+        layer), the scene already selected as it ships."""
         if ext == ".usdz":
             # Native mayaUSDExport has no self-contained usdz path; compose
             # the shared packager over a temp TEXT layer (its asset refs are

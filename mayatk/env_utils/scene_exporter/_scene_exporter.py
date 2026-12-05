@@ -1123,9 +1123,8 @@ class SceneExporter(ptk.SceneExporterBase):
         (:meth:`UsdUtils.sampling_frame_range` -- ``frameRange`` is a direct
         multiplier on export cost); a static export writes no time samples.
         Several exported roots stand under one root prim named after the file.
-        The ``data_export`` carrier exports as a prim like any other node; its
-        custom attributes are not yet verified to arrive as ``userProperties``
-        on every consumer, which the log says once per run.
+        No ``data_export`` carrier ships (:meth:`UsdUtils.export` leaves every
+        one out: mayaUsd wrote it as an empty prim no USD reader reads).
         """
         from mayatk.node_utils._node_utils import NodeUtils
 
@@ -1151,13 +1150,6 @@ class SceneExporter(ptk.SceneExporterBase):
                 f"USD: {len(instanced)} instance(s) of shared shape(s) are written "
                 "flat (USD's own instancing collapses material export); every "
                 "instance ships as its own mesh."
-            )
-        from mayatk.node_utils.data_nodes import DataNodes
-
-        if any(DataNodes.is_carrier(n) for n in selection):
-            self.logger.info(
-                "USD: the data_export carrier ships as a prim; consumers reading its "
-                "attributes as userProperties are not yet verified."
             )
         # One root prim, so a stage referencing the deliverable receives every
         # exported root and the materials they share (UsdUtils.single_root).
