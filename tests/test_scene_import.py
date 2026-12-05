@@ -7583,6 +7583,50 @@ class TestLightsBuildFromTheirStatements(MayaTkTestCase):
         for got, want in zip(m[0:3], (2.0, 0.0, 0.0)):
             self.assertAlmostEqual(got, want, places=5)
 
+    def test_an_aim_keeps_the_nodes_children_where_they_stand(self):
+        """REGRESSION (2026-12-05 review): the turn set the node's world matrix
+        and swung its children with it; blendertk's keeps each child's world
+        matrix, and so does this build."""
+        node = cmds.createNode("transform", name="Key")
+        kid = cmds.createNode("transform", name="kid", parent=node)
+        cmds.setAttr(kid + ".translate", 0.0, 0.0, -50.0)
+        before = cmds.xform("|Key|kid", query=True, matrix=True, worldSpace=True)
+        manifest = {"lights": [self._entry(
+            ["Key"],
+            {"type": "SphereLight", "intensity": 4e-4, "normalize": True, "radius": 0.0,
+             "treatAsPoint": True},
+            aim=[0.0, 0.0, -1.0], right=[1.0, 0.0, 0.0], axis_up="Z",
+        )]}
+        BlenderSceneImport()._apply_lights(manifest, self._landed(node), carrier="fbx")
+        m = cmds.xform("|Key", query=True, matrix=True, worldSpace=True)
+        for got, want in zip(m[8:11], (0.0, 1.0, 0.0)):  # turned: its -Z down
+            self.assertAlmostEqual(got, want, places=5)
+        after = cmds.xform("|Key|kid", query=True, matrix=True, worldSpace=True)
+        for got, want in zip(after, before):
+            self.assertAlmostEqual(got, want, places=4)
+
+    def test_a_hidden_entry_is_built_hidden(self):
+        """REGRESSION (2026-12-05 review): a light its sender states ``hidden``
+        (a Blender light off in the render) arrived visible and lighting. Its
+        light shape is hidden, as blendertk's build hides the light object, so
+        it reads as contributing nothing (``LightUtils.light_contributes``, the
+        sender's own test); its transform and children stay visible."""
+        from mayatk.light_utils._light_utils import LightUtils
+
+        node = cmds.createNode("transform", name="Off")
+        cmds.createNode("transform", name="kid", parent=node)
+        manifest = {"lights": [self._entry(
+            ["Off"],
+            {"type": "SphereLight", "intensity": 4e-4, "normalize": True, "radius": 0.05},
+            hidden=True,
+        )]}
+        BlenderSceneImport()._apply_lights(manifest, self._landed(node), carrier="fbx")
+        shape = cmds.listRelatives("|Off", shapes=True, fullPath=True)[0]
+        self.assertEqual(cmds.nodeType(shape), "pointLight")
+        self.assertFalse(LightUtils.light_contributes(shape))
+        self.assertTrue(cmds.getAttr("|Off.visibility"))
+        self.assertTrue(cmds.getAttr("|Off|kid.visibility"))
+
     def test_a_landed_path_drops_the_import_namespace(self):
         cmds.namespace(add="_usd_pull")
         top = cmds.group(empty=True, name="_usd_pull:root")

@@ -1836,7 +1836,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
     def _orient_light(node: str, entry: Mapping[str, Any]) -> None:
         """Turn *node* so its -Z is the entry's ``aim`` and its X its ``right``
         (``ptk.LightTransfer``), from the sender's axes (``axis_up``) into this
-        scene's, keeping its world position and scale: the carrier lost the
+        scene's, keeping its world position and scale, and its children where
+        they stand (mirror of blendertk's ``_aim_light``): the carrier lost the
         light's rotation."""
         import maya.cmds as cmds
 
@@ -1865,6 +1866,11 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]]
         m = cmds.xform(node, query=True, matrix=True, worldSpace=True)
         sx, sy, sz = (math.sqrt(sum(v * v for v in m[i : i + 3])) for i in (0, 4, 8))
+        children = [
+            (child, cmds.xform(child, query=True, matrix=True, worldSpace=True))
+            for child in cmds.listRelatives(node, children=True, type="transform", fullPath=True)
+            or []
+        ]
         cmds.xform(
             node,
             worldSpace=True,
@@ -1873,6 +1879,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             + [c * sz for c in z] + [0.0]
             + list(m[12:15]) + [1.0],
         )
+        for child, world in children:
+            cmds.xform(child, worldSpace=True, matrix=world)
 
     def _land_unread_lights(
         self,
@@ -1963,7 +1971,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         name it took, ``_landed_as``) through ``ptk.LightTransfer.match``. So
         each light is built once, keyed by its path, on both routes, whatever
         the importer made of it; where the carrier lost its rotation the entry's
-        aim turns it first. Every notice is logged by name: a statement whose
+        aim turns it first. A ``hidden`` entry is built hidden, as blendertk's
+        build hides the light object: its light shape, so the node's children
+        stay as they are. Every notice is logged by name: a statement whose
         node did not arrive, a light the importer made that no statement
         claims, a light Maya cannot build.
 
@@ -2011,11 +2021,20 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         ]
         match = transfer.match(entries, arrived, lights)
         notices += match.notices
+        hidden = []
         for node, entry in match.pairs:
             if entry.get(transfer.AIM):
                 self._orient_light(node, entry)
-            _node, said = LightStatements.build(node, entry[transfer.LIGHT])
+            built, said = LightStatements.build(node, entry[transfer.LIGHT])
             notices += said
+            if entry.get(transfer.HIDDEN):
+                hidden.append(built)
+        if hidden:
+            lit = set(LightUtils.all_lights())  # a build that refused made none
+            for shape in lit.intersection(
+                cmds.listRelatives(hidden, shapes=True, fullPath=True) or []
+            ):
+                cmds.setAttr(f"{shape}.visibility", False)
         for notice in notices:
             self.logger.warning(notice)
         self.logger.info(
