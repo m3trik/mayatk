@@ -66,7 +66,10 @@ def _shader_rows() -> Dict[str, Dict[str, Any]]:
     """Each shader type ``ShaderAttributeMap`` declares, as a row of the walk's
     table: its slots by logical channel (the alternates a node may carry
     instead too), a slot declared on ``outTransparency`` as the inverse of the
-    opacity it holds, the scalars it reads a plain map of from the red, the
+    opacity it holds, the scalars it reads a plain map of from the red, a
+    channel it samples off another slot's image by a selector
+    (``ShaderAttributeMap.SELECTED_SOURCES``: that slot then holds both
+    channels, and the channel's own slots are passed by), the
     inputs set aside (``None``: no channel, and nothing to say of them), and
     the attributes that hold its values (``ShaderAttributeMap.value_attrs``),
     one kept in another unit with its scale (``VALUE_SCALES``)."""
@@ -85,6 +88,14 @@ def _shader_rows() -> Dict[str, Dict[str, Any]]:
             inputs[attr] = {"name": channel, "invert": True} if plug == "outTransparency" else channel
             if plug == "outColorR" or (attr.startswith("TEX_") and channel in _SAMPLER_SCALARS):
                 plain[channel] = "r"
+        for (kind, channel), (selector, selects, slot, output) in ShaderAttributeMap.SELECTED_SOURCES.items():
+            if kind != node_type:
+                continue
+            chosen = str(selects)
+            for attr, answer in list(inputs.items()):
+                if answer == channel:
+                    inputs[attr] = {"by": selector, "when": {chosen: None}, "else": channel}
+            inputs[slot] = [inputs[slot], {"by": selector, "when": {chosen: {"name": channel, "output": output}}}]
         inputs.update(dict.fromkeys(_SET_ASIDE.get(node_type, ())))
         rows[node_type] = {"kind": "shader", "inputs": inputs, "plain": plain}
         values = ShaderAttributeMap.value_attrs(node_type)
@@ -126,9 +137,15 @@ class MatManifest(ptk.HelpMixin):
     #: equal under test. A file's alpha is its gray value where the node
     #: derives it from luminance, and its ``outTransparency`` the inverse of
     #: that; a ``bump2d`` is a normal map in either tangent mode, else a bump;
-    #: a ``multiplyDivide`` that multiplies, and a ``blendColors``, is its one
-    #: image's map; a shader reads a plain scalar map from its red, and an
+    #: a ``blendColors`` is its one image's map, and so is a ``multiplyDivide``
+    #: that multiplies (or Arnold's ``aiMultiply``), but into the base color:
+    #: there the image Maya reads as
+    #: data (a file node in ``Raw``) is the occlusion a surface shader has no
+    #: input for, and what the multiply's other input holds is the color under
+    #: it (its ``values``); a shader reads a plain scalar map from its red, and an
     #: input of its own that it lists with no channel is no map of the material.
+    #: A StingrayPBS whose ``use_opacity_map`` is 1 reads its opacity off the
+    #: color map's alpha: its color slot then holds both channels.
     #: A shader's ``values`` are the attributes that hold what a reading states
     #: of it beside its maps, read and set by this one row.
     NODE_TABLE: Dict[str, Dict[str, Any]] = {
@@ -146,6 +163,7 @@ class MatManifest(ptk.HelpMixin):
                     "else": {"name": "a", "invert": True},
                 },
             },
+            "data": {"by": "colorspace", "when": {"Raw": True}},
         },
         "reverse": {"kind": "invert", "inputs": {"input": "in"}, "outputs": {"output": "out"}},
         "bump2d": {
@@ -160,9 +178,16 @@ class MatManifest(ptk.HelpMixin):
             "outputs": {"output": "out"},
         },
         "multiplyDivide": {
-            "kind": {"by": "operation", "when": {"1": "mix"}},
+            "kind": {"by": "operation", "when": {"1": "multiply"}},
             "inputs": {"input1": "a", "input2": "b"},
             "outputs": {"output": "out"},
+            "values": {"input1": "a", "input2": "b"},
+        },
+        "aiMultiply": {
+            "kind": "multiply",
+            "inputs": {"input1": "a", "input2": "b"},
+            "outputs": {"outColor": "out"},
+            "values": {"input1": "a", "input2": "b"},
         },
         **{
             node_type: {"kind": "pass", "inputs": {taken: "in"}, "outputs": {given: "out" for given in gives}}
@@ -229,7 +254,11 @@ class MatManifest(ptk.HelpMixin):
         as data): through a correction, a component plug (a packed map's
         green), a ``reverse``, a ``bump2d`` (a tangent normal map, or a height
         map: the ``bump`` channel, never the normal), a multiply or a blend
-        one image feeds. A scalar read from an image's red is its plain map,
+        one image feeds. An occlusion multiplied into the base color (what a
+        surface shader has in place of an occlusion input) is the
+        ``ambientOcclusion`` map, told by its file node reading as data
+        (``Raw``), and a flat color under it is the ``base_color`` value. A
+        scalar read from an image's red is its plain map,
         stated as the whole image. Each file is an absolute path of this
         machine; a tiled image keeps its pattern (``<UDIM>``).
 
@@ -390,8 +419,11 @@ class MatManifest(ptk.HelpMixin):
         component from the file node's own plug of it; an inversion through a
         ``reverse``; a normal map through a tangent-space ``bump2d``, and a
         bump over it; opacity from the image's alpha where the map says so,
-        else from its gray value. One image is one file node, a new one read
-        as data unless its channel is a color.
+        else from its gray value; an occlusion on a shader with no input for
+        one multiplied into its base color, as the engine builds it
+        (``ShaderAttributeMap.multiply_into``), over or under the base color's
+        own map, whichever is wired first. One image is one file node, a new
+        one read as data unless its channel is a color.
 
         Parameters:
             mat: The shader node to build on.
@@ -399,9 +431,10 @@ class MatManifest(ptk.HelpMixin):
 
         Returns:
             What could not be built, a sentence each (``channel: why``): a
-            channel this shader has no input for, with the shader types that
-            take it; a read a ShaderFX texture input cannot make (it binds one
-            whole image); a scale and bias that is no inversion.
+            channel this shader has no input for and nothing here multiplies
+            in, with the shader types that take it; a read a ShaderFX texture
+            input cannot make (it binds one whole image); a scale and bias
+            that is no inversion.
         """
         mat, maps = str(mat), list(maps or ())
         try:
@@ -444,10 +477,12 @@ class MatManifest(ptk.HelpMixin):
         holds a color, metal, roughness and emission; its base weight goes
         into the color). An attribute a node feeds is left as it is: a map
         wired first keeps its channel. A color into a number is its mean, and
-        a number into a color fills it.
+        a number into a color fills it. A base color under an occlusion
+        multiplied into it is set where the network holds it, on the
+        multiply's other input (``ptk.MaterialWalk.holders``).
 
         Returns:
-            The attributes set.
+            The attributes set; one of another node as ``node.attribute``.
         """
         mat = str(mat)
         try:
@@ -455,7 +490,11 @@ class MatManifest(ptk.HelpMixin):
         except RuntimeError:
             return []
         done: List[str] = []
-        for attr, number in ptk.MaterialWalk.inputs(cls.NODE_TABLE.get(node_type), props).items():
+        row = cls.NODE_TABLE.get(node_type)
+        for node, attr, number in cls._held(mat, row, props) if row and props else ():
+            if ShaderAttributeMap.set_constant(node, attr, number):
+                done.append(f"{node}.{attr}")
+        for attr, number in ptk.MaterialWalk.inputs(row, props).items():
             if not cmds.attributeQuery(attr, node=mat, exists=True):
                 continue
             plugs = [attr, *(cmds.attributeQuery(attr, node=mat, listChildren=True) or ())]
@@ -475,9 +514,11 @@ class MatManifest(ptk.HelpMixin):
         is: what :meth:`wire` builds there, asked before a shader exists, so
         a receiver knows which maps need nothing prepared.
 
-        False for a channel the type declares no input for, a read no node
-        here makes, and a ShaderFX input: that binds an image its engine
-        prepares for it (``GameShader``), so a map there is the engine's.
+        False for a channel the type declares no input for (an occlusion
+        stays the engine's where its name places it; :meth:`wire` multiplies
+        in one no name places), a read no node here makes, and a ShaderFX
+        input: that binds an image its engine prepares for it
+        (``GameShader``), so a map there is the engine's.
         """
         read = ptk.MaterialFamilies.read_of(stated)
         turn = (read.get("scale", 1.0), read.get("bias", 0.0))
@@ -518,12 +559,22 @@ class MatManifest(ptk.HelpMixin):
         ]
         takers = f" ({', '.join(others)} can)" if others else ""
         slot = ShaderAttributeMap.resolve_live_slot(mat, logical, node_type)
-        if not slot:
-            return f"this {node_type} has no input for it{takers}"
-        attr, declared = slot
         held = ptk.MapRegistry().get(ptk.MapRegistry.resolve_type_from_channel(channel))
         data = held is None or held.color_space != "sRGB"
         before = cls._map_nodes()
+        if not slot:
+            # No input for it: multiplied into the channel that takes it so
+            # (an occlusion into the base color), as the engine builds one.
+            into = next((over for over, what in ptk.MaterialWalk.MULTIPLIED.items() if what == channel), None)
+            under_it = ShaderAttributeMap.resolve_live_slot(mat, into, node_type) if into else None
+            if not under_it or cls._binds_an_image(node_type, under_it[0]):
+                return f"this {node_type} has no input for it{takers}"
+            # Its node is one read as data: that alone tells it from the map it is over.
+            file_node = cls._find_or_create_file_node(path, data=True, only_data=True)
+            source = cls._source_plug(file_node, output, inverted, "outColor")
+            built = ShaderAttributeMap.multiply_into(mat, under_it[0], source)
+            return None if built else cls._refused(before, f"'{mat}.{under_it[0]}' did not take it")
+        attr, declared = slot
 
         if cls._binds_an_image(node_type, attr):
             alpha_of_color = channel == "opacity" and output == "a" and not inverted
@@ -552,8 +603,28 @@ class MatManifest(ptk.HelpMixin):
                 ShaderAttributeMap._apply_gain(file_node, gain)
             # ``_connect_plug`` reconciles the arity: a source of another data
             # (the old retry on ``outColor``) drove opacity with an image's color.
-            built = ShaderAttributeMap._connect_plug(source, mat, attr)
+            target = (mat, attr)
+            if channel in ptk.MaterialWalk.MULTIPLIED:
+                # Under an occlusion multiplied into it, never in its place.
+                value = next(v for v, c in ptk.MaterialFamilies.VALUE_CHANNELS["pbr"].items() if c == channel)
+                holders = cls._held(mat, cls.NODE_TABLE.get(node_type), {value: [1.0, 1.0, 1.0]})
+                target = holders[0][:2] if holders else target
+            built = ShaderAttributeMap._connect_plug(source, *target)
         return None if built else cls._refused(before, f"'{mat}.{attr}' did not take it")
+
+    @classmethod
+    def _held(cls, mat: str, row, props) -> List[Tuple[str, str, Any]]:
+        """``[(node, attribute, number)]``: the attributes of the nodes before
+        the shader that hold a value of *props*, each with the number fitted
+        to it (``ptk.MaterialWalk.holders``): a base color under an occlusion
+        multiplied into it is on the multiply's other input."""
+        found: List[Tuple[str, str, Any]] = []
+        for (node, slot), number in ptk.MaterialWalk.holders(cls._graph(mat), row, props).items():
+            if not cmds.objExists(str(node)):
+                continue  # a lane of a node: no node of the scene
+            named = cls.NODE_TABLE.get(cmds.nodeType(node), {}).get("values") or {}
+            found += [(str(node), attr, number) for attr, answer in named.items() if answer == slot]
+        return found
 
     #: The nodes one map's build makes: its file, the file's placement, an
     #: inversion (a bump cleans up after itself).
@@ -633,21 +704,24 @@ class MatManifest(ptk.HelpMixin):
         return True
 
     @staticmethod
-    def _find_or_create_file_node(tex_path: str, data: bool = False) -> str:
+    def _find_or_create_file_node(tex_path: str, data: bool = False, only_data: bool = False) -> str:
         """Return an existing file node for *tex_path*, or create a new one.
 
         Searches all ``file`` nodes in the scene first to avoid duplicates.
         *data*: a new node reads the image's values as they are (``Raw``),
         never through the color space Maya's rules give its extension (a PNG
         is sRGB to them, so a roughness map arrived gamma-decoded); one that
-        is there keeps its own.
+        is there keeps its own. *only_data*: one that is there and reads the
+        image as color is passed over, for a map a reading tells by its node
+        being data (an occlusion multiplied into the base color).
         """
         import os
 
         norm = os.path.normpath(tex_path)
+        as_data = MatManifest.NODE_TABLE["file"]["data"]["when"]
         for fn in cmds.ls(type="file") or []:
             existing = cmds.getAttr(f"{fn}.fileTextureName") or ""
-            if os.path.normpath(existing) == norm:
+            if os.path.normpath(existing) == norm and (not only_data or cmds.getAttr(f"{fn}.colorSpace") in as_data):
                 return fn
 
         # Create a new file node + place2dTexture

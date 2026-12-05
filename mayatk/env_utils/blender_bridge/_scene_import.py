@@ -3448,7 +3448,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         preparation -- the packed game-engine maps FBX has no slot for
         (``Metallic_Smoothness``, ``MSAO``, ``ORM``), a normal map's
         orientation, opacity into the color map's alpha; any other stated map
-        is still handed to ``wire``, which says why it cannot be built. The
+        is still handed to ``wire``, which multiplies an occlusion into the
+        base color as the engine does, and says why where it builds none. The
         entry's unstated ``files`` are classified by
         name, as a folder of textures is. What cannot be placed is logged by
         material: what the source's reader could not read, a file left

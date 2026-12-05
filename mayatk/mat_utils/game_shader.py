@@ -1810,23 +1810,11 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
                 f"{texture_node}.outColorG", f"{std_node}.specularRoughness", force=True
             )
             # AO (R) -> Multiply with Base Color
-            existing_conn = cmds.listConnections(
+            if cmds.listConnections(
                 f"{std_node}.baseColor", source=True, destination=False, plugs=True
-            )
-            if existing_conn:
-                mult_node = cmds.shadingNode("multiplyDivide", asUtility=True)
-                cmds.connectAttr(existing_conn[0], f"{mult_node}.input1", force=True)
-                cmds.connectAttr(
-                    f"{texture_node}.outColorR", f"{mult_node}.input2X", force=True
-                )
-                cmds.connectAttr(
-                    f"{texture_node}.outColorR", f"{mult_node}.input2Y", force=True
-                )
-                cmds.connectAttr(
-                    f"{texture_node}.outColorR", f"{mult_node}.input2Z", force=True
-                )
-                cmds.connectAttr(
-                    f"{mult_node}.output", f"{std_node}.baseColor", force=True
+            ):
+                ShaderAttributeMap.multiply_into(
+                    str(std_node), "baseColor", f"{texture_node}.outColorR"
                 )
 
             self._ensure_fbx_safe_connection(texture_node, std_node, "ORM_Map")
@@ -1855,23 +1843,11 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
                 f"{reverse_node}.outputX", f"{std_node}.specularRoughness", force=True
             )
             # AO in green channel - multiply with base color if already connected
-            existing_conn = cmds.listConnections(
+            if cmds.listConnections(
                 f"{std_node}.baseColor", source=True, destination=False, plugs=True
-            )
-            if existing_conn:
-                mult_node = cmds.shadingNode("multiplyDivide", asUtility=True)
-                cmds.connectAttr(existing_conn[0], f"{mult_node}.input1", force=True)
-                cmds.connectAttr(
-                    f"{texture_node}.outColorG", f"{mult_node}.input2X", force=True
-                )
-                cmds.connectAttr(
-                    f"{texture_node}.outColorG", f"{mult_node}.input2Y", force=True
-                )
-                cmds.connectAttr(
-                    f"{texture_node}.outColorG", f"{mult_node}.input2Z", force=True
-                )
-                cmds.connectAttr(
-                    f"{mult_node}.output", f"{std_node}.baseColor", force=True
+            ):
+                ShaderAttributeMap.multiply_into(
+                    str(std_node), "baseColor", f"{texture_node}.outColorG"
                 )
 
             # Ensure FBX export preserves the texture
@@ -1901,22 +1877,10 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
                 colorSpace="Raw",
                 name=ptk.format_path(texture, section="name"),
             )
-            # Create multiply node to combine AO with base color
-            mult_node = cmds.shadingNode("multiplyDivide", asUtility=True)
-            # If base color already connected, insert multiply
-            existing_conn = cmds.listConnections(
-                f"{std_node}.baseColor", source=True, destination=False, plugs=True
+            # Over the base color's map, or over white with none.
+            ShaderAttributeMap.multiply_into(
+                str(std_node), "baseColor", f"{texture_node}.outColor"
             )
-            if existing_conn:
-                cmds.connectAttr(existing_conn[0], f"{mult_node}.input1", force=True)
-            else:
-                # No color map: the occlusion alone, never times the
-                # multiply's default black.
-                cmds.setAttr(f"{mult_node}.input1", 1.0, 1.0, 1.0, type="double3")
-            cmds.connectAttr(
-                f"{texture_node}.outColor", f"{mult_node}.input2", force=True
-            )
-            cmds.connectAttr(f"{mult_node}.output", f"{std_node}.baseColor", force=True)
 
         elif texture_type == "Opacity":
             texture_node = NodeUtils.create_render_node(
@@ -2062,23 +2026,11 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
                 f"{texture_node}.outColorG", f"{op_node}.specularRoughness", force=True
             )
             # AO (R) -> Multiply with Base Color
-            existing_conn = cmds.listConnections(
+            if cmds.listConnections(
                 f"{op_node}.baseColor", source=True, destination=False, plugs=True
-            )
-            if existing_conn:
-                mult_node = cmds.shadingNode("multiplyDivide", asUtility=True)
-                cmds.connectAttr(existing_conn[0], f"{mult_node}.input1", force=True)
-                cmds.connectAttr(
-                    f"{texture_node}.outColorR", f"{mult_node}.input2X", force=True
-                )
-                cmds.connectAttr(
-                    f"{texture_node}.outColorR", f"{mult_node}.input2Y", force=True
-                )
-                cmds.connectAttr(
-                    f"{texture_node}.outColorR", f"{mult_node}.input2Z", force=True
-                )
-                cmds.connectAttr(
-                    f"{mult_node}.output", f"{op_node}.baseColor", force=True
+            ):
+                ShaderAttributeMap.multiply_into(
+                    str(op_node), "baseColor", f"{texture_node}.outColorR"
                 )
 
             self._ensure_fbx_safe_connection(texture_node, op_node, "ORM_Map")
@@ -2106,23 +2058,11 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
                 f"{reverse_node}.outputX", f"{op_node}.specularRoughness", force=True
             )
             # AO (G) -> multiply with base color if already connected
-            existing_conn = cmds.listConnections(
+            if cmds.listConnections(
                 f"{op_node}.baseColor", source=True, destination=False, plugs=True
-            )
-            if existing_conn:
-                mult_node = cmds.shadingNode("multiplyDivide", asUtility=True)
-                cmds.connectAttr(existing_conn[0], f"{mult_node}.input1", force=True)
-                cmds.connectAttr(
-                    f"{texture_node}.outColorG", f"{mult_node}.input2X", force=True
-                )
-                cmds.connectAttr(
-                    f"{texture_node}.outColorG", f"{mult_node}.input2Y", force=True
-                )
-                cmds.connectAttr(
-                    f"{texture_node}.outColorG", f"{mult_node}.input2Z", force=True
-                )
-                cmds.connectAttr(
-                    f"{mult_node}.output", f"{op_node}.baseColor", force=True
+            ):
+                ShaderAttributeMap.multiply_into(
+                    str(op_node), "baseColor", f"{texture_node}.outColorG"
                 )
 
             self._ensure_fbx_safe_connection(texture_node, op_node, "MSAO_Map")
@@ -2167,20 +2107,10 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
                 colorSpace="Raw",
                 name=ptk.format_path(texture, section="name"),
             )
-            mult_node = cmds.shadingNode("multiplyDivide", asUtility=True)
-            existing_conn = cmds.listConnections(
-                f"{op_node}.baseColor", source=True, destination=False, plugs=True
+            # Over the base color's map, or over white with none.
+            ShaderAttributeMap.multiply_into(
+                str(op_node), "baseColor", f"{texture_node}.outColor"
             )
-            if existing_conn:
-                cmds.connectAttr(existing_conn[0], f"{mult_node}.input1", force=True)
-            else:
-                # No color map: the occlusion alone, never times the
-                # multiply's default black.
-                cmds.setAttr(f"{mult_node}.input1", 1.0, 1.0, 1.0, type="double3")
-            cmds.connectAttr(
-                f"{texture_node}.outColor", f"{mult_node}.input2", force=True
-            )
-            cmds.connectAttr(f"{mult_node}.output", f"{op_node}.baseColor", force=True)
 
         elif texture_type == "Opacity":
             texture_node = NodeUtils.create_render_node(

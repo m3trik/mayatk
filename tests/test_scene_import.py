@@ -433,11 +433,15 @@ class TestPullManifestEntries(unittest.TestCase):
             self.to_node = to_node
             self.to_socket = TestPullManifestEntries._Socket(to_socket)
 
-    def _image(self, name, path):
+    def _image(self, name, path, colorspace="sRGB"):
         return self._Node(
             name,
             "ShaderNodeTexImage",
-            SimpleNamespace(filepath=path, library=None),
+            SimpleNamespace(
+                filepath=path,
+                library=None,
+                colorspace_settings=SimpleNamespace(name=colorspace),
+            ),
         )
 
     def _material(self, nodes, links):
@@ -4173,7 +4177,7 @@ class TestRebuildMaterialRescue(MayaTkTestCase):
         shader = self._shader(si.BlenderSceneImport._rebuild_material([], "M_bare", maps))
         if cmds.nodeType(shader) != "StingrayPBS":
             self.skipTest("StingrayPBS unavailable in this session")
-        self.assertEqual(self._read_back(shader), [maps[0]])  # its opacity is a selector, no link
+        self.assertEqual(self._read_back(shader), maps)  # the opacity is the color map's alpha, by its selector
         self.assertEqual(cmds.getAttr(f"{shader}.use_opacity_map"), 1)
 
     def test_no_file_to_place_by_name_is_no_error(self):
