@@ -3667,8 +3667,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
 
         The FBX carries only the classic-model approximation (color / normal /
         emissive); the manifest carries each material as its source read it (a
-        ``ptk.MaterialReading`` and what binds it; the shape hand-offs wrote
-        before is read too, ``MaterialReading.from_entry``): its maps, and the
+        ``ptk.MaterialReading`` and what binds it, ``MaterialReading.entry``;
+        an older manifest is refused whole): its maps, and the
         values its shader holds beside them (``props``), which are set on the
         rebuilt shader wherever no map placed here drives the channel
         (``MatManifest.set_values``). A material of values alone is rebuilt
@@ -3756,12 +3756,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             short = node.split("|")[-1].split(":")[-1]
             by_short.setdefault(spell(short), []).append(node)
 
-        # Each entry as a reading; one of the older shape remembers it was:
-        # its slot names a file and no more (``MatManifest.slot_maps``).
         entries = [
-            (ptk.MaterialReading.from_entry(e), "maps" not in e)
-            for e in manifest.get(ptk.HandoffManifest.MATERIALS) or []
-            if isinstance(e, dict)
+            e for e in manifest.get(ptk.HandoffManifest.MATERIALS) or [] if isinstance(e, dict)
         ]
 
         def carried(entry) -> str:
@@ -3771,7 +3767,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         # Every entry's exact FBX-spelled target. The clash-rename suffix match
         # below must never claim a name that is ANOTHER entry's exact target --
         # "M_test" (renamed by the importer) must not steal "M_test2"'s SGs.
-        wants = {carried(entry) for entry, _ in entries}
+        wants = {carried(entry) for entry in entries}
         # Nor a name that truly exists in the .blend at all: the importer only
         # renames on CLASH, so an exact .blend spelling seen among the imported
         # SGs is its own material -- an UNTEXTURED "Mat2" beside textured "Mat"
@@ -3799,7 +3795,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 and short not in wants
             }
 
-        for entry, older in entries:
+        for entry in entries:
             name = entry.get("name") or "?"
             # What the rebuilt network should END UP called: the source
             # material's own name, in the spelling _rebuild_material asks for.
@@ -3818,8 +3814,6 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 missing = [f for f in listed if not os.path.isfile(f)]
                 files = [f for f in placed["named"] if os.path.isfile(f)]
                 maps = [m for m in placed["stated"] if os.path.isfile(m["file"])]
-                if older:
-                    maps = MatManifest.slot_maps({m["channel"]: m["file"] for m in maps})
                 for file in placed["left"]:
                     self.logger.info(
                         f"{name}: {file} is left unwired: it is named for a "

@@ -4373,26 +4373,27 @@ class TestSceneImportOrchestration(MayaTkTestCase):
                 # Primary path: SG-level member transfer (per-face preserved).
                 {
                     "name": "M_test",
-                    "fbx_material": "M_test",
-                    "objects": ["objA"],
+                    "family": "pbr",
+                    "maps": [],
                     "files": [self.tex],
-                    # An older entry's slot for a file its NAME places says
-                    # nothing more: the file goes to the engine by name.
-                    "slots": {"baseColor": self.tex},
+                    "objects": ["objA"],
                 },
                 # Fallback path: importer renamed the material -> object-level.
                 {
                     "name": "M_fb",
-                    "fbx_material": "M_nowhere",
-                    "objects": ["objB"],
+                    "family": "pbr",
+                    "maps": [],
                     "files": [self.tex],
+                    "objects": ["objB"],
+                    "carrier_material": "M_nowhere",
                 },
                 # All files gone -> named warning, nothing touched.
                 {
                     "name": "M_gone",
-                    "fbx_material": "M_gone",
-                    "objects": ["objC"],
+                    "family": "pbr",
+                    "maps": [],
                     "files": ["X:/missing.png"],
+                    "objects": ["objC"],
                 },
             ],
         }
@@ -4656,9 +4657,10 @@ class TestSceneImportOrchestration(MayaTkTestCase):
                     "materials": [
                         {
                             "name": "M_test",
-                            "fbx_material": "M_test",
-                            "objects": ["objA"],
+                            "family": "pbr",
+                            "maps": [],
                             "files": [self.tex],
+                            "objects": ["objA"],
                         }
                     ],
                 },
@@ -4685,9 +4687,11 @@ class TestSceneImportOrchestration(MayaTkTestCase):
         manifest_path = artifacts.path(extension=".json")
         entry = {
             "name": "M_orphan",
-            "fbx_material": "M_not_imported",
-            "objects": ["objB"],
+            "family": "pbr",
+            "maps": [],
             "files": [self.tex],
+            "objects": ["objB"],
+            "carrier_material": "M_not_imported",
         }
         with open(manifest_path, "w", encoding="utf-8") as fh:
             json.dump({"version": ptk.HandoffManifest.VERSION, "materials": [entry]}, fh)
@@ -4726,9 +4730,10 @@ class TestSceneImportOrchestration(MayaTkTestCase):
                     "materials": [
                         {
                             "name": "M_test",
-                            "fbx_material": "M_test",
-                            "objects": ["objA"],
+                            "family": "pbr",
+                            "maps": [],
                             "files": [self.tex],
+                            "objects": ["objA"],
                         }
                     ],
                 },
@@ -4765,9 +4770,11 @@ class TestSceneImportOrchestration(MayaTkTestCase):
                         {
                             # Names the material that objA's OTHER slot still uses.
                             "name": "M_keep",
-                            "fbx_material": "no_such_material",
-                            "objects": ["objA"],
+                            "family": "pbr",
+                            "maps": [],
                             "files": [self.tex],
+                            "objects": ["objA"],
+                            "carrier_material": "no_such_material",
                         }
                     ],
                 },
@@ -4788,9 +4795,11 @@ class TestSceneImportOrchestration(MayaTkTestCase):
             "materials": [
                 {
                     "name": "M_unclass",
-                    "fbx_material": "M_test",
-                    "objects": ["objA"],
+                    "family": "pbr",
+                    "maps": [],
                     "files": [self.tex],
+                    "objects": ["objA"],
+                    "carrier_material": "M_test",
                 },
             ],
         }
@@ -4827,15 +4836,18 @@ class TestSceneImportOrchestration(MayaTkTestCase):
                 # skip "M_test2" (a sibling entry's exact target).
                 {
                     "name": "M_test",
-                    "fbx_material": "M_test",
-                    "objects": ["objA"],
+                    "family": "pbr",
+                    "maps": [],
                     "files": [self.tex],
+                    "objects": ["objA"],
                 },
                 {
                     "name": "M_two",
-                    "fbx_material": "M_test2",
-                    "objects": ["objD"],
+                    "family": "pbr",
+                    "maps": [],
                     "files": [self.tex],
+                    "objects": ["objD"],
+                    "carrier_material": "M_test2",
                 },
             ],
         }
@@ -4906,9 +4918,10 @@ class TestSceneImportOrchestration(MayaTkTestCase):
             "materials": [
                 {
                     "name": "M_test",
-                    "fbx_material": "M_test",
-                    "objects": ["objA"],
+                    "family": "pbr",
+                    "maps": [],
                     "files": [self.tex],
+                    "objects": ["objA"],
                 },
             ],
             # Untextured materials get no entry, but they ARE listed here.
