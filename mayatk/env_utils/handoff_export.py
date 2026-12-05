@@ -169,6 +169,15 @@ class MayaExportMixin:
 
         return LightmapRecords.search_dirs()
 
+    def highlight_lights(self) -> List[Dict[str, Any]]:
+        """The lights a GLB build draws into the probe as highlights
+        (:class:`pythontk.PreviewBridge` hook): the read the Scene Exporter
+        hands its own build (:meth:`LightmapRecords.highlight_lights`), so a
+        preview draws the highlights the deliverable does."""
+        from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
+
+        return LightmapRecords.highlight_lights()
+
     #: What the USD carrier does with an instanced selection. USD leaves Maya FLAT
     #: (``exportInstances`` off -- see :class:`UsdUtils`: the native instancing
     #: collapses material export), so shape sharing does not survive the hop and

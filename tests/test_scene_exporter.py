@@ -8121,6 +8121,20 @@ class TestTexturePathPipeline(MayaTkTestCase):
         self.assertEqual([kw.get("lights") for kw in seen], [lights, lights])
         read.assert_called_once()
 
+    def test_the_preview_hands_its_build_the_lights_the_exporter_reads(self):
+        """The WebXR preview's GLB draws the highlights the exporter's does:
+        its bridge answers the deliverer's hook (``PreviewBridge.
+        highlight_lights``) with the same read (lightmaps 4 names no light).
+        Added: 2026-12-05 (the preview drew none)"""
+        from mayatk.env_utils.webxr_preview import WebXrPreview
+        from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
+
+        lights = [{"name": "key", "light": {"type": "SphereLight"}, "matrix": [0.0] * 16}]
+        with patch.object(LightmapRecords, "highlight_lights", return_value=lights) as read:
+            got = WebXrPreview.__new__(WebXrPreview).highlight_lights()
+        self.assertEqual(got, lights)
+        read.assert_called_once_with()
+
     def test_the_fbx_pass_is_handed_the_lights_the_bake_used(self):
         """The delivered FBX's probe gets its highlights from the same lights,
         in memory. Added: 2026-12-05"""
