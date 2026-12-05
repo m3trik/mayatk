@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-05 -- Fixed: a light build leaves the selection as it was (`light_utils/light_statements.py` `LightStatements.build`).** The light shape it made was left selected (`shadingNode` without `skipSelect`), so each bridge import changed the person's selection.
+  - Tests: `tests/test_light_statements.py` `test_a_build_leaves_the_selection_as_it_was` (a point and an Arnold disk; failed first): 30 passed; three unused names in the module removed (ruff F). The affected run over this batch's files: mayatk 27 modules, 2663 tests, 1 skipped, 2 failures in `test_light_rig` that are pythontk 329c152's; the material corpus 11 passed, the Unity e2e 41 passed, the samples 8 in sync.
+
 - **2026-12-05 -- Fixed: Scene Light Strength's tooltip says what it does, and the one-consumer guard names the lights applier (`env_utils/blender_bridge/parameters.py`; `tests/test_blender_bridge.py`).** The tooltip still described the removed watts guess: lights cross as measured, the value multiplies them, and 1.0 keeps the match with Maya's render. Two tooltips spell color and recolored. The guard that the import templates leave the appliers to `import_payload` named `_rebuild_lights(`, gone since `build_lights`; it names `build_lights(`, which matches both.
   - Tests: `test_template_replays_the_sidecar_through_the_shared_applier` passes; `tests/test_blender_bridge.py` 206 passed. The affected run over this batch's files: mayatk 27 modules, 2663 tests, 1 skipped, 2 failures in `test_light_rig` that are pythontk 329c152's; the material corpus 11 passed, the Unity e2e 41 passed, the samples 8 in sync.
 

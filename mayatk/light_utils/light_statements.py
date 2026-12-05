@@ -467,7 +467,7 @@ class _LightStatementsInternal(object):
             cmds.delete(drop)
         if keep:
             return keep
-        cmds.shadingNode(kind, asLight=True, parent=transform)
+        cmds.shadingNode(kind, asLight=True, parent=transform, skipSelect=True)
         made = [
             s
             for s in cmds.listRelatives(transform, shapes=True, fullPath=True) or []

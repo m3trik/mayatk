@@ -3,7 +3,6 @@
 """Tests for mayatk.light_utils.light_statements -- Maya's light read and build
 in UsdLux's terms (pythontk.LightStatement), through the factor table."""
 
-import math
 import unittest
 
 import maya.cmds as cmds
@@ -198,9 +197,9 @@ class TestRead(_LightCase):
         self.light("pointLight", name="kept")
         sky = cmds.shadingNode("aiSkyDomeLight", asLight=True)
         sky = cmds.rename(sky, "sky")
-        photo = cmds.rename(cmds.shadingNode("aiPhotometricLight", asLight=True), "ies")
+        cmds.rename(cmds.shadingNode("aiPhotometricLight", asLight=True), "ies")
         cyl = self.light("aiAreaLight", name="tube", aiTranslator="cylinder")
-        ambient = cmds.rename(cmds.shadingNode("ambientLight", asLight=True), "amb")
+        cmds.rename(cmds.shadingNode("ambientLight", asLight=True), "amb")
         pairs, notices = self.LS.read()
         self.assertEqual([p[0].rsplit("|", 1)[-1] for p in pairs], ["kept"])
         for name in ("sky", "ies", "tube", "amb"):
@@ -311,6 +310,20 @@ class TestBuild(_LightCase):
         self.assertEqual([cmds.nodeType(s) for s in self.shape_of(empty)], ["spotLight"])
         self.assertClose(cmds.getAttr(self.shape_of(empty)[0] + ".coneAngle"), 40.0)
         self.assertTrue(any("blender" in n for n in notices), notices)
+
+    def test_a_build_leaves_the_selection_as_it_was(self):
+        """REGRESSION (2026-12-05 review): the light shape a build made was
+        left selected, so each bridge import changed the person's selection."""
+        mine = cmds.polyCube(name="mine")[0]
+        cmds.select(mine, replace=True)
+        for kind, statement in (
+            ("pointLight", self.POINT),
+            ("aiAreaLight", {"type": "DiskLight", "intensity": 1e-4, "normalize": True, "radius": 0.1}),
+        ):
+            with self.subTest(kind=kind):
+                empty = cmds.createNode("transform", name="bare", skipSelect=True)
+                self.LS.build(empty, statement)
+                self.assertEqual(cmds.ls(selection=True, long=True), ["|mine"])
 
     def test_a_build_is_one_undo_step(self):
         cmds.undoInfo(state=True)
