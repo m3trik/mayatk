@@ -378,7 +378,7 @@ PARAMS: "dict[str, AttributeSpec]" = {
         default=DEFAULTS["INCLUDE_ENVIRONMENT"],
         tooltip=(
             "Light the bake's world from the scene's Arnold sky dome (aiSkyDomeLight):\n"
-            "its HDR image or flat colour, at the level Arnold renders it, turned the way\n"
+            "its HDR image or flat color, at the level Arnold renders it, turned the way\n"
             "the dome is. Off bakes the room's own lights without the world — the\n"
             "Lightmap Baker panel's Include Environment, same meaning.\n\n"
             "An Environment HDRI below wins over the dome. A hidden dome (unless\n"
@@ -430,13 +430,10 @@ PARAMS: "dict[str, AttributeSpec]" = {
         maximum=1000.0,
         decimals=3,
         tooltip=(
-            "Multiplier applied to the imported Maya lights' power before baking.\n\n"
-            "Maya intensity and Cycles watts are different units, and the FBX crossing\n"
-            "translates through both exporters' guesses — so the same rig can arrive far\n"
-            "too dim or blown out. Your relative brightnesses survive; this is the one\n"
-            "dial for the overall level. 1.0 leaves them exactly as imported.\n\n"
-            "The bake log reports each light's final power, so tune from that rather\n"
-            "than guessing."
+            "Multiplies the scene's lights in the bake.\n\n"
+            "Each light crosses as measured, so the bake matches Maya's render at\n"
+            "1.0. Change it to brighten or dim them all together. The bake log\n"
+            "lists each light's final power."
         ),
     ),
     "EMISSION_STRENGTH": AttributeSpec(
@@ -454,7 +451,7 @@ PARAMS: "dict[str, AttributeSpec]" = {
             "meshes). It is not free, though: emissive surfaces DO light a Cycles bake.\n"
             "Measured on a 61 m² office, the lens supplied ~15% of the room's light at\n"
             "2.0 and ~33% at 6.0 — illumination driven by a texture's exposure, which\n"
-            "cannot be aimed or re-coloured. 1.0 is Arnold's own weight for the map, so\n"
+            "cannot be aimed or recolored. 1.0 is Arnold's own weight for the map, so\n"
             "the Cycles bake matches Maya's Lightmap Baker; raise the lights instead."
         ),
     ),

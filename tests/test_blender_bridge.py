@@ -950,7 +950,7 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
             for applier in (
                 "_apply_texture_manifest(",
                 "_tag_maya_node_types(",
-                "_rebuild_lights(",
+                "build_lights(",  # ``MayaSceneImport.build_lights``, the lights applier
             ):
                 self.assertNotIn(applier, text, f"{name} re-sequences {applier}")
         text = (_TEMPLATE_DIR / "import.py").read_text(encoding="utf-8")
