@@ -1125,7 +1125,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
 
         manifest = ptk.HandoffManifest.read(payload_path)
         if manifest.refused:
-            # A hand-off from a toolkit newer than this one: a setup to fix,
+            # A hand-off from a toolkit newer or older than this one (the refusal
+            # names the side that updates): a setup to fix,
             # never a scene landed without what its manifest held.
             raise RuntimeError(manifest.refused)
         if via == "usd" and manifest.unreadable:
