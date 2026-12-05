@@ -228,6 +228,8 @@ DEFAULT_INCLUDE = {
     "mat_utils.bake_sets": ["BakeSourceSet", "LightmapExcludeSet", "LightmapIsolateSet"],
     "light_utils.lightmap_baker.lightmap_records": "LightmapRecords",
     "light_utils.light_rig": "LightRig",
+    # Maya's light read and build, in UsdLux's terms (pythontk.LightStatement).
+    "light_utils.light_statements": "LightStatements",
     "light_utils.light_layer_baker": "LightLayerBaker",
     # UI utils
     "ui_utils.calculator": "CalculatorController",
@@ -277,6 +279,11 @@ MOVED_NAMES = {
     "UsdUtils.author_lod_variants": ("pythontk.UsdLayers.author_lod_variants", "0.37.0"),
     "UsdUtils.expand_lod_variants": ("pythontk.UsdLayers.expand_lod_variants", "0.37.0"),
     "UsdUtils.skinning_methods": ("pythontk.UsdLayers.skinning_methods", "0.37.0"),
+    # A light crosses the bridge as one statement in UsdLux's terms (sidecar
+    # version 5, 2026-12-05): the factor table replaces the wattage anchor, and
+    # the lights a statement holds are the table's.
+    "BlenderBridge.WATTS_PER_INTENSITY": ("pythontk.LightFactors", "0.37.0"),
+    "BlenderBridge.LIGHT_TYPES": ("mayatk.LightStatements", "0.37.0"),
     # An alias of the manifest's own name that nothing read (2026-12-03).
     "BlenderSceneImport.SHOTS_SECTION": ("pythontk.HandoffManifest.SHOTS", "0.37.0"),
     # A shader template is a ``ptk.MaterialGraph`` document (2026-12-02): the

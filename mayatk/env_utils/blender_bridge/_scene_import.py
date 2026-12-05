@@ -49,6 +49,7 @@ unlike the reverse direction, the conversion is free and fast).
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import shutil
@@ -1176,6 +1177,17 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             lambda: self._apply_visibility_manifest(manifest_path, imported, via),
             best_effort=True,
         )
+        # Each light built once, by the adapter, on the node that arrived on its
+        # path -- whatever the importer made of it. Gated on the section being
+        # there, empty or not: an empty one still names the importer's lights
+        # that no statement claims.
+        plan.add(
+            None,
+            "Building the lights",
+            lambda: self._apply_lights(manifest, landed, carrier=via),
+            when=manifest.LIGHTS in manifest,
+            best_effort=True,
+        )
         # Memberships and claims name what every step above rebuilt. Gated on
         # either section the records ride (``pythontk.RecordTransfer``).
         plan.add(
@@ -1212,6 +1224,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                     "(Maya cannot undo an import, so a stop would leave half of it)."
                 )
 
+        # Each transform the import lands, by its path as the importer made it
+        # (``_landed_paths``): what the lights section's paths name.
+        landed: List[Tuple[Any, Tuple[str, ...]]] = []
         with CoreUtils.undo_disabled():
             report(0, f"Importing the {via.upper()}")
             ns = ""
@@ -1233,6 +1248,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                         material_names="shading_group",
                         conform=False,  # the conversion wrote it in this scene's frame
                     )
+                    # In the isolation namespace, before any replay renames,
+                    # merges or collapses: the prims' own names.
+                    landed = self._landed_paths(new_nodes)
                     # Empties -> correct node types, the USD way round: every
                     # Empty arrives SHAPELESS (Xform prims), so the point markers
                     # get their locator shapes back from the manifest's ``empties``
@@ -1240,6 +1258,7 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                     self._restore_usd_locators(new_nodes, manifest_path)
                 else:
                     new_nodes = self._import_fbx(maya_path, fbx_options)
+                    landed = self._landed_paths(new_nodes)
                     # Empties -> correct node types (the importer makes every FBX
                     # null a locator; see the method). The manifest's ``empties``
                     # section, when the conversion wrote one, overrides the
@@ -1785,6 +1804,145 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             + (f" ({len(ctx.notes)} note(s) above)." if ctx.notes else ".")
         )
         return ctx
+
+    @staticmethod
+    def _landed_paths(nodes: List[str]) -> List[Tuple[Any, Tuple[str, ...]]]:
+        """``(handle, path)`` for each transform among *nodes*: its DAG path as
+        the importer landed it, each name's namespace dropped (the USD route's
+        isolation namespace; an import namespace never travels), its handle
+        (``CoreUtils.node_handles``) tracking it through the renames, merges and
+        collapses the replay makes after."""
+        import maya.cmds as cmds
+
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        out = []
+        for node in cmds.ls(nodes, long=True, type="transform") or []:
+            handles = CoreUtils.node_handles([node])
+            if handles:
+                path = tuple(n.rsplit(":", 1)[-1] for n in node.split("|") if n)
+                out.append((handles[0], path))
+        return out
+
+    @staticmethod
+    def _orient_light(node: str, entry: Mapping[str, Any]) -> None:
+        """Turn *node* so its -Z is the entry's ``aim`` and its X its ``right``
+        (``ptk.LightTransfer``), from the sender's axes (``axis_up``) into this
+        scene's, keeping its world position and scale: the carrier lost the
+        light's rotation."""
+        import maya.cmds as cmds
+
+        def unit(v):
+            length = math.sqrt(sum(c * c for c in v)) or 1.0
+            return [c / length for c in v]
+
+        up = str(entry.get(ptk.LightTransfer.AXIS_UP) or "Y").upper()
+        here = cmds.upAxis(query=True, axis=True).upper()
+
+        def axes(v):
+            x, y, z = (float(c) for c in v)
+            if up == "Z" and here == "Y":
+                return [x, z, -y]
+            if up == "Y" and here == "Z":
+                return [x, -z, y]
+            return [x, y, z]
+
+        z = unit([-c for c in axes(entry[ptk.LightTransfer.AIM])])
+        right = entry.get(ptk.LightTransfer.RIGHT)
+        x = axes(right) if right else ([0.0, 1.0, 0.0] if abs(z[1]) < 0.9 else [1.0, 0.0, 0.0])
+        if not right:  # any X square to the aim: a roll the entry does not state
+            x = [x[1] * z[2] - x[2] * z[1], x[2] * z[0] - x[0] * z[2], x[0] * z[1] - x[1] * z[0]]
+        dot = sum(a * b for a, b in zip(x, z))
+        x = unit([a - dot * b for a, b in zip(x, z)])
+        y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]]
+        m = cmds.xform(node, query=True, matrix=True, worldSpace=True)
+        sx, sy, sz = (math.sqrt(sum(v * v for v in m[i : i + 3])) for i in (0, 4, 8))
+        cmds.xform(
+            node,
+            worldSpace=True,
+            matrix=[c * sx for c in x] + [0.0]
+            + [c * sy for c in y] + [0.0]
+            + [c * sz for c in z] + [0.0]
+            + list(m[12:15]) + [1.0],
+        )
+
+    def _apply_lights(
+        self,
+        manifest: Any,
+        landed: List[Tuple[Any, Tuple[str, ...]]],
+        carrier: str = "fbx",
+    ) -> int:
+        """Make each node the manifest's ``lights`` section names the light its
+        statement states (``LightStatements.build``); return how many statements
+        met their node (what was not built of them is in the notices).
+
+        Mirror of blendertk's lights build. Each entry's path, spelled by the
+        sender as its exporter writes the carrier, is spelled again as this
+        importer lands it (:meth:`_carrier_spelling`), and met with the
+        transform that landed on it (*landed*, :meth:`_landed_paths`; a name
+        Maya renamed on a clash with a node from before the import reads as the
+        name it took, ``_landed_as``) through ``ptk.LightTransfer.match``. So
+        each light is built once, keyed by its path, on both routes, whatever
+        the importer made of it; where the carrier lost its rotation the entry's
+        aim turns it first. Every notice is logged by name: a statement whose
+        node did not arrive, a light the importer made that no statement
+        claims, a light Maya cannot build.
+
+        Parameters:
+            manifest: The ``ptk.HandoffManifest``.
+            landed: ``(handle, path)`` for each transform the import landed.
+            carrier: ``"fbx"`` / ``"usd"`` -- how this importer spells names.
+        """
+        import maya.cmds as cmds
+
+        from mayatk.core_utils._core_utils import CoreUtils
+        from mayatk.light_utils._light_utils import LightUtils
+        from mayatk.light_utils.light_statements import LightStatements
+
+        transfer = ptk.LightTransfer
+        entries, notices = transfer.read(manifest)
+        spell = self._carrier_spelling(carrier)
+        entries = [
+            dict(e, **{transfer.PATH: [spell(str(n)) for n in e[transfer.PATH]]})
+            for e in entries
+        ]
+        nodes = CoreUtils.resolve_handles([h for h, _ in landed], drop_dead=False)
+        live = [n for n in nodes if n]
+        wanted = {name for e in entries for name in e[transfer.PATH]}
+        taken = self._taken_before(live)
+
+        def as_sent(name: str) -> str:
+            if name in wanted:
+                return name
+            hits = [w for w in wanted if self._landed_as(name, w, taken)]
+            return hits[0] if len(hits) == 1 else name
+
+        arrived = {
+            node: [as_sent(name) for name in path]
+            for node, (_h, path) in zip(nodes, landed)
+            if node
+        }
+        lit = set(LightUtils.all_lights())
+        lights = [
+            node
+            for node in arrived
+            if lit.intersection(
+                cmds.listRelatives(node, shapes=True, fullPath=True) or []
+            )
+        ]
+        match = transfer.match(entries, arrived, lights)
+        notices += match.notices
+        for node, entry in match.pairs:
+            if entry.get(transfer.AIM):
+                self._orient_light(node, entry)
+            _node, said = LightStatements.build(node, entry[transfer.LIGHT])
+            notices += said
+        for notice in notices:
+            self.logger.warning(notice)
+        self.logger.info(
+            f"Lights: {len(match.pairs)} of {len(entries)} statement(s) met their node."
+        )
+        return len(match.pairs)
 
     def _apply_shots_manifest(
         self, manifest_path: Optional[str], nodes: List[str], carrier: str = "fbx"

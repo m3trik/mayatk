@@ -2312,7 +2312,7 @@ class TestReturnLegVisibility(MayaTkTestCase):
     def _manifest(self, visibility):
         path = self.temp_path("return_visibility.fbx.manifest.json")
         with open(path, "w", encoding="utf-8") as fh:
-            json.dump({"version": 2, "visibility": visibility}, fh)
+            json.dump({"version": ptk.HandoffManifest.VERSION, "visibility": visibility}, fh)
         return path
 
     def test_the_producer_writes_mayas_own_convention(self):
@@ -2547,7 +2547,7 @@ class TestInstanceReplayOnTheFbxRoute(MayaTkTestCase):
     def _manifest(self, groups):
         path = self.temp_path("instances.fbx.manifest.json")
         with open(path, "w", encoding="utf-8") as fh:
-            json.dump({"version": 2, "format": "names", "instances": groups}, fh)
+            json.dump({"version": ptk.HandoffManifest.VERSION, "format": "names", "instances": groups}, fh)
         return path
 
     def test_a_payload_with_no_instances_section_is_not_warned_about(self):
@@ -2559,7 +2559,7 @@ class TestInstanceReplayOnTheFbxRoute(MayaTkTestCase):
         """
         path = self.temp_path("no_instances.fbx.manifest.json")
         with open(path, "w", encoding="utf-8") as fh:
-            json.dump({"version": 2, "materials": []}, fh)
+            json.dump({"version": ptk.HandoffManifest.VERSION, "materials": []}, fh)
         manifest = ptk.HandoffManifest.read(path.replace(".manifest.json", ""))
 
         self.assertFalse(manifest.carries(manifest.INSTANCES))
@@ -3636,7 +3636,7 @@ class TestApplySceneManifest(MayaTkTestCase):
         with open(manifest, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "version": 1,
+                    "version": ptk.HandoffManifest.VERSION,
                     "scene": {
                         "fps": 30.0,
                         "frame_start": 10,
@@ -3761,7 +3761,7 @@ class TestApplySceneData(_ShotsCase):
         clash = cmds.polyCube(name="Lamp1")[0]
         path = self._manifest(
             {
-                "version": 1,
+                "version": ptk.HandoffManifest.VERSION,
                 "shots": self._section(
                     ["Cube.001", "Lamp", "Ghost"],
                     keys={
@@ -3791,7 +3791,7 @@ class TestApplySceneData(_ShotsCase):
         cmds.setKeyframe(child, attribute="translateZ", t=24, v=1)
         path = self._manifest(
             {
-                "version": 1,
+                "version": ptk.HandoffManifest.VERSION,
                 "shots": self._section(
                     ["Root", "Child"],
                     keys={
@@ -3813,7 +3813,7 @@ class TestApplySceneData(_ShotsCase):
         from mayatk.anim_utils.shots._shots import ShotStore
 
         chair = cmds.polyCube(name="Chair_001")[0]
-        path = self._manifest({"version": 2, "shots": self._section(["Chair.001"])})
+        path = self._manifest({"version": ptk.HandoffManifest.VERSION, "shots": self._section(["Chair.001"])})
         BlenderSceneImport()._apply_scene_data(path, [chair], carrier="usd")
         self.assertEqual(ShotStore.active().shots[0].objects, cmds.ls(chair, long=True))
 
@@ -3831,7 +3831,7 @@ class TestApplySceneData(_ShotsCase):
         MatUtils.assign_mat([f"{dotted}.f[0]", f"{dotted}.f[2]"], copy)
         path = self._manifest(
             {
-                "version": 2,
+                "version": ptk.HandoffManifest.VERSION,
                 "records": {
                     ptk.SceneRecords.EMISSIVE_REGISTRY.key: {
                         "copies": {
@@ -3854,7 +3854,7 @@ class TestApplySceneData(_ShotsCase):
         """``_apply_shots_manifest`` stays for the templates of an earlier release
         that call it across the package boundary."""
         chair = cmds.polyCube(name="Chair_001")[0]
-        path = self._manifest({"version": 2, "shots": self._section(["Chair.001"])})
+        path = self._manifest({"version": ptk.HandoffManifest.VERSION, "shots": self._section(["Chair.001"])})
         self.assertEqual(
             BlenderSceneImport()._apply_shots_manifest(path, [chair], carrier="usd"), 1
         )
@@ -3868,7 +3868,7 @@ class TestApplySceneData(_ShotsCase):
             engine._apply_shots_manifest(os.path.join(self.tmp, "nope.json"), []), 0
         )
         self.assertEqual(
-            engine._apply_shots_manifest(self._manifest({"version": 1}), []), 0
+            engine._apply_shots_manifest(self._manifest({"version": ptk.HandoffManifest.VERSION}), []), 0
         )
         self.assertEqual(ShotStore.active().shots, [])
 
@@ -3900,7 +3900,7 @@ class TestSceneImportShots(_ShotsCase):
         from mayatk.anim_utils.shots._shots import ShotStore
 
         _StubbedImport.calls["manifest"] = {
-            "version": 1,
+            "version": ptk.HandoffManifest.VERSION,
             "materials": [],
             "shots": self._section(
                 ["objS"], keys={"objS": {"translateX": [[24.0, 0, "end"]]}}
@@ -3920,7 +3920,7 @@ class TestSceneImportShots(_ShotsCase):
         from mayatk.anim_utils.shots._shots import ShotStore
 
         _StubbedImport.calls["manifest"] = {
-            "version": 1,
+            "version": ptk.HandoffManifest.VERSION,
             "materials": [],
             "shots": self._section(["objS"]),
         }
@@ -4367,7 +4367,7 @@ class TestSceneImportOrchestration(MayaTkTestCase):
 
     def test_full_orchestration(self):
         _StubbedImport.calls["manifest"] = {
-            "version": 1,
+            "version": ptk.HandoffManifest.VERSION,
             "materials": [
                 # Primary path: SG-level member transfer (per-face preserved).
                 {
@@ -4602,11 +4602,14 @@ class TestSceneImportOrchestration(MayaTkTestCase):
         )
         self.assertEqual(_StubbedImport.calls["created"], [((packed,), "M_test", [color], "open_pbr")])
 
-    def test_an_older_entrys_slot_for_a_file_no_name_places_is_a_stated_map(self):
+    def test_a_manifest_older_than_this_reader_reads_is_refused(self):
+        """An older sidecar (its entries an older shape, its lights in other
+        units) is refused, naming the range, and nothing is built from it."""
         (silent,) = self._files("mtk_entry_product.png")
-        self._apply(
+        older = ptk.HandoffManifest.OLDEST - 1
+        said = self._apply(
             {
-                "version": 2,
+                "version": older,
                 "materials": [
                     {
                         "name": "M_test",
@@ -4618,10 +4621,10 @@ class TestSceneImportOrchestration(MayaTkTestCase):
                 ],
             }
         )
-        self.assertEqual(
-            _StubbedImport.calls["created"],
-            [((), "M_test", [{"channel": "baseColor", "file": silent}], "stingray")],
-        )
+        self.assertNotIn("created", _StubbedImport.calls)
+        log = "\n".join(said)
+        self.assertIn(f"version {older}", log)
+        self.assertIn(f"{ptk.HandoffManifest.OLDEST} to {ptk.HandoffManifest.VERSION}", log)
 
     def test_a_manifest_of_a_version_this_reader_does_not_know_is_refused(self):
         said = self._apply(
@@ -4648,7 +4651,7 @@ class TestSceneImportOrchestration(MayaTkTestCase):
         with open(manifest_path, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "version": 1,
+                    "version": ptk.HandoffManifest.VERSION,
                     "materials": [
                         {
                             "name": "M_test",
@@ -4686,7 +4689,7 @@ class TestSceneImportOrchestration(MayaTkTestCase):
             "files": [self.tex],
         }
         with open(manifest_path, "w", encoding="utf-8") as fh:
-            json.dump({"version": 1, "materials": [entry]}, fh)
+            json.dump({"version": ptk.HandoffManifest.VERSION, "materials": [entry]}, fh)
         try:
             _StubbedImport()._apply_texture_manifest(
                 manifest_path, nodes, carrier="usd"
@@ -4718,7 +4721,7 @@ class TestSceneImportOrchestration(MayaTkTestCase):
         with open(manifest_path, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "version": 1,
+                    "version": ptk.HandoffManifest.VERSION,
                     "materials": [
                         {
                             "name": "M_test",
@@ -4756,7 +4759,7 @@ class TestSceneImportOrchestration(MayaTkTestCase):
         with open(manifest_path, "w", encoding="utf-8") as fh:
             json.dump(
                 {
-                    "version": 1,
+                    "version": ptk.HandoffManifest.VERSION,
                     "materials": [
                         {
                             # Names the material that objA's OTHER slot still uses.
@@ -4780,7 +4783,7 @@ class TestSceneImportOrchestration(MayaTkTestCase):
 
     def test_unclassified_entry_keeps_fbx_material(self):
         _StubbedImport.calls["manifest"] = {
-            "version": 1,
+            "version": ptk.HandoffManifest.VERSION,
             "materials": [
                 {
                     "name": "M_unclass",
@@ -4817,7 +4820,7 @@ class TestSceneImportOrchestration(MayaTkTestCase):
             return nodes
 
         _StubbedImport.calls["manifest"] = {
-            "version": 1,
+            "version": ptk.HandoffManifest.VERSION,
             "materials": [
                 # No exact SG match ("M_test1" only) -> suffix path, which must
                 # skip "M_test2" (a sibling entry's exact target).
@@ -4898,7 +4901,7 @@ class TestSceneImportOrchestration(MayaTkTestCase):
             return nodes
 
         _StubbedImport.calls["manifest"] = {
-            "version": 1,
+            "version": ptk.HandoffManifest.VERSION,
             "materials": [
                 {
                     "name": "M_test",
@@ -4931,7 +4934,7 @@ class TestSceneImportOrchestration(MayaTkTestCase):
         )
 
     def test_conversion_cache(self):
-        _StubbedImport.calls["manifest"] = {"version": 1, "materials": []}
+        _StubbedImport.calls["manifest"] = {"version": ptk.HandoffManifest.VERSION, "materials": []}
         _StubbedImport.calls["import_result"] = lambda: []
 
         _StubbedImport().import_scene(self.src, via="fbx")
@@ -4950,7 +4953,7 @@ class TestSceneImportOrchestration(MayaTkTestCase):
         )
 
     def test_failure_keeps_intermediate_fbx(self):
-        _StubbedImport.calls["manifest"] = {"version": 1, "materials": []}
+        _StubbedImport.calls["manifest"] = {"version": ptk.HandoffManifest.VERSION, "materials": []}
 
         def boom():
             raise RuntimeError("import boom")
@@ -5245,7 +5248,7 @@ class TestUsdInstanceReplayStrict(MayaTkTestCase):
         shadingMode="none",
     )
 
-    def _manifest(self, path, groups, version=2, fmt="names"):
+    def _manifest(self, path, groups, version=ptk.HandoffManifest.VERSION, fmt="names"):
         with open(path, "w", encoding="utf-8") as fh:
             json.dump({"version": version, "format": fmt, "instances": groups}, fh)
 
@@ -5409,7 +5412,7 @@ class TestUsdInstanceReplayStrict(MayaTkTestCase):
         cmds.polyCube(name="Chair_001")
         mpath = os.path.join(tempfile.gettempdir(), "mtk_strict_nofmt.manifest.json")
         with open(mpath, "w", encoding="utf-8") as fh:
-            json.dump({"version": 2, "instances": [["Chair_001"]]}, fh)
+            json.dump({"version": ptk.HandoffManifest.VERSION, "instances": [["Chair_001"]]}, fh)
         try:
             with self.assertRaises(RuntimeError):
                 BlenderSceneImport()._apply_instance_manifest(
@@ -5669,7 +5672,7 @@ class TestUsdInstanceReplayStrict(MayaTkTestCase):
             self.assertNotIn("ran", baked, "the bake must not run without the sidecar")
 
             with open(usd + ".manifest.json", "w", encoding="utf-8") as fh:
-                json.dump({"version": 2, "format": "names", "instances": []}, fh)
+                json.dump({"version": ptk.HandoffManifest.VERSION, "format": "names", "instances": []}, fh)
             out = Stub().bake_scene(src, via="usd", use_cache=False, project=project)
             self.assertTrue(baked.get("ran"))
             self.assertTrue(out.endswith(".ma"))
@@ -6431,7 +6434,7 @@ class TestRestoreUsdLocators(MayaTkTestCase):
         path = os.path.join(self.tmp, "x.usd.manifest.json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(
-                {"version": 2, "format": "names", "instances": [], "empties": empties},
+                {"version": ptk.HandoffManifest.VERSION, "format": "names", "instances": [], "empties": empties},
                 fh,
             )
         return path
@@ -6628,7 +6631,7 @@ class TestUsdContainerSkeletons(MayaTkTestCase):
         skeleton("/root_skel", "root_jnt", (5.0, 6.0, 7.0))
         stage.GetRootLayer().Save()
         with open(path + ".manifest.json", "w", encoding="utf-8") as fh:
-            json.dump({"version": 2, "format": "names", "instances": []}, fh)
+            json.dump({"version": ptk.HandoffManifest.VERSION, "format": "names", "instances": []}, fh)
         return path
 
     @staticmethod
@@ -6789,7 +6792,7 @@ class TestPayloadSectionPlan(MayaTkTestCase):
         )
 
     def test_a_carried_section_is_admitted_and_counted(self):
-        self._sidecar({"version": 1, "shots": self._shots_section()})
+        self._sidecar({"version": ptk.HandoffManifest.VERSION, "shots": self._shots_section()})
         seen = self._reports()
         # The shots section lands through the scene-data step (shots and every
         # other portable record, 2026-09-19).
@@ -6800,12 +6803,12 @@ class TestPayloadSectionPlan(MayaTkTestCase):
         )
 
     def test_an_absent_section_is_not_counted(self):
-        self._sidecar({"version": 1, "materials": []})
+        self._sidecar({"version": ptk.HandoffManifest.VERSION, "materials": []})
         seen = self._reports()
         self.assertTrue(all(t == 2 for _, t, _ in seen))
 
     def test_the_option_gate_drops_a_carried_section(self):
-        self._sidecar({"version": 1, "shots": self._shots_section()})
+        self._sidecar({"version": ptk.HandoffManifest.VERSION, "shots": self._shots_section()})
         self.assertIn(
             "Landing the scene data", [m for _, _, m in self._reports()]
         )  # the label this gate must remove -- a vacuous check otherwise
@@ -6815,14 +6818,14 @@ class TestPayloadSectionPlan(MayaTkTestCase):
     def test_the_clock_is_not_section_gated(self):
         """With no ``scene`` section the applier falls back to the payload's own
         time setup, so *adopt_scene* alone must admit the step."""
-        self._sidecar({"version": 1, "materials": []})
+        self._sidecar({"version": ptk.HandoffManifest.VERSION, "materials": []})
         labels = [m for _, _, m in self._reports(adopt_scene=True)]
         self.assertIn("Adopting the scene clock", labels)
 
     def test_sections_run_in_the_declared_order(self):
         self._sidecar(
             {
-                "version": 1,
+                "version": ptk.HandoffManifest.VERSION,
                 "shots": self._shots_section(),
                 "rig": {"graph": {}, "plan": {}},
             }
@@ -6835,7 +6838,7 @@ class TestPayloadSectionPlan(MayaTkTestCase):
         )
 
     def test_a_failed_section_is_logged_and_never_costs_the_import(self):
-        self._sidecar({"version": 1, "shots": self._shots_section()})
+        self._sidecar({"version": ptk.HandoffManifest.VERSION, "shots": self._shots_section()})
 
         def boom(*a, **k):
             raise RuntimeError("section blew up")
@@ -7446,6 +7449,82 @@ class TestGltfFallbackImportsInMaya(MayaTkTestCase):
         bbox = cmds.exactWorldBoundingBox(tri[0])
         self.assertAlmostEqual(bbox[3] - bbox[0], 100.0, places=3)
         self.assertEqual(cmds.polyEvaluate(tri[0], face=True), 1)
+
+
+class TestLightsBuildFromTheirStatements(MayaTkTestCase):
+    """The return leg's ``lights`` section (``ptk.LightTransfer``): each node that
+    landed on an entry's path is made that entry's light, once, by
+    ``LightStatements.build``, whatever the importer made of it."""
+
+    @staticmethod
+    def _entry(path, light, **turn):
+        return ptk.LightTransfer.entry(path, light, **turn)
+
+    def _landed(self, *nodes):
+        return BlenderSceneImport._landed_paths(cmds.ls(list(nodes), long=True))
+
+    def test_each_node_on_a_path_becomes_its_light_and_strays_are_named(self):
+        rig = cmds.group(empty=True, name="rig")
+        lamp = cmds.spaceLocator(name="Lamp")[0]  # the FBX importer's null
+        lamp = cmds.parent(lamp, rig)[0]
+        sun = cmds.rename(cmds.shadingNode("pointLight", asLight=True), "Sun")
+        stray = cmds.rename(cmds.shadingNode("pointLight", asLight=True), "Stray")
+        dotted = cmds.createNode("transform", name="lampFBXASC046001")
+        landed = self._landed(rig, "|rig|Lamp", sun, stray, dotted)
+        point = {"type": "SphereLight", "intensity": 4e-4, "normalize": True,
+                 "radius": 0.05}
+        manifest = {"lights": [
+            self._entry(["rig", "Lamp"], point),
+            self._entry(["Sun"], {"type": "DistantLight", "intensity": 3.0,
+                                  "normalize": True, "angle": 0.5}),
+            # Blender's name, as Maya's FBX importer spells it.
+            self._entry(["lamp.001"], point),
+            self._entry(["Gone"], point),
+        ]}
+        engine = BlenderSceneImport()
+        with self.assertLogs(engine.logger, level="WARNING") as caught:
+            met = engine._apply_lights(manifest, landed, carrier="fbx")
+        self.assertEqual(met, 3)
+
+        def kinds(node):
+            return [cmds.nodeType(s) for s in cmds.listRelatives(node, shapes=True) or []]
+
+        self.assertEqual(kinds("|rig|Lamp"), ["pointLight"])
+        self.assertEqual(kinds("|Sun"), ["directionalLight"])
+        self.assertEqual(kinds("|lampFBXASC046001"), ["pointLight"])
+        self.assertAlmostEqual(cmds.getAttr("|Sun|SunShape.intensity"), 3.0)
+        said = " | ".join(caught.output)
+        self.assertIn("Gone", said)  # a statement whose node did not arrive
+        self.assertIn("Stray", said)  # a light no statement claims
+        self.assertEqual(kinds("|Stray"), ["pointLight"], "left as imported")
+
+    def test_an_aim_turns_the_node_from_the_senders_axes(self):
+        """Where the carrier lost the light's rotation, its aim and roll ride the
+        entry in the sender's axes: Blender's Z-up straight down is Maya's -Y."""
+        node = cmds.createNode("transform", name="Key")
+        cmds.setAttr(node + ".scale", 2, 2, 2)
+        manifest = {"lights": [self._entry(
+            ["Key"],
+            {"type": "SphereLight", "intensity": 4e-4, "normalize": True, "radius": 0.0,
+             "treatAsPoint": True},
+            aim=[0.0, 0.0, -1.0], right=[1.0, 0.0, 0.0], axis_up="Z",
+        )]}
+        BlenderSceneImport()._apply_lights(manifest, self._landed(node), carrier="fbx")
+        m = cmds.xform("|Key", query=True, matrix=True, worldSpace=True)
+        aim = [-v / 2.0 for v in m[8:11]]
+        for got, want in zip(aim, (0.0, -1.0, 0.0)):
+            self.assertAlmostEqual(got, want, places=5)
+        for got, want in zip(m[0:3], (2.0, 0.0, 0.0)):
+            self.assertAlmostEqual(got, want, places=5)
+
+    def test_a_landed_path_drops_the_import_namespace(self):
+        cmds.namespace(add="_usd_pull")
+        top = cmds.group(empty=True, name="_usd_pull:root")
+        child = cmds.createNode("transform", name="_usd_pull:Light", parent=top)
+        landed = dict(
+            (path, h) for h, path in BlenderSceneImport._landed_paths(cmds.ls([top, child], long=True))
+        )
+        self.assertIn(("root", "Light"), landed)
 
 
 if __name__ == "__main__":

@@ -267,6 +267,57 @@ class TestLightRigPayload(unittest.TestCase):
         self.assertEqual(self.LightRig.diff(a, b), [])
 
 
+def _v1_maya() -> dict:
+    """The version 1 upgrade's Maya maps (``light_rig_v1.json``, beside the payload)."""
+    import json
+    import sys
+    from pathlib import Path
+
+    here = Path(sys.modules[ptk.LightRigPayload.__module__].__file__)
+    data = json.loads(here.with_name("light_rig_v1.json").read_text(encoding="utf-8"))
+    return data["hosts"]["maya"]
+
+
+class TestTheVersion1UpgradeReadsThisBinding(MayaTkTestCase):
+    """A version 1 rig upgrades as this binding built it: the upgrade's Maya maps
+    are its tables, and each default it assumes is a fresh Maya light's."""
+
+    def test_its_maps_are_the_bindings_tables(self):
+        from mayatk.light_utils.light_rig import LightRig
+
+        maya = _v1_maya()
+        self.assertEqual(maya["neutral_types"], LightRig.HOST_TYPES)
+        self.assertEqual(maya["neutral_settings"], LightRig.HOST_SETTINGS)
+        kelvin = (maya["kelvin"]["switch"], maya["kelvin"]["temperature"])
+        self.assertEqual(kelvin, tuple(LightRig.KELVIN_ATTRS))
+
+    @unittest.skipUnless(_arnold_loadable(), "Arnold (mtoa) plugin not available")
+    def test_each_default_it_assumes_is_a_fresh_lights(self):
+        maya = _v1_maya()
+        checked = 0
+        for kind in maya["neutral_types"].values():
+            if kind == "aiPhotometricLight":
+                continue  # refused by the upgrade: its defaults are never read
+            shape = cmds.listRelatives(
+                cmds.shadingNode(kind, asLight=True), shapes=True, fullPath=True
+            )[0]
+            for attr, default in maya["inputs"].values():
+                if not cmds.attributeQuery(attr, node=shape, exists=True):
+                    continue
+                value = cmds.getAttr(f"{shape}.{attr}")
+                value = list(value[0]) if isinstance(value, list) else value
+                with self.subTest(light=kind, attr=attr):
+                    if isinstance(default, list):
+                        for got, want in zip(value, default):
+                            self.assertAlmostEqual(got, want, places=6)
+                    else:
+                        self.assertAlmostEqual(float(value), float(default), places=6)
+                checked += 1
+            temperature = cmds.getAttr(f"{shape}.{maya['kelvin']['temperature']}")
+            self.assertAlmostEqual(temperature, maya["kelvin"]["default"])
+        self.assertGreater(checked, 20)
+
+
 @unittest.skipUnless(_arnold_loadable(), "Arnold (mtoa) plugin not available")
 class TestLightRig(MayaTkTestCase):
     """The scene half: capture, apply, swap back, the library."""

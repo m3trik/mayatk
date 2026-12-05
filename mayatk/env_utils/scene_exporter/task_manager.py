@@ -158,7 +158,38 @@ class TaskManager(
             getattr(self.logger, "success", self.logger.info)(
                 f"GLB created: {glb_path}"
             )
+        left_out = self._lights_left_out()
+        if left_out:
+            getattr(self.logger, "notice", self.logger.info)(
+                f"{os.path.basename(glb_path)} carries no light: left out "
+                f"{', '.join(left_out)}."
+            )
         return glb_path
+
+    def _lights_left_out(self) -> list:
+        """The lights a delivered GLB leaves out, by name: every light in the
+        export set, its subtree included.
+
+        A delivered GLB carries no light (the FBX it is built from is written
+        without them, ``FBXExportLights`` off); the scene's lights reach it
+        through its lightmaps. Named once per file, so the leaving out is never
+        silent.
+        """
+        from mayatk.light_utils._light_utils import LightUtils
+
+        roots = cmds.ls(self.objects or [], long=True) or []
+        if not roots:
+            return []
+        below = set(roots)
+        below.update(
+            cmds.listRelatives(roots, allDescendents=True, fullPath=True) or []
+        )
+        names = []
+        for shape in LightUtils.all_lights():
+            parent = (cmds.listRelatives(shape, parent=True, fullPath=True) or [None])[0]
+            if shape in below or parent in below:
+                names.append((cmds.ls(parent or shape) or [shape])[0])
+        return list(dict.fromkeys(names))
 
     # ------------------------------------------------------------------
     # Scene-data sidecar — delegates to SceneDataSidecar

@@ -8029,6 +8029,28 @@ class TestTexturePathPipeline(MayaTkTestCase):
             self.tm.create_glb(fbx_path="ignored.fbx")
         self.assertEqual(seen.get("lightmap_dirs"), [maps])
 
+    def test_a_glb_names_each_light_it_leaves_out_once(self):
+        """A delivered GLB carries no light (its FBX is written without them):
+        each light of the export set is named, once per file, so nothing is
+        left out silently; a light outside the set is not the file's."""
+        fake_glb = os.path.join(self.temp_dir, "lit.glb")
+        with open(fake_glb, "wb") as fh:
+            fh.write(b"GLBDATA")
+        group = cmds.group(self.cube, name="lit_module")
+        key = cmds.rename(cmds.shadingNode("pointLight", asLight=True), "lit_key")
+        cmds.parent(key, group)
+        cmds.rename(cmds.shadingNode("spotLight", asLight=True), "elsewhere")
+        self.tm.objects = [group]
+        with (
+            patch.object(ptk.GlbPipeline, "build", return_value={"glb": fake_glb}),
+            self.assertLogs(self.tm.logger, level="DEBUG") as caught,
+        ):
+            self.assertEqual(self.tm.create_glb(fbx_path="ignored.fbx"), fake_glb)
+        named = [line for line in caught.output if "carries no light" in line]
+        self.assertEqual(len(named), 1, caught.output)
+        self.assertIn("lit_key", named[0])
+        self.assertNotIn("elsewhere", named[0])
+
     def test_create_glb_runs_texture_delivery_last(self):
         """The stamped format overrides the shared web-delivery container while
         leaving its ceiling in place; a delivery failure fails the deliverable
