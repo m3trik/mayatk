@@ -178,6 +178,70 @@ class TestBlenderTemplates(unittest.TestCase):
         self.assertGreaterEqual(collectors, 2, "the FBX and USD templates' collectors")
 
 
+class TestClassConstants(unittest.TestCase):
+    """A class constant read off a heavy pythontk class in its class body loads
+    that class with every import of its module: ``ptk.MeshConvert`` brings the
+    mesh converter and numpy (0.2 s and more). Such a constant reads its
+    contract's lighter home, or restates the literal, held here."""
+
+    _RESTATED = {
+        (
+            "light_utils/lightmap_baker/lightmap_records.py",
+            "LightmapRecords",
+            "LIGHTMAP_INFO_ATTR",
+        ): lambda: ptk.MeshConvert.LIGHTMAP_INFO_KEY,
+    }
+    _LIGHT = (
+        "mayatk.light_utils.lightmap_baker.lightmap_records",
+        "mayatk.mat_utils.render_opacity.render_effects",
+    )
+
+    def test_each_restated_constant_is_its_declarations_literal(self):
+        """Added: 2026-12-05"""
+        for (rel, owner, attr), declared in self._RESTATED.items():
+            tree = ast.parse((_PKG / rel).read_text(encoding="utf-8"))
+            found = [
+                _text(node.value)
+                for cls in ast.walk(tree)
+                if isinstance(cls, ast.ClassDef) and cls.name == owner
+                for node in cls.body
+                if isinstance(node, (ast.Assign, ast.AnnAssign))
+                and attr
+                in {
+                    getattr(t, "id", None)
+                    for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
+                }
+            ]
+            with self.subTest(constant=f"{owner}.{attr}"):
+                self.assertEqual(found, [declared()])
+
+    def test_importing_their_modules_loads_no_mesh_converter(self):
+        """REGRESSION (2026-12-05 review): ``LightmapRecords`` and
+        ``RenderEffects`` read ``ptk.MeshConvert`` in their class bodies.
+        Each module is imported in a fresh interpreter. Added: 2026-12-05"""
+        import os
+        import subprocess
+        import sys
+
+        probe = (
+            "import importlib, sys; importlib.import_module(sys.argv[1]); "
+            "print('pythontk.file_utils.mesh_convert._mesh_convert' in sys.modules)"
+        )
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+        for module in self._LIGHT:
+            run = subprocess.run(
+                [sys.executable, "-c", probe, module],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=300,
+            )
+            with self.subTest(module=module):
+                self.assertEqual(
+                    run.stdout.strip().splitlines()[-1:], ["False"], run.stderr[-2000:]
+                )
+
+
 class TestPainterOps(unittest.TestCase):
     """The Painter client against the plugin's registered ops."""
 

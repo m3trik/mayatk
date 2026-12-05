@@ -495,8 +495,9 @@ class RenderEffects(ptk.LoggingMixin):
 
     #: FBX user property stamped on every proxy; the GLB conversion strips
     #: nodes carrying it (``MeshConvert.strip_glb_curve_proxies``) and the
-    #: Unity importer rebinds and deletes them.
-    PROXY_MARKER = ptk.MeshConvert.CURVE_PROXY_MARKER
+    #: Unity importer rebinds and deletes them. Read off its contract, not
+    #: ``ptk.MeshConvert``, which would load the mesh converter with this module.
+    PROXY_MARKER = ptk.SceneRecords.TRANSPORT.marker
     #: ``<node leaf>__<channel>``: the Unity importer parses the parent path
     #: and the channel name off the leaf (``ptk.SceneRecords.TRANSPORT``).
     PROXY_SEPARATOR = ptk.SceneRecords.TRANSPORT.separator

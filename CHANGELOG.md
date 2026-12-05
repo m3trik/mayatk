@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-05 -- Changed: importing `LightmapRecords` or `RenderEffects` no longer loads the mesh converter (`light_utils/lightmap_baker/lightmap_records.py` `LightmapRecords.LIGHTMAP_INFO_ATTR`; `mat_utils/render_opacity/render_effects.py` `RenderEffects.PROXY_MARKER`).** Each class body read `ptk.MeshConvert`, which imports the mesh converter and numpy with it: with the module's other imports loaded, 178 to 254 ms in the workspace Python and 333 to 497 ms in mayapy for the records, 113 to 163 ms for the effects (five fresh processes each). The records restate `lightmapInfo`, as blendertk's twin does, held to `ptk.MeshConvert.LIGHTMAP_INFO_KEY`; the effects read the curve-proxy marker off its contract, `ptk.SceneRecords.TRANSPORT.marker`.
+  - Tests: `tests/mock_tests/test_restated_names.py` `TestClassConstants` (the literal against its declaration; each module imported in a fresh interpreter loads no mesh converter: failed first for both). The affected run: mayatk 38 modules, 3820 tests, 0 failures, 37 skipped; the Unity e2e 41 passed, the samples 8 in sync.
+
 - **2026-12-05 -- Fixed: a light build leaves the selection as it was (`light_utils/light_statements.py` `LightStatements.build`).** The light shape it made was left selected (`shadingNode` without `skipSelect`), so each bridge import changed the person's selection.
   - Tests: `tests/test_light_statements.py` `test_a_build_leaves_the_selection_as_it_was` (a point and an Arnold disk; failed first): 30 passed; three unused names in the module removed (ruff F). The affected run over this batch's files: mayatk 27 modules, 2663 tests, 1 skipped, 2 failures in `test_light_rig` that are pythontk 329c152's; the material corpus 11 passed, the Unity e2e 41 passed, the samples 8 in sync.
 
