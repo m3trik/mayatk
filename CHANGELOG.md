@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-05 -- Fixed: a light no statement holds is left out of the read by name (`light_utils/light_statements.py` `LightStatements.read`).** The read stated a light whose values `ptk.LightStatement.validate` refuses (a driven intensity gone to infinity, or NaN), and `ptk.LightTransfer.entry` then raised, so one such light aborted a bridge send, and failed the USD light pass for every light. The read now validates each statement, as the build does, and says which light was not stated and why.
+  - Tests: `tests/test_light_statements.py` `test_a_light_no_statement_holds_is_named_and_not_stated` failed without the check (both lights stated); with `test_usd_lights`, 42 passed.
+
 - **2026-12-05 -- Fixed: a kelvin light at or below about 1500 K is read and built in an ACEScg scene (`light_utils/light_statements.py` `LightStatements.read`, `build`).** Its private `_kelvin_color` divided the rendered color by USD's blackbody, whose blue is 0 there, so reading such a light (the USD light pass, the bridge sidecar) or building one (a version 1 rig of 1000 K, which pythontk now upgrades) raised ZeroDivisionError. Both call `ptk.LightFactors.kelvin_color`, which states that channel as 1.0; `_kelvin_color` is gone.
   - Tests: `tests/test_light_statements.py` `test_a_kelvin_whose_blackbody_has_no_blue_is_stated_in_acescg` (ZeroDivisionError) and `test_a_kelvin_whose_blackbody_has_no_blue_builds_as_arnolds_own` failed first; with `test_light_rig`, 80 passed.
 

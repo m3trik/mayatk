@@ -735,8 +735,16 @@ class LightStatements(_LightStatementsInternal):
                     )
                     continue
                 statement = cls._read_one(transform, shape, space, notices)
-                if statement is not None:
-                    out[transform] = statement
+                if statement is None:
+                    continue
+                checked = ptk.LightStatement.validate(statement)
+                if not checked.ok:  # a plate scaled to no area, say
+                    notices.append(
+                        f"The light {cls._name(transform)} was not stated: "
+                        f"{'; '.join(checked.errors)}."
+                    )
+                    continue
+                out[transform] = statement
         return list(out.items()), notices
 
     @classmethod

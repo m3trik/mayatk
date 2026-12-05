@@ -199,6 +199,16 @@ class TestRead(_LightCase):
         self.assertClose([c * b for c, b in zip(s["color"][:2], bb[:2])], list(rendered[:2]), rel=1e-6)
         self.assertEqual(s["color"][2], 1.0)
 
+    def test_a_light_no_statement_holds_is_named_and_not_stated(self):
+        # A driven intensity gone to infinity: a sender's entry would refuse
+        # it and abort the send, so the read leaves it out by name. (A plate
+        # scaled to 0 is no case here: Maya's matrix clamps it to 1e-12.)
+        kept = self.light("pointLight", name="kept")
+        hot = self.light("pointLight", name="hot", intensity=float("inf"))
+        pairs, notices = self.LS.read([kept, hot])
+        self.assertEqual([p for p, _ in pairs], [cmds.ls(kept, long=True)[0]], notices)
+        self.assertTrue(any("hot" in n and "not stated" in n for n in notices), notices)
+
     def test_a_color_outside_rec709_is_kept_unclamped_and_named(self):
         cmds.colorManagementPrefs(edit=True, renderingSpaceName="ACEScg")
         s, notices = self.stated(self.light("pointLight", name="redLight", color=(1, 0, 0)))
