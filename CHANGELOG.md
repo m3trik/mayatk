@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-05 -- Fixed: a coplanar plate aims down in a Z-up scene (`light_utils/_light_utils.py` `LightUtils._solve_plate`).** `lights_from_geometry` broke the tie of a plate lying in the plane of the scene's center (a ceiling grid with no floor) by "down" along Y, hard-coded, so in a Z-up scene each such light aimed at the ceiling. The tie now reads the scene's up axis (`cmds.upAxis`).
+  - Tests: `tests/test_light_utils.py` `test_a_coplanar_ceiling_grid_aims_down_in_a_z_up_scene` failed first (aimed +1.0 along Z); the module 40 passed.
+
 - **2026-12-05 -- Fixed: a light layer names each light its version 1 upgrade leaves out (`light_utils/light_layer_baker.py` `LightLayerBaker.bake`, `_canonical`).** Since pythontk 329c152 the upgrade leaves out a light the statement does not hold yet (a gobo, filters, a photometric light) and names it in its notice, where it refused the whole layer; the baker dropped that notice, so the light went missing unsaid. The bake logs it and returns it in the layer's `notices` (the job's submitter reads the result, as `LookMatch.to_rig` keeps `source.notices`); a layer whose every light was left out is refused with it, where it baked as an emission layer, the room unlit.
   - Tests: `tests/test_light_layer_baker.py` `test_a_light_its_upgrade_leaves_out_is_named`, `test_a_layer_whose_every_light_is_left_out_is_refused_naming_them` (both failed first): 17 passed, the affected run.
 

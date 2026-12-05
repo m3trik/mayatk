@@ -709,17 +709,18 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
         is exact and needs no ``toward`` guess. A whole-object member has
         neither, so it falls back to the axis-aligned box.
         """
+        # An ambiguous (coplanar) plate resolves to "down" along the scene's up
+        # axis: Y by Maya's default, Z in a Z-up scene.
+        up_axis = "xyz".index(str(cmds.upAxis(query=True, axis=True)).lower())
         normal = cls._face_normal(members)
         points = cls._world_points(members) if normal else []
         if normal and len(points) >= 3:
             return ptk.PlateEmitter.from_points(
-                points, normal=normal, offset=offset, up_axis=1
+                points, normal=normal, offset=offset, up_axis=up_axis
             )
         bounds = cmds.exactWorldBoundingBox(members)
-        # Maya is Y-up, so an ambiguous (coplanar) plate resolves to "down"
-        # about axis 1 rather than Blender's 2.
         return ptk.PlateEmitter.from_bounds(
-            bounds[:3], bounds[3:], toward=toward, offset=offset, up_axis=1
+            bounds[:3], bounds[3:], toward=toward, offset=offset, up_axis=up_axis
         )
 
     @classmethod
