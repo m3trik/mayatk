@@ -726,7 +726,8 @@ class TestSpecularLights(MayaTkTestCase):
         self.assertAlmostEqual(light["intensity"], 3.0, places=5)
 
     def _shipped(self, unit):
-        """The lights in meters, as a GLB carries them, read under *unit*."""
+        """The lights in meters, as a light layer's capture draws them, read
+        under *unit*."""
         import pythontk as ptk
 
         cmds.currentUnit(linear=unit)
@@ -736,10 +737,11 @@ class TestSpecularLights(MayaTkTestCase):
             cmds.currentUnit(linear="cm")
 
     def test_the_lights_ship_the_same_whatever_the_working_unit(self):
-        # An export switches Maya's working unit (the Scene Exporter's
-        # set_linear_unit) before the manifest is produced. Measured on a
-        # production export in meters: centimeter positions labeled meters,
-        # every light 100x too far and the tray rims' highlights gone.
+        # A scene's working unit may be any (the Scene Exporter's Units row
+        # switches it for an export). Measured on a production export in
+        # meters, when the lightmap record carried these lights: centimeter
+        # positions labeled meters, every light 100x too far and the tray
+        # rims' highlights gone.
         _arnold_loadable()
         spot = self._light(
             "spotLight", (40, 300, -20), rot=(-90, 0, 0), intensity=2.0, coneAngle=40.0

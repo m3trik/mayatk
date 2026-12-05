@@ -1541,6 +1541,36 @@ class TestExportScene(MayaTkTestCase):
         self.assertNotEqual(os.path.dirname(self.fbx[0]), os.path.dirname(self.out))
         self.assertFalse(os.path.exists(os.path.dirname(self.fbx[0])))
 
+    def test_the_glb_build_is_handed_the_maps_folders_and_the_lights(self):
+        """As the Scene Exporter hands its build them: where the maps the
+        records name are, and the lights the probe draws as highlights, in
+        memory (lightmaps 4: the record carries none). Added: 2026-12-05"""
+        import contextlib
+
+        from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
+
+        lights = [{"name": "key", "light": {"type": "SphereLight"}, "matrix": [0.0] * 16}]
+        seen = {}
+
+        def convert(src, **kw):
+            seen.update(kw)
+            return self._convert(src)
+
+        with contextlib.ExitStack() as stack:
+            self._glb_patches(stack)
+            stack.enter_context(
+                unittest.mock.patch.object(self.ptk.MeshConvert, "fbx_to_glb", new=convert)
+            )
+            stack.enter_context(
+                unittest.mock.patch.object(LightmapRecords, "highlight_lights", return_value=lights)
+            )
+            stack.enter_context(
+                unittest.mock.patch.object(LightmapRecords, "search_dirs", return_value=["D:/maps"])
+            )
+            EnvUtils.export_scene(self.out, "glb", **self.OPTIONS)
+        self.assertEqual(seen.get("lights"), lights)
+        self.assertEqual(seen.get("lightmap_dirs"), ["D:/maps"])
+
     def test_a_selection_glb_gives_the_selection_back(self):
         """The carrier rides the write, then the user's selection is theirs again.
         Regression (2026-10-24): ``data_export`` stayed selected after the export."""

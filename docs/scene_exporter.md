@@ -79,7 +79,7 @@ Preset, Bake Range, Rig Helpers and Verify The Written File hide for USD.
 |:---|:---|:---|:---|
 | Output | FBX Preset | None | Maya's FBX export preset for the write, its tooltip listing what it decides; the option box opens the preset folder or edits the preset. None resets the FBX plug-in to its factory options, then pins what a deliverable needs (embedded media; a GLB's tangents) |
 | | Format | FBX | FBX, GLB, FBX + GLB, or USD |
-| | Units | OFF | The working unit the file is written in, switched back after the write; OFF writes in the scene's own. The FBX plug-in writes the working unit whatever a preset's own Units say |
+| | Units | OFF | The working unit the export runs in, switched back after the write; OFF keeps the scene's own. The delivery is the same size in any unit; the FBX's own unit is the preset's Units |
 | | Auto Set Workspace | on | Points the project and the working directory at the scene's own for the write, so the FBX plug-in finds its textures; both go back after |
 | Scope | Scope | All Scene Objects | All Scene Objects, All Visible Objects (animated visibility counts as visible), or Selected Objects Only |
 | | LODs | As Authored | As Authored, Most Detailed Only (LOD0 alone), or Generate Missing (a LOD group for each mesh that can take one) |
@@ -231,7 +231,8 @@ preview.
   records give them. A sound whose file is not found is named in the log and
   left out.
 - **GLB** is converted from the same FBX, so it carries the same takes, one
-  animation each. **USD** is written by Maya's USD exporter: the FBX preset,
+  animation each, and the same cameras; it carries no light (the FBX keeps
+  them), each one left out named in the log. **USD** is written by Maya's USD exporter: the FBX preset,
   the take split and the rig-helper pass do not apply to it, and the log says
   so.
 

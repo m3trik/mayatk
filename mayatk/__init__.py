@@ -290,6 +290,12 @@ MOVED_NAMES = {
     "MayaLightRigHost.gobo_filter": ("pythontk.LightRigPayload.upgrade (a version 2 light holds no gobo; the upgrade names one)", "0.38.0"),
     "LightRig.HOST_TYPES": ("pythontk.LightStatement.TYPES (a version 2 light's type)", "0.38.0"),
     "LightRig.KELVIN_ATTRS": ("pythontk.LightStatement (enableColorTemperature, colorTemperature)", "0.38.0"),
+    # Lightmaps version 4 (2026-12-05): the record carries no light; the
+    # export hands its lights to the highlight pass, which draws the strongest.
+    "LightmapRecords.SPECULAR_LIGHT_LIMIT": ("pythontk.MeshConvert.HIGHLIGHT_MAX_LIGHTS", "0.38.0"),
+    # Shadows version 4 states meters (2026-12-05): the quad's lift is the
+    # record's, which every reader lifts by, in the rig's unit.
+    "ShadowRig.GROUND_OFFSET": ("pythontk.ShadowRecord.GROUND_LIFT (meters)", "0.38.0"),
     # An alias of the manifest's own name that nothing read (2026-12-03).
     "BlenderSceneImport.SHOTS_SECTION": ("pythontk.HandoffManifest.SHOTS", "0.37.0"),
     # A shader template is a ``ptk.MaterialGraph`` document (2026-12-02): the

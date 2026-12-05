@@ -516,25 +516,31 @@ DCC never instances planes — instancing is an engine-side optimization
 derived from the records, so R6 stays intact. Everything below is what the
 three work streams (pythontk + DCCs, Unity, viewer) build against.
 
-### `shadows` v3
+### `shadows` v4
 
-*2026-11-07.* One layout, two containers: the GLB carries this record as it
+*2026-12-05.* Version 4 states every length in meters, +Y up, with no
+`unit_scale`: the source ramp is `ShadowRecord.SOURCE_RAMP` (1 cm) and the
+quad's lift over its ground `ShadowRecord.GROUND_LIFT` (0.1 mm), whatever
+unit the rig was built in. A version 3 record is refused: re-export. A Z-up
+scene is refused at build (the rig reads height along Y).
+
+*2026-11-07 (v3).* One layout, two containers: the GLB carries this record as it
 stands in its root `extras` (the index-bound v2 block retired), every file it
 names riding as the bufferView of that name (`SceneRecords.GLB_MEDIA`). A
 version 2 record is refused: re-export.
 
 ```json
-{"version": 3, "unit_scale": 0.01,
+{"version": 4,
  "planes": [{
    "name": "Box_shadow", "intensity": 1.0,
    "source": "shadow_source", "source_type": "point" | "directional",
    "source_size": 0.0, "source_angle": 0.0, "follow_source": true,
    "contact": "Box_contact_loc", "ground": 0.0,
-   "radius": 1.4142, "height": 2.0, "max_stretch": 6.0,
-   "falloff_power": 1.2, "fade_height": 4.0, "source_ramp": 1.0,
+   "radius": 0.014142, "height": 0.02, "max_stretch": 6.0,
+   "falloff_power": 1.2, "fade_height": 0.04, "source_ramp": 0.01,
    "canvas": [-1.0, 1.0, -0.5, 0.5],
    "horizon": {"texture": "shadow_atlas_horizon.png", "size": 128, "spans": 2,
-               "bounds": [-3.0, 3.0, -1.5, 1.5], "height_scale": 2.5,
+               "bounds": [-0.03, 0.03, -0.015, 0.015], "height_scale": 0.025,
                "frame_a": [1, 0, 0], "frame_b": [0, 0, 1], "rect": [sx, sy, ox, oy]},
    "silhouette": {"texture": "Box_shadow.png", "draw": true,
                   "atlas": {"texture": "shadow_atlas_projected.png", "rect": [sx, sy, ox, oy]}}}]}
@@ -553,9 +559,8 @@ version 2 record is refused: re-export.
   a **Horizon** rig marches its map and keeps the silhouette as the fallback
   (`draw: false`).
 - Lengths (`source_size`, `ground`, `radius`, `height`, `fade_height`,
-  `source_ramp`, `horizon.bounds`, `horizon.height_scale`) are DCC units; `unit_scale` is
-  meters per DCC unit (Maya cm → 0.01, Blender 1.0) so an engine that
-  imported in meters multiplies. Node fields are leaf names, joined the way
+  `source_ramp`, `horizon.bounds`, `horizon.height_scale`) are meters (v3
+  stated DCC units beside a `unit_scale`). Node fields are leaf names, joined the way
   the records already join. `source_angle` is the angular *diameter* in
   radians (a sun: 0.0093). `canvas` is the stamp the expression reads --
   `[u0, u1, w0, w1]`: the far edge in top-disk radii from where the head
@@ -893,8 +898,8 @@ Two rules the shared body enforces that the shipped shaders each broke
 differently:
 
 - **The fragment is projected onto the ground plane before `L` is formed.**
-  The bake marches from height 0, while every rig lifts its plane by its own
-  `GROUND_OFFSET` — so forming `L` from the fragment measures against a plane
+  The bake marches from height 0, while every rig lifts its plane by
+  `GROUND_LIFT` — so forming `L` from the fragment measures against a plane
   the map was never baked on. The body replaces the height with the map's
   `ground`, exactly as `HeightFieldMap.alpha` does.
 - **The coverage integral walks the whole three-bin window** (`k − 1`, `k`,

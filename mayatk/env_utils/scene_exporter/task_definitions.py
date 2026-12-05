@@ -133,17 +133,17 @@ class _TaskDefinitionsMixin:
                 "set_row_label": "Units",
                 "setToolTip": TooltipFormat.fmt(
                     title="Linear Unit",
-                    body="Working linear unit Maya is switched to for the FBX "
-                    "write, then switched back.",
+                    body="Working linear unit Maya runs the export's tasks, checks "
+                    "and write in, then switched back.",
                     notes=[
-                        "The FBX plug-in stamps the file's unit from the working "
-                        "unit at write time, so this is the scale the receiving "
-                        "engine reads.",
-                        "The FBX preset's own Units do not change it: the plug-in "
-                        "writes the working unit even with Automatic off and "
-                        "another unit chosen (measured, FBX 2020.3.6), so this "
-                        "row is the delivered unit.",
-                        "<b>OFF</b> writes in the scene's current unit.",
+                        "The delivery is the same size in any unit: the FBX "
+                        "writer converts every length, and the records state "
+                        "meters.",
+                        "The FBX's own unit is the FBX preset's Units: a unit "
+                        "chosen with Automatic off; Automatic states the unit "
+                        "the plug-in last read, an earlier write's (measured, "
+                        "FBX 2020.3.6).",
+                        "<b>OFF</b> keeps the scene's unit.",
                     ],
                 ),
                 "add": self._scene_unit_options,

@@ -24,8 +24,8 @@ A job: ``{"layers": {name: rig payload}, "output": folder, "base": {"existing":
 ..., "materials": ...}, "objects": [...], "settings": {LightLayerBaker kwargs}}``;
 ``"white": false`` bakes each payload as it is (a whole rig, its colors kept).
 Each layer lands in ``<output>/<name>/``: the maps, the probe, and
-``layer.json`` (its kind, spec, gain, timing and lights -- the lightmap record's
-form, ``LightUtils.specular_lights``, which a capture draws in as highlights
+``layer.json`` (its kind, spec, gain, timing and lights -- in
+``LightUtils.specular_lights``' form, which a capture draws in as highlights
 -- and, from a worker, the save of the scene it was baked from:
 ``ptk.LightLayerScene``). A worker opens its scene once and opens it again
 before a job when the file was saved since: it bakes the scene as saved.
@@ -304,8 +304,8 @@ class LightLayerBaker(ptk.LoggingMixin):
                 target = None if canon["lights"] else self.emission_target(payload)
                 rig.apply(canon, group=self.GROUP, name=f"layer {name}")
                 try:
-                    # The layer's own lights (every other light is at 0), as the
-                    # lightmap record carries them: a capture lights their highlights.
+                    # The layer's own lights (every other light is at 0): a
+                    # capture draws their highlights.
                     lights = LightUtils.specular_lights()
                     with ptk.TempArtifacts("light_layer", policy="scoped") as tmp:
                         stage = tmp.dir_path()

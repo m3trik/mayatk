@@ -23,7 +23,6 @@ names the kind of query that produced the value and runs at the moment the
 value is read. A deliverable record ships meters (``ptk.SceneRecords``).
 """
 import contextlib
-import math
 from typing import Any, Optional
 
 try:
@@ -46,13 +45,12 @@ class Units(ptk.HelpMixin):
 
     #: Meters in Maya's internal linear unit, the centimeter.
     INTERNAL_M: float = 0.01
-    #: Radians in one of each angle unit Maya can work in.
-    RADIANS_PER: dict = {
-        "rad": 1.0,
-        "deg": math.pi / 180.0,
-        "min": math.pi / 10800.0,
-        "sec": math.pi / 648000.0,
-    }
+    #: Radians in one of each angle unit: pythontk's one table, which
+    #: blendertk's ``Units`` reads too (``ptk.MathUtils.ANGLE_UNIT_RADIANS``).
+    RADIANS_PER: dict = ptk.MathUtils.ANGLE_UNIT_RADIANS
+    #: A Z-up world's axes in the frame's (+Y up), as a row vector turns:
+    #: ``(x, y, z) -> (x, z, -y)``, the turn Maya's FBX writer makes.
+    Z_UP_TO_FRAME = ((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0))
 
     @staticmethod
     def working_as(
@@ -111,6 +109,36 @@ class Units(ptk.HelpMixin):
             Units.angle(cmds.getAttr(f"{spot}.coneAngle"), target="rad")
         """
         return cls._scaled(value, cls._radians_per(source) / cls._radians_per(target))
+
+    @classmethod
+    def upright(cls, points: Any) -> Any:
+        """A point (or points) of the scene, in the frame's axes (+Y up): a
+        Z-up scene's ``(x, y, z)`` is ``(x, z, -y)``, a Y-up scene's as it is.
+        Lengths keep their unit; ``None`` passes through.
+
+        Example:
+            Units.upright(cmds.xform(node, q=True, ws=True, t=True))
+        """
+        if points is None:
+            return None
+        if points and isinstance(points[0], (list, tuple)):
+            return [cls.upright(p) for p in points]
+        p = [float(v) for v in points]
+        if str(cmds.upAxis(query=True, axis=True)).lower() != "z":
+            return p
+        return [sum(p[k] * cls.Z_UP_TO_FRAME[k][i] for k in range(3)) for i in range(3)]
+
+    @classmethod
+    def frame_matrix(cls, matrix: Any, source: str = "internal") -> list:
+        """A world matrix (16 floats, row vectors, as ``xform -q -ws -matrix``
+        reads it: in *source* units) in the frame: meters, +Y up. Its axis
+        rows are turned (:meth:`upright`), its position row turned and
+        scaled; 16 floats.
+        """
+        m = [float(v) for v in matrix]
+        rows = [cls.upright(m[i * 4 : i * 4 + 3]) for i in range(4)]
+        rows[3] = cls.convert(rows[3], source, "m")
+        return [v for i in range(4) for v in (*rows[i], m[i * 4 + 3])]
 
     @classmethod
     def _radians_per(cls, unit: str) -> float:

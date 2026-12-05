@@ -566,6 +566,21 @@ class _TextureTasksMixin(_TaskDataMixin):
 
         return LightmapRecords.search_dirs(self._live_objects() or None)
 
+    def _highlight_lights(self) -> List[Dict[str, Any]]:
+        """The lights this run's deliverables draw into the probe as
+        highlights (:meth:`LightmapRecords.highlight_lights`, scoped to the
+        export set): read once a run, at its first deliverable, and handed
+        alike to the GLB build and the FBX pass (the reset is ``begin_run``'s)."""
+        if getattr(self, "_highlight_lights_read", None) is None:
+            from mayatk.light_utils.lightmap_baker.lightmap_records import (
+                LightmapRecords,
+            )
+
+            self._highlight_lights_read = LightmapRecords.highlight_lights(
+                self._live_objects() or None
+            )
+        return self._highlight_lights_read
+
     def _heal_lightmap_hints(self) -> None:
         """Rewrite stale lightmap marker hints to where the maps were found.
 

@@ -47,6 +47,37 @@ class TestUnits(MayaTkTestCase):
         self.assertEqual(Units.convert([[100.0, 200.0], [300.0]]), [[1.0, 2.0], [3.0]])
         self.assertIsNone(Units.convert(None))
 
+    def test_the_angle_table_is_pythontks_one_table(self):
+        # Bug: mayatk restated pythontk's angle table (scene_data_design,
+        # the unit tables fold). Fixed: 2026-12-05.
+        import pythontk as ptk
+
+        self.assertIs(Units.RADIANS_PER, ptk.MathUtils.ANGLE_UNIT_RADIANS)
+
+    def test_a_z_up_scenes_points_are_turned_upright_as_the_fbx_writer_turns_them(self):
+        self.addCleanup(cmds.upAxis, axis="y", rotateView=True)
+        self.assertEqual(Units.upright([0.4, 0.3, 1.0]), [0.4, 0.3, 1.0])
+        cmds.upAxis(axis="z", rotateView=True)
+        self.assertEqual(Units.upright([0.4, 0.3, 1.0]), [0.4, 1.0, -0.3])
+        self.assertEqual(Units.upright([[0, 0, 1], [0, 1, 0]]), [[0, 1, 0], [0, 0, -1]])
+        self.assertIsNone(Units.upright(None))
+
+    def test_a_world_matrix_in_the_frame_is_meters_and_y_up(self):
+        self.addCleanup(cmds.upAxis, axis="y", rotateView=True)
+        cmds.upAxis(axis="z", rotateView=True)
+        loc = cmds.spaceLocator()[0]
+        cmds.xform(loc, translation=(40.0, -30.0, 300.0), rotation=(0.0, 0.0, 0.0))
+        cmds.currentUnit(linear="m")  # the matrix reads cm whatever the unit
+        m = Units.frame_matrix(cmds.xform(loc, q=True, ws=True, matrix=True))
+        self.assertEqual(len(m), 16)
+        for got, want in zip(m[12:16], (0.4, 3.0, 0.3, 1.0)):
+            self.assertAlmostEqual(got, want)
+        # Local Z (Maya's up here) is the frame's +Y; local Y its -Z.
+        for got, want in zip(m[8:11], (0.0, 1.0, 0.0)):
+            self.assertAlmostEqual(got, want)
+        for got, want in zip(m[4:7], (0.0, 0.0, -1.0)):
+            self.assertAlmostEqual(got, want)
+
     def test_an_unknown_unit_is_an_error_not_a_guess(self):
         with self.assertRaises(ValueError):
             Units.convert(1.0, "furlong")

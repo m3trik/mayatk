@@ -376,8 +376,9 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
         except (RuntimeError, ValueError, TypeError):
             return True
 
-    #: Light types the lightmap manifest carries for their highlights, and the
-    #: kind each is to a reader (a quad ``aiAreaLight`` only).
+    #: Light types a light layer records for their highlights
+    #: (:meth:`specular_lights`), and the kind each is to a reader (a quad
+    #: ``aiAreaLight`` only).
     SPECULAR_KINDS = {
         "spotLight": "spot",
         "pointLight": "point",
@@ -402,20 +403,18 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
         near: Optional[Sequence[float]] = None,
         lit: Optional[Iterable[str]] = None,
     ) -> List[Dict[str, Any]]:
-        """The lights, as the lightmap manifest carries them for their highlights.
+        """The lights, as a light layer records them for their highlights.
 
         A lightmap holds each light's diffuse and no direction, so no
         highlight: Arnold draws a light's highlight on a metal directly, and a
         reflection probe that sees a light hanging inside the room reads it as
         if it hung on the wall behind. Measured on a production table
         (2026-10-17): with every light's specular off, Arnold's render matched
-        the WebXR viewer's dark tray rims. The GLB build draws these lights
-        into copies of the bake's probe, placed for each group of receivers
-        (``ptk.MeshConvert.highlight_probe_layers``) -- never as lights a
-        viewer pays for. The record's form is
-        ``ptk.SceneRecords.LIGHTMAPS``' ``lights``: the working unit -- the one
-        an export writes the file in, since the Scene Exporter switches to
-        its target (``set_linear_unit``) before the records are produced --
+        the WebXR viewer's dark tray rims. The layer baker writes these beside
+        each layer (``layer.json``'s ``lights``), which a capture draws into
+        its probe (``ptk.MeshConvert.lights_in_metres``' form); an export's
+        highlight pass reads the lights as statements instead
+        (``LightmapRecords.highlight_lights``). The form is the working unit
         with ``unit_scale`` (meters per unit) beside it, each value converted
         by the kind of query that read it (``mtk.Units``). Measured before:
         a meter export labeled every centimeter position meters.
@@ -423,7 +422,7 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
         * **Which.** Spot, point, Maya area and quad ``aiAreaLight`` shapes that
           contribute (:meth:`light_contributes`), or that *lit* names, with a
           non-zero intensity and ``aiSpecular``. None for a Z-up scene: its
-          readers take Y-up (the probe's rule).
+          readers take Y-up (the layer baker's probe rule).
         * **Power.** Arnold's point and spot lights fall off quadratically
           whatever ``decayRate`` says, so ``intensity`` x 2^``aiExposure`` is
           the irradiance at one centimeter, shipped as the irradiance at one
@@ -439,8 +438,7 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
         Parameters:
             shapes: The light shapes to read (default: every light,
                 :meth:`all_lights`).
-            limit: Keep at most this many -- the strongest at *near* (each is
-                drawn into every probe copy a GLB build makes).
+            limit: Keep at most this many -- the strongest at *near*.
             near: The world point the limit ranks by (the working unit, as
                 ``exactWorldBoundingBox`` answers; default the origin).
             lit: Lights (shapes or transforms) to read as switched on whatever

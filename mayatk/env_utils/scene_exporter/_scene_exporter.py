@@ -229,10 +229,10 @@ class SceneExporter(ptk.SceneExporterBase):
         return self._preset_write_dir()
 
     #: What :meth:`fbx_preset_summary` reads of a preset file: ``(element,
-    #: label)``, in the FBX export dialog's own order and words. No Units: the
-    #: plug-in writes the working unit whatever the preset says (measured,
-    #: FBX 2020.3.6), so the Units row, not the preset, is the delivered unit.
-    #: No Embed Media: every export sets it (:meth:`_pin_self_contained`).
+    #: label)``, in the FBX export dialog's own order and words. Units are the
+    #: file's unit, "Automatic" while the preset converts automatically
+    #: (:attr:`_PRESET_AUTOMATIC_UNITS`). No Embed Media: every export sets it
+    #: (:meth:`_pin_self_contained`).
     _PRESET_SUMMARY = (
         ("SmoothingGroups", "Smoothing Groups"),
         ("TangentsandBinormals", "Tangents and Binormals"),
@@ -245,6 +245,7 @@ class SceneExporter(ptk.SceneExporterBase):
         ("Camera", "Cameras"),
         ("Light", "Lights"),
         ("Audio", "Audio"),
+        ("UnitsSelector", "Units"),
         ("UpAxis", "Up Axis"),
         ("AsciiFbx", "Type"),
         ("ExportFileVersion", "Version"),
@@ -252,6 +253,12 @@ class SceneExporter(ptk.SceneExporterBase):
 
     #: The rows :meth:`fbx_preset_summary` lists only while the preset bakes.
     _PRESET_BAKE_RANGE = ("BakeFrameStart", "BakeFrameEnd")
+
+    #: The Units switch that, on, sets the file's unit from the scene's and
+    #: leaves the chosen unit unread: that file states the unit the plug-in
+    #: last read, an earlier write's (measured 2026-12-05, FBX 2020.3.6). The
+    #: plug-in's default when a preset leaves it out.
+    _PRESET_AUTOMATIC_UNITS = "DynamicScaleConversion"
 
     def fbx_preset_summary(self, preset: Optional[str]) -> List[str]:
         """``"<label>: <value>"`` for what *preset* (a value of :attr:`presets`,
@@ -271,12 +278,15 @@ class SceneExporter(ptk.SceneExporterBase):
             return []
         lines = []
         baking = any(n.get("v") == "1" for n in root.iter("BakeComplexAnimation"))
+        automatic = not any(n.get("v") == "0" for n in root.iter(self._PRESET_AUTOMATIC_UNITS))
         for tag, label in self._PRESET_SUMMARY:
             node = next((n for n in root.iter(tag) if n.get("v") is not None), None)
             if node is None or (tag in self._PRESET_BAKE_RANGE and not baking):
                 continue
             kind, value = node.get("dt"), node.get("v")
-            if kind == "Bool":
+            if tag == "UnitsSelector" and automatic:
+                value = "Automatic"
+            elif kind == "Bool":
                 value = "on" if value == "1" else "off"
             elif kind in ("Enum", "Alias"):
                 value = node.get("enumSelected") or value
@@ -880,12 +890,15 @@ class SceneExporter(ptk.SceneExporterBase):
                     # GLB's) in, and every file the scene records name by
                     # file name (the lightmaps, the reflection probe, the
                     # shadow maps) INSIDE it, so nothing ships beside it --
-                    # after the GLB, which binds its own copies.
+                    # after the GLB, which binds its own copies. The probe's
+                    # highlights are drawn from the lights the GLB build was
+                    # handed, in memory.
                     _FbxUtils.finish_deliverable(
                         fbx_write_path,
                         glb=glb_alongside,
                         search_dirs=self.task_manager._lightmap_search_dirs(),
                         logger=self.logger,
+                        lights=self.task_manager._highlight_lights(),
                     )
                     # The finished files, into place: the FBX is the
                     # deliverable (a refused placement fails the run, its
@@ -1241,36 +1254,30 @@ class SceneExporter(ptk.SceneExporterBase):
           rendered through that fallback. Pinned for a GLB, whose whole point is
           that it looks the same in a viewer nobody here controls.
 
-        Cameras and lights are dropped **for a GLB only**, matching the mixin
-        that writes the preview. glTF can carry lights (``KHR_lights_punctual``,
-        which FBX2glTF writes unless told not to) and three.js's loader switches
-        them on, so shipped lights would land ON TOP of the recipe the file
-        publishes (``handoff.rendering``, the lighting the asset was approved
-        under) -- and, on a baked material, on top of the light already in its
-        lightmap. The viewer owns its camera the same way.
-        Measured on a production assembly, this was the LAST difference between
-        the two deliverables -- a scene camera called ``USER_POS_GEO`` reached
-        the exporter's GLB and not the preview's, so an asset the artist
-        approved with 1925 nodes arrived at the developer with 1926. Left at
-        the factory value for an FBX or USD run, where cameras are ordinary
-        content and this panel has no basis to override the choice.
-        Triangulation keeps its factory value everywhere -- the converter
-        triangulates on the way to glTF anyway, and Maya refuses it alongside
-        smoothing groups.
+        Cameras and lights keep their factory value (on) in every run.
+        Cameras, as the preview's writer lets them through
+        (``WebXrPreview._fbx_options``): the viewer opens its views through
+        the start camera (the deliverer's ``user_pos``) and the highlight pass
+        aims its eye from it; elsewhere they are ordinary content. Lights:
+        the delivered FBX keeps the native lights its writer writes (Unity's
+        importer builds them), and the GLB build strips each from the GLB,
+        naming it, its node kept (``ptk.GlbPipeline``) -- a GLB's
+        ``KHR_lights_punctual`` would land on top of the light already in its
+        lightmaps. Triangulation keeps its factory value everywhere -- the
+        converter triangulates on the way to glTF anyway, and Maya refuses it
+        alongside smoothing groups.
 
         **What this means for ``fbx_glb``**: one FBX write serves both
         deliverables, so the GLB-shaped flags reshape the accompanying FBX too
-        -- it embeds its media and drops its cameras. That trade is inherent to
-        the mode rather than introduced here (embedding was already forced on
-        it by the GLB needing pixels), and it is resolved in the GLB's favor
-        deliberately: a GLB must not depend on which formats happen to ship
-        beside it. An FBX that needs its cameras is the ``fbx`` format, or a
-        preset, either of which leaves these untouched.
+        -- it embeds its media and carries tangents. That trade is inherent to
+        the mode (embedding is forced on it by the GLB needing pixels), and it
+        is resolved in the GLB's favor deliberately: a GLB must not depend on
+        which formats happen to ship beside it.
 
         Parameters:
             glb_deliverable: Whether this run writes a ``.glb`` (``glb`` or
-                ``fbx_glb``), which is what makes embedded media mandatory and
-                cameras/lights unwanted.
+                ``fbx_glb``), which is what makes embedded media and tangents
+                mandatory.
 
         Returns:
             ``{FBXExport* command: value}`` for :meth:`FbxUtils.set_fbx_options`.
@@ -1282,8 +1289,6 @@ class SceneExporter(ptk.SceneExporterBase):
         }
         if glb_deliverable:
             options.update(self._GLB_REQUIRED_FBX_OPTIONS)
-            options["FBXExportCameras"] = False
-            options["FBXExportLights"] = False
         return options
 
     def _warn_if_animation_excluded(self) -> bool:

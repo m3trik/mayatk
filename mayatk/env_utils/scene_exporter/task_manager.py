@@ -99,7 +99,8 @@ class TaskManager(
 
         The build is :class:`pythontk.GlbPipeline` -- the SAME chain the WebXR
         preview publishes through -- handed this run's dials: where the maps
-        live NOW (:meth:`_lightmap_search_dirs`) and the GLB's half of the
+        live NOW (:meth:`_lightmap_search_dirs`), the lights its probe draws
+        as highlights (:meth:`_highlight_lights`) and the GLB's half of the
         panel's texture rows (:meth:`pythontk.ExportRun.glb_texture_params`, the
         method the preview resolves the same rows with). Everything else the
         GLB states -- every material, the handoff, the lighting choices -- it
@@ -137,6 +138,10 @@ class TaskManager(
                 # GLB Key Tolerance: the deviation bound, or None for the
                 # converter's per-frame keys.
                 key_tolerance=self.run.glb_key_tolerance,
+                # The lights its probe draws as highlights, in memory (the
+                # record carries none); the build names each light it leaves
+                # out of the GLB, once.
+                lights=self._highlight_lights(),
                 progress=lambda message: self._report_progress(None, None, message),
                 logger=self.logger,
             )
@@ -158,38 +163,7 @@ class TaskManager(
             getattr(self.logger, "success", self.logger.info)(
                 f"GLB created: {glb_path}"
             )
-        left_out = self._lights_left_out()
-        if left_out:
-            getattr(self.logger, "notice", self.logger.info)(
-                f"{os.path.basename(glb_path)} carries no light: left out "
-                f"{', '.join(left_out)}."
-            )
         return glb_path
-
-    def _lights_left_out(self) -> list:
-        """The lights a delivered GLB leaves out, by name: every light in the
-        export set, its subtree included.
-
-        A delivered GLB carries no light (the FBX it is built from is written
-        without them, ``FBXExportLights`` off); the scene's lights reach it
-        through its lightmaps. Named once per file, so the leaving out is never
-        silent.
-        """
-        from mayatk.light_utils._light_utils import LightUtils
-
-        roots = cmds.ls(self.objects or [], long=True) or []
-        if not roots:
-            return []
-        below = set(roots)
-        below.update(
-            cmds.listRelatives(roots, allDescendents=True, fullPath=True) or []
-        )
-        names = []
-        for shape in LightUtils.all_lights():
-            parent = (cmds.listRelatives(shape, parent=True, fullPath=True) or [None])[0]
-            if shape in below or parent in below:
-                names.append((cmds.ls(parent or shape) or [shape])[0])
-        return list(dict.fromkeys(names))
 
     # ------------------------------------------------------------------
     # Scene-data sidecar — delegates to SceneDataSidecar
