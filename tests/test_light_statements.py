@@ -186,6 +186,19 @@ class TestRead(_LightCase):
         rendered = ptk.ImgUtils.convert_scene_linear(__import__("numpy").array(bb), "ACEScg")
         self.assertClose([c * b for c, b in zip(s["color"], bb)], list(rendered), rel=1e-6)
 
+    def test_a_kelvin_whose_blackbody_has_no_blue_is_stated_in_acescg(self):
+        # At or below about 1500 K USD's blackbody carries no blue: that
+        # channel multiplies zero, so it is stated as 1.0, never divided by.
+        cmds.colorManagementPrefs(edit=True, renderingSpaceName="ACEScg")
+        s, _ = self.stated(
+            self.light("pointLight", aiUseColorTemperature=1, aiColorTemperature=1000.0)
+        )
+        bb = ptk.ImgUtils.blackbody_rgb(1000)
+        self.assertEqual(bb[2], 0.0)
+        rendered = ptk.ImgUtils.convert_scene_linear(__import__("numpy").array(bb), "ACEScg")
+        self.assertClose([c * b for c, b in zip(s["color"][:2], bb[:2])], list(rendered[:2]), rel=1e-6)
+        self.assertEqual(s["color"][2], 1.0)
+
     def test_a_color_outside_rec709_is_kept_unclamped_and_named(self):
         cmds.colorManagementPrefs(edit=True, renderingSpaceName="ACEScg")
         s, notices = self.stated(self.light("pointLight", name="redLight", color=(1, 0, 0)))
@@ -293,6 +306,19 @@ class TestBuild(_LightCase):
                          [1.0 * bb[0], 0.5 * bb[1], 0.5 * bb[2]], rel=1e-5)
         self.assertClose(cmds.getAttr(shape + ".intensity"), 1.0)
         self.assertTrue(any("folded" in n for n in notices), notices)
+
+    def test_a_kelvin_whose_blackbody_has_no_blue_builds_as_arnolds_own(self):
+        # The statement Maya's read makes of a 1000 K light in ACEScg builds
+        # back as Arnold's own temperature, never divided by its zero blue.
+        cmds.colorManagementPrefs(edit=True, renderingSpaceName="ACEScg")
+        empty = cmds.createNode("transform", name="ember")
+        own = ptk.LightFactors.kelvin_color(1000.0, "ACEScg")
+        statement = dict(self.POINT, color=own, enableColorTemperature=True,
+                         colorTemperature=1000.0)
+        node, _ = self.LS.build(empty, statement)
+        shape = self.shape_of(node)[0]
+        self.assertTrue(cmds.getAttr(shape + ".aiUseColorTemperature"))
+        self.assertClose(cmds.getAttr(shape + ".aiColorTemperature"), 1000.0)
 
     def test_a_color_below_zero_in_the_rendering_space_is_named_with_the_cure(self):
         empty = cmds.createNode("transform", name="vivid")

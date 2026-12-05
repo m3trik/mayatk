@@ -191,22 +191,6 @@ class _LightStatementsInternal(object):
         out = ptk.ImgUtils.convert_scene_linear(np.asarray(color, dtype=float), src, dst)
         return [float(v) for v in out[:3]]
 
-    @classmethod
-    def _kelvin_color(cls, kelvin: float, space: Optional[str]) -> List[float]:
-        """The statement's color for a kelvin light read in *space*.
-
-        MtoA writes the temperature's Rec.709 blackbody (at its brightest
-        channel) as the light's color in whatever rendering space the scene
-        renders in (measured in ACEScg), so the light renders that triple as
-        the space's primaries: the statement's color is what turns USD's
-        blackbody into it. White in a Rec.709 scene.
-        """
-        blackbody = ptk.ImgUtils.blackbody_rgb(kelvin)
-        if space is None:
-            return [1.0, 1.0, 1.0]
-        rendered = cls._convert(blackbody, space, None)
-        return [r / b for r, b in zip(rendered, blackbody)]
-
     @staticmethod
     def _world_axes(transform: str) -> Tuple[float, float, float]:
         """The lengths of *transform*'s world X, Y and Z axes (its world scale)."""
@@ -374,7 +358,7 @@ class _LightStatementsInternal(object):
                     "(Arnold replaces it); it is not stated."
                 )
             try:
-                return cls._kelvin_color(kelvin, space)
+                return ptk.LightFactors.kelvin_color(kelvin, space)
             except KeyError:
                 notices.append(
                     f"The light {name}'s rendering space {space!r} is not one pythontk "
@@ -487,7 +471,7 @@ class _LightStatementsInternal(object):
         """``(the color to set in *space*, the kelvin Arnold should use or None)``.
 
         A temperature is Arnold's own where the statement's color is the one
-        Maya's read states for it in this space (:meth:`_kelvin_color`), else
+        Maya's read states for it in this space (``ptk.LightFactors.kelvin_color``), else
         folded into the color, said by name.
         """
         color = [float(v) for v in statement["color"]]
@@ -495,7 +479,7 @@ class _LightStatementsInternal(object):
         if statement["enableColorTemperature"]:
             k = float(statement["colorTemperature"])
             try:
-                own = cls._kelvin_color(k, space)
+                own = ptk.LightFactors.kelvin_color(k, space)
             except KeyError:
                 own = None
             if own is not None and all(

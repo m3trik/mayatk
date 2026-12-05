@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-05 -- Fixed: a kelvin light at or below about 1500 K is read and built in an ACEScg scene (`light_utils/light_statements.py` `LightStatements.read`, `build`).** Its private `_kelvin_color` divided the rendered color by USD's blackbody, whose blue is 0 there, so reading such a light (the USD light pass, the bridge sidecar) or building one (a version 1 rig of 1000 K, which pythontk now upgrades) raised ZeroDivisionError. Both call `ptk.LightFactors.kelvin_color`, which states that channel as 1.0; `_kelvin_color` is gone.
+  - Tests: `tests/test_light_statements.py` `test_a_kelvin_whose_blackbody_has_no_blue_is_stated_in_acescg` (ZeroDivisionError) and `test_a_kelvin_whose_blackbody_has_no_blue_builds_as_arnolds_own` failed first; with `test_light_rig`, 80 passed.
+
 - **2026-12-05 -- Fixed: a coplanar plate aims down in a Z-up scene (`light_utils/_light_utils.py` `LightUtils._solve_plate`).** `lights_from_geometry` broke the tie of a plate lying in the plane of the scene's center (a ceiling grid with no floor) by "down" along Y, hard-coded, so in a Z-up scene each such light aimed at the ceiling. The tie now reads the scene's up axis (`cmds.upAxis`).
   - Tests: `tests/test_light_utils.py` `test_a_coplanar_ceiling_grid_aims_down_in_a_z_up_scene` failed first (aimed +1.0 along Z); the module 40 passed.
 
