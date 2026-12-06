@@ -5222,16 +5222,18 @@ class TestExportDataNodeOption(MayaTkTestCase):
         self.assertTrue(finished, "the session stager never finished")
 
     def test_a_scene_with_nothing_else_to_say_keeps_no_carrier(self):
-        """Every export states its materials (a transient record), so the task
-        makes the carrier for the write -- and the restore that ends the run
-        takes it away again when nothing else is on it: the scene is left as
-        the export found it (2026-10-20; before the materials record, no
-        carrier was made at all)."""
+        """Every export states its materials (a transient record), its note
+        and its lighting (the ``rendering`` record, its renderer section
+        always), so the task makes the carrier for the write -- and the
+        restore that ends the run takes it away again when nothing else is on
+        it: the scene is left as the export found it (2026-10-20; before the
+        materials record, no carrier was made at all)."""
         from mayatk.node_utils.data_nodes import DataNodes
 
         self.tm.export_data_node()
         self.assertEqual(
-            set(DataNodes.channels(ptk.Scope.DELIVERABLE)), {"materials", "handoff"}
+            set(DataNodes.channels(ptk.Scope.DELIVERABLE)),
+            {"materials", "handoff", "rendering"},
         )
         self.tm.run_deferred_restores()
         self.assertFalse(cmds.objExists(DataNodes.EXPORT))

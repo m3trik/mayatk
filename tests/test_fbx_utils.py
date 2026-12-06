@@ -798,6 +798,28 @@ class TestFbxUtilsImport(MayaTkTestCase):
         FbxUtils.import_scene(self.fbx_path)
         self.assertTrue(cmds.ls("IMP_ROOT"))
 
+    def test_the_import_says_what_a_reader_says_of_the_file(self):
+        """A reader reports, it never guesses (``ptk.FbxMedia.report``): a
+        plain file is said at DEBUG alone, and a record the file's note names
+        and the file lacks is a warning naming it. Added: 2026-12-06"""
+        import pythontk as ptk
+
+        name = "mayatk.env_utils.fbx_utils"
+        with self.assertLogs(name, "DEBUG") as logs:
+            FbxUtils.import_scene(self.fbx_path, namespace="plain")
+        said = f"FBX roundtrip.fbx: {ptk.HandoffRecord.PLAIN}."
+        self.assertIn(f"DEBUG:{name}:{said}", logs.output)
+        self.assertFalse([line for line in logs.output if line.startswith("WARNING")])
+        ptk.FbxMedia.set_note(
+            self.fbx_path, ptk.HandoffRecord.block("fbx", {"audio": {"version": 1}})
+        )
+        with self.assertLogs(name, "WARNING") as logs:
+            FbxUtils.import_scene(self.fbx_path, namespace="noted")
+        self.assertIn(
+            f"WARNING:{name}:FBX roundtrip.fbx: audio: {ptk.HandoffRecord.MISSING}.",
+            logs.output,
+        )
+
     def test_import_restores_active_namespace(self):
         before = cmds.namespaceInfo(currentNamespace=True, absoluteName=True)
         FbxUtils.import_scene(self.fbx_path, namespace="imp_ns2")

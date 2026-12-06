@@ -1981,7 +1981,10 @@ class UsdUtils(ptk.HelpMixin):
         USD interpolates between its samples (:meth:`_linear_key_defaults`);
         the session's default tangents are put back. A package's (``.usdz``)
         textures are written out for the file nodes that name them
-        (:meth:`_package_texture_options`).
+        (:meth:`_package_texture_options`). Then what a reader says of the
+        file (``ptk.UsdDelivery.report``), as :meth:`FbxUtils.import_scene`
+        says it: each record its note names and it lacks, or records with no
+        note, a warning; a plain stage at DEBUG.
 
         Not undoable, as Maya's own import is not: the import clears the undo
         queue, so nothing after it is recorded either (the shader names, the
@@ -2084,6 +2087,14 @@ class UsdUtils(ptk.HelpMixin):
                 f"Imported USD: {usd_path}"
                 + (f" into namespace '{namespace}'" if namespace else "")
             )
+            # What a reader says of the file, as the FBX import does
+            # (ptk.UsdDelivery.report): read off the file as given, never the
+            # expanded or skin-safe copy the import read.
+            try:
+                said = ptk.UsdDelivery.report(file_path)
+            except ValueError:  # no stage pxr opens on its own
+                said = []
+            ptk.HandoffRecord.say(said, logger, f"USD {os.path.basename(file_path)}")
             # cmds.file returns the new-node list only with returnNewNodes; without
             # it the return is the filename string — honor the List[str] contract.
             new_nodes = new_nodes if isinstance(new_nodes, list) else []

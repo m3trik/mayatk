@@ -621,7 +621,8 @@ class TestExportHandoffBlock(MayaTkTestCase):
         self.assertEqual(block["version"], SR.HANDOFF.version)
         # The fundamentals at the top, the rest under 'extras'.
         self.assertEqual(
-            sorted(block), ["assembly", "extras", "instructions", "rendering", "version"]
+            sorted(block),
+            ["assembly", "extras", "instructions", "left_out", "records", "version"],
         )
         # A source is all 'extras' holds: where the file came from.
         source = {k: v for k, v in FbxUtils.export_context().source.items() if v}

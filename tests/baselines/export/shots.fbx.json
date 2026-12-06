@@ -166,6 +166,64 @@
    "type": "Mesh"
   }
  },
+ "note": {
+  "assembly": [
+   {
+    "data": [],
+    "part": "text",
+    "spec": "text"
+   },
+   {
+    "data": [
+     "text"
+    ],
+    "part": "text",
+    "spec": "text"
+   },
+   {
+    "data": [
+     "text"
+    ],
+    "part": "text",
+    "spec": "text"
+   },
+   {
+    "data": [
+     "text"
+    ],
+    "part": "text",
+    "spec": "text"
+   },
+   {
+    "data": [
+     "text"
+    ],
+    "part": "text",
+    "spec": "text"
+   },
+   {
+    "data": [
+     "text"
+    ],
+    "part": "text",
+    "spec": "text"
+   }
+  ],
+  "extras": {
+   "source": {
+    "application": "text",
+    "version": "text"
+   }
+  },
+  "instructions": "text",
+  "left_out": [],
+  "records": {
+   "animation": "size",
+   "materials": "size",
+   "rendering": "size"
+  },
+  "version": 4
+ },
  "takes": {
   "ShotA": {
    "mover|Lcl Rotation|d|Y": [
@@ -205,84 +263,6 @@
    ],
    "version": 3
   },
-  "data_export.handoff": {
-   "assembly": [
-    {
-     "data": [],
-     "part": "text",
-     "spec": "text"
-    },
-    {
-     "data": [
-      "text"
-     ],
-     "part": "text",
-     "spec": "text"
-    },
-    {
-     "data": [
-      "text"
-     ],
-     "part": "text",
-     "spec": "text"
-    },
-    {
-     "data": [
-      "text"
-     ],
-     "part": "text",
-     "spec": "text"
-    },
-    {
-     "data": [
-      "text"
-     ],
-     "part": "text",
-     "spec": "text"
-    },
-    {
-     "data": [
-      "text"
-     ],
-     "part": "text",
-     "spec": "text"
-    }
-   ],
-   "extras": {
-    "source": {
-     "application": "text",
-     "version": "text"
-    }
-   },
-   "instructions": "text",
-   "rendering": {
-    "environment": {
-     "fallback": "text",
-     "intensity": 1.0,
-     "prefilter": "text",
-     "prefilterBlur": 0.04
-    },
-    "keyLight": {
-     "color": [
-      1.0,
-      1.0,
-      1.0
-     ],
-     "intensity": 0.9,
-     "position": [
-      3,
-      6,
-      4
-     ],
-     "type": "text"
-    },
-    "renderer": {
-     "toneMapping": "text",
-     "toneMappingExposure": 1.0
-    }
-   },
-   "version": 3
-  },
   "data_export.materials": {
    "asset": {
     "version": "text"
@@ -310,6 +290,33 @@
     }
    ],
    "version": 2
+  },
+  "data_export.rendering": {
+   "environment": {
+    "fallback": "text",
+    "intensity": 1.0,
+    "prefilter": "text",
+    "prefilterBlur": 0.04
+   },
+   "keyLight": {
+    "color": [
+     1.0,
+     1.0,
+     1.0
+    ],
+    "intensity": 0.9,
+    "position": [
+     3,
+     6,
+     4
+    ],
+    "type": "text"
+   },
+   "renderer": {
+    "toneMapping": "text",
+    "toneMappingExposure": 1.0
+   },
+   "version": 1
   },
   "mover.currentUVSet": "text"
  }

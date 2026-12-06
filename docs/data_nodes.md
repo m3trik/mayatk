@@ -94,7 +94,8 @@ deliverable's fields, in the FBX and the GLB:
 | `lods` | 1 | derived | LODs | -- | unity | -- | LOD groups: per group its node name, its level nodes (LOD0, the most detailed, first) and each level's switch height, a fraction of the screen's height, the last the cull |
 | `articulation` | 2 | authored | Articulated Rig | -- | unity, glb | v2 | articulated rigs: per rig its joints (node name, parent joint, rest translate and rotation, the anchor frame its channels turn and slide in, rotate order, channels with limits and grab weights) and the parts a hand grabs, each with the joint it rides -- in meters |
 | `render_effects` | 2 | derived | Render Effects | `animation` | unity, glb, verifier | v2 | which nodes carry an animated render effect -- 'visibility', 'opacity', 'highlight' with its color stops 'highlight_color' and 'highlight_color_dim' -- and which materials an animated 'emission'; each curve rides the file's animated-value transport, per clip |
-| `handoff` | 3 | derived | Export | -- | glb, unity | -- | the standalone-reader contract: the approved scene part by part and the lighting it was approved under |
+| `rendering` | 1 | derived | Export | -- | glb, unity | v1 | the lighting the scene was approved under, by section: the reference viewer's recipe with the export's choices over it |
+| `handoff` | 4 | derived | Export | -- | glb | -- | the note: what the file is, the approved scene part by part, each record it holds by name and size, and what was left out |
 
 **`data_internal`** -- the private records:
 

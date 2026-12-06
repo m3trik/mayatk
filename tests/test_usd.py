@@ -7,6 +7,7 @@ whole-scene), and the namespace-isolated import round-trip over the native
 ``mayaUsd`` runtime.
 """
 
+import json
 import os
 import shutil
 import tempfile
@@ -149,6 +150,32 @@ class TestUsdExportImport(MayaTkTestCase):
         self.assertTrue(
             any("usd_rt_cube" in t for t in transforms),
             f"expected the exported cube among {transforms}",
+        )
+
+    def test_the_import_says_what_a_reader_says_of_the_file(self):
+        """A reader reports, it never guesses (``ptk.UsdDelivery.report``),
+        as the FBX import does: a plain stage is said at DEBUG alone, and a
+        record the stage's note names and it lacks is a warning naming it.
+        Added: 2026-12-06"""
+        from pxr import Sdf
+
+        name = "mayatk.env_utils.usd"
+        cube = self._cube("usd_said_cube")
+        out = UsdUtils.export(os.path.join(self.tempdir, "said.usda"), objects=[cube])
+        cmds.delete(cube)
+        with self.assertLogs(name, "DEBUG") as logs:
+            UsdUtils.import_scene(out, namespace="plain")
+        self.assertIn(f"DEBUG:{name}:USD said.usda: {ptk.HandoffRecord.PLAIN}.", logs.output)
+        self.assertFalse([line for line in logs.output if line.startswith("WARNING")])
+        layer = Sdf.Layer.FindOrOpen(out)
+        note = ptk.HandoffRecord.block("usd", {"audio": {"version": 1}})
+        layer.customLayerData = dict(layer.customLayerData, handoff=json.dumps(note))
+        layer.Save()
+        with self.assertLogs(name, "WARNING") as logs:
+            UsdUtils.import_scene(out, namespace="noted")
+        self.assertIn(
+            f"WARNING:{name}:USD said.usda: audio: {ptk.HandoffRecord.MISSING}.",
+            logs.output,
         )
 
     def test_import_into_namespace_isolates_nodes(self):

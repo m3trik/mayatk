@@ -708,6 +708,11 @@ class FbxUtils(ptk.HelpMixin):
         take selector is sticky, so it is left at :meth:`reset_import`'s
         per-file ``-1``.
 
+        Then what a reader says of the file (``ptk.FbxMedia.report``): each
+        record its note names and it lacks, or records with no note, a
+        warning; a plain file, the usual import, at DEBUG; a file holding all
+        its note names, nothing.
+
         Parameters:
             file_path: Source ``.fbx`` path (``$VAR``/``~`` expanded).
             namespace: If given, it is created if absent and set active so the
@@ -790,6 +795,11 @@ class FbxUtils(ptk.HelpMixin):
             + (f" into namespace '{namespace}'" if namespace else "")
             + f" -- takes: {report}."
         )
+        try:
+            said = ptk.FbxMedia.report(file_path)
+        except ValueError:  # an ASCII FBX: no reader of ours parses it
+            said = []
+        ptk.HandoffRecord.say(said, log, f"FBX {os.path.basename(file_path)}")
         return new_nodes if return_new_nodes else []
 
     @classmethod

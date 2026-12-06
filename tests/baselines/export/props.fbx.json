@@ -191,6 +191,7 @@
    "type": "Null"
   }
  },
+ "note": null,
  "takes": {},
  "user_properties": {
   "ball.currentUVSet": "text",

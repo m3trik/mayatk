@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-06 -- Changed: an FBX or USD import says what a reader says of the file (`env_utils/fbx_utils.py` `FbxUtils.import_scene`, `env_utils/usd.py` `UsdUtils.import_scene`).** After the import, pythontk's `FbxMedia.report` (`UsdDelivery.report` for a stage, said by `HandoffRecord.say`) compares the file's note with the records it holds: a record the note names and the file lacks, or records with no note (a stock export of an imported scene), is a warning; a plain file is said at DEBUG alone. The exporters write the lighting as pythontk's `rendering` record and the note at the head of each format (pythontk's entry); nothing here writes either.
+  - Tests: `tests/test_fbx_utils.py` `test_the_import_says_what_a_reader_says_of_the_file`; `test_data_nodes.py` and `test_fbx_export_preparers.py` read the note's version 4 (each record by name, the `rendering` record beside it); the export baselines re-recorded.
+
 - **2026-12-05 -- Changed: a GLB export carries the sounds its cues play, and its records ride its `data_export` node (`env_utils/scene_exporter/task_manager.py` `create_glb`).** `create_glb` hands `AudioUtils.track_files` to pythontk's GLB build, which rides each sound as the bufferView named by its file inside the conversion; the records stay on the node they ride in the FBX (pythontk's change). Docs: `docs/data_nodes.md`, `shot_export_unity.md`, `shadow_rig_morphing.md` name the node's addresses.
   - Tests: `tests/test_audio_clips_export.py` (the GLB's `media` names each sound its cues play, each riding as the view of its name), `test_fbx_utils.py` comments; the export baselines re-recorded (the node added); the affected modules pass.
 
