@@ -270,8 +270,9 @@ build and on every edit, opted into every FBX export):
 - A version 1 record (no anchors, the file's own units, which a runtime
   measured off the rest pose) is refused: re-export.
 
-A GLB carries the record as it stands, under its key in the root `extras`
-(one layout, two containers); each reader finds the joints and parts by name.
+A GLB carries the record as it stands, under its key on the `data_export`
+node, as the FBX does (one layout, two containers); each reader finds the
+joints and parts by name.
 
 ## The runtimes
 

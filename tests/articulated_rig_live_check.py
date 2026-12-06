@@ -18,7 +18,7 @@ scene holding a prop of rigid parts. Deliberately NOT named ``test_*`` so
      bakes the joints the solve drives, and keys every one; the rig-helper
      sweep; FBX2glTF) ships every joint and every grabbed part and
      none of the controls -- the end control included -- and
-     ``extras.articulation`` carries the record, every joint and part of it
+     ``data_export.articulation`` carries the record, every joint and part of it
      resolved by name (``MeshConvert.verify_glb`` notes none);
   F. the teardown puts every part back exactly.
 
@@ -259,7 +259,7 @@ def main():
         n for n in ptk.MeshConvert.verify_glb(glb)["notes"] if n.startswith(where)
     ]
     ok &= verdict(
-        "E. extras.articulation carries them, every one resolved",
+        "E. data_export.articulation carries them, every one resolved",
         len(carried.get("joints", [])) == len(joints)
         and len(carried.get("grab", [])) == len(grabbed)
         and not unresolved,

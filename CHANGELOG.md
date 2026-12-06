@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-05 -- Changed: a GLB export carries the sounds its cues play, and its records ride its `data_export` node (`env_utils/scene_exporter/task_manager.py` `create_glb`).** `create_glb` hands `AudioUtils.track_files` to pythontk's GLB build, which rides each sound as the bufferView named by its file inside the conversion; the records stay on the node they ride in the FBX (pythontk's change). Docs: `docs/data_nodes.md`, `shot_export_unity.md`, `shadow_rig_morphing.md` name the node's addresses.
+  - Tests: `tests/test_audio_clips_export.py` (the GLB's `media` names each sound its cues play, each riding as the view of its name), `test_fbx_utils.py` comments; the export baselines re-recorded (the node added); the affected modules pass.
+
 - **2026-12-05 -- Added: a USD delivery states each shot's range (`env_utils/scene_exporter/_scene_exporter.py` `_write_usd`).** The write hands the takes an FBX of the scene splits (`FbxUtils.declared_takes`) to pythontk's `SceneExporterBase._usd_records`, so the USD's `animation` record states each shot's `start` and `end` in seconds: OpenUSD has no takes yet (pythontk's stand-in `OPENUSD_TAKES`).
   - Tests: `tests/test_scene_exporter.py` `test_a_usd_states_each_shots_range_where_an_fbx_holds_its_take` failed first (no `start`); each range lands on the stage's own samples.
 - **2026-12-05 -- Fixed: a shot running past the scene's authored range shipped cut short in a USD (`env_utils/usd.py` `UsdUtils.sampling_frame_range`).** The sampling range was clamped to the authored range while the FBX's bake range widens to cover the declared takes; `sampling_frame_range` takes the takes (`takes=`) and widens its clamp to cover them, and `_write_usd` passes `FbxUtils.declared_takes`.

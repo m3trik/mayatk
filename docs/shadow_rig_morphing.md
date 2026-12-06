@@ -51,7 +51,7 @@ unambiguous.
 - **Records**: `shadows` on the `data_export` carrier — v1 was `{name, texture, intensity}` per plane, v2 added what an engine needs to place the plane itself, and v3 (below) gives every plane its horizon map and its fade's terms; records join to nodes by name, like the lightmap channel, and a reader refuses a version it does not know (re-export).
 - **Animation**: a baked plane's placement rides as transform keys (a reader with `follow_source` re-places it from the source and contact instead). The fade is no animation: the record states its terms (`intensity`, `falloff_power`, `fade_height`, `source_ramp`) and every reader evaluates it each frame (`ShadowProjection.fade`); the plane's material previews it in the DCC (its `<plane>_fade` node, composed over the plane's own `opacity`, which stays the authored value), so no take keys it and no shadow plane rides `render_effects`.
 - **The source**: a locator or a real light. A real light exports on the FBX route; on the GLB route FBX2glTF keeps its transform as a plain node (this pipeline writes no `KHR_lights_punctual`), and a locator is a plain node on both. Either way the engine has the source's transform at runtime, by name — nothing about the light needs baking.
-- **The media precedent**: the lightmap web export ships its maps in no glTF slot at all: the `lightmaps` record rides the GLB's root `extras` as it stands and each file it names rides as the bufferView named by that file, its bytes stated by the view (`SceneRecords.GLB_MEDIA`: an HDR map as 8-bit sRGB with its `scale`), which the viewer decodes and binds at load. On the Unity side the lightmap arrives as a file the FBX embeds, imported as a lightmap. A data texture no material samples can ride the same transport.
+- **The media precedent**: the lightmap web export ships its maps in no glTF slot at all: the `lightmaps` record rides the GLB's `data_export` node as it stands and each file it names rides as the bufferView named by that file, its bytes stated by the view (`SceneRecords.GLB_MEDIA`: an HDR map as 8-bit sRGB with its `scale`), which the viewer decodes and binds at load. On the Unity side the lightmap arrives as a file the FBX embeds, imported as a lightmap. A data texture no material samples can ride the same transport.
 - **Multiple objects, atlas, instances**: the selection is always one
   combined plane per source, there is no atlas, and every plane is its
   own mesh — see *Plan of record* below.
@@ -372,7 +372,7 @@ later without touching the phases.
 | Bins | K = 32 (measured: 16 doubles the error at every tile size), doubled to 64 while the tolerant reference error exceeds 5 % | `ShadowHorizon.DEFAULT_BINS`, `bake_adaptive` |
 | Patch mapping | Log-polar, an eighth of the footprint radius → the reach cap; a 256 × 64 tile (64 radial rows score within half a point of 128; 256 bearing columns keep a 5 cm pole's shadow at 3 m at alpha 0.81 where 128 smear it to 0.30) over a 128-pixel footprint (a 5 cm leg stays 5 cm; 32 pixels made it 13 cm) | `ShadowHorizon.range_for`, `DEFAULT_SIZE`, `DEFAULT_FOOTPRINT`, `HeightFieldMap.uv` |
 | Mobile texture format | RGBA8 uncompressed, pinned per platform the way the lightmap importer pins its formats; block formats only after the reference test measures them | `ShadowPlaneImporter.OnPreprocessTexture`, `_horizon` stem |
-| Carrier | The `shadows` record by name on the `data_export` carrier, its maps embedded in the FBX; on the GLB route the record verbatim in the root `extras` and each file it names as media (`SceneRecords.GLB_MEDIA`), resolved by name | DCC `export_record`, `ShadowPlaneImporter`, `MeshConvert.apply_glb_shadows`, the viewer's `shadow_rig` |
+| Carrier | The `shadows` record by name on the `data_export` carrier, its maps embedded in the FBX; on the GLB route the record verbatim on the `data_export` node and each file it names as media (`SceneRecords.GLB_MEDIA`), resolved by name | DCC `export_record`, `ShadowPlaneImporter`, `MeshConvert.apply_glb_shadows`, the viewer's `shadow_rig` |
 | Runtime placement | `followSource` on the plane, default on: the engine places the quad from the source when the record names one and the node exists, else the baked keys play | plane attribute → record `follow_source` |
 | Planes per selection | `Combined` (today's behavior) or `Per object` | panel `Planes:` combo, `ShadowRig.create_per_object` |
 | Atlas | `Shared` when two or more planes of a type exist, `Off` below that, `Instanced` as an export option | panel `Atlas:` combo, `ShadowRig.pack_atlas` |
@@ -525,7 +525,8 @@ unit the rig was built in. A version 3 record is refused: re-export. A Z-up
 scene is refused at build (the rig reads height along Y).
 
 *2026-11-07 (v3).* One layout, two containers: the GLB carries this record as it
-stands in its root `extras` (the index-bound v2 block retired), every file it
+stands (the index-bound v2 block retired; on its `data_export` node since
+2026-12-05), every file it
 names riding as the bufferView of that name (`SceneRecords.GLB_MEDIA`). A
 version 2 record is refused: re-export.
 
@@ -844,7 +845,7 @@ turn the cache off.
   longest-stem rule.
 - **Viewer**: a Python pass `MeshConvert.apply_glb_shadows(edit,
   search_dirs)` in `fbx_to_glb` carries the v3 `shadows` record as it stands
-  into the GLB's root `extras.shadows` (one layout, two containers) and rides
+  to the GLB's `data_export.shadows` (one layout, two containers) and rides
   every file it names -- each plane's `horizon.texture`,
   `silhouette.texture` and `silhouette.atlas.texture` -- as the bufferView
   named by that file (`SceneRecords.GLB_MEDIA`), its bytes as they are, the

@@ -183,6 +183,24 @@
     0.0
    ]
   },
+  "RootNode/data_export": {
+   "rotation": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "scale": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "translation": [
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
   "RootNode/mover": {
    "mesh": "mover",
    "rotation": [

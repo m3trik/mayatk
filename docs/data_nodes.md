@@ -143,20 +143,22 @@ channels, and embeds nothing a record names.
 ### GLB
 
 A GLB is built from the FBX (`ptk.GlbPipeline`: the Scene Exporter's GLB
-output, the WebXR preview). Each record is restated in glTF's own terms, then
-the FBX's copies leave the node extras (`MeshConvert.strip_fbx_records`) --
-the file states each thing once:
+output, the WebXR preview). Each record rides the same `data_export` node it
+rides in the FBX, its JSON text at the top of the node's `extras` (a stock
+importer, Blender's, brings it in as a custom property), or is restated in
+glTF's own terms; the converter's notes leave (`MeshConvert.strip_fbx_records`)
+-- the file states each thing once:
 
 | Record | In the GLB |
 |---|---|
-| `animation` | one animation per take, so per shot, named after it (the FBX's takes, converted as they stand), and `extras.animation`: the record itself, verbatim -- every shot as it states it, whatever clips the file holds, joined to its animation by name, and the scene's `fps` |
+| `animation` | one animation per take, so per shot, named after it (the FBX's takes, converted as they stand), and `data_export.animation`: the record itself, verbatim -- every shot as it states it, whatever clips the file holds, joined to its animation by name, and the scene's `fps` |
 | `materials` | the glTF materials themselves |
-| `lightmaps` | `extras.lightmaps`, the record itself, verbatim (its probe drawn with the bake's lights, as the FBX's), and each file it names -- each map, the probe, its highlight copies -- as the bufferView named by that file (`SceneRecords.GLB_MEDIA`); no material slot carries a map |
-| `shadows` | `extras.shadows`, the record itself, verbatim, and each file it names -- each plane's horizon map, its silhouette, the silhouette atlas -- as the bufferView named by that file (`SceneRecords.GLB_MEDIA`); nothing bound by index |
-| `articulation` | `extras.articulation`, bound to node indices |
-| `render_effects` | `extras.render_effects`, the record itself, and per clip from the FBX's own curve proxies: a STEP `scale` for presence (visibility, and opacity at 0), `KHR_animation_pointer` for opacity, highlight and a material's emission |
+| `lightmaps` | `data_export.lightmaps`, the record itself, verbatim (its probe drawn with the bake's lights, as the FBX's), and each file it names -- each map, the probe, its highlight copies -- as the bufferView named by that file (`SceneRecords.GLB_MEDIA`); no material slot carries a map |
+| `shadows` | `data_export.shadows`, the record itself, verbatim, and each file it names -- each plane's horizon map, its silhouette, the silhouette atlas -- as the bufferView named by that file (`SceneRecords.GLB_MEDIA`); nothing bound by index |
+| `articulation` | `data_export.articulation`, the record itself, verbatim: each joint and part by name |
+| `render_effects` | `data_export.render_effects`, the record itself, and per clip from the FBX's own curve proxies: a STEP `scale` for presence (visibility, and opacity at 0), `KHR_animation_pointer` for opacity, highlight and a material's emission |
 | `handoff` | `extras.handoff`, in the GLB's addresses |
-| `audio` | `extras.audio`, the record itself, verbatim |
+| `audio` | `data_export.audio`, the record itself, verbatim, and each sound its cues play as the bufferView named by its file (`SceneRecords.GLB_MEDIA`), the record's `media` digests restated from them |
 
 ### USD
 

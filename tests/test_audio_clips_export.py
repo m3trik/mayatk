@@ -389,14 +389,23 @@ class TestAudioClipsRealExport(MayaTkTestCase):
         self.assertEqual(ptk.SceneRecords.problems(ptk.SceneRecords.AUDIO, record), [])
         with ptk.MeshConvert.open_glb(glb) as edit:
             carried = (edit.gltf.get("extras") or {}).get(ptk.SceneRecords.AUDIO.key)
-        # As it stands, less 'media': the digests are of the sound files the
-        # FBX's dependency pass embeds, and a GLB embeds none -- a file
-        # written without that pass carries no 'media' (the record's rule).
+            views = {v.get("name") for v in edit.gltf.get("bufferViews") or []}
+        # As it stands, but for 'media': its digests are of the sound files a
+        # file embeds (the record's rule). The GLB embeds each sound a cue
+        # plays, as the bufferView named by its file, and restates 'media'
+        # from those; this FBX, written without the dependency pass, embeds none.
+        sounds = {cue["sound"] for cue in record.get("cues") or []}
         self.assertEqual(
-            carried,
+            {k: v for k, v in (carried or {}).items() if k != "media"},
             {k: v for k, v in record.items() if k != "media"},
             "the GLB carries the FBX's record as it stands",
         )
+        self.assertEqual(
+            sorted((carried or {}).get("media") or {}),
+            sorted(sounds),
+            "the GLB's 'media' names each sound its cues play",
+        )
+        self.assertLessEqual(sounds, views, "each sound rides the GLB as the view of its name")
         return ptk.FbxFile.load(fbx, span_arrays=("KeyTime",)), record
 
     def _sound(self, track, start, stop):
@@ -566,7 +575,7 @@ class TestAudioClipsRealExport(MayaTkTestCase):
     def test_exclude_audio_ships_no_cue_and_no_sound_and_the_scene_keeps_them(self):
         """Exclude Audio (a Settings mode, off by default): the FBX carries no
         ``audio`` record and embeds no sound, the GLB built from it carries no
-        ``extras.audio``, the FBX plug-in's own Audio include is off for the
+        ``data_export.audio``, the FBX plug-in's own Audio include is off for the
         write (a reset turns it on), and the scene keeps its tracks and the
         record it stored. Added: 2026-11-25"""
         from mayatk.env_utils.fbx_utils import FbxUtils

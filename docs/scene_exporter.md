@@ -219,7 +219,7 @@ preview.
   ships one take fitted to its keys. Unity imports each take as a named
   animation clip: [Shot data in the FBX → Unity](shot_export_unity.md).
 - **The scene's records**, on the `data_export` node: each a JSON user property
-  in the FBX, the same record in a GLB's root `extras`. The example ships
+  in the FBX, the same JSON text in a GLB's node `extras`. The example ships
   `animation` (each shot's clip, description and metadata), `audio` (the
   narration's cues), `materials`, `render_effects` (its fades and highlight)
   and `handoff`; a scene with lightmaps, shadow planes, LOD groups or an
