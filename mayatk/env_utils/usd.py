@@ -2090,11 +2090,11 @@ class UsdUtils(ptk.HelpMixin):
             # What a reader says of the file, as the FBX import does
             # (ptk.UsdDelivery.report): read off the file as given, never the
             # expanded or skin-safe copy the import read.
-            try:
-                said = ptk.UsdDelivery.report(file_path)
-            except ValueError:  # no stage pxr opens on its own
-                said = []
-            ptk.HandoffRecord.say(said, logger, f"USD {os.path.basename(file_path)}")
+            ptk.HandoffRecord.say(
+                lambda: ptk.UsdDelivery.report(file_path),
+                logger,
+                f"USD {os.path.basename(file_path)}",
+            )
             # cmds.file returns the new-node list only with returnNewNodes; without
             # it the return is the filename string — honor the List[str] contract.
             new_nodes = new_nodes if isinstance(new_nodes, list) else []

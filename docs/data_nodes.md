@@ -158,7 +158,8 @@ glTF's own terms; the converter's notes leave (`MeshConvert.strip_fbx_records`)
 | `shadows` | `data_export.shadows`, the record itself, verbatim, and each file it names -- each plane's horizon map, its silhouette, the silhouette atlas -- as the bufferView named by that file (`SceneRecords.GLB_MEDIA`); nothing bound by index |
 | `articulation` | `data_export.articulation`, the record itself, verbatim: each joint and part by name |
 | `render_effects` | `data_export.render_effects`, the record itself, and per clip from the FBX's own curve proxies: a STEP `scale` for presence (visibility, and opacity at 0), `KHR_animation_pointer` for opacity, highlight and a material's emission |
-| `handoff` | `extras.handoff`, in the GLB's addresses |
+| `rendering` | `data_export.rendering`, the record itself, restated as the GLB's records use it (a lightmapped setting only where it holds lightmaps) |
+| `handoff` | `asset.extras.handoff`, the note at the head of the file, in the GLB's addresses |
 | `audio` | `data_export.audio`, the record itself, verbatim, and each sound its cues play as the bufferView named by its file (`SceneRecords.GLB_MEDIA`), the record's `media` digests restated from them |
 
 ### USD

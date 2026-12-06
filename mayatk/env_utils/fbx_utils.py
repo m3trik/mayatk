@@ -795,11 +795,11 @@ class FbxUtils(ptk.HelpMixin):
             + (f" into namespace '{namespace}'" if namespace else "")
             + f" -- takes: {report}."
         )
-        try:
-            said = ptk.FbxMedia.report(file_path)
-        except ValueError:  # an ASCII FBX: no reader of ours parses it
-            said = []
-        ptk.HandoffRecord.say(said, log, f"FBX {os.path.basename(file_path)}")
+        ptk.HandoffRecord.say(
+            lambda: ptk.FbxMedia.report(file_path),
+            log,
+            f"FBX {os.path.basename(file_path)}",
+        )
         return new_nodes if return_new_nodes else []
 
     @classmethod
