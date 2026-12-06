@@ -1347,6 +1347,37 @@ class TestForeignLayerImport(_AuthoredLayers):
         is nowhere (measured 2026-12-05, mayaUsd 0.30: a delivery of 25 maps
         came in with none on disk). ``import_scene`` asks, into the project's
         folder for that file's media."""
+        self._assert_package_textures_come_out()
+
+    def test_a_package_read_through_a_copy_brings_its_textures_too(self):
+        """A package whose LOD variant sets are expanded is imported from the
+        expanded copy (``UsdLayers.expand_lod_variants``), a layer that is no
+        package: the copy names each map by its path in the package, so mayaUsd
+        still finds it there and brings it out into the project (measured
+        2026-12-06, mayaUsd 0.30, against a review's suspicion that it would
+        not). Added: 2026-12-06"""
+        self._assert_package_textures_come_out(lod=True)
+
+    def test_a_driver_nothing_animates_samples_no_frame(self):
+        """A constraint in a scene where nothing reads time holds one pose, so
+        the USD export samples none (the template asks ``_reads_time`` before
+        its copy; the engine asks itself). Measured on a real rig with no
+        animation, on the FBX route: 595 objects on 11,251 frames, a 166 MB
+        file that is 4.7 MB as a still. Added: 2026-12-06 (review)"""
+        from mayatk.env_utils.usd import UsdUtils
+
+        cmds.playbackOptions(
+            animationStartTime=1, animationEndTime=50, minTime=1, maxTime=50
+        )
+        target, follower = cmds.spaceLocator()[0], cmds.polyCube()[0]
+        cmds.parentConstraint(target, follower)
+        self.assertIsNone(UsdUtils.sampling_frame_range())
+        self.assertIsNone(UsdUtils.sampling_frame_range([follower]))
+
+    def _assert_package_textures_come_out(self, lod=False):
+        """Package a textured quad (*lod*: beside a ``LOD`` variant set) and
+        import it into a project: its file node names a map on disk, in the
+        project's folder for that file's media."""
         from pxr import Sdf, UsdGeom, UsdShade
 
         project = os.path.join(self.tempdir, "project")
@@ -1383,6 +1414,14 @@ class TestForeignLayerImport(_AuthoredLayers):
             "diffuseColor", Sdf.ValueTypeNames.Color3f
         ).ConnectToSource(texture.ConnectableAPI(), "rgb")
         UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+        if lod:
+            levels = stage.DefinePrim("/crate/lid", "Xform").GetVariantSets().AddVariantSet("LOD")
+            for level in ("LOD0", "LOD1"):
+                levels.AddVariant(level)
+                levels.SetVariantSelection(level)
+                with levels.GetVariantEditContext():
+                    self._quad(stage, f"/crate/lid/{level.lower()}")
+            levels.SetVariantSelection("LOD0")
         stage.GetRootLayer().defaultPrim = "crate"
         stage.GetRootLayer().Save()
         del stage, mesh, material, reader, texture
@@ -1390,6 +1429,8 @@ class TestForeignLayerImport(_AuthoredLayers):
             path, os.path.join(self.tempdir, "out", "crate.usdz")
         )["path"]
         self.assertIn("textures/wood.png", ptk.UsdFile.list_package(package))
+        if lod:
+            self.assertTrue(ptk.UsdLayers.expand_lod_variants(package))
 
         nodes = UsdUtils.import_scene(package)
         (file_node,) = cmds.ls(nodes, type="file")

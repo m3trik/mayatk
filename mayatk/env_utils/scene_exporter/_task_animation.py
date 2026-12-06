@@ -672,8 +672,8 @@ class _AnimationTasksMixin(_TaskDataMixin):
 
         try:
             ctx = FbxUtils.export_context(
-                # The FBX's handoff record publishes the same lighting recipe
-                # the GLB's envelope does, with this run's choices.
+                # The FBX's ``rendering`` record states the lighting recipe with
+                # this run's choices, as the GLB's does.
                 rendering=self.run.rendering,
                 scope=tuple(self._live_objects()) or None,
                 # Most Detailed Only: the levels the write leaves out ship no record.

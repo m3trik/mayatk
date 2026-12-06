@@ -6049,6 +6049,19 @@ class TestSceneHasAnimation(MayaTkTestCase):
         )
         self.assertTrue(AnimUtils.scene_has_animation())
 
+    def test_a_records_carrier_is_not_animation(self):
+        """The private records carrier is wired to the time node by a message
+        plug (``DataNodes``: its keep-alive input), which carries no value:
+        a scene holding it and nothing else that reads time is a still.
+        Before (2026-12-06, review), any scene that had stored a shot, a key
+        stash or a bake session read as animated, and Smart Bake baked an
+        unvetted driver over the whole range there. Added: 2026-12-06"""
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        cmds.polyCube(name="still_cube")
+        DataNodes.ensure_internal()
+        self.assertFalse(AnimUtils.scene_has_animation())
+
     def test_a_constraint_alone_is_not_animation(self):
         """A driver with nothing behind it that reads time holds one pose."""
         target = cmds.spaceLocator(name="target_LOC")[0]

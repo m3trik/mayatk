@@ -164,9 +164,13 @@ glTF's own terms; the converter's notes leave (`MeshConvert.strip_fbx_records`)
 
 ### USD
 
-The Scene Exporter's USD output writes `data_export` as a prim with its
-string attributes; that every consumer receives them is not yet verified (the
-run says so once).
+The Scene Exporter's USD output is one `.usdz` package, its textures and
+sounds inside. Each record is JSON text on the `data_export` prim, in the
+attribute `userProperties:<key>` (the namespace hosts show as custom
+properties), and the note is the root layer's `customLayerData.handoff`. What
+USD states in its own terms is written so as well (a shot's frames are the
+stage's time codes); the USD column of `DELIVERABLE_FORMAT.md` says what each
+record carries there.
 
 Nothing rides beside any file. The Scene Exporter keeps its own record of each
 export -- the hierarchy it checks the next one against and a `data_export`

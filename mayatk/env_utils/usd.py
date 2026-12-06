@@ -1250,7 +1250,10 @@ class UsdUtils(ptk.HelpMixin):
 
         * nothing animated -> ``None`` (static export)
         * unkeyed drivers present (constraints, expressions, IK, motion paths)
-          -> the full playback range: their motion can't be read off key times
+          where anything in the scene reads time
+          (:meth:`AnimUtils.scene_has_animation`) -> the full playback range:
+          their motion can't be read off key times. Where nothing does, a
+          driver holds one pose (the FBX bake's rule, ``SmartBake``)
         * plain keyframes only -> the keys' own span, clamped to the playback
           range (a stray far-out key must not multiply the sample count, and
           frames outside the scene's own time are not what the user sees)
@@ -1307,7 +1310,7 @@ class UsdUtils(ptk.HelpMixin):
                 )
                 or []
             )
-        if drivers:
+        if drivers and AnimUtils.scene_has_animation():
             return playback
         if not curves:
             return None

@@ -1241,9 +1241,17 @@ class _KeyQueryInternal:
             return True
         # Motion with no curve: an expression that reads time, a simulation, a
         # cache. Each is wired to a time node, which is how Maya re-evaluates it.
+        # A message plug carries no value: the records carrier's keep-alive
+        # input (``DataNodes``) is one, and reads nothing.
         return any(
-            cmds.listConnections(clock, source=False, destination=True)
+            not plug.endswith(".message")
             for clock in cmds.ls(type="time") or []
+            for plug in (
+                cmds.listConnections(
+                    clock, source=False, destination=True, connections=True, plugs=True
+                )
+                or []
+            )[::2]
         )
 
     @staticmethod

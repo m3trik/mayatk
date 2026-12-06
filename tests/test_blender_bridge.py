@@ -4614,6 +4614,10 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
             return want
 
         self.assertFalse(_same("empty scene"))
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        DataNodes.ensure_internal()  # its keep-alive input is time1's message
+        self.assertFalse(_same("a records carrier"))
         cube, follower = cmds.polyCube()[0], cmds.polyCube()[0]
         cmds.parentConstraint(cube, follower)
         self.assertFalse(_same("a constraint alone"))
