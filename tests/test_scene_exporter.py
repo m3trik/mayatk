@@ -5133,31 +5133,21 @@ class TestExportDataNodeOption(MayaTkTestCase):
         self.assertIn("|data_export", self.tm.objects)
 
     def test_a_run_stopped_after_the_publish_unstages_the_write(self):
-        """``export_data_node`` stages the write (the curve proxies; a preview
-        stands down) so the checks after it see what ships, and only the
-        bracket's ``end_export`` finished that staging. A run that stopped
-        before the bracket -- a declined failed check, an empty export set, a
-        cancel, a raising task -- left the proxies in the scene and the
-        preview detached.
+        """``export_data_node`` stages the write (a preview stands down) so
+        the checks after it see what ships, and only the bracket's
+        ``end_export`` finished that staging. A run that stopped before the
+        bracket -- a declined failed check, an empty export set, a cancel, a
+        raising task -- left the preview detached (and, while the curve
+        proxies were staged, them in the scene).
         Added: 2026-09-18
         """
         from mayatk.env_utils.fbx_utils import FbxUtils
-        from mayatk.mat_utils.render_opacity.render_effects import RenderEffects
 
-        def proxies():
-            return (
-                cmds.ls(
-                    f"*.{RenderEffects.PROXY_MARKER}",
-                    objectsOnly=True,
-                    recursive=True,
-                )
-                or []
-            )
-
-        RenderEffects.key_pulse([self.cube], start=1, end=10, period=10)
-        finished = []  # a session stager: the shadow preview's re-attach
+        prepared, finished = [], []  # a session stager: the shadow preview's
         FbxUtils.register_export_stager(
-            "preview_probe", finish=lambda: finished.append(True)
+            "preview_probe",
+            prepare=lambda: prepared.append(True),
+            finish=lambda: finished.append(True),
         )
         self.addCleanup(FbxUtils.unregister_export_stager, "preview_probe")
         exporter = SceneExporter(log_level="WARNING")
@@ -5168,7 +5158,7 @@ class TestExportDataNodeOption(MayaTkTestCase):
 
         def _publish_then_fail(tasks):
             tm.export_data_node()
-            self.assertTrue(proxies(), "precondition: the task staged the write")
+            self.assertTrue(prepared, "precondition: the task staged the write")
             tm._last_failed_checks = ["check_path_length"]
             return False
 
@@ -5181,7 +5171,6 @@ class TestExportDataNodeOption(MayaTkTestCase):
                 tasks={"export_data_node": True},
             )
         )
-        self.assertEqual(proxies(), [], "the curve proxies outlived the run")
         self.assertEqual(finished, [True], "the session stager never finished")
 
     def test_a_run_without_the_carrier_task_still_finishes_the_session_stagers(self):

@@ -62,8 +62,9 @@ class _MayaEmissiveGroupsInternal:
     TAG_STATES = "emissiveGroupStates"
     #: The colour a Lambert, Blinn or Phong glows by.
     COLOUR_ATTR = "incandescence"
-    #: Marks the weight proxies this tool stages (beside the transport's own
-    #: ``curveProxy`` marker), so its cleanup takes only its own.
+    #: Marked the weight proxies exports staged before the ``render_effects``
+    #: record stated the curves: one left in a scene by an interrupted export
+    #: is said (:meth:`extra_warnings`), its fix to delete it.
     PROXY_MARKER = "emissiveGroupProxy"
     #: A shading group's inputs a copy's own group takes from its base's.
     SG_INPUTS = ("displacementShader", "volumeShader", "aiSurfaceShader", "aiVolumeShader")
@@ -293,8 +294,8 @@ class _MayaEmissiveGroupsInternal:
     @classmethod
     def _copy_keys(cls, src: str, dst: str, factor: float) -> None:
         """*src*'s keys onto *dst*, their shape kept, values times *factor*,
-        through a copy of its curve: never the key clipboard, which every
-        export's proxy staging overwrote under the user."""
+        through a copy of its curve: never the key clipboard, which is the
+        user's."""
         curves = cmds.listConnections(src, source=True, destination=False, type="animCurve") or []
         if not curves:
             return
@@ -425,6 +426,11 @@ class MayaEmissiveGroups(_MayaEmissiveGroupsInternal, ptk.PureEmissiveGroupsHost
         cmds.connectAttr(f"{base}.message", f"{copy}.{self.TAG_BASE}", force=True)
         if self._colour_shader(copy):
             self._set_reference(copy, self._reference(base))
+        # A copy's keyed weight rides the render_effects record, which a
+        # File > Export carries only when its producer runs for that write.
+        from mayatk.mat_utils.render_opacity.render_effects import RenderEffects
+
+        RenderEffects.enable_auto_export()
 
     def _set_reference(self, copy: str, colour) -> None:
         if not cmds.attributeQuery(self.TAG_COLOUR, node=copy, exists=True):
@@ -732,42 +738,6 @@ class MayaEmissiveGroups(_MayaEmissiveGroupsInternal, ptk.PureEmissiveGroupsHost
             elif not self._driven(plug):
                 cmds.setAttr(plug, float(cmds.getAttr(plug)) * factor)
 
-    # Export --------------------------------------------------------------
-
-    def stage_emission_proxy(
-        self, material: str, name: str, factor: float, tint: Optional[int] = None
-    ) -> Optional[str]:
-        if cmds.objExists(name):
-            return None
-        carrier = str(DataNodes.ensure_export())
-        proxy = cmds.createNode("transform", name=name, parent=carrier, skipSelect=True)
-        proxy = (cmds.ls(proxy, long=True) or [proxy])[0]
-        for marker in (ptk.MeshConvert.CURVE_PROXY_MARKER, self.PROXY_MARKER):
-            cmds.addAttr(proxy, longName=marker, attributeType="bool")
-            cmds.setAttr(f"{proxy}.{marker}", True)
-        if tint is None:
-            source, scale = self._lead(material)
-        else:  # the tint's channel: its colour channel over the base's
-            source, scale = self._tint_plugs(material)[tint], self._tint_reference(material)[tint]
-        self._copy_keys(source, f"{proxy}.scaleX", factor / scale)
-        return proxy
-
-    def emission_proxies(self) -> List[str]:
-        return [
-            node.split("|")[-1]
-            for node in cmds.ls(f"*.{self.PROXY_MARKER}", objectsOnly=True, long=True, recursive=True) or []
-        ]
-
-    def remove_emission_proxies(self, names=None) -> List[str]:
-        wanted = None if names is None else set(names)
-        removed = []
-        for node in cmds.ls(f"*.{self.PROXY_MARKER}", objectsOnly=True, long=True, recursive=True) or []:
-            leaf = node.split("|")[-1]
-            if cmds.objExists(node) and (wanted is None or leaf in wanted):
-                removed.append(leaf)
-                cmds.delete(node)
-        return removed
-
     def undo_step(self, label: str):
         from mayatk.core_utils._core_utils import CoreUtils
 
@@ -818,8 +788,8 @@ class MayaEmissiveGroups(_MayaEmissiveGroupsInternal, ptk.PureEmissiveGroupsHost
 
     def extra_warnings(self) -> List[str]:
         return [
-            f"Leftover export curve proxy {node!r} (an export was interrupted) -- "
-            "remove_export_proxies() clears it."
+            f"Leftover export curve proxy {node!r} (an earlier export was interrupted): "
+            "nothing reads it now; delete it."
             for node in cmds.ls(f"*.{self.PROXY_MARKER}", objectsOnly=True, recursive=True) or []
         ]
 

@@ -370,11 +370,9 @@ class _AnimationTasksMixin(_TaskDataMixin):
         picked -- and a future claimant registers here rather than editing the
         range task.
 
-        Two claimants today: the declared takes (a shot can outrun the last
+        One claimant today: the declared takes (a shot can outrun the last
         keyframe, and shipping metadata for a clip the file truncates is wrong
-        in every deliverable at once) and, in blendertk, the staged
-        keyed-weight curve proxies (whose keys sit outside the exported
-        objects' own extent by construction).
+        in every deliverable at once).
         """
         current = self._required_range_coverage
         if current is None:
@@ -612,8 +610,8 @@ class _AnimationTasksMixin(_TaskDataMixin):
         """
         from mayatk.env_utils.fbx_utils import FbxUtils
 
-        # Stage the write NOW (the curve-proxy transport; a preview that must
-        # detach): the checks after this task and the hierarchy baseline the
+        # Stage the write NOW (a preview that must detach, an old scene's
+        # migration): the checks after this task and the hierarchy baseline the
         # write records must see the same nodes, and producers read the staged
         # scene. The bracket stages again (idempotent) and finishes after the
         # write -- but a run that stops before the bracket opens (a declined
@@ -625,8 +623,8 @@ class _AnimationTasksMixin(_TaskDataMixin):
             "export_stagers", lambda: FbxUtils._run_stagers("finish", table)
         )
         # Carriers that already exist join the export set BEFORE the publish:
-        # their keyed weights (emissive groups) ship in the takes too, and the
-        # producers read the set. A carrier the publish creates joins after it.
+        # the producers read the set. A carrier the publish creates joins
+        # after it.
         self._include_data_export_node()
         self._scene_snapshot = self._publish_scene_records()
         self._include_data_export_node()

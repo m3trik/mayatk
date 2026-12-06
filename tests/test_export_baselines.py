@@ -108,9 +108,9 @@ class TestExportBaselines(MayaTkTestCase):
     def test_an_emissive_group_keyed_over_shots(self):
         """An emissive group as materials (2026-11-07): the group's faces wear
         a copy of their material, its weight keyed across two shots, so the
-        FBX carries the copy, the ``render_effects`` material entry and the
-        ``<copy>__emission`` proxy per take, and the GLB the copy's animated
-        emissiveFactor."""
+        FBX carries the copy and the ``render_effects`` record (the copy's
+        material entry, its weight curve per take), and the GLB the copy's
+        animated emissiveFactor."""
         from mayatk.anim_utils.shots._shots import ShotStore
         from mayatk.mat_utils.emissive_groups import EmissiveGroups
 

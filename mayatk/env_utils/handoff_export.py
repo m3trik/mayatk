@@ -60,13 +60,8 @@ class MayaExportMixin:
     include_data_export: bool = False
 
     #: ``FbxUtils.STAGERS`` names this bridge's write runs.  A stager mutates
-    #: the scene for the write and undoes it after; it produces no record.  A
-    #: bridge whose consumer READS the render-effects transport (the GLB route
-    #: strips the curve proxies, the Unity importer rebinds them) names
-    #: ``"render_effects"``: it stages one proxy child per keyed channel for
-    #: the write and removes them after.  Not the default: a bake or DCC
-    #: hand-off (Marmoset, Substance, the Blender bridge) has no consumer for
-    #: a ``<node>__opacity`` child and would ship it as a stray transform.
+    #: the scene for the write and undoes it after; it produces no record.
+    #: None by default: what a stager stages serves one consumer.
     #:
     #: Which RECORDS a hand-off refreshes is not a bridge decision any more:
     #: the export bracket runs with a HANDOFF context, which refreshes exactly
@@ -77,6 +72,14 @@ class MayaExportMixin:
     #: authority on a bake the scene's markers no longer describe (measured: a
     #: full refresh wiped a lightmap manifest and previewed the asset unlit).
     export_stagers: Tuple[str, ...] = ()
+
+    #: Whether this bridge plays a send that carries no animation on a take
+    #: of its own (the WebXR page plays such a file as one clip): its context
+    #: then states that take, the playback range (``ExportContext.take_window``),
+    #: so the records that count from a take's start (``audio``,
+    #: ``render_effects``) state their cues and curves as an animated send's
+    #: do. Off by default: a receiver that plays no clip has no take.
+    plays_still_take: bool = False
 
     #: Whether an animated write splits the scene's declared shots into one
     #: FBX take each (:meth:`FbxUtils.apply_takes_from_node`). On where the far
@@ -136,15 +139,20 @@ class MayaExportMixin:
         carrier the send writes, which states the records' unit; *animated*
         whether that write carries animation (``ptk.ExportContext.animated``),
         as the write's own settings say (:meth:`_export_fbx`); ``None`` lets
-        ``FbxUtils.export_context`` read the writer's settings as they stand."""
+        ``FbxUtils.export_context`` read the writer's settings as they stand.
+        A still send of a bridge that plays one take (:attr:`plays_still_take`)
+        states it, the playback range."""
         roots = cmds.ls([str(t) for t in transforms], long=True) if transforms else []
         decisions = {} if animated is None else {"animated": bool(animated)}
-        return FbxUtils.export_context(
+        ctx = FbxUtils.export_context(
             mode=ptk.ExportContext.HANDOFF,
             writer=writer,
             scope=tuple(roots or ()),
             **decisions,
         )
+        if ctx.animated is False and self.plays_still_take:
+            ctx.take_window = FbxUtils._take_window(ptk.ExportContext())  # the playback range
+        return ctx
 
     def _includes_animation(self, params: Dict[str, Any]) -> bool:
         """Whether this send carries animation: ``INCLUDE_ANIMATION`` when

@@ -105,8 +105,8 @@ nothing bound to a glTF index:
 `shots` is the record's list as it stands, whatever clips the file holds. A
 shot plays the glTF animation its `clip` names, and the clips played in turn are
 the whole sequence; `fps` is the rate glTF cannot hold. The keyed visibility and the authored fades and highlights
-ride the takes as curve proxies, so each plays in its clip by construction
-(the conversion reads them off the FBX itself, per take). The bundled WebXR preview reads
+are curves of the `render_effects` record, stated per take, so each plays in
+its clip by construction. The bundled WebXR preview reads
 the block for its clip picker; `MeshConvert.verify_glb` reports the counts to
 a recipient.
 

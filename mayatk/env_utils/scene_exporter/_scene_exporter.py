@@ -725,9 +725,8 @@ class SceneExporter(ptk.SceneExporterBase):
             # when the run ends, unless it holds the only copy of a deliverable
             # whose placement failed (``keep``).
             stage_store = stage_raw = stage_dir = None
-            # The export bracket stages the scene (the curve-proxy transport
-            # nodes; a preview standing down) for the write and undoes it in the
-            # ``finally`` below, AFTER the GLB conversion has read the scene;
+            # The export bracket stages the scene (a preview standing down)
+            # for the write and undoes it in the ``finally`` below, AFTER the GLB conversion has read the scene;
             # the session's before/after hooks stand down while it is open.
             # Opened with no context: the scene records were published ONCE
             # by the ``export_data_node`` task, with this run's decisions as

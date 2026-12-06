@@ -12,6 +12,14 @@ from mayatk.env_utils.fbx_utils import FbxUtils
 from base_test import MayaTkTestCase
 
 
+def _record_curves(payload):
+    """``{(clip, target, channel): keys}`` of a ``render_effects`` payload."""
+    return {
+        (c["clip"], c["target"], c["channel"]): c["keys"]
+        for c in (payload or {}).get("curves") or ()
+    }
+
+
 class TestRenderOpacityExport(MayaTkTestCase):
     """Verify that RenderEffects attributes export correctly for Unity."""
 
@@ -455,34 +463,33 @@ class TestVisibilityTracksProducer(MayaTkTestCase):
         RenderEffects.key_fade([self.grp], start=8, end=23, direction="in")
         self.assertTrue(cmds.keyframe(f"{self.grp}.visibility", q=True, kc=True))
 
-        tracks = RenderEffects.visibility_tracks()
+        stated = RenderEffects.effect_curves()["curves"]
 
-        self.assertEqual(tracks, [{"node": "GATE_LOC", "channels": ["opacity"]}])
+        self.assertEqual([(c["target"], c["channel"]) for c in stated], [("GATE_LOC", "opacity")])
+        self.assertEqual(RenderEffects.visibility_tracks(), [], "a fade has no setting")
 
-    def test_the_published_tracks_do_not_depend_on_the_export_preparer(self):
-        """Producer order cannot matter when no preparer writes what the walk
-        reads: the channel published before ``prepare_for_export`` must equal
-        the one published after it and its ``finish_export``. A hand-keyed
-        opacity is the case a visibility repair used to change."""
+    def test_the_record_does_not_depend_on_the_export_stagers(self):
+        """Producer order cannot matter when no stager writes what the record
+        reads: the record published before an export bracket (which runs every
+        stager) equals the one published after it. A hand-keyed opacity is the
+        case a visibility repair used to change."""
         RenderEffects.create(objects=[self.grp], mode="attribute")
         cmds.setKeyframe(self.grp, attribute="opacity", time=8, value=0.0)
         cmds.setKeyframe(self.grp, attribute="opacity", time=23, value=1.0)
 
         RenderEffects.refresh_export_metadata()
         before = self._carrier(RenderEffects.DATA_CHANNEL)
-        try:
-            RenderEffects.prepare_for_export()
-        finally:
-            RenderEffects.finish_export()
+        with FbxUtils.export_prepared(FbxUtils.export_context()):
+            pass
         RenderEffects.refresh_export_metadata()
         after = self._carrier(RenderEffects.DATA_CHANNEL)
 
-        self.assertTrue(before and before["tracks"], "a vacuous comparison")
+        self.assertTrue(before and before["curves"], "a vacuous comparison")
         self.assertEqual(after, before)
 
-    def test_the_record_holds_no_frame_and_no_rate(self):
-        """Version 2: the record names channels, and the curves ride the
-        takes on their proxies -- no ramp, no frame, no rate (2026-11-05)."""
+    def test_the_record_states_each_takes_curve_in_seconds_from_its_start(self):
+        """Version 3: each take's curve in seconds from the take's start,
+        pinned at both of its ends -- no frame and no rate in the record."""
         RenderEffects.key_fade([self.grp], start=8, end=23, direction="in")
         RenderEffects.key_fade([self.grp], start=1000, end=1015, direction="out")
         self._publish_shots(
@@ -496,11 +503,28 @@ class TestVisibilityTracksProducer(MayaTkTestCase):
         published = self._carrier(RenderEffects.DATA_CHANNEL)
 
         self.assertEqual(published["version"], RenderEffects.SCHEMA_VERSION)
-        self.assertEqual(published["version"], 2)
-        self.assertEqual(set(published), {"version", "tracks"})
-        self.assertEqual(published["tracks"], [{"node": "GATE_LOC", "channels": ["opacity"]}])
+        self.assertEqual(published["version"], 3)
+        self.assertEqual(set(published), {"version", "tracks", "curves"})
+        curves = _record_curves(published)
+        self.assertEqual(
+            sorted(curves),
+            [("Shot_1", "GATE_LOC", "opacity"), ("Shot_5", "GATE_LOC", "opacity")],
+        )
 
-    def test_a_scoped_write_states_the_tracks_of_what_it_ships(self):
+        def at(keys, seconds):
+            return [k[1] for k in keys if abs(k[0] - seconds) < 1e-3]
+
+        fps = 30.0  # ntsc
+        shot_1 = curves[("Shot_1", "GATE_LOC", "opacity")]
+        self.assertEqual(at(shot_1, (8 - 7) / fps), [0.0])
+        self.assertEqual(at(shot_1, (23 - 7) / fps), [1.0])
+        self.assertEqual(shot_1[0][0], 0.0, "pinned at the take's start")
+        self.assertAlmostEqual(shot_1[-1][0], (100 - 7) / fps, places=3, msg="and its end")
+        shot_5 = curves[("Shot_5", "GATE_LOC", "opacity")]
+        self.assertEqual(at(shot_5, (1000 - 915) / fps), [1.0])
+        self.assertEqual(at(shot_5, (1015 - 915) / fps), [0.0])
+
+    def test_a_scoped_write_states_the_curves_of_what_it_ships(self):
         """Every export writes data for the objects it ships. Measured
         2026-10-31 (fresh mayapy, two cubes, one exported): the record named
         the other cube's tracks and the GLB build warned "2 keyed node(s) are
@@ -515,9 +539,9 @@ class TestVisibilityTracksProducer(MayaTkTestCase):
         ).payload
         whole = RenderEffects.export_record(FbxUtils.export_context()).payload
 
-        self.assertEqual([t["node"] for t in scoped["tracks"]], ["GATE_LOC"])
+        self.assertEqual({t for _c, t, _ch in _record_curves(scoped)}, {"GATE_LOC"})
         self.assertEqual(
-            sorted(t["node"] for t in whole["tracks"]), ["GATE_LOC", "OTHER_LOC"]
+            {t for _c, t, _ch in _record_curves(whole)}, {"GATE_LOC", "OTHER_LOC"}
         )
 
     def test_a_publish_with_no_keyed_visibility_clears_the_channel(self):
@@ -569,8 +593,8 @@ class TestVisibilityTracksProducer(MayaTkTestCase):
         Measured on Maya 2025: a LINEAR fade-out from 1 to 0 over frames 10-20
         holds fully visible until frame 20 and then switches -- the tangents are
         accepted and ignored, so the curve steps whatever it claims. That is
-        why the visibility proxy is keyed from the evaluated plug rather than
-        copied from the curve: what ships has to be what the DCC draws, and two
+        why the record's visibility curve is read from the evaluated plug rather
+        than copied from the curve: what ships has to be what the DCC draws, and two
         plausible readings of this curve (visible from 11, or a gradient) are
         both wrong.
         """
@@ -582,21 +606,14 @@ class TestVisibilityTracksProducer(MayaTkTestCase):
             plug, time=20, value=0, inTangentType="linear", outTangentType="linear"
         )
 
-        self.assertEqual(
-            RenderEffects.visibility_tracks(),
-            [{"node": "GATE_LOC", "channels": ["visibility"]}],
-        )
-        try:
-            (proxy,) = RenderEffects.stage_export_proxies()
-            self.assertEqual(proxy.split("|")[-1], "GATE_LOC__visibility")
-            self.assertEqual(cmds.keyframe(f"{proxy}.scaleX", q=True, tc=True), [10.0, 20.0])
-            self.assertEqual(cmds.keyframe(f"{proxy}.scaleX", q=True, vc=True), [1.0, 0.0])
-            self.assertEqual(
-                cmds.keyTangent(f"{proxy}.scaleX", q=True, outTangentType=True),
-                ["step", "step"],
-            )
-        finally:
-            RenderEffects.remove_export_proxies()
+        (curve,) = RenderEffects.effect_curves()["curves"]
+
+        self.assertEqual((curve["target"], curve["channel"]), ("GATE_LOC", "visibility"))
+        steps = [(float(f), float(v), i) for f, v, i in curve["keys"]]
+        self.assertEqual(steps[0], (10.0, 1.0, "step"))
+        self.assertEqual(steps[-1], (20.0, 0.0, "step"))
+        self.assertEqual({v for f, v, _i in steps if f < 20}, {1.0}, "visible until 20")
+        self.assertEqual(RenderEffects.visibility_tracks(), [])
 
     def test_the_export_hook_reaches_this_producer(self):
         """Registered in ``FbxUtils.PRODUCERS``, so an export's publish refreshes it."""
@@ -694,49 +711,79 @@ class TestRenderEffectsExport(MayaTkTestCase):
         RenderEffects.key_pulse(
             [self.cube], start=8, end=108, period=50, color=(0.2, 0.5, 1.0)
         )
-        tracks = RenderEffects.visibility_tracks()
-        self.assertEqual(len(tracks), 1)
-        track = tracks[0]
+        (track,) = RenderEffects.visibility_tracks()
         self.assertEqual(track["node"], "glow")
-        self.assertEqual(track["channels"], ["highlight"])
+        self.assertNotIn("channels", track, "the curves name the channels")
+        self.assertEqual(
+            [(c["target"], c["channel"]) for c in RenderEffects.effect_curves()["curves"]],
+            [("glow", "highlight")],
+        )
         self.assertEqual(
             [round(c, 3) for c in track["highlight_color"]], [0.2, 0.5, 1.0]
         )
 
-    def test_a_faded_and_highlighted_node_publishes_both_on_one_track(self):
+    def test_a_faded_and_highlighted_node_publishes_both_curves_and_one_track(self):
         RenderEffects.key_fade([self.cube], start=8, end=23, direction="in")
         RenderEffects.key_pulse([self.cube], start=8, end=108, period=50)
-        tracks = RenderEffects.visibility_tracks()
-        self.assertEqual(len(tracks), 1)
-        self.assertEqual(tracks[0]["channels"], ["highlight", "opacity"])
+        self.assertEqual([t["node"] for t in RenderEffects.visibility_tracks()], ["glow"])
+        self.assertEqual(
+            sorted(c["channel"] for c in RenderEffects.effect_curves()["curves"]),
+            ["highlight", "opacity"],
+        )
 
-    def test_the_export_bracket_stages_a_curve_proxy_that_reaches_the_fbx(self):
-        """One child per keyed channel, marked, with the curve on scale.x -- and gone after."""
+    def test_the_export_bracket_stages_nothing_and_the_record_carries_the_curve(self):
+        """The bracket leaves the scene as authored (no node per channel, as
+        the curve-proxy transport staged), and the written file's record holds
+        the keyed channel's curve."""
         RenderEffects.key_pulse([self.cube], start=1, end=10, period=10)
-        fbx = self.temp_path("render_effects_proxy.fbx")
+        fbx = self.temp_path("render_effects_record.fbx")
         cmds.select(self.cube, replace=True)
-        with FbxUtils.export_prepared():
+        with FbxUtils.export_prepared(FbxUtils.export_context()):
             # The bracket restores the selection the preparers may have moved.
             self.assertEqual(cmds.ls(selection=True), [self.cube])
-            proxies = cmds.ls("glow__highlight", long=True)
-            self.assertEqual(len(proxies), 1)
-            proxy = proxies[0]
-            self.assertTrue(cmds.getAttr(f"{proxy}.{RenderEffects.PROXY_MARKER}"))
-            self.assertEqual(
-                cmds.keyframe(f"{proxy}.scaleX", q=True, kc=True),
-                cmds.keyframe(f"{self.cube}.highlight", q=True, kc=True),
-            )
+            self.assertEqual(cmds.ls("glow__*"), [], "nothing staged")
             mel.eval("FBXResetExport")
-            mel.eval("FBXExportInAscii -v true")
-            mel.eval("FBXExportBakeComplexAnimation -v true")
-            mel.eval("FBXExportBakeComplexStart -v 1")
-            mel.eval("FBXExportBakeComplexEnd -v 10")
+            cmds.select([self.cube, DataNodes.EXPORT], replace=True)
             mel.eval(f'FBXExport -f "{fbx.replace(chr(92), "/")}" -s')
-        self.assertEqual(cmds.ls("glow__highlight"), [])
-        with open(fbx, encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
-        self.assertIn('"Model::glow__highlight"', text)
-        self.assertIn(f'P: "{RenderEffects.PROXY_MARKER}"', text)
+        record = ptk.FbxMedia.record(fbx, ptk.SceneRecords.VISIBILITY.key)
+        self.assertEqual(set(_record_curves(record)), {("", "glow", "highlight")})
+
+    def test_namespace_twins_each_play_their_own_curve(self):
+        """Two copies of one asset (``a:door``, ``b:door``, as two references
+        of it load) fade apart. Bug: the record named each curve's target by
+        its leaf (``door``, the curve-proxy transport's rule), so the twins'
+        curves were one target -- the last read won in the record, and the
+        GLB found ``door`` on two nodes and played neither. Fixed: 2026-12-06
+        -- a record names each target as the file does, namespace kept."""
+        cmds.playbackOptions(minTime=1, maxTime=20)
+        doors = []
+        for ns, direction in (("a", "out"), ("b", "in")):
+            cmds.namespace(add=ns)
+            door = cmds.polyCube(name=f"{ns}:door")[0]
+            RenderEffects.key_fade([door], start=1, end=10, direction=direction)
+            doors.append(door)
+
+        record = RenderEffects.export_record(ptk.ExportContext(animated=True)).payload
+        curves = _record_curves(record)
+        self.assertEqual(sorted(curves), [("", "a:door", "opacity"), ("", "b:door", "opacity")])
+        self.assertNotEqual(curves[("", "a:door", "opacity")], curves[("", "b:door", "opacity")])
+
+        fbx = self.temp_path("namespace_twins.fbx")
+        with FbxUtils.export_prepared(FbxUtils.export_context()):
+            mel.eval("FBXResetExport")
+            cmds.select(doors + [DataNodes.EXPORT], replace=True)
+            mel.eval(f'FBXExport -f "{fbx.replace(chr(92), "/")}" -s')
+        glb = self.temp_path("namespace_twins.glb")
+        ptk.MeshConvert.fbx_to_glb(fbx, dst=glb, overwrite=True, prompt=False, lightmaps=False)
+        with ptk.MeshConvert.open_glb(glb) as edit:
+            gltf = edit.gltf
+        played = {
+            ((c.get("extras") or {}).get("render_effects") or {}).get("node")
+            for a in gltf.get("animations") or []
+            for c in a["channels"]
+            if c["target"].get("path") == "pointer"
+        }
+        self.assertLessEqual({"a:door", "b:door"}, played, f"each twin plays: {played}")
 
     def test_a_hand_keyed_opacity_is_gated_in_the_preview_and_never_mirrored(self):
         """Opacity keyed by hand, no visibility anywhere, through the WebXR
@@ -894,15 +941,14 @@ class TestRenderEffectsExport(MayaTkTestCase):
         import pythontk as ptk
         from mayatk.env_utils.webxr_preview import WebXrPreview
 
-        self.assertIn("render_effects", WebXrPreview.export_stagers)
+        self.assertNotIn("render_effects", WebXrPreview.export_stagers, "nothing to stage")
         self.assertTrue(
             WebXrPreview.include_data_export, "the channel rides the carrier"
         )
         mat = self._highlighted_cube_on_a_material()
         bridge = WebXrPreview()
         fbx = self.temp_path("transport_highlight.fbx")
-        # Animation on: the highlight's curve rides the take, and a push with
-        # no take carries none (render_effects v2).
+        # Animation on: the record carries the highlight's curve per take.
         bridge._export_fbx(
             [self.cube], fbx, dict(bridge.params_defaults(), INCLUDE_ANIMATION=True)
         )
@@ -912,7 +958,7 @@ class TestRenderEffectsExport(MayaTkTestCase):
             "the authored material was never bound, so nothing was re-bound",
         )
         self.assertEqual(cmds.getAttr(f"{mat}.emission"), 0.5, "authored, untouched")
-        self.assertEqual(cmds.ls("*__highlight"), [], "proxies removed")
+        self.assertEqual(cmds.ls("*__highlight"), [], "nothing staged")
         glb = self.temp_path("transport_highlight.glb")
         ptk.MeshConvert.fbx_to_glb(
             fbx, dst=glb, overwrite=True, prompt=False, lightmaps=False
@@ -982,12 +1028,11 @@ class TestRenderEffectsExport(MayaTkTestCase):
 
 
 class TestRenderEffectsRealExport(MayaTkTestCase):
-    """``render_effects`` v2 end to end on a real Maya export: two shots, one
+    """``render_effects`` v3 end to end on a real Maya export: two shots, one
     take each; a box fading out in the first and in again in the second, a
     sphere pulsing a highlight, a cube switched off and on by its keyed
-    visibility. Read back with ``ptk.FbxFile`` (the record and the proxies'
-    curves, per take) and in the GLB the conversion builds from them.
-    Added: 2026-11-05"""
+    visibility. Read back from the file's record (its curves, per take) and
+    in the GLB the conversion builds from it. Added: 2026-11-05"""
 
     FPS = 24.0
 
@@ -1038,38 +1083,26 @@ class TestRenderEffectsRealExport(MayaTkTestCase):
         self.addCleanup(mel.eval, "FBXResetExport")
         return fbx
 
-    def test_the_fbx_carries_the_record_and_one_proxy_curve_per_channel_per_take(self):
+    def test_the_fbx_carries_each_takes_curves_in_its_record(self):
         fbx = self._export(self._scene())
-        file = ptk.FbxFile.load(fbx, decode_arrays=ptk.FbxFile.CURVE_ARRAYS)
-        self.assertEqual(sorted(file.take_names()), ["ShotA", "ShotB"])
-        (raw,) = [
-            v
-            for owner, key, v in file.user_property_items()
-            if key == ptk.SceneRecords.VISIBILITY.key
-        ]
-        record = json.loads(bytes(raw).decode("utf-8"))
-        self.assertEqual(set(record), {"version", "tracks"}, "no frame, no rate")
-        self.assertEqual(record["version"], 2)
-        by_node = {t["node"]: t["channels"] for t in record["tracks"]}
-        self.assertEqual(
-            by_node,
-            {"blinker": ["visibility"], "fader": ["opacity"], "glower": ["highlight"]},
-        )
-        curves = ptk.MeshConvert.render_effect_curves(file)
+        self.assertEqual(sorted(ptk.FbxFile.load(fbx).take_names()), ["ShotA", "ShotB"])
+        record = ptk.FbxMedia.record(fbx, ptk.SceneRecords.VISIBILITY.key)
+        self.assertEqual(record["version"], 3)
+        self.assertEqual(set(record), {"version", "tracks", "curves"}, "no frame, no rate")
+        self.assertEqual([t["node"] for t in record["tracks"]], ["glower"], "the highlight's color")
+        curves = _record_curves(record)
         for take in ("ShotA", "ShotB"):
-            self.assertLessEqual(
+            self.assertEqual(
+                {(t, ch) for c, t, ch in curves if c == take},
                 {("fader", "opacity"), ("glower", "highlight"), ("blinker", "visibility")},
-                set(curves[take]),
                 take,
             )
-        # The fade-out reaches 0 at frame 15, measured from ShotA's clip t=0
-        # (its first key, frame 1, floored to the converter's 1/30 s grid).
-        zero = 1 / 30.0
-        opacity = curves["ShotA"][("fader", "opacity")]
-        at = {round((t + zero) * self.FPS, 2): v for t, v, _i in opacity}
-        self.assertAlmostEqual(at[5.0], 1.0, places=4)
-        self.assertAlmostEqual(at[15.0], 0.0, places=4)
-        steps = curves["ShotA"][("blinker", "visibility")]
+        # The fade-out reaches 0 at frame 15, 14 frames from ShotA's start.
+        opacity = curves[("ShotA", "fader", "opacity")]
+        at = {round(t * self.FPS, 2): v for t, v, _i in opacity}
+        self.assertAlmostEqual(at[4.0], 1.0, places=4)
+        self.assertAlmostEqual(at[14.0], 0.0, places=4)
+        steps = curves[("ShotA", "blinker", "visibility")]
         self.assertEqual({round(v) for _t, v, _i in steps}, {0, 1})
         verdict = ptk.ExportVerifier(fbx=fbx, sidecar=None).run(["check_fbx_render_effects"])
         self.assertTrue(verdict.ok, verdict.summary())
@@ -1084,15 +1117,15 @@ class TestRenderEffectsRealExport(MayaTkTestCase):
             {m.get("alphaMode", "OPAQUE") for m in gltf["materials"]}, {"OPAQUE"},
             "no material written BLEND",
         )
-        self.assertEqual(gltf["extras"][ptk.SceneRecords.VISIBILITY.key]["version"], 2)
+        self.assertEqual(gltf["extras"][ptk.SceneRecords.VISIBILITY.key]["version"], 3)
         names = {i: n.get("name") for i, n in enumerate(gltf["nodes"])}
-        self.assertFalse([n for n in names.values() if n and "__" in n], "proxies stripped")
+        self.assertFalse([n for n in names.values() if n and "__" in n], "no transport node")
         played = {}
         for animation in gltf["animations"]:
             for channel in animation["channels"]:
                 target = channel["target"]
                 note = (channel.get("extras") or {}).get("render_effects")
-                if target.get("path") == "pointer":
+                if target.get("path") == "pointer" and note:
                     played.setdefault(animation["name"], set()).add((note["node"], note["channel"]))
                 elif target.get("path") == "scale" and names.get(target.get("node")) in ("fader", "blinker"):
                     played.setdefault(animation["name"], set()).add((names[target["node"]], "gate"))
@@ -1107,8 +1140,8 @@ class TestRenderEffectsRealExport(MayaTkTestCase):
         """Bug: a WebXR push with Include Animation off (the default) played
         the scene's fades, highlights and keyed visibility until the curves
         moved into the takes (render_effects v2); such an FBX has no take, so
-        nothing played (fixed 2026-11-05: the push states them in its build's
-        overlay) -- and the fix gave a scene with shots one ``Take 001`` where
+        nothing played (fixed 2026-11-05; since render_effects v3 the file's
+        record states them per shot, and the build plays each) -- and the fix gave a scene with shots one ``Take 001`` where
         HEAD gave one clip per declared take, its picker's shots and their
         sequence. Fixed: 2026-11-07 -- one clip per take an animated push
         splits, named as the take, each curve from its shot's start and
@@ -1129,7 +1162,9 @@ class TestRenderEffectsRealExport(MayaTkTestCase):
                 glb = os.path.join(out, "pushed.glb")
                 overlay = request.get("data_export")
                 type(self).seen.update(
-                    takes=ptk.FbxFile.load(payload.primary).take_names(), overlay=overlay
+                    takes=ptk.FbxFile.load(payload.primary).take_names(),
+                    overlay=overlay,
+                    record=ptk.FbxMedia.record(payload.primary, ptk.SceneRecords.VISIBILITY.key),
                 )
                 ptk.MeshConvert.fbx_to_glb(
                     payload.primary, dst=glb, overwrite=True, prompt=False,
@@ -1149,14 +1184,14 @@ class TestRenderEffectsRealExport(MayaTkTestCase):
         self.assertIsNotNone(result, "the push failed")
         seen = _Build.seen
         self.assertFalse(seen["takes"], "an animation-off FBX carries no take")
-        self.assertEqual(list(seen["overlay"]), [ptk.MeshConvert.EFFECT_PREVIEW_KEY])
-        stated = seen["overlay"][ptk.MeshConvert.EFFECT_PREVIEW_KEY]["clips"]
-        self.assertEqual([c["name"] for c in stated], ["ShotA", "ShotB"])
-        for clip in stated:
+        self.assertIsNone(seen["overlay"], "the push adds nothing to the build")
+        stated = _record_curves(seen["record"])
+        self.assertEqual(sorted({c for c, _t, _ch in stated}), ["ShotA", "ShotB"])
+        for clip in ("ShotA", "ShotB"):
             self.assertEqual(
-                {(c["target"], c["channel"]) for c in clip["curves"]},
+                {(t, ch) for c, t, ch in stated if c == clip},
                 {("fader", "opacity"), ("glower", "highlight"), ("blinker", "visibility")},
-                clip["name"],
+                clip,
             )
 
         with ptk.MeshConvert.open_glb(result["glb"]) as edit:
@@ -1242,7 +1277,7 @@ class TestRenderEffectsRealExport(MayaTkTestCase):
                     self.assertLessEqual({"opacity", "highlight"}, effects[shot], shot)
 
     def test_an_emissive_groups_weight_plays_on_an_animation_off_push_as_on_an_animated_one(self):
-        """Bug: an emissive group's weight rides its copy's
+        """Bug: an emissive group's weight rode its copy's
         ``<material>__emission`` proxy, in the takes -- so a WebXR push with
         animation off (the default) played no group's glow. Fixed: 2026-11-07
         -- ``RenderEffects.effect_curves`` states each animated copy's weight
@@ -1354,8 +1389,8 @@ class TestRenderEffectsRealExport(MayaTkTestCase):
             for channel in animation["channels"]:
                 target = channel["target"]
                 sampler = animation["samplers"][channel["sampler"]]
-                if target.get("path") == "pointer":
-                    note = (channel.get("extras") or {}).get("render_effects") or {}
+                note = (channel.get("extras") or {}).get("render_effects")
+                if target.get("path") == "pointer" and note:
                     key = (note.get("node"), note.get("channel"))
                 elif target.get("path") == "scale":
                     key = (names.get(target.get("node")), "gate")
@@ -1366,69 +1401,3 @@ class TestRenderEffectsRealExport(MayaTkTestCase):
                 )
         return out
 
-    def test_a_material_proxy_on_the_carrier_rides_the_transport(self):
-        """A material target (what the emissive groups write in A2): a
-        ``<material>__emission`` proxy under the carrier is read off the FBX
-        per take, the gate names it unclaimed until the record does, and with
-        the record naming it the GLB animates that material's emission."""
-        from mayatk.mat_utils._mat_utils import MatUtils
-
-        objects = self._scene()
-        screen = cmds.shadingNode("standardSurface", asShader=True, name="screenMat")
-        cmds.setAttr(f"{screen}.emission", 1.0)
-        MatUtils.assign_mat([objects[2]], screen)
-        fbx = os.path.join(self.out, "material_target.fbx")
-        # Inside the export bracket, as a stager stages it (the bracket's
-        # pre-clean takes every marked proxy it did not stage).
-        self.addCleanup(mel.eval, "FBXResetExport")
-        with FbxUtils.export_prepared(FbxUtils.export_context()):
-            carrier = DataNodes.get_export_node(create=True)
-            proxy = cmds.createNode(
-                "transform", name="screenMat__emission", parent=carrier, skipSelect=True
-            )
-            cmds.addAttr(proxy, longName=RenderEffects.PROXY_MARKER, attributeType="bool")
-            cmds.setAttr(f"{proxy}.{RenderEffects.PROXY_MARKER}", True)
-            for frame, value in ((1, 0.0), (24, 1.0), (25, 1.0), (48, 0.0)):
-                cmds.setKeyframe(proxy, attribute="scaleX", time=frame, value=value)
-            FbxUtils.apply_takes([("ShotA", 1, 24), ("ShotB", 25, 48)])
-            try:
-                cmds.select(objects + [carrier], replace=True)
-                mel.eval("FBXExportInAscii -v false")
-                mel.eval(f'FBXExport -f "{fbx.replace(chr(92), "/")}" -s')
-            finally:
-                FbxUtils.reset_takes()
-                cmds.delete(proxy)
-
-        curves = ptk.MeshConvert.render_effect_curves(fbx)
-        self.assertIn(("screenMat", "emission"), curves["ShotA"])
-        verdict = ptk.ExportVerifier(fbx=fbx, sidecar=None).run(["check_fbx_render_effects"])
-        self.assertEqual(
-            [row.detail for row in verdict.rows],
-            ["a 'screenMat__emission' proxy the record does not name"],
-        )
-        record = ptk.MeshConvert.build_visibility_tracks(
-            [{"node": "fader", "channels": ["opacity"]}],
-            materials=[{"material": "screenMat", "channels": ["emission"], "emission_strength": 4.0}],
-        )
-        glb = os.path.join(self.out, "material_target.glb")
-        ptk.MeshConvert.fbx_to_glb(
-            fbx, dst=glb, overwrite=True, prompt=False, lightmaps=False,
-            data_export={ptk.SceneRecords.VISIBILITY.key: record},
-        )
-        with ptk.MeshConvert.open_glb(glb) as edit:
-            gltf = edit.gltf
-        index = next(i for i, m in enumerate(gltf["materials"]) if m.get("name") == "screenMat")
-        pointers = {
-            animation["name"]: [
-                c["target"]["extensions"]["KHR_animation_pointer"]["pointer"]
-                for c in animation["channels"]
-                if c["target"].get("path") == "pointer"
-            ]
-            for animation in gltf["animations"]
-        }
-        for clip in ("ShotA", "ShotB"):
-            self.assertIn(f"/materials/{index}/emissiveFactor", pointers[clip], clip)
-        self.assertEqual(
-            gltf["materials"][index]["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"],
-            4.0,
-        )

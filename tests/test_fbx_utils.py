@@ -79,10 +79,10 @@ class TestKnownProducers(MayaTkTestCase):
         """
         from unittest import mock
 
-        row = ("mayatk.mat_utils.render_opacity.render_effects", "RenderEffects")
+        row = ("mayatk.rig_utils.shadow_rig._shadow_rig", "ShadowRig")
         with mock.patch.dict(
             FbxUtils.STAGERS,
-            {"probe": (*row, "prepare_for_export", "finsh_export")},
+            {"probe": (*row, "stage_v2_fade", "finsh_export")},
             clear=True,
         ):
             with self.assertLogs("mayatk.env_utils.fbx_utils", "WARNING") as logs:

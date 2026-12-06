@@ -64,11 +64,19 @@ class OpacityAttributeMode(ptk.LoggingMixin):
         No condition-node driver is created.  Visibility mirroring is
         handled by the behavior system or by calling
         :meth:`sync_visibility_from_opacity` explicitly after keying.
+
+        Authoring a channel opts the ``render_effects`` record into the
+        any-export hook (``RenderEffects.enable_auto_export``), as authoring a
+        shot or a sound does: its curves change with every key, so a File >
+        Export carries them only when the producer runs for that write.
         """
+        from mayatk.mat_utils.render_opacity.render_effects import RenderEffects
+
         spec = ChannelSpec.resolve(spec)
         results = {}
 
         Attributes.apply_preset(spec.preset, objects)
+        RenderEffects.enable_auto_export()
 
         for obj in cmds.ls(objects):
             if spec.drives_presence:
@@ -283,8 +291,8 @@ class OpacityAttributeMode(ptk.LoggingMixin):
         2.86 s with the object bright for 59% of it, eased at both ends. Keys
         are written with LINEAR tangents at each transition rather than as a
         spline through the extrema, because the reference's shape is a dwell
-        joined by ramps, and the curve ships as keyed -- its proxy copies the
-        keys with their tangents -- so a spline would round the dwell away. Four keys per cycle: bright hold
+        joined by ramps, and the curve ships as keyed -- the record states
+        its linear segments as they are -- so a spline would round the dwell away. Four keys per cycle: bright hold
         start, dim ramp end, dim hold end, bright ramp end.
 
         **The pulse is bracketed by dim keys**, and that is not cosmetic: Maya

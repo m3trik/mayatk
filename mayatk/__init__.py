@@ -875,7 +875,7 @@ MOVED_NAMES = {
     "MayaEmissiveGroups.mesh": ("mayatk.mat_utils.emissive_groups.MayaEmissiveGroups.material", "0.32.0"),
     "MayaEmissiveGroups.merge_stores": ("mayatk.mat_utils.emissive_groups.MayaEmissiveGroups.copies", "0.32.0"),
     "MayaEmissiveGroups.discard_stores": ("mayatk.mat_utils.emissive_groups.MayaEmissiveGroups.remove_legacy", "0.32.0"),
-    "MayaEmissiveGroups.publish": ("mayatk.mat_utils.emissive_groups.MayaEmissiveGroups.stage_emission_proxy", "0.32.0"),
+    "MayaEmissiveGroups.publish": ("pythontk.EmissiveGroupsModel.render_effect_materials", "0.32.0"),
     # Retired aliases whose window closed (2026-11-26). The flat names
     # (``mtk.scene_source``, ``mtk.get_bounding_box``) reach the owners still.
     "CoreUtils.get_bounding_box": ("mayatk.XformUtils.get_bounding_box (its 'box' value)", "0.35.0"),
@@ -901,6 +901,28 @@ MOVED_NAMES = {
     # Removed with no caller left (2026-12-03): a wrapper that named and
     # parented the locator ``RigUtils.create_pole_vector`` makes.
     "TubeRig.create_pole_vector": ("mayatk.RigUtils.create_pole_vector", "0.37.0"),
+    # render_effects is version 3 (2026-12-06): the record states each curve
+    # per take (RenderEffects.export_record), so an export stages no curve
+    # proxy and a still hand-off states the take it plays.
+    "RenderEffects.stage_export_proxies": ("mayatk.RenderEffects.export_record", "0.39.0"),
+    "RenderEffects.scope_export": ("mayatk.RenderEffects.export_record", "0.39.0"),
+    "RenderEffects.remove_export_proxies": ("mayatk.RenderEffects.export_record (no proxy is staged)", "0.39.0"),
+    "RenderEffects.prepare_for_export": ("mayatk.RenderEffects.export_record (no proxy is staged)", "0.39.0"),
+    "RenderEffects.finish_export": ("mayatk.RenderEffects.export_record (no proxy is staged)", "0.39.0"),
+    "RenderEffects.PROXY_MARKER": ("mayatk.RenderEffects.export_record (no proxy is staged)", "0.39.0"),
+    "RenderEffects.PROXY_SEPARATOR": ("mayatk.RenderEffects.export_record (no proxy is staged)", "0.39.0"),
+    "MayaEmissiveGroups.stage_emission_proxy": (
+        "pythontk.EmissiveGroupsModel.render_effect_materials (no proxy is staged)",
+        "0.39.0",
+    ),
+    "MayaEmissiveGroups.emission_proxies": (
+        "pythontk.EmissiveGroupsModel.render_effect_materials (no proxy is staged)",
+        "0.39.0",
+    ),
+    "MayaEmissiveGroups.remove_emission_proxies": (
+        "pythontk.EmissiveGroupsModel.render_effect_materials (no proxy is staged)",
+        "0.39.0",
+    ),
 }
 
 bootstrap_package(

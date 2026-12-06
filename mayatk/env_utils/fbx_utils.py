@@ -125,7 +125,6 @@ class FbxUtils(ptk.HelpMixin):
         "take_stash": TAKE_STASH,
         "dependency_dirs": ("mayatk.light_utils.lightmap_baker.lightmap_records", "LightmapRecords", "search_dirs"),
         "offset_fold": ("mayatk.anim_utils.smart_bake._smart_bake", "SmartBake", "fold_offsets"),
-        "staging_scope": ("mayatk.mat_utils.render_opacity.render_effects", "RenderEffects", "scope_export"),
         "withheld_records": ("mayatk.light_utils.lightmap_baker.lightmap_records", "LightmapRecords", "withheld"),
     }
 
@@ -1634,12 +1633,13 @@ class FbxUtils(ptk.HelpMixin):
         declared 1-120, the bake on or off, its range read nowhere). Read
         off the scene alone -- no FBX setting, no plug-in -- so an authoring
         publish asks nothing of a writer. ``None`` for a write that carries
-        no animation: it has no take.
+        no animation: it has no take -- unless its writer states the take it
+        plays the file on (``ctx.take_window``: a WebXR push's one clip).
         """
-        if ctx.animated is False:
-            return None
         if ctx.take_window:
             return (float(ctx.take_window[0]), float(ctx.take_window[1]))
+        if ctx.animated is False:
+            return None
         return (
             float(cmds.playbackOptions(q=True, min=True)),
             float(cmds.playbackOptions(q=True, max=True)),
@@ -1877,7 +1877,9 @@ class FbxUtils(ptk.HelpMixin):
         take, and a GLB is converted from the file, one animation per take.
         Every take the scene's shots do not declare (:meth:`declared_takes`)
         is dropped, in place (``ptk.FbxMedia.keep_takes``, the rule both
-        hosts share); a file the split never reached keeps its one take.
+        hosts share); a file the split never reached keeps its one take. A
+        shot that moves nothing is then held on the carrier, so its take is a
+        clip wherever the file goes (``ptk.FbxMedia.hold_takes``).
 
         With none: Maya's writer declares the one take's window as the
         playback range whatever the take holds (:meth:`_take_window`), and
@@ -1901,7 +1903,10 @@ class FbxUtils(ptk.HelpMixin):
             log.warning("The declared takes could not be read.", exc_info=True)
             return None
         if declared:
-            return ptk.FbxMedia.keep_takes(fbx_path, declared, logger=log)
+            dropped = ptk.FbxMedia.keep_takes(fbx_path, declared, logger=log)
+            if cls.animation_export_enabled():
+                ptk.FbxMedia.hold_takes(fbx_path, logger=log)
+            return dropped
         cls._fit_shotless_take(fbx_path, log)
         return None
 
@@ -1912,8 +1917,12 @@ class FbxUtils(ptk.HelpMixin):
         """Fit the one take of the shotless FBX at *fbx_path* to what it
         holds (``ptk.FbxMedia.fit_take_windows``) and cut the records that
         count from its start over that window (:meth:`_recut_records`).
-        Skipped for a write that holds no keys: its Animation include group
-        off, or nothing keyed and no bake to sample.
+        An emissive group's weight is keyed in its material, whose curve the
+        file does not hold, so the take covers the effects' keys as well; and
+        where a record plays on a take nothing moves in, the carrier holds it
+        (``ptk.FbxMedia.hold_takes``). Skipped for a write that holds no keys:
+        its Animation include group off, or nothing keyed and no bake to
+        sample.
 
         Returns:
             The window it declares now, in timeline frames, or ``None``.
@@ -1926,50 +1935,80 @@ class FbxUtils(ptk.HelpMixin):
             windows = ptk.FbxMedia.fit_take_windows(fbx_path, logger=log)
             if len(windows) != 1:
                 return None
-            ((start, end),) = windows.values()
+            ((take, (start, end)),) = windows.items()
             fps = float(mel.eval("currentTimeUnitToFPS"))
+            frames = cls._effect_frames(fbx_path)
+            if frames is not None:
+                start, end = min(start, frames[0] / fps), max(end, frames[1] / fps)
             window = (round(start * fps, 6), round(end * fps, 6))
             log.debug(f"The shotless take declares {window[0]:g}-{window[1]:g}, what it holds.")
             cls._recut_records(fbx_path, window, log)
+            ptk.FbxMedia.hold_takes(fbx_path, {take: (start, end)}, shotless=True, logger=log)
             return window
         except Exception:  # noqa: BLE001 - the write already happened
             log.warning("The shotless take could not be fitted.", exc_info=True)
             return None
 
     @classmethod
+    def _effect_frames(cls, fbx_path: str) -> Optional[Tuple[float, float]]:
+        """The timeline frames the render effects the FBX at *fbx_path* carries
+        are keyed over, or ``None`` when it carries none."""
+        if not ptk.FbxMedia.record(fbx_path, ptk.SceneRecords.VISIBILITY.key):
+            return None
+        from mayatk.mat_utils.render_opacity.render_effects import RenderEffects
+
+        nodes = frozenset(ptk.FbxFile.load(fbx_path, raw_payloads=False).object_names("Model"))
+        stated = RenderEffects.effect_curves(ptk.ExportContext(nodes=nodes))
+        frames = [float(key[0]) for curve in stated.get("curves") or () for key in curve["keys"]]
+        return (min(frames), max(frames)) if frames else None
+
+    @classmethod
     def _recut_records(
         cls, fbx_path: str, window: Tuple[float, float], log: logging.Logger
     ) -> None:
-        """Cut the ``audio`` record the shotless FBX at *fbx_path* carries
-        over the window its one take declares, measured off the file
-        (*window*, timeline frames): its producer runs again with
-        ``ctx.take_window`` and the result replaces the file's copy
-        (``ptk.FbxMedia.set_record``), its ``media`` kept.
+        """Cut the records that count from the take's start -- ``audio`` and
+        ``render_effects`` -- the shotless FBX at *fbx_path* carries over the
+        window its one take declares, measured off the file (*window*,
+        timeline frames): each producer runs again with ``ctx.take_window``
+        and the result replaces the file's copy (``ptk.FbxMedia.set_record``),
+        the audio's ``media`` kept.
 
-        Published after measuring rather than rebased: the record written
-        before the write was cut over the window Maya's writer declares (the
-        playback range), and a sound that window cut off is gone from it --
-        a shift by the difference cannot bring it back. The producer cuts the
-        scene's own sounds over the measured window, so nothing is predicted.
-        A file that carries no audio record is left alone.
+        Published after measuring rather than rebased: a record written before
+        the write was cut over the window Maya's writer declares (the playback
+        range), and a sound or a key that window cut off is gone from it -- a
+        shift by the difference cannot bring it back. The producers cut the
+        scene's own sounds and curves over the measured window, so nothing is
+        predicted, scoped to the nodes the file holds (``render_effects`` is
+        export-scoped: the write's scope is the file's). A record the file
+        does not carry is left alone.
         """
-        spec = ptk.SceneRecords.AUDIO
-        stored = ptk.FbxMedia.record(fbx_path, spec.key)
-        if not isinstance(stored, dict):
+        stored = {
+            spec: ptk.FbxMedia.record(fbx_path, spec.key)
+            for spec in (ptk.SceneRecords.AUDIO, ptk.SceneRecords.VISIBILITY)
+        }
+        stored = {spec: payload for spec, payload in stored.items() if isinstance(payload, dict)}
+        if not stored:
             return
-        producer = next(iter(cls.producers([spec]).values()), None)
-        if producer is None:
-            return
-        record = producer(ptk.ExportContext(animated=True, take_window=window))
-        payload = dict((record or spec.make({"cues": []})).payload)
-        if "media" in stored:
-            payload["media"] = stored["media"]
-        if payload != stored:
-            ptk.FbxMedia.set_record(fbx_path, spec.key, payload)
-            log.debug(
-                f"The audio cues count from the shotless take's {window[0]:g}, "
-                "where the file declares it."
-            )
+        nodes = frozenset(ptk.FbxFile.load(fbx_path, raw_payloads=False).object_names("Model"))
+        ctx = ptk.ExportContext(animated=True, take_window=window, nodes=nodes)
+        for spec, stored_payload in stored.items():
+            producer = next(iter(cls.producers([spec]).values()), None)
+            if producer is None:
+                continue
+            record = producer(ctx)
+            if record is None and spec is ptk.SceneRecords.AUDIO:
+                record = spec.make({"cues": []})  # no sound in the measured take
+            if record is None:
+                continue
+            payload = dict(record.payload)
+            if "media" in stored_payload:
+                payload["media"] = stored_payload["media"]
+            if payload != stored_payload:
+                ptk.FbxMedia.set_record(fbx_path, spec.key, payload)
+                log.debug(
+                    f"The {spec.key} record counts from the shotless take's "
+                    f"{window[0]:g}, where the file declares it."
+                )
 
     @staticmethod
     def reset_takes() -> None:
@@ -2232,9 +2271,9 @@ class FbxUtils(ptk.HelpMixin):
     # it) and commits the carrier ONCE, handoff block included -- so an
     # exporter's decision (whether the write carries animation) is an input the
     # producer reads, never a patch applied after it that a second run would
-    # overwrite.  A STAGER mutates the scene for the write (the curve-proxy
-    # transport, a preview standing down) and undoes it after; it produces
-    # no record.  The export bracket owns both lifecycles.  The session hook
+    # overwrite.  A STAGER mutates the scene for the write (a preview
+    # standing down, an old scene's migration) and undoes it after; it
+    # produces no record.  The export bracket owns both lifecycles.  The session hook
     # runs the subsystems that opted in for ANY FBX export (File > Export, the
     # Game Exporter, a raw ``cmds.file``), so their records ride out fresh.
 
@@ -2299,7 +2338,7 @@ class FbxUtils(ptk.HelpMixin):
     #: conversion that follows it, in reverse order, so the artist gets the
     #: viewport back as it was.  A ``None`` finish is a one-way stage.
     STAGERS: Dict[str, Tuple[str, str, str, Optional[str]]] = {
-        # One-way, and before render_effects stages the keys it reads: a
+        # One-way, and before the render_effects record reads the keys: a
         # shadow plane baked under shadows v2 keyed its fade (opacity,
         # mirrored to visibility), which every v3 reader evaluates from the
         # shadows record -- stripped, so an old scene ships it once. On the
@@ -2319,12 +2358,6 @@ class FbxUtils(ptk.HelpMixin):
             "ShadowRig",
             "stage_preview_fade",
             None,
-        ),
-        "render_effects": (
-            "mayatk.mat_utils.render_opacity.render_effects",
-            "RenderEffects",
-            "prepare_for_export",
-            "finish_export",
         ),
         # One-way: a marker baked before 2026-09-23 still carries its map's
         # folder, and markers ride every FBX -- lifted into the private record
@@ -2544,17 +2577,6 @@ class FbxUtils(ptk.HelpMixin):
             # Written for the bracket's write alone (a transient record, a
             # narrowed one): the bracket puts the scene's own copy back.
             cls._bracket_state().setdefault("snapshots", []).append(snapshot)
-        # Staging made before the write knew its scope narrows to it now: the
-        # emissive-group copies' proxies ride the carrier, which every write
-        # ships (the ``staging_scope`` hook; a bracket re-staging after reads
-        # the same context through :meth:`write_context`).
-        if ctx.mode != ptk.ExportContext.AUTHORING:
-            scope = cls.hook("staging_scope")
-            if scope is not None:
-                try:
-                    scope(ctx)
-                except Exception:  # noqa: BLE001 - a scope never costs the publish
-                    logger.warning("The staging was not narrowed to the write.", exc_info=True)
         return snapshot
 
     @classmethod
@@ -2562,9 +2584,8 @@ class FbxUtils(ptk.HelpMixin):
         """The context of the write in progress: the one its bracket opened
         with, else the one its publish ran under (a writer that stages
         before it publishes, as the Scene Exporter does, stages again after);
-        ``None`` outside an export. A stager whose nodes every write ships
-        -- the emissive-group copies' proxies under the carrier -- stages
-        only what the write ships by it."""
+        ``None`` outside an export. A stager that touches only what the
+        write ships reads its scope here."""
         return cls._bracket_state().get("write_context")
 
     @classmethod
@@ -2611,7 +2632,7 @@ class FbxUtils(ptk.HelpMixin):
         The scene as the write will see it, without opening a bracket: the
         Scene Exporter stages from its publishing task, so the checks that
         run after that task and the hierarchy baseline the write records see
-        the same nodes (the curve-proxy transport). The bracket that follows
+        the same scene. The bracket that follows
         stages again -- ``prepare`` is idempotent -- and finishes after the
         write. *names* narrows the known stagers; session stagers always run.
         """
@@ -2889,13 +2910,7 @@ class FbxUtils(ptk.HelpMixin):
         An Export Selection is
         scoped to what it writes (:meth:`_raw_export_scope`), so the file
         ships the records of the selection alone.  Stands down while a
-        bracket is open -- the bracket already did all of it.
-
-        A write that splits takes also stages the curve-proxy transport, as
-        the bracketed writers do: the split resamples every curve
-        (:meth:`apply_takes`), which leaves the fades Unity rebuilt from
-        sparse visibility pairs one frame long, so they ride the proxies
-        instead.  :meth:`_on_after_export` finishes that table.  A write in
+        bracket is open -- the bracket already did all of it.  A write in
         ASCII is warned about (:meth:`_warn_ascii_carrier`)."""
         # The file this write goes to, as the check before it named it
         # (:meth:`_on_export_check`); taken even when a bracket stands the hook
@@ -2911,8 +2926,7 @@ class FbxUtils(ptk.HelpMixin):
         state = FbxUtils._bracket_state()
         if path and path.lower().endswith(".fbx"):
             state["hook_takes_path"] = path
-        if FbxUtils.apply_takes_from_node():
-            state["hook_stagers"] = FbxUtils.stage(("render_effects",))
+        FbxUtils.apply_takes_from_node()
 
     @staticmethod
     def _raw_export_scope() -> Optional[Tuple[str, ...]]:
@@ -2976,8 +2990,7 @@ class FbxUtils(ptk.HelpMixin):
         """Clear take state, leave the written FBX exactly its declared takes,
         and undo the hook's staging: the records its publish wrote for the
         write alone (a transient one cleared; outside the undo queue, as
-        :meth:`publish` wrote them), then the table a split staged
-        (:meth:`_on_before_export`), else the session stagers'.
+        :meth:`publish` wrote them), then the session stagers'.
 
         The takes are shipped by the step the Scene Exporter, :meth:`export`
         and the hand-offs take after theirs (:meth:`drop_undeclared_takes`):
@@ -3000,16 +3013,13 @@ class FbxUtils(ptk.HelpMixin):
                     snapshot.restore_scene_wide(DataNodes)
             except Exception:  # noqa: BLE001 - never costs the export
                 logger.warning("Scene records not restored after the write.", exc_info=True)
-        table = FbxUtils._bracket_state().pop("hook_stagers", None)
-        FbxUtils._run_stagers(
-            "finish", table if table is not None else dict(FbxUtils._session_stagers)
-        )
+        FbxUtils._run_stagers("finish", dict(FbxUtils._session_stagers))
 
     #: Depth of :meth:`export_prepared` / :meth:`scratch_export` brackets.
     #: While one is open it owns the stage/finish lifecycle, and the
     #: session's before/after hooks step aside -- otherwise the FBX write
-    #: inside the context would finalize (re-binding previews, deleting
-    #: proxies) before the GLB conversion that follows it has read the scene.
+    #: inside the context would finalize (re-binding previews) before the
+    #: GLB conversion that follows it has read the scene.
     #: ONE counter for the whole process, not a class attribute: a module
     #: reload (or the test harness's between-module purge) rebinds
     #: ``FbxUtils`` to a new class while the hooks an earlier copy registered

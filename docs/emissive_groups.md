@@ -94,24 +94,16 @@ tags or the material animation.
 - **The copy is a plain material** in the `materials` record, like any other,
   and in the GLB a material of its own (one primitive per material and group).
 - **An animated copy** is a `render_effects` material entry
-  (`EmissiveGroupsModel.render_effect_materials`): `{"material", "channels",
-  "emission_color", "emission_strength", "tint"?, "states"?}` -- the channels
-  its keys animate (`emission`, its weight; `tint_r`, `tint_g`, `tint_b`, its
-  tint), the color its weight scales (white over a map; a color shader's
-  incandescence at strength 1; a tinted copy's base color), its base's
-  strength, the tint the delivered material shows (so a reader recovers its
-  resting weight) and its named states. `RenderEffects`'s
-  producer publishes it beside its node tracks, and its stager stages the
-  copy's weight on a `<material>__emission` proxy, and a keyed tint on
-  `<material>__tint_r/g/b` ones, under the export's carrier node, per take
-  (`ptk.SceneRecords.TRANSPORT`), so every writer that ships the record ships
-  the curves. **A scoped write carries only the copies a face of
-  a mesh it ships wears**, its record and its proxies alike: the stager reads
-  the write's context (`FbxUtils.write_context`: the bracket's, else the one
-  its publish ran under), and a writer that stages before it publishes its
-  scoped records (a Scene Exporter, Blender's hand-off) has the staging
-  narrowed by the publish (`FbxUtils.HOOKS["staging_scope"]` ->
-  `RenderEffects.scope_export`). A copy no face wears is in no file.
+  (`EmissiveGroupsModel.render_effect_materials`): `{"material",
+  "emission_color", "emission_strength", "tint"?, "states"?}` -- the color its
+  weight scales (white over a map; a color shader's incandescence at strength
+  1; a tinted copy's base color), its base's strength, the tint the delivered
+  material shows (so a reader recovers its resting weight) and its named
+  states. Its keys are the record's `curves`, per take beside the node
+  effects': `emission`, its weight, and `tint_r`, `tint_g`, `tint_b`, a keyed
+  tint (`ptk.SceneRecords.TRANSPORT`), so every writer that ships the record
+  ships the curves. **A scoped write carries only the copies a face of a mesh
+  it ships wears**. A copy no face wears is in no file.
 - **The GLB** plays it as the clips' `/materials/<i>/emissiveFactor`
   `KHR_animation_pointer` channels -- one per material, its weight and tint
   curves joined on one time line, weight x tint per channel -- a peak above 1

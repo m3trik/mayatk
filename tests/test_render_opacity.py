@@ -725,11 +725,17 @@ class TestChannelRecords(MayaTkTestCase):
         )
 
 
-class TestPrepareForExport(MayaTkTestCase):
-    """prepare_for_export stages the curve-proxy transport and writes nothing the
-    export reads back: an opacity at 0 is presence by the ``render_effects``
-    contract and the proxy carries each object's curve to every reader, so an opacity keyed by hand gets no visibility
-    mirror, and authored visibility is never touched."""
+class TestTheRecordReadsTheSceneAsAuthored(MayaTkTestCase):
+    """The export's ``render_effects`` record reads the scene and writes
+    nothing into it: an opacity at 0 is presence by the record's contract and
+    the record carries each object's curve to every reader, so an opacity
+    keyed by hand gets no visibility mirror, no node is staged, and authored
+    visibility is never touched. (Was ``prepare_for_export``, which staged a
+    curve-proxy Empty per channel until the record carried the curves.)"""
+
+    @staticmethod
+    def _publish():
+        return RenderEffects.export_record(ptk.ExportContext(animated=True))
 
     def test_hand_keyed_opacity_gets_no_visibility_mirror(self):
         cube = cmds.polyCube(name="manual_keyed_cube")[0]
@@ -738,15 +744,14 @@ class TestPrepareForExport(MayaTkTestCase):
             cmds.setKeyframe(cube, attribute="opacity", time=frame, value=value)
         vis_plug = f"{cmds.ls(str(cube), l=True)[0]}.visibility"
 
-        try:
-            self.assertEqual(RenderEffects.prepare_for_export(), [])
-            self.assertEqual(cmds.keyframe(vis_plug, q=True, keyframeCount=True), 0)
-            self.assertEqual(
-                len(cmds.ls("manual_keyed_cube__opacity")), 1, "the proxy is staged"
-            )
-        finally:
-            RenderEffects.finish_export()
-        self.assertEqual(cmds.ls("manual_keyed_cube__opacity"), [], "and removed after")
+        record = self._publish()
+
+        self.assertEqual(
+            [(c["target"], c["channel"]) for c in record.payload["curves"]],
+            [("manual_keyed_cube", "opacity")],
+        )
+        self.assertEqual(cmds.keyframe(vis_plug, q=True, keyframeCount=True), 0)
+        self.assertEqual(cmds.ls("manual_keyed_cube__*"), [], "no node is staged")
 
     def test_preserves_manual_visibility_keys(self):
         """Authored visibility, however many keys, is left exactly as authored."""
@@ -759,26 +764,22 @@ class TestPrepareForExport(MayaTkTestCase):
         for t, v in [(1, 0), (25, 1), (50, 0), (100, 1)]:
             cmds.setKeyframe(vis_plug, time=t, value=v)
 
-        try:
-            self.assertEqual(RenderEffects.prepare_for_export(), [])
-        finally:
-            RenderEffects.finish_export()
+        self._publish()
         self.assertEqual(
             sorted(set(cmds.keyframe(vis_plug, q=True, tc=True))), [1, 25, 50, 100]
         )
 
-    def test_prepare_after_key_fade_is_noop(self):
-        """key_fade's authoring mirror survives prepare_for_export untouched
-        (the canonical happy path)."""
+    def test_key_fades_mirror_survives_the_publish(self):
+        """key_fade's authoring mirror survives the publish untouched (the
+        canonical happy path)."""
         cube = cmds.polyCube(name="key_fade_cube")[0]
         RenderEffects.create(objects=[cube], mode="attribute")
         RenderEffects.key_fade(objects=[cube], start=1, end=30, direction="in")
 
         vis_before = cmds.keyframe(cube, attribute="visibility", q=True, tc=True)
-        synced = RenderEffects.prepare_for_export()
+        self._publish()
         vis_after = cmds.keyframe(cube, attribute="visibility", q=True, tc=True)
 
-        self.assertEqual(synced, [])
         self.assertEqual(vis_before, vis_after, "Visibility keys must be untouched")
 
     def test_fewer_visibility_keys_than_opacity_keys_are_left_as_authored(self):
@@ -810,9 +811,8 @@ class TestPrepareForExport(MayaTkTestCase):
         self.assertLess(len(authored), 24, "the fixture must be the sparse encoding")
         uuid = cmds.ls(cmds.keyframe(plug, q=True, name=True)[0], uuid=True)[0]
 
-        synced = RenderEffects.prepare_for_export()
+        self._publish()
 
-        self.assertEqual(synced, [])
         self.assertEqual(
             list(
                 zip(
