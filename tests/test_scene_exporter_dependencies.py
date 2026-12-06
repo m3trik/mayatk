@@ -14,6 +14,7 @@ samples this exporter writes) and their twins' (``m3trik/tests/unity_e2e/``:
 each sample delivered again by another producer or route).
 """
 
+import json
 import os
 import struct
 import unittest
@@ -45,8 +46,9 @@ def png_bytes(width: int = 4, height: int = 4) -> bytes:
     )
 
 
-class TestSelfContainedFbx(MayaTkTestCase):
-    """What an FBX deliverable carries, and what is left beside it."""
+class _DeliveryCase(MayaTkTestCase):
+    """A saved scene in a project of its own, an export folder and an
+    exporter: what each deliverable's tests start from."""
 
     def setUp(self):
         super().setUp()
@@ -105,6 +107,10 @@ class TestSelfContainedFbx(MayaTkTestCase):
             tasks={"export_data_node": True, **tasks},
         )
         return ok, os.path.join(self.out, f"{name}.fbx")
+
+
+class TestSelfContainedFbx(_DeliveryCase):
+    """What an FBX deliverable carries, and what is left beside it."""
 
     def test_material_textures_ride_inside_an_fbx(self):
         """A loose-media FBX needed its maps copied beside it; an FBX
@@ -236,28 +242,165 @@ class TestSelfContainedFbx(MayaTkTestCase):
                 {f"{track}.wav": hashlib.sha256(fh.read()).hexdigest()},
             )
 
-    def test_processed_textures_stage_in_scratch_for_an_fbx(self):
-        """The texture passes' copies are read by the write and embedded: a
-        ``textures/`` folder beside the deliverable was a sidecar. Only a USD
-        layer, which references its maps, still stages them beside itself."""
+    def test_processed_textures_stage_in_scratch_for_every_format(self):
+        """The texture passes' copies are read by the write and carried inside
+        the deliverable -- embedded in an FBX, packaged in a USD: a
+        ``textures/`` folder beside either was a sidecar."""
         tm = self.exporter.task_manager
-        fbx = os.path.join(self.out, "staged.fbx")
         mel.eval("FBXExportEmbeddedTextures -v false")  # whatever the session says
-        tm.begin_run(ptk.ExportRun(export_path=fbx, output_format="fbx"))
-        staging, temp = tm._texture_staging_dir("convert")
-        self.assertTrue(temp)
-        self.assertFalse(
-            os.path.normcase(os.path.abspath(staging)).startswith(
-                os.path.normcase(os.path.abspath(self.out))
-            ),
-            staging,
+        for name, output_format in (("staged.fbx", "fbx"), ("staged.usdz", "usd")):
+            with self.subTest(output_format=output_format):
+                tm.begin_run(
+                    ptk.ExportRun(
+                        export_path=os.path.join(self.out, name),
+                        output_format=output_format,
+                    )
+                )
+                staging = tm._texture_staging_dir("convert")
+                self.assertFalse(
+                    os.path.normcase(os.path.abspath(staging)).startswith(
+                        os.path.normcase(os.path.abspath(self.out))
+                    ),
+                    staging,
+                )
+                self.assertFalse(os.path.exists(os.path.join(self.out, "textures")))
+
+
+class TestSelfContainedUsd(_DeliveryCase):
+    """A USD deliverable is one ``.usdz`` package: the layer mayaUsd writes,
+    the scene's records on the prim ``data_export`` and every file either
+    names inside, as the FBX of the same scene carries them. Added: 2026-12-05"""
+
+    def setUp(self):
+        super().setUp()
+        try:
+            cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+            from pxr import Usd  # noqa: F401 -- bundled with mayaUsd
+        except Exception:  # noqa: BLE001
+            self.skipTest("mayaUsdPlugin not available")
+
+    def _scene(self):
+        """A textured cube and a sound its one cue plays; the track's id."""
+        import wave
+
+        from mayatk.audio_utils._audio_utils import AudioUtils
+
+        sound = f"{self.project}/sound"
+        os.makedirs(sound, exist_ok=True)
+        wav = f"{sound}/footstep_take3.wav"
+        with wave.open(wav, "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(22050)
+            out.writeframes(b"\x00\x10" * 2205)
+        cube, png = self._textured_cube()
+        return cube, png, wav, AudioUtils.add_clip(wav, 1, name="footstep")
+
+    def _export_usd(self, objects, name, **tasks):
+        ok = self.exporter.perform_export(
+            export_dir=self.out,
+            objects=objects,
+            output_name=name,
+            tasks={"export_data_node": True, "output_format": "usd", **tasks},
         )
-        self.assertFalse(os.path.exists(os.path.join(self.out, "textures")))
-        usd = os.path.join(self.out, "staged.usd")
-        tm.begin_run(ptk.ExportRun(export_path=usd, output_format="usd"))
-        staging, temp = tm._texture_staging_dir("convert")
-        self.assertFalse(temp)
-        self.assertEqual(os.path.dirname(staging), os.path.dirname(usd))
+        return ok, os.path.join(self.out, f"{name}.usdz")
+
+    def test_the_package_carries_the_records_and_the_files_they_name(self):
+        import hashlib
+        import zipfile
+
+        from pxr import Usd
+
+        cube, png, wav, track = self._scene()
+        ok, usdz = self._export_usd([cube], "crate")
+        self.assertTrue(ok and os.path.isfile(usdz), usdz)
+        # One file, and nothing beside it.
+        self.assertEqual(os.listdir(self.out), ["crate.usdz"])
+        self.assertEqual(ptk.UsdzPackager.verify(usdz)["issues"], [])
+        entries = ptk.UsdFile.list_package(usdz)
+        self.assertEqual(entries[:2], ["crate.usda", "crate.usdc"])
+        self.assertIn(f"audio/{track}.wav", entries)
+        self.assertIn(os.path.basename(png), [os.path.basename(e) for e in entries])
+        # The records ride one prim under the default prim, each as JSON text.
+        stage = Usd.Stage.Open(usdz)
+        carrier = stage.GetDefaultPrim().GetChild("data_export")
+        self.assertTrue(carrier.IsValid(), [str(p.GetPath()) for p in stage.Traverse()])
+        self.assertEqual(
+            [p.GetName() for p in stage.Traverse() if ptk.SceneStoreBase.is_carrier(p.GetName())],
+            ["data_export"],
+        )
+        records = ptk.UsdDelivery.records(usdz)
+        audio = ptk.SceneRecords.AUDIO.key
+        self.assertIn(audio, records)
+        self.assertIn(ptk.SceneRecords.HANDOFF.key, records)
+        self.assertEqual(
+            json.loads(carrier.GetAttribute(f"userProperties:{audio}").Get()), records[audio]
+        )
+        # The cue's sound is the file inside, by the digest the record states.
+        with zipfile.ZipFile(usdz) as package:
+            inside = package.read(f"audio/{track}.wav")
+        with open(wav, "rb") as fh:
+            self.assertEqual(inside, fh.read())
+        self.assertEqual(
+            records[audio]["media"], {f"{track}.wav": hashlib.sha256(inside).hexdigest()}
+        )
+        # Every map the stage names resolves inside the package.
+        from pxr import Sdf, UsdShade
+
+        named = [
+            attr.Get()
+            for prim in stage.Traverse()
+            if prim.IsA(UsdShade.Shader)
+            for attr in prim.GetAttributes()
+            if isinstance(attr.Get(), Sdf.AssetPath) and attr.Get().path
+        ]
+        self.assertTrue(named, "the stage names no map")
+        for asset in named:
+            self.assertIn("crate.usdz[", asset.resolvedPath, asset)
+
+    def test_the_package_states_the_records_the_fbx_of_the_scene_carries(self):
+        """One read returns the same records from either file: every record
+        but the note (which describes its own file) and the materials (whose
+        images each file names its own way) is the FBX's, value for value."""
+        cube, _png, _wav, _track = self._scene()
+        cmds.setKeyframe(cube, attribute="translateX", time=1, value=0)
+        cmds.setKeyframe(cube, attribute="translateX", time=20, value=5)
+        ok, fbx = self._export([cube], "crate_fbx")
+        self.assertTrue(ok and os.path.isfile(fbx))
+        ok, usdz = self._export_usd([cube], "crate_usd")
+        self.assertTrue(ok and os.path.isfile(usdz))
+        from_fbx, from_usd = ptk.FbxMedia.records(fbx), ptk.UsdDelivery.records(usdz)
+        self.assertEqual(sorted(from_usd), sorted(from_fbx))
+        own = {ptk.SceneRecords.HANDOFF.key, ptk.SceneRecords.MATERIALS.key}
+        for key in sorted(set(from_fbx) - own):
+            with self.subTest(record=key):
+                self.assertEqual(from_usd[key], from_fbx[key])
+
+    def test_a_write_without_the_data_node_states_no_prim(self):
+        cube, _png = self._textured_cube()
+        ok, usdz = self._export_usd([cube], "plain", export_data_node=False)
+        self.assertTrue(ok and os.path.isfile(usdz))
+        self.assertEqual(ptk.UsdDelivery.records(usdz), {})
+        from pxr import Usd
+
+        stage = Usd.Stage.Open(usdz)
+        self.assertFalse(
+            [p.GetName() for p in stage.Traverse() if ptk.SceneStoreBase.is_carrier(p.GetName())]
+        )
+
+    def test_a_map_of_a_type_a_package_does_not_take_stops_the_export_by_name(self):
+        """Rule: a file of a type the container's standard does not list stops
+        the write, naming the file and the types it takes; nothing is
+        converted or renamed silently, and no partial package is left."""
+        cube, png = self._textured_cube()
+        tga = f"{self.images}/Crate_Base_color.tga"
+        os.replace(png, tga)
+        cmds.setAttr("Crate_file.fileTextureName", tga, type="string")
+        with self.assertRaises(RuntimeError) as refused:
+            self._export_usd([cube], "refused")
+        self.assertEqual(os.listdir(self.out), [])
+        self.assertIn("Crate_Base_color.tga", str(refused.exception))
+        self.assertIn(".png", str(refused.exception))
 
 
 if __name__ == "__main__":

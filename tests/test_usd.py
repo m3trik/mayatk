@@ -1314,6 +1314,65 @@ class TestForeignLayerImport(_AuthoredLayers):
     """What ``import_scene`` owes a layer neither DCC wrote: the motion the file
     states between its samples, and each material under its own name."""
 
+    def test_a_packages_textures_come_out_into_the_project(self):
+        """mayaUsd reads a ``.usdz``'s textures out of it only when asked: left
+        to its default every file node named ``./textures/<map>``, a file that
+        is nowhere (measured 2026-12-05, mayaUsd 0.30: a delivery of 25 maps
+        came in with none on disk). ``import_scene`` asks, into the project's
+        folder for that file's media."""
+        from pxr import Sdf, UsdGeom, UsdShade
+
+        project = os.path.join(self.tempdir, "project")
+        ptk.Workspace.create(project)
+        previous = cmds.workspace(query=True, rootDirectory=True)
+        self.addCleanup(cmds.workspace, previous, openWorkspace=True)
+        cmds.workspace(project.replace(os.sep, "/"), openWorkspace=True)
+
+        os.makedirs(os.path.join(self.tempdir, "crate", "textures"))
+        with open(os.path.join(self.tempdir, "crate", "textures", "wood.png"), "wb") as fh:
+            fh.write(
+                bytes.fromhex(
+                    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+                    "0000000d4944415478da63fccfc0f01f0005050202b8bcf3ed0000000049454e44ae426082"
+                )
+            )
+        path, stage = self._new_stage("crate/crate.usdc")
+        stage.DefinePrim("/crate", "Xform")
+        mesh = self._quad(stage, "/crate/box")
+        UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(
+            "st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying
+        ).Set([(0, 0), (1, 0), (1, 1), (0, 1)])
+        material = self._material(stage, "/crate/mtl/wood")
+        reader = UsdShade.Shader.Define(stage, "/crate/mtl/wood/uv")
+        reader.CreateIdAttr("UsdPrimvarReader_float2")
+        reader.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("st")
+        texture = UsdShade.Shader.Define(stage, "/crate/mtl/wood/map")
+        texture.CreateIdAttr("UsdUVTexture")
+        texture.CreateInput("file", Sdf.ValueTypeNames.Asset).Set("./textures/wood.png")
+        texture.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(
+            reader.ConnectableAPI(), "result"
+        )
+        UsdShade.Shader.Get(stage, "/crate/mtl/wood/surface").CreateInput(
+            "diffuseColor", Sdf.ValueTypeNames.Color3f
+        ).ConnectToSource(texture.ConnectableAPI(), "rgb")
+        UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+        stage.GetRootLayer().defaultPrim = "crate"
+        stage.GetRootLayer().Save()
+        del stage, mesh, material, reader, texture
+        package = ptk.UsdDelivery.package(
+            path, os.path.join(self.tempdir, "out", "crate.usdz")
+        )["path"]
+        self.assertIn("textures/wood.png", ptk.UsdFile.list_package(package))
+
+        nodes = UsdUtils.import_scene(package)
+        (file_node,) = cmds.ls(nodes, type="file")
+        named = os.path.normpath(cmds.getAttr(file_node + ".fileTextureName"))
+        self.assertTrue(os.path.isfile(named), named)
+        home = os.path.join(ptk.Workspace.load(project).source_images_dir, "crate")
+        self.assertEqual(
+            os.path.normcase(os.path.dirname(named)), os.path.normcase(os.path.normpath(home))
+        )
+
     def test_a_stage_lands_at_the_size_it_states_by_default(self):
         """mayaUsd converts no unit: a meter stage read as Maya's centimeters
         landed 100x small (measured 2026-12-02: a CAD master's screw at 0.005

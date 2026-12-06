@@ -7726,8 +7726,10 @@ class TestTexturePathPipeline(MayaTkTestCase):
 
     # -- USD output format ---------------------------------------------------
 
-    def test_usd_output_format_writes_a_usd_layer_through_mayausd(self):
-        """``output_format="usd"`` ships a real USD layer: same pipeline, USD write."""
+    def test_usd_output_format_writes_one_usdz_package_through_mayausd(self):
+        """``output_format="usd"`` ships one ``.usdz`` package (the layer
+        mayaUsd writes, under a root layer): same pipeline, USD write, and
+        nothing beside it -- the layer itself is made in the run's stage."""
         try:
             cmds.loadPlugin("mayaUsdPlugin", quiet=True)
         except Exception:
@@ -7740,11 +7742,17 @@ class TestTexturePathPipeline(MayaTkTestCase):
         )
         self.assertTrue(result)
         path = self.exporter.export_path
-        self.assertEqual(os.path.basename(path), "usd_format.usd")
+        self.assertEqual(os.path.basename(path), "usd_format.usdz")
         self.assertTrue(os.path.isfile(path))
         self.assertTrue(ptk.UsdFile.is_usd_file(path))
-        self.assertFalse(os.path.exists(os.path.splitext(path)[0] + ".fbx"))
-        # The cube is a real prim in the layer.
+        self.assertEqual(
+            [f for f in os.listdir(self.temp_dir) if f.startswith("usd_format")],
+            ["usd_format.usdz"],
+        )
+        self.assertEqual(
+            ptk.UsdFile.list_package(path)[:2], ["usd_format.usda", "usd_format.usdc"]
+        )
+        # The cube is a real prim of the stage the package opens as.
         from pxr import Usd  # bundled with mayaUsd
 
         stage = Usd.Stage.Open(path)
@@ -7792,6 +7800,31 @@ class TestTexturePathPipeline(MayaTkTestCase):
             "every mesh keeps its material through the reference",
         )
 
+    def test_a_carrier_under_a_selected_group_is_stated_as_the_fbx_ships_it(self):
+        """An FBX ships a selected group's whole subtree, a module's own
+        ``data_export`` under it included; the USD stated only the carriers
+        selected by path, so that module's records were in the FBX alone
+        (review of the USD delivery, 2026-12-05)."""
+        try:
+            cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+        except Exception:
+            self.skipTest("mayaUsdPlugin not available")
+        group = cmds.group(self.cube, name="Module")
+        carrier = cmds.createNode("transform", name="data_export", parent=group)
+        cmds.addAttr(carrier, longName="probe", dataType="string")
+        cmds.setAttr(f"{carrier}.probe", '{"held": 1}', type="string")
+        result = self.exporter.perform_export(
+            export_dir=self.temp_dir,
+            objects=[group],
+            output_name="nested",
+            tasks={"output_format": "usd", "export_data_node": False},
+        )
+        self.assertTrue(result)
+        self.assertEqual(
+            ptk.UsdDelivery.records(self.exporter.export_path, keys=["probe"]),
+            {"probe": {"held": 1}},
+        )
+
     def test_usd_format_reports_the_fbx_only_knobs_as_inert(self):
         """A preset / takes / bake-range still selected are FBX-only -- said, not hidden."""
         try:
@@ -7819,11 +7852,17 @@ class TestTexturePathPipeline(MayaTkTestCase):
             cmds.loadPlugin("mayaUsdPlugin", quiet=True)
         except Exception:
             self.skipTest("mayaUsdPlugin not available")
+        from pxr import Sdf  # bundled with mayaUsd
+
         from mayatk.env_utils.usd import UsdUtils
+
+        def write_empty_layer(file_path=None, **_options):
+            Sdf.Layer.CreateNew(file_path).Save()
+            return file_path
 
         cmds.setKeyframe(self.cube, attribute="translateY", time=5, value=0)
         cmds.setKeyframe(self.cube, attribute="translateY", time=12, value=3)
-        with patch.object(UsdUtils, "export", return_value="x.usd") as m_export:
+        with patch.object(UsdUtils, "export", side_effect=write_empty_layer) as m_export:
             self.exporter.perform_export(
                 export_dir=self.temp_dir,
                 objects=[self.cube],
@@ -9392,7 +9431,7 @@ class TestOffsetParentMatrixWrite(MayaTkTestCase):
             )
 
         fold.assert_not_called()
-        stage = Usd.Stage.Open(os.path.join(self.out, "usd_offset.usd"))
+        stage = Usd.Stage.Open(os.path.join(self.out, "usd_offset.usdz"))
         leaf = prop.rsplit("|", 1)[-1]
         prim = next(p for p in stage.Traverse() if p.GetName() == leaf)
         worlds = []

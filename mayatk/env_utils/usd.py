@@ -11,9 +11,10 @@ translator), which already handles the conversions the FBX pipeline needs
 side-channels for: materials → ``UsdPreviewSurface``, Maya instances →
 instanceable prims. This module only configures and drives that native
 runtime, then states each light through ``ptk.UsdLightPass`` (mayaUsd writes
-Maya's light values, not UsdLux's). No write ships a ``data_export``
-carrier: mayaUsd writes it as an empty prim no USD reader reads (its records
-ride the FBX).
+Maya's light values, not UsdLux's). No layer written here holds a
+``data_export`` carrier: mayaUsd writes it as an empty prim no USD reader
+reads. Its records ride the FBX, and a USD delivery's package, where the Scene
+Exporter states them over the layer (``ptk.UsdDelivery``).
 The zero-dep floor (format sniffing, USDZ packaging) is shared upstream in
 ``pythontk.file_utils.usd``.
 
@@ -237,7 +238,9 @@ class UsdUtils(ptk.HelpMixin):
             file_path: Destination path (``.usd`` appended when no USD
                 extension is given; directories are created automatically).
                 A ``.usdz`` destination exports a temp text layer and packages
-                it self-contained via :meth:`pythontk.UsdzPackager.from_layer`.
+                it self-contained via :meth:`pythontk.UsdzPackager.from_layer`,
+                which refuses a file of a type a package does not take
+                (``ValueError``, naming it).
             objects: Nodes to export. If *None*, the current selection is used.
             options: ``cmds.mayaUSDExport`` keyword overrides, merged over
                 :attr:`_DEFAULT_EXPORT_OPTIONS` (e.g. ``frameRange=(1, 120)``
@@ -1348,6 +1351,38 @@ class UsdUtils(ptk.HelpMixin):
         return {"type": cls.IMPORT_TRANSLATOR, "options": cls.options_string(merged)}
 
     @classmethod
+    def _package_texture_options(cls, file_path: str) -> Dict[str, Any]:
+        """The translator options that hand a package's textures to the scene's
+        file nodes; ``{}`` for a layer that is no package (its maps are files).
+
+        mayaUsd reads a ``.usdz``'s textures out of it only when asked
+        (``importUSDZTextures``; left off, every file node names
+        ``./textures/<map>``, a file that is nowhere -- measured, mayaUsd 0.30),
+        and writes them to the folder it is given, which must exist. That folder
+        is the one a project keeps a source's media in,
+        ``<sourceimages>/<package stem>`` (``FbxUtils._source_media_dir``), so
+        two packages' maps of one name meet only where the packages share a
+        file name, as two FBXs' do (the later import's then stand); with no
+        project, a temp folder cleaned up within days, and said."""
+        if ptk.UsdFile.sniff(file_path) != "usdz":
+            return {}
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        folder = FbxUtils._source_media_dir(file_path)
+        if folder is None:
+            folder = ptk.TempArtifacts("usd_media", policy="detached").dir_path()
+            logger.warning(
+                f"No project resolves for {os.path.basename(file_path)}'s textures; "
+                f"they are in {folder}, which is cleaned up within days -- copy "
+                "them somewhere permanent."
+            )
+        os.makedirs(folder, exist_ok=True)
+        return {
+            "importUSDZTextures": True,
+            "importUSDZTexturesFilePath": folder.replace("\\", "/"),
+        }
+
+    @classmethod
     def single_root(cls, usd_path: str, name: Optional[str] = None) -> Optional[str]:
         """Put every root prim of the layer at *usd_path* under ONE root prim,
         in place, and make it the layer's default prim; return its path, or
@@ -1929,7 +1964,9 @@ class UsdUtils(ptk.HelpMixin):
         prior namespace is restored — the exact contract of
         :meth:`FbxUtils.import_scene`. Keys are read with linear tangents, as
         USD interpolates between its samples (:meth:`_linear_key_defaults`);
-        the session's default tangents are put back.
+        the session's default tangents are put back. A package's (``.usdz``)
+        textures are written out for the file nodes that name them
+        (:meth:`_package_texture_options`).
 
         Not undoable, as Maya's own import is not: the import clears the undo
         queue, so nothing after it is recorded either (the shader names, the
@@ -1985,7 +2022,11 @@ class UsdUtils(ptk.HelpMixin):
             raise FileNotFoundError(f"USD file not found: {file_path}")
 
         cls.load_plugin()
-        read = cls.file_options(options, read_animation)
+        # A package's textures come out with it; a caller's own options win.
+        read = cls.file_options(
+            dict(cls._package_texture_options(file_path), **(options or {})),
+            read_animation,
+        )
 
         usd_path = file_path.replace("\\", "/")
         # BEFORE the namespace is touched: this reads the file and can raise on a
