@@ -220,14 +220,16 @@ preview.
   animation clip: [Shot data in the FBX → Unity](shot_export_unity.md).
 - **The scene's records**, on the `data_export` node: each a JSON user property
   in the FBX, the same JSON text in a GLB's node `extras`. The example ships
-  `animation` (each shot's clip, description and metadata), `audio` (the
-  narration's cues), `materials`, `render_effects` (its fades and highlight)
-  and `handoff`; a scene with lightmaps, shadow planes, LOD groups or an
-  articulated rig ships those records too. The format is pythontk's
+  `animation` (each shot's clip, description and metadata), `materials`,
+  `render_effects` (its fades and highlight) and `handoff`; a scene with
+  sounds, lightmaps, shadow planes, LOD groups or an
+  articulated rig ships those records too. The narration a sheet's Build keyed
+  stays out: it plays from the sheet's own files, and the note's `left_out`
+  names each line. The format is pythontk's
   [The data a deliverable carries](https://github.com/m3trik/pythontk/blob/main/pythontk/core_utils/engines/scene_export/DELIVERABLE_FORMAT.md),
   and [Scene data nodes](data_nodes.md) says where each record comes from.
 - **The files the records name**: the FBX embeds the sounds its audio cues
-  play and the maps its lightmap and shadow records name, under the names the
+  play, each on an audio layer of its take where the cue plays, and the maps its lightmap and shadow records name, under the names the
   records give them. A sound whose file is not found is named in the log and
   left out.
 - **GLB** is converted from the same FBX, so it carries the same takes, one

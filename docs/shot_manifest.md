@@ -143,7 +143,8 @@ IDs, Objects, Object Case, Object Names and Auto-fill Missing Assets.
   Sequencer. A step that only speaks is as long as its line; a shot shorter
   than its line grows to hold it, as an edge drag in the Shot Sequencer does:
   the shots after it move with their animation and audio, and a take inside it
-  stays on its keys.
+  stays on its keys. An export leaves the narration out: it plays from the
+  sheet's own files, so a reworded line needs no new export.
 - **Auto-fill Missing Assets** (`default`): a step the sheet lists no objects
   for takes its shot's members, for Export to hand back to the sheet's owner.
 - **Row Colors**: each section its own color, or only the colors you pick from

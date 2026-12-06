@@ -572,6 +572,47 @@ class TestAudioClipsRealExport(MayaTkTestCase):
         for clip, (start, _end) in windows.items():
             self.assertAlmostEqual(spans[clip][0], start, places=4, msg=clip)
 
+    def test_a_sheets_narration_stays_the_sheets_and_the_note_says_so(self):
+        """A step's line plays from the sheet's own file (the user,
+        2026-12-06: "The sheet's file only"): the build keys it in the scene,
+        which the animation is timed by, and neither delivery carries it; a
+        sound placed by hand ships, and each file's note names what it leaves
+        out. Added: 2026-12-06"""
+        from mayatk.anim_utils.shots._shots import ShotStore
+        from mayatk.anim_utils.shots.shot_manifest._shot_manifest import ShotManifest
+
+        mover = cmds.polyCube(name="mover")[0]
+        cmds.setKeyframe(mover, attribute="translateX", time=1, value=0)
+        cmds.setKeyframe(mover, attribute="translateX", time=40, value=10)
+        store = ShotStore()
+        ShotStore.set_active(store)
+        self.addCleanup(ShotStore.clear_active)
+        step = ptk.BuilderStep(step_id="A01", section="A", section_title="", description="d")
+        step.objects.append(ptk.BuilderObject(name=mover))
+        step.objects.append(
+            ptk.BuilderObject(
+                name="A01_OpenTheDoor",
+                kind="audio",
+                behaviors=["set_clip"],
+                source_path=_write_wav(self.temp_path("line.wav")),
+            )
+        )
+        ShotManifest(store, disabled_behaviors=()).sync([step], ranges={"A01": (1, 40)})
+        self.assertEqual(audio_utils.list_tracks(), ["a01_openthedoor"], "premise: the build keyed the line")
+        self._sound("click", 10, 14)
+
+        _fbx, record = self._export("narrated", [mover])
+        self.assertEqual({cue["sound"] for cue in record["cues"]}, {"click.wav"})
+        said = "audio: the narration, which plays from the sheet's files (a01_openthedoor.wav)"
+        fbx = os.path.join(self.out, "narrated.fbx")
+        self.assertEqual(sorted(m["name"] for m in ptk.FbxMedia.embedded(fbx)), ["click.wav"])
+        self.assertIn(said, ptk.FbxMedia.note(fbx)["left_out"])
+        with ptk.MeshConvert.open_glb(os.path.join(self.out, "narrated.glb")) as edit:
+            self.assertIn(said, ptk.HandoffRecord.glb_note(edit.gltf)["left_out"])
+        self.assertEqual(
+            sorted(audio_utils.list_tracks()), ["a01_openthedoor", "click"], "the scene keeps its line"
+        )
+
     def test_exclude_audio_ships_no_cue_and_no_sound_and_the_scene_keeps_them(self):
         """Exclude Audio (a Settings mode, off by default): the FBX carries no
         ``audio`` record and embeds no sound, the GLB built from it carries no

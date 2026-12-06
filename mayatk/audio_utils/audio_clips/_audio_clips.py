@@ -853,7 +853,9 @@ class AudioClips(ptk.LoggingMixin):
         measured off the written file, fitted to what it holds
         (``ctx.take_window``: ``FbxUtils.drop_undeclared_takes`` runs this
         again after every write), else what Maya's writer declares by itself,
-        the playback range. A sound no clip plays is dropped with a warning.
+        the playback range. A sound no clip plays is dropped with a warning;
+        the narration a sheet's build placed stays the sheet's
+        (``ptk.ShotStore.without_narration``).
 
         Parameters:
             ctx: The export's decisions and the records produced before this
@@ -878,7 +880,9 @@ class AudioClips(ptk.LoggingMixin):
         from mayatk.env_utils.fbx_utils import FbxUtils
 
         fps = _audio_utils.get_fps()
-        sounds = cls._timeline_sounds(carrier, fps)
+        sounds = ptk.ShotStore.without_narration(
+            cls._timeline_sounds(carrier, fps), ctx, _audio_utils.normalize_track_id
+        )
         if not sounds:
             return None
         takes = FbxUtils.declared_takes()

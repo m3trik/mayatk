@@ -1252,11 +1252,12 @@ class SceneExporter(ptk.SceneExporterBase):
     _SELF_CONTAINED_FBX_OPTIONS = {"FBXExportEmbeddedTextures": True}
     #: What Exclude Audio turns off over a loaded preset or the defaults
     #: (:meth:`_pin_excluded_audio`): the FBX plug-in's own Audio include,
-    #: which writes the Time Editor's audio clips into the file by path --
-    #: measured 2026-11-25 (Maya 2025, FBX 2020.3.6): ``AudioLayer`` and
-    #: ``Audio`` objects naming the clip's file, and ``FBXResetExport`` turns
-    #: the include on. The Time Slider's sound and a DG ``audio`` node it
-    #: writes nothing of; those ship through the ``audio`` record alone.
+    #: which writes the Time Editor's audio clips into the file -- measured
+    #: 2026-11-25 (Maya 2025, FBX 2020.3.6): ``AudioLayer`` and ``Audio``
+    #: objects naming the clip's file, and ``FBXResetExport`` turns the
+    #: include on. The Time Slider's sound and a DG ``audio`` node it writes
+    #: nothing of; the ``audio`` record states those, and the delivery's pass
+    #: writes them in the same objects (``ptk.FbxMedia.embed_dependencies``).
     _EXCLUDE_AUDIO_FBX_OPTIONS = {"FBXExportAudio": False}
 
     def _default_fbx_options(self, glb_deliverable: bool) -> Dict[str, Any]:
