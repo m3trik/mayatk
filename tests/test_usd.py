@@ -7,6 +7,7 @@ whole-scene), and the namespace-isolated import round-trip over the native
 ``mayaUsd`` runtime.
 """
 
+import json
 import os
 import shutil
 import tempfile
@@ -149,6 +150,32 @@ class TestUsdExportImport(MayaTkTestCase):
         self.assertTrue(
             any("usd_rt_cube" in t for t in transforms),
             f"expected the exported cube among {transforms}",
+        )
+
+    def test_the_import_says_what_a_reader_says_of_the_file(self):
+        """A reader reports, it never guesses (``ptk.UsdDelivery.report``),
+        as the FBX import does: a plain stage is said at DEBUG alone, and a
+        record the stage's note names and it lacks is a warning naming it.
+        Added: 2026-12-06"""
+        from pxr import Sdf
+
+        name = "mayatk.env_utils.usd"
+        cube = self._cube("usd_said_cube")
+        out = UsdUtils.export(os.path.join(self.tempdir, "said.usda"), objects=[cube])
+        cmds.delete(cube)
+        with self.assertLogs(name, "DEBUG") as logs:
+            UsdUtils.import_scene(out, namespace="plain")
+        self.assertIn(f"DEBUG:{name}:USD said.usda: {ptk.HandoffRecord.PLAIN}.", logs.output)
+        self.assertFalse([line for line in logs.output if line.startswith("WARNING")])
+        layer = Sdf.Layer.FindOrOpen(out)
+        note = ptk.HandoffRecord.block("usd", {"audio": {"version": 1}})
+        layer.customLayerData = dict(layer.customLayerData, handoff=json.dumps(note))
+        layer.Save()
+        with self.assertLogs(name, "WARNING") as logs:
+            UsdUtils.import_scene(out, namespace="noted")
+        self.assertIn(
+            f"WARNING:{name}:USD said.usda: audio: {ptk.HandoffRecord.MISSING}.",
+            logs.output,
         )
 
     def test_import_into_namespace_isolates_nodes(self):
@@ -463,15 +490,79 @@ class TestUsdRootRegistration(MayaTkTestCase):
 
 
 class TestDualQuaternionImportGuard(MayaTkTestCase):
-    """mayaUsd 0.30 SEGFAULTS importing a UsdSkel skin whose ``skinningMethod``
-    is ``dualQuaternion`` -- on stages mayaUsd itself wrote, since its exporter
-    authors exactly that value for a DQ skinCluster.
+    """Maya SEGFAULTS when its USD import wires a ``dualQuaternion`` skin onto a
+    mesh it has just given a normal per face corner -- which is what its own
+    exporter writes for every polygon mesh (:meth:`UsdUtils.dq_safe_source`).
 
     Maya dies; nothing raises, so nothing can catch it and no test can assert on
     the crash without taking the process down. What IS assertable is the guard:
     the source handed to the importer must never carry the value, the caller's
-    own file must never be touched, and the real method must be restored after.
+    own file must never be touched, and the real method must be restored after;
+    and the real case, end to end: the file Maya's own import dies on comes in
+    with its skin, its method and its normals.
     """
+
+    def test_a_dual_quaternion_skin_with_normals_comes_in_whole(self):
+        # The file Maya 2025's own import dies on (a skinned cylinder a plain
+        # mayaUSDExport wrote crashes a plain mayaUSDImport): were the guard
+        # gone, this test would take the process down, not fail.
+        try:
+            from pxr import Usd, UsdGeom, UsdSkel
+        except ImportError:
+            self.skipTest("pxr not bundled with this Maya")
+        cmds.file(new=True, force=True)
+        limb = cmds.polyCylinder(height=4, subdivisionsHeight=6, name="limb")[0]
+        cmds.select(clear=True)
+        joints = [
+            cmds.joint(position=(0, y, 0), name=f"limb_jnt_{i}")
+            for i, y in enumerate((-2, 0, 2))
+        ]
+        cluster = cmds.skinCluster(*joints, limb, toSelectedBones=True)[0]
+        cmds.setAttr(f"{cluster}.skinningMethod", 1)
+        rig = cmds.group(limb, joints[0], name="rig")
+        path = os.path.join(self.tmp, "dq_with_normals.usda")
+        UsdUtils.export(path, objects=[rig], options=UsdUtils.INTERCHANGE_EXPORT_OPTIONS)
+
+        # The premise, read from the file: both halves of what crashes.
+        stage = Usd.Stage.Open(path)
+        skinned = [
+            prim
+            for prim in stage.Traverse()
+            if UsdSkel.BindingAPI(prim).GetSkinningMethodAttr().Get() == "dualQuaternion"
+        ]
+        self.assertEqual(len(skinned), 1, "the export states no dual-quaternion skin")
+        mesh = UsdGeom.Mesh(skinned[0])
+        self.assertEqual(mesh.GetNormalsInterpolation(), "faceVarying")
+        self.assertEqual(
+            len(mesh.GetNormalsAttr().Get() or []),
+            len(mesh.GetFaceVertexIndicesAttr().Get()),
+            "the export states no normal per face corner",
+        )
+        del stage
+
+        cmds.file(new=True, force=True)
+        UsdUtils.import_scene(path)
+        clusters = cmds.ls(type="skinCluster") or []
+        self.assertEqual(len(clusters), 1, "the skin did not come in")
+        self.assertEqual(
+            cmds.getAttr(f"{clusters[0]}.skinningMethod"), 1, "the method was lost"
+        )
+        shape = cmds.ls(type="mesh", noIntermediate=True, long=True)[0]
+        self.assertEqual(
+            cmds.polyNormalPerVertex(
+                f"{shape}.vtxFace[0][0]", query=True, freezeNormal=True
+            ),
+            [True],
+            "the authored normals were dropped",
+        )
+        # The skin recomputes under its real method: the crash's own trigger.
+        tip = f"{shape}.vtx[{cmds.polyEvaluate(shape, vertex=True) - 1}]"
+        rest = cmds.xform(tip, query=True, worldSpace=True, translation=True)
+        bend = sorted(cmds.ls(type="joint"))[1]
+        cmds.setAttr(f"{bend}.rotateZ", 55)
+        bent = cmds.xform(tip, query=True, worldSpace=True, translation=True)
+        moved = sum((a - b) ** 2 for a, b in zip(rest, bent)) ** 0.5
+        self.assertGreater(moved, 0.5, "the imported skin does not deform")
 
     def setUp(self):
         super().setUp()
@@ -1249,6 +1340,106 @@ class _AuthoredLayers(MayaTkTestCase):
 class TestForeignLayerImport(_AuthoredLayers):
     """What ``import_scene`` owes a layer neither DCC wrote: the motion the file
     states between its samples, and each material under its own name."""
+
+    def test_a_packages_textures_come_out_into_the_project(self):
+        """mayaUsd reads a ``.usdz``'s textures out of it only when asked: left
+        to its default every file node named ``./textures/<map>``, a file that
+        is nowhere (measured 2026-12-05, mayaUsd 0.30: a delivery of 25 maps
+        came in with none on disk). ``import_scene`` asks, into the project's
+        folder for that file's media."""
+        self._assert_package_textures_come_out()
+
+    def test_a_package_read_through_a_copy_brings_its_textures_too(self):
+        """A package whose LOD variant sets are expanded is imported from the
+        expanded copy (``UsdLayers.expand_lod_variants``), a layer that is no
+        package: the copy names each map by its path in the package, so mayaUsd
+        still finds it there and brings it out into the project (measured
+        2026-12-06, mayaUsd 0.30, against a review's suspicion that it would
+        not). Added: 2026-12-06"""
+        self._assert_package_textures_come_out(lod=True)
+
+    def test_a_driver_nothing_animates_samples_no_frame(self):
+        """A constraint in a scene where nothing reads time holds one pose, so
+        the USD export samples none (the template asks ``_reads_time`` before
+        its copy; the engine asks itself). Measured on a real rig with no
+        animation, on the FBX route: 595 objects on 11,251 frames, a 166 MB
+        file that is 4.7 MB as a still. Added: 2026-12-06 (review)"""
+        from mayatk.env_utils.usd import UsdUtils
+
+        cmds.playbackOptions(
+            animationStartTime=1, animationEndTime=50, minTime=1, maxTime=50
+        )
+        target, follower = cmds.spaceLocator()[0], cmds.polyCube()[0]
+        cmds.parentConstraint(target, follower)
+        self.assertIsNone(UsdUtils.sampling_frame_range())
+        self.assertIsNone(UsdUtils.sampling_frame_range([follower]))
+
+    def _assert_package_textures_come_out(self, lod=False):
+        """Package a textured quad (*lod*: beside a ``LOD`` variant set) and
+        import it into a project: its file node names a map on disk, in the
+        project's folder for that file's media."""
+        from pxr import Sdf, UsdGeom, UsdShade
+
+        project = os.path.join(self.tempdir, "project")
+        ptk.Workspace.create(project)
+        previous = cmds.workspace(query=True, rootDirectory=True)
+        self.addCleanup(cmds.workspace, previous, openWorkspace=True)
+        cmds.workspace(project.replace(os.sep, "/"), openWorkspace=True)
+
+        os.makedirs(os.path.join(self.tempdir, "crate", "textures"))
+        with open(os.path.join(self.tempdir, "crate", "textures", "wood.png"), "wb") as fh:
+            fh.write(
+                bytes.fromhex(
+                    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+                    "0000000d4944415478da63fccfc0f01f0005050202b8bcf3ed0000000049454e44ae426082"
+                )
+            )
+        path, stage = self._new_stage("crate/crate.usdc")
+        stage.DefinePrim("/crate", "Xform")
+        mesh = self._quad(stage, "/crate/box")
+        UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(
+            "st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying
+        ).Set([(0, 0), (1, 0), (1, 1), (0, 1)])
+        material = self._material(stage, "/crate/mtl/wood")
+        reader = UsdShade.Shader.Define(stage, "/crate/mtl/wood/uv")
+        reader.CreateIdAttr("UsdPrimvarReader_float2")
+        reader.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("st")
+        texture = UsdShade.Shader.Define(stage, "/crate/mtl/wood/map")
+        texture.CreateIdAttr("UsdUVTexture")
+        texture.CreateInput("file", Sdf.ValueTypeNames.Asset).Set("./textures/wood.png")
+        texture.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(
+            reader.ConnectableAPI(), "result"
+        )
+        UsdShade.Shader.Get(stage, "/crate/mtl/wood/surface").CreateInput(
+            "diffuseColor", Sdf.ValueTypeNames.Color3f
+        ).ConnectToSource(texture.ConnectableAPI(), "rgb")
+        UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+        if lod:
+            levels = stage.DefinePrim("/crate/lid", "Xform").GetVariantSets().AddVariantSet("LOD")
+            for level in ("LOD0", "LOD1"):
+                levels.AddVariant(level)
+                levels.SetVariantSelection(level)
+                with levels.GetVariantEditContext():
+                    self._quad(stage, f"/crate/lid/{level.lower()}")
+            levels.SetVariantSelection("LOD0")
+        stage.GetRootLayer().defaultPrim = "crate"
+        stage.GetRootLayer().Save()
+        del stage, mesh, material, reader, texture
+        package = ptk.UsdDelivery.package(
+            path, os.path.join(self.tempdir, "out", "crate.usdz")
+        )["path"]
+        self.assertIn("textures/wood.png", ptk.UsdFile.list_package(package))
+        if lod:
+            self.assertTrue(ptk.UsdLayers.expand_lod_variants(package))
+
+        nodes = UsdUtils.import_scene(package)
+        (file_node,) = cmds.ls(nodes, type="file")
+        named = os.path.normpath(cmds.getAttr(file_node + ".fileTextureName"))
+        self.assertTrue(os.path.isfile(named), named)
+        home = os.path.join(ptk.Workspace.load(project).source_images_dir, "crate")
+        self.assertEqual(
+            os.path.normcase(os.path.dirname(named)), os.path.normcase(os.path.normpath(home))
+        )
 
     def test_a_stage_lands_at_the_size_it_states_by_default(self):
         """mayaUsd converts no unit: a meter stage read as Maya's centimeters

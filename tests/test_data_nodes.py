@@ -463,21 +463,24 @@ class TestRecords(MayaTkTestCase):
             },
         )
         handoff = ptk.SceneRecords.HANDOFF.load(DataNodes)
-        # Handoff v3: the approved scene part by part, each with the data it is
-        # built from -- the lightmaps record's own row, and the lighting rows
-        # that read it -- and only a source under ``extras``.
-        lightmaps = "data_export.lightmaps"
+        # The note (v4): the approved scene part by part, each with the data it
+        # is built from -- the lightmaps record's own row, and the lighting
+        # rows that read it and the ``rendering`` record -- and each record
+        # the carrier holds by name.
+        lightmaps, rendering = "data_export.lightmaps", "data_export.rendering"
         self.assertEqual(
             [(row["part"], row["data"]) for row in handoff["assembly"]],
             [
                 ("geometry", []),
                 ("lightmaps", [lightmaps]),
-                ("environment", ["rendering.environment", lightmaps]),
-                ("key_light", ["rendering.keyLight"]),
-                ("lightmapped_materials", ["rendering.lightmappedMaterials", lightmaps]),
-                ("renderer", ["rendering.renderer"]),
+                ("environment", [f"{rendering}.environment", lightmaps]),
+                ("key_light", [f"{rendering}.keyLight"]),
+                ("lightmapped_materials", [f"{rendering}.lightmappedMaterials", lightmaps]),
+                ("renderer", [f"{rendering}.renderer"]),
             ],
         )
+        self.assertEqual(sorted(handoff["records"]), ["lightmaps", "rendering"])
+        self.assertTrue(ptk.SceneRecords.RENDERING.is_present(DataNodes))
         self.assertNotIn("extras", handoff, "no provenance was given")
         ptk.ExportSnapshot.publish(DataNodes, {ptk.SceneRecords.LIGHTMAPS: None})
         self.assertFalse(ptk.SceneRecords.HANDOFF.is_present(DataNodes))

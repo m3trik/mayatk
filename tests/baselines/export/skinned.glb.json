@@ -185,6 +185,7 @@
    ]
   }
  },
+ "note": null,
  "skins": {
   "skin#0": {
    "inverse_bind_matrices": true,

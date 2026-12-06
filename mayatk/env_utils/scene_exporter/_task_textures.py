@@ -208,21 +208,15 @@ class _TextureTasksMixin(_TaskDataMixin):
         export file nodes are repointed at them for the write, and ONE
         deferred restore (post-write — the same mechanism
         :meth:`set_workspace` uses, so the FBX write and any GLB conversion
-        both read the staged paths) puts every original path back. Where the
-        staged files go — and whether they outlive the export — depends on
-        who references them afterwards (:meth:`_texture_staging_dir`, shared
-        with ``convert_textures``):
+        both read the staged paths) puts every original path back. The staged
+        files are scratch (:meth:`_texture_staging_dir`, shared with
+        ``convert_textures``): every deliverable carries its own copies (an
+        FBX and a GLB embed their media, a USD package holds its maps --
+        nothing ships beside a deliverable), so staging is a
+        ``TempArtifacts`` dir deleted by the deferred restore (with the
+        age-gated sweep as the crash backstop).
 
-        - An FBX or GLB: the deliverable carries its own copies (every FBX
-          embeds its media -- nothing ships beside a deliverable), so staging
-          is a ``TempArtifacts`` dir deleted by the deferred restore (with the
-          age-gated sweep as the crash backstop).
-        - A USD layer references the staged files on disk, so they ARE part
-          of the deliverable: staged durably into ``textures/`` beside the
-          export (relative to the layer, so the pair ships together) and
-          kept.
-
-        Either way a repeat export encodes nothing it encoded before:
+        A repeat export encodes nothing it encoded before:
         ``stage_maps`` caches each encode on the source file and the settings,
         and only a map whose source or settings changed is encoded again.
 
@@ -276,7 +270,7 @@ class _TextureTasksMixin(_TaskDataMixin):
             lambda path: self._assess_optimization(path, tpl),
             output_profile=tpl,
             clamp=clamp,
-            staging_dir=lambda: self._texture_staging_dir("texopt"),
+            staging_dir=lambda: (self._texture_staging_dir("texopt"), True),
             write_back=write_back,
             recompress=not (write_back or self.run.glb_only),
             pass_desc=pass_desc,
@@ -284,13 +278,13 @@ class _TextureTasksMixin(_TaskDataMixin):
         )
         if not report["pending"]:
             return
-        staging_dir, temp_staging = report["staging_dir"], report["temp_staging"]
+        staging_dir = report["staging_dir"]
 
-        # Staged repoints are Attributes.pinned scopes under ONE ExitStack (a
-        # temp staging dir's removal rides the same stack), handed to
+        # Staged repoints are Attributes.pinned scopes under ONE ExitStack (the
+        # staging dir's removal rides the same stack), handed to
         # stage_deferred_context so the write still sees the staged paths.
         scope = contextlib.ExitStack()
-        if not write_back and temp_staging:
+        if not write_back:
             scope.callback(shutil.rmtree, staging_dir, ignore_errors=True)
         repathed: set = set()  # nodes already pinned (LIFO restores the original)
         for record in report["results"]:
@@ -340,7 +334,7 @@ class _TextureTasksMixin(_TaskDataMixin):
         if not write_back and repathed:
             self.stage_deferred_context("optimize_textures", scope)
         else:
-            scope.close()  # nothing pinned: drop a temp dir right away
+            scope.close()  # nothing pinned: drop the staging dir right away
 
         if report["optimized"]:
             if write_back:
@@ -352,12 +346,7 @@ class _TextureTasksMixin(_TaskDataMixin):
                 "written back to the scene's texture files (originals archived "
                 "in 'original_textures')"
                 if write_back
-                else (
-                    "staged for the write only — scene paths restored after export"
-                    if temp_staging
-                    else f"staged beside the export in {staging_dir!r} (the FBX "
-                    "references them; scene paths restored after export)"
-                )
+                else "staged for the write only — scene paths restored after export"
             )
             self.logger.info(
                 f"Optimized {report['optimized']} texture(s): {sizes}; {destination}."
@@ -608,29 +597,16 @@ class _TextureTasksMixin(_TaskDataMixin):
                 f"(recorded in {dep['dir'] or '<no folder recorded>'}){note}"
             )
 
-    def _texture_staging_dir(self, tag: str):
-        """Where staged (non-write-back) texture processing lands for this run.
+    def _texture_staging_dir(self, tag: str) -> str:
+        """Where staged (non-write-back) texture processing lands for this run:
+        a scratch folder of its own.
 
-        Shared by :meth:`convert_textures` and :meth:`optimize_textures`, so
-        both halves of a run stage into ONE place. Staged files are temp
-        whenever the deliverable embeds its own copies -- every FBX and GLB
-        does (the exporter pins Embed Media: nothing ships beside a
-        deliverable) -- so a ``textures/`` folder never lands beside one.
-        Only a USD layer references its maps, so its copies land durably in
-        ``textures/`` beside it. Direct TaskManager use with no export path
-        has nothing durable to stage beside, so temp is the only coherent
-        mode there.
-
-        Returns:
-            tuple: ``(staging_dir, temp_staging)``.
+        Shared by :meth:`convert_textures` and :meth:`optimize_textures`. Every
+        deliverable carries its own copies of the staged files -- an FBX and a
+        GLB embed their media (the exporter pins Embed Media), a USD package
+        holds its maps -- so a ``textures/`` folder never lands beside one.
         """
-        export_path = self.export_path
-        temp_staging = not self.run.usd or not export_path
-        if temp_staging:
-            return ptk.TempArtifacts(f"scene_exporter_{tag}").dir_path(), True
-        staging_dir = os.path.join(os.path.dirname(export_path), "textures")
-        os.makedirs(staging_dir, exist_ok=True)
-        return staging_dir, False
+        return ptk.TempArtifacts(f"scene_exporter_{tag}").dir_path()
 
     def convert_textures(self, template) -> None:
         """Convert the export materials' textures to *template* via the Map Updater.
@@ -648,11 +624,11 @@ class _TextureTasksMixin(_TaskDataMixin):
         upstream wiring is snapshotted verbatim
         (:meth:`~mayatk.mat_utils.mat_snapshot.MatSnapshot.capture_network`),
         the Map Updater runs in its copy mode into this run's staging dir
-        (:meth:`_texture_staging_dir` -- the same place ``optimize_textures``
-        stages, temp or durable by the same rule), the FBX/GLB write reads
-        the rewired graph, and ONE deferred restore puts the original network
-        back (new nodes gone, stale connections broken, recorded ones
-        re-made, file paths reset) and deletes a temp staging dir. The scope
+        (:meth:`_texture_staging_dir`, as ``optimize_textures`` stages), the
+        write reads the rewired graph, and ONE deferred restore puts the
+        original network back (new nodes gone, stale connections broken,
+        recorded ones re-made, file paths reset) and deletes the staging dir.
+        The scope
         is :meth:`MatSnapshot.network_scope` -- the same object a script
         would ``with`` -- handed to ``stage_deferred_context`` because the
         write must still see the rewired graph. Sources on disk are never
@@ -694,10 +670,9 @@ class _TextureTasksMixin(_TaskDataMixin):
         if write_back:
             config: Any = template
         else:
-            staging_dir, temp_staging = self._texture_staging_dir("texconv")
+            staging_dir = self._texture_staging_dir("texconv")
             scope = contextlib.ExitStack()
-            if temp_staging:
-                scope.callback(shutil.rmtree, staging_dir, ignore_errors=True)
+            scope.callback(shutil.rmtree, staging_dir, ignore_errors=True)
             # Kept for the texture checks, which run while this rewire is live
             # and must link nodes the restore leaves standing
             # (_texture_node_links); forgotten by that same restore.

@@ -90,9 +90,10 @@ A GLB is built from the FBX (`ptk.GlbPipeline`), which carries the record as
 a node extra on `data_export` (JSON inside JSON, under
 `extras.fromFBX.userProperties`). The converter makes each take one glTF
 animation of the same name -- one per shot, in timeline order -- and the build
-copies the record verbatim into the root `extras.animation`
-(`MeshConvert.apply_glb_animations`, automatic on every conversion) and removes
-the FBX's copy: one layout, two containers, nothing bound to a glTF index:
+carries the record verbatim to `data_export.animation`, its JSON text at the
+top of the node's `extras` (`MeshConvert.apply_glb_animations`, automatic on
+every conversion), the converter's wrapper gone: one layout, two containers,
+nothing bound to a glTF index:
 
 ```json
 { "version": 3,

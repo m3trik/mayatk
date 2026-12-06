@@ -11,9 +11,10 @@ translator), which already handles the conversions the FBX pipeline needs
 side-channels for: materials → ``UsdPreviewSurface``, Maya instances →
 instanceable prims. This module only configures and drives that native
 runtime, then states each light through ``ptk.UsdLightPass`` (mayaUsd writes
-Maya's light values, not UsdLux's). No write ships a ``data_export``
-carrier: mayaUsd writes it as an empty prim no USD reader reads (its records
-ride the FBX).
+Maya's light values, not UsdLux's). No layer written here holds a
+``data_export`` carrier: mayaUsd writes it as an empty prim no USD reader
+reads. Its records ride the FBX, and a USD delivery's package, where the Scene
+Exporter states them over the layer (``ptk.UsdDelivery``).
 The zero-dep floor (format sniffing, USDZ packaging) is shared upstream in
 ``pythontk.file_utils.usd``.
 
@@ -237,7 +238,9 @@ class UsdUtils(ptk.HelpMixin):
             file_path: Destination path (``.usd`` appended when no USD
                 extension is given; directories are created automatically).
                 A ``.usdz`` destination exports a temp text layer and packages
-                it self-contained via :meth:`pythontk.UsdzPackager.from_layer`.
+                it self-contained via :meth:`pythontk.UsdzPackager.from_layer`,
+                which refuses a file of a type a package does not take
+                (``ValueError``, naming it).
             objects: Nodes to export. If *None*, the current selection is used.
             options: ``cmds.mayaUSDExport`` keyword overrides, merged over
                 :attr:`_DEFAULT_EXPORT_OPTIONS` (e.g. ``frameRange=(1, 120)``
@@ -1233,7 +1236,9 @@ class UsdUtils(ptk.HelpMixin):
 
     @classmethod
     def sampling_frame_range(
-        cls, objects: Optional[List[str]] = None
+        cls,
+        objects: Optional[List[str]] = None,
+        takes: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[Tuple[float, float]]:
         """The frames a USD export is worth sampling, or ``None`` for a static one.
 
@@ -1245,10 +1250,16 @@ class UsdUtils(ptk.HelpMixin):
 
         * nothing animated -> ``None`` (static export)
         * unkeyed drivers present (constraints, expressions, IK, motion paths)
-          -> the full playback range: their motion can't be read off key times
+          where anything in the scene reads time
+          (:meth:`AnimUtils.scene_has_animation`) -> the full playback range:
+          their motion can't be read off key times. Where nothing does, a
+          driver holds one pose (the FBX bake's rule, ``SmartBake``)
         * plain keyframes only -> the keys' own span, clamped to the playback
           range (a stray far-out key must not multiply the sample count, and
           frames outside the scene's own time are not what the user sees)
+
+        The playback range is the scene's authored one, widened to cover
+        *takes*.
 
         Only TIME-based curves count (``animCurveT*``): ``animCurveU*`` are
         set-driven keys whose "times" are driver *values*, not frames.
@@ -1256,10 +1267,20 @@ class UsdUtils(ptk.HelpMixin):
         Parameters:
             objects: Scope the question to these nodes' hierarchies (a selection
                 send). ``None`` asks the whole scene.
+            takes: The declared takes the delivery states
+                (``{"name", "start", "end"}`` in frames:
+                ``FbxUtils.declared_takes``): the scene's range widens to cover
+                them, as the FBX's bake range does, so a shot running past it
+                ships whole. ``None`` widens nothing.
         """
         from mayatk.anim_utils._anim_utils import AnimUtils
 
         playback = AnimUtils.scene_animation_range()
+        for take in takes or ():
+            playback = (
+                min(playback[0], math.floor(take["start"])),
+                max(playback[1], math.ceil(take["end"])),
+            )
         if objects:
             scope = list(objects) + (
                 cmds.listRelatives(objects, allDescendents=True, fullPath=True) or []
@@ -1289,7 +1310,7 @@ class UsdUtils(ptk.HelpMixin):
                 )
                 or []
             )
-        if drivers:
+        if drivers and AnimUtils.scene_has_animation():
             return playback
         if not curves:
             return None
@@ -1346,6 +1367,38 @@ class UsdUtils(ptk.HelpMixin):
         merged = dict(cls.INTERCHANGE_IMPORT_OPTIONS, readAnimData=bool(read_animation))
         merged.update(options or {})
         return {"type": cls.IMPORT_TRANSLATOR, "options": cls.options_string(merged)}
+
+    @classmethod
+    def _package_texture_options(cls, file_path: str) -> Dict[str, Any]:
+        """The translator options that hand a package's textures to the scene's
+        file nodes; ``{}`` for a layer that is no package (its maps are files).
+
+        mayaUsd reads a ``.usdz``'s textures out of it only when asked
+        (``importUSDZTextures``; left off, every file node names
+        ``./textures/<map>``, a file that is nowhere -- measured, mayaUsd 0.30),
+        and writes them to the folder it is given, which must exist. That folder
+        is the one a project keeps a source's media in,
+        ``<sourceimages>/<package stem>`` (``FbxUtils._source_media_dir``), so
+        two packages' maps of one name meet only where the packages share a
+        file name, as two FBXs' do (the later import's then stand); with no
+        project, a temp folder cleaned up within days, and said."""
+        if ptk.UsdFile.sniff(file_path) != "usdz":
+            return {}
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        folder = FbxUtils._source_media_dir(file_path)
+        if folder is None:
+            folder = ptk.TempArtifacts("usd_media", policy="detached").dir_path()
+            logger.warning(
+                f"No project resolves for {os.path.basename(file_path)}'s textures; "
+                f"they are in {folder}, which is cleaned up within days -- copy "
+                "them somewhere permanent."
+            )
+        os.makedirs(folder, exist_ok=True)
+        return {
+            "importUSDZTextures": True,
+            "importUSDZTexturesFilePath": folder.replace("\\", "/"),
+        }
 
     @classmethod
     def single_root(cls, usd_path: str, name: Optional[str] = None) -> Optional[str]:
@@ -1486,7 +1539,7 @@ class UsdUtils(ptk.HelpMixin):
         layer.Save()
         return f"/{name}"
 
-    #: The ``skinningMethod`` value mayaUsd 0.30's importer CRASHES on -- see
+    #: The ``skinningMethod`` value Maya's USD import can CRASH on -- see
     #: :meth:`dq_safe_source`. Maya segfaults; there is no exception to catch.
     _CRASHING_SKINNING_METHOD = "dualQuaternion"
 
@@ -1502,7 +1555,7 @@ class UsdUtils(ptk.HelpMixin):
 
     @classmethod
     def crashing_skins(cls, usd_path: str) -> List[str]:
-        """Prim paths of the stage whose skin mayaUsd 0.30's reader crashes on
+        """Prim paths of the stage whose skin Maya's USD reader can crash on
         (``skinningMethod = dualQuaternion`` -- see :meth:`dq_safe_source`).
 
         Parameters:
@@ -1586,16 +1639,26 @@ class UsdUtils(ptk.HelpMixin):
     def dq_safe_source(cls, usd_path: str) -> Tuple[str, Dict[str, str]]:
         """``(path safe to hand mayaUsd, {prim path: real skinning method})``.
 
-        mayaUsd 0.30 SEGFAULTS importing a UsdSkel skin whose ``skinningMethod``
-        is ``dualQuaternion`` -- measured on a production module, and on a stage
-        mayaUsd ITSELF wrote (its exporter authors that value for a DQ
-        skinCluster, so it cannot read back its own output). Maya dies; nothing
-        raises, so nothing can catch it.
+        Maya SEGFAULTS when its USD import wires a ``dualQuaternion`` skin onto
+        a mesh whose normals it has just set from the file, a normal per face
+        corner -- which is what its own exporter writes for every polygon mesh
+        (``defaultMeshScheme='none'``). Measured on Maya 2025.3 / mayaUsd 0.30
+        with a skinned cylinder a plain ``mayaUSDExport`` wrote: dual quaternion
+        with those normals dies; without them, or classic linear with them, it
+        imports. Maya dies; nothing raises, so nothing can catch it. The fault
+        is Maya's, and its plugin's source says so: Maya 2027.3 fixes it, and
+        mayaUsd 0.38 avoids it on an older Maya by DROPPING those meshes'
+        authored normals. The file is right, so the exporter goes on stating
+        both.
 
         The source is therefore composed through a temporary OVERLAY layer that
         sublayers it and overrides the token to ``classicLinear``, and
         :meth:`apply_skinning_methods` puts the real method back on the
-        skinClusters afterwards. An overlay rather than a rewritten copy for two
+        skinClusters afterwards, which keeps the normals and the method both
+        (setting the method on a built skin is safe: measured). Every
+        dual-quaternion skin is neutralized, not only one whose mesh states
+        such normals: the method is put back either way, and a case this missed
+        would kill the session. An overlay rather than a rewritten copy for two
         reasons: a caller's own ``.usd`` is never modified, and the overlay is
         ~1.7 KB whatever the stage weighs (measured against a 24 MB payload).
 
@@ -1627,7 +1690,7 @@ class UsdUtils(ptk.HelpMixin):
         layer.Save()
         logger.info(
             f"{len(risky)} dual-quaternion skin(s) neutralized for the import "
-            "(mayaUsd 0.30 crashes on them); the method is restored afterwards."
+            "(Maya's USD import can crash on them); the method is restored afterwards."
         )
         return overlay, methods
 
@@ -1637,8 +1700,9 @@ class UsdUtils(ptk.HelpMixin):
         (``{prim path: method}``, from :meth:`skinning_methods`). Returns the
         number changed.
 
-        mayaUsd writes the attribute but never reads it back, so without this an
-        incoming skin binds ``classicLinear`` whatever the layer says -- measured
+        The import read the layer through :meth:`dq_safe_source`'s overlay,
+        which states ``classicLinear`` for every dual-quaternion skin, so without
+        this an incoming skin binds linear whatever the layer says -- measured
         at 4.03 mm of SHAPE error against 0.22 mm of placement on a production
         module, worst where the rig bends.
 
@@ -1918,7 +1982,12 @@ class UsdUtils(ptk.HelpMixin):
         prior namespace is restored — the exact contract of
         :meth:`FbxUtils.import_scene`. Keys are read with linear tangents, as
         USD interpolates between its samples (:meth:`_linear_key_defaults`);
-        the session's default tangents are put back.
+        the session's default tangents are put back. A package's (``.usdz``)
+        textures are written out for the file nodes that name them
+        (:meth:`_package_texture_options`). Then what a reader says of the
+        file (``ptk.UsdDelivery.report``), as :meth:`FbxUtils.import_scene`
+        says it: each record its note names and it lacks, or records with no
+        note, a warning; a plain stage at DEBUG.
 
         Not undoable, as Maya's own import is not: the import clears the undo
         queue, so nothing after it is recorded either (the shader names, the
@@ -1974,7 +2043,11 @@ class UsdUtils(ptk.HelpMixin):
             raise FileNotFoundError(f"USD file not found: {file_path}")
 
         cls.load_plugin()
-        read = cls.file_options(options, read_animation)
+        # A package's textures come out with it; a caller's own options win.
+        read = cls.file_options(
+            dict(cls._package_texture_options(file_path), **(options or {})),
+            read_animation,
+        )
 
         usd_path = file_path.replace("\\", "/")
         # BEFORE the namespace is touched: this reads the file and can raise on a
@@ -2016,6 +2089,14 @@ class UsdUtils(ptk.HelpMixin):
             logger.info(
                 f"Imported USD: {usd_path}"
                 + (f" into namespace '{namespace}'" if namespace else "")
+            )
+            # What a reader says of the file, as the FBX import does
+            # (ptk.UsdDelivery.report): read off the file as given, never the
+            # expanded or skin-safe copy the import read.
+            ptk.HandoffRecord.say(
+                lambda: ptk.UsdDelivery.report(file_path),
+                logger,
+                f"USD {os.path.basename(file_path)}",
             )
             # cmds.file returns the new-node list only with returnNewNodes; without
             # it the return is the filename string — honor the List[str] contract.

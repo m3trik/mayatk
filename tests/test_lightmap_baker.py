@@ -8767,12 +8767,12 @@ class TestRebakeChanged(MayaTkTestCase):
         a, b, c = self._two_ways()
         baker = self._baker()
         baker.reflection_probe = True
-        baker.bake_probe = mock.Mock(return_value="probe.hdr")
+        baker.bake_probe = mock.Mock(return_value="probe.exr")
         with mock.patch.object(LightmapBaker, "bake", self._refusing("per_object")):
             result = baker.rebake([a, b, c], output_dir=self.out)
         self.assertEqual(sorted(result.maps), sorted([a, b]))
         self.assertEqual(baker.bake_probe.call_count, 1)
-        self.assertEqual(result.probe, "probe.hdr")
+        self.assertEqual(result.probe, "probe.exr")
         self.assertTrue(baker.reflection_probe, "the setting is the caller's")
 
     def test_a_renamed_atlas_keeps_its_baseline(self):

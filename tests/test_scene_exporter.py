@@ -5222,16 +5222,18 @@ class TestExportDataNodeOption(MayaTkTestCase):
         self.assertTrue(finished, "the session stager never finished")
 
     def test_a_scene_with_nothing_else_to_say_keeps_no_carrier(self):
-        """Every export states its materials (a transient record), so the task
-        makes the carrier for the write -- and the restore that ends the run
-        takes it away again when nothing else is on it: the scene is left as
-        the export found it (2026-10-20; before the materials record, no
-        carrier was made at all)."""
+        """Every export states its materials (a transient record), its note
+        and its lighting (the ``rendering`` record, its renderer section
+        always), so the task makes the carrier for the write -- and the
+        restore that ends the run takes it away again when nothing else is on
+        it: the scene is left as the export found it (2026-10-20; before the
+        materials record, no carrier was made at all)."""
         from mayatk.node_utils.data_nodes import DataNodes
 
         self.tm.export_data_node()
         self.assertEqual(
-            set(DataNodes.channels(ptk.Scope.DELIVERABLE)), {"materials", "handoff"}
+            set(DataNodes.channels(ptk.Scope.DELIVERABLE)),
+            {"materials", "handoff", "rendering"},
         )
         self.tm.run_deferred_restores()
         self.assertFalse(cmds.objExists(DataNodes.EXPORT))
@@ -7726,8 +7728,10 @@ class TestTexturePathPipeline(MayaTkTestCase):
 
     # -- USD output format ---------------------------------------------------
 
-    def test_usd_output_format_writes_a_usd_layer_through_mayausd(self):
-        """``output_format="usd"`` ships a real USD layer: same pipeline, USD write."""
+    def test_usd_output_format_writes_one_usdz_package_through_mayausd(self):
+        """``output_format="usd"`` ships one ``.usdz`` package (the layer
+        mayaUsd writes, under a root layer): same pipeline, USD write, and
+        nothing beside it -- the layer itself is made in the run's stage."""
         try:
             cmds.loadPlugin("mayaUsdPlugin", quiet=True)
         except Exception:
@@ -7740,11 +7744,17 @@ class TestTexturePathPipeline(MayaTkTestCase):
         )
         self.assertTrue(result)
         path = self.exporter.export_path
-        self.assertEqual(os.path.basename(path), "usd_format.usd")
+        self.assertEqual(os.path.basename(path), "usd_format.usdz")
         self.assertTrue(os.path.isfile(path))
         self.assertTrue(ptk.UsdFile.is_usd_file(path))
-        self.assertFalse(os.path.exists(os.path.splitext(path)[0] + ".fbx"))
-        # The cube is a real prim in the layer.
+        self.assertEqual(
+            [f for f in os.listdir(self.temp_dir) if f.startswith("usd_format")],
+            ["usd_format.usdz"],
+        )
+        self.assertEqual(
+            ptk.UsdFile.list_package(path)[:2], ["usd_format.usda", "usd_format.usdc"]
+        )
+        # The cube is a real prim of the stage the package opens as.
         from pxr import Usd  # bundled with mayaUsd
 
         stage = Usd.Stage.Open(path)
@@ -7792,6 +7802,113 @@ class TestTexturePathPipeline(MayaTkTestCase):
             "every mesh keeps its material through the reference",
         )
 
+    def test_a_carrier_under_a_selected_group_is_stated_as_the_fbx_ships_it(self):
+        """An FBX ships a selected group's whole subtree, a module's own
+        ``data_export`` under it included; the USD stated only the carriers
+        selected by path, so that module's records were in the FBX alone
+        (review of the USD delivery, 2026-12-05)."""
+        try:
+            cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+        except Exception:
+            self.skipTest("mayaUsdPlugin not available")
+        group = cmds.group(self.cube, name="Module")
+        carrier = cmds.createNode("transform", name="data_export", parent=group)
+        cmds.addAttr(carrier, longName="probe", dataType="string")
+        cmds.setAttr(f"{carrier}.probe", '{"held": 1}', type="string")
+        result = self.exporter.perform_export(
+            export_dir=self.temp_dir,
+            objects=[group],
+            output_name="nested",
+            tasks={"output_format": "usd", "export_data_node": False},
+        )
+        self.assertTrue(result)
+        self.assertEqual(
+            ptk.UsdDelivery.records(self.exporter.export_path, keys=["probe"]),
+            {"probe": {"held": 1}},
+        )
+
+    def test_a_usd_states_each_shots_range_where_an_fbx_holds_its_take(self):
+        """A USD holds one timeline and no takes (OpenUSD has none yet: the
+        stand-in ``OPENUSD_TAKES``), so its animation record states each
+        shot's range, in seconds, as the takes an FBX of the scene splits
+        (the user's call, 2026-12-05). A shot past the scene's authored range
+        ships whole, as the FBX's take does: the samples cover it."""
+        try:
+            cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+        except Exception:
+            self.skipTest("mayaUsdPlugin not available")
+        from mayatk.anim_utils.shots._shots import ShotStore
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        cmds.setKeyframe(self.cube, attribute="translateX", time=1, value=0)
+        cmds.setKeyframe(self.cube, attribute="translateX", time=40, value=10)
+        cmds.playbackOptions(animationStartTime=1, animationEndTime=30, minTime=1, maxTime=30)
+        store = ShotStore()
+        ShotStore.set_active(store)
+        self.addCleanup(ShotStore.set_active, ShotStore())
+        store.define_shot("Intro", 1, 20, objects=[self.cube])
+        store.define_shot("Outro", 21, 40, objects=[self.cube])
+        self.assertTrue(
+            self.exporter.perform_export(
+                export_dir=self.temp_dir,
+                objects=[self.cube],
+                output_name="shots_usd",
+                tasks={"output_format": "usd", "export_data_node": True},
+            )
+        )
+        record = ptk.UsdDelivery.records(self.exporter.export_path, keys=["animation"])["animation"]
+        fps = record["fps"]
+        self.assertEqual(
+            [(s["clip"], round(s["start"] * fps, 6), round(s["end"] * fps, 6)) for s in record["shots"]],
+            [(t["name"], t["start"], t["end"]) for t in FbxUtils.declared_takes()],
+        )
+        self.assertEqual([s["clip"] for s in record["shots"]], ["Intro", "Outro"])
+        # Each range lands on the stage's own samples, inside its range: a
+        # reader cuts at seconds times the stage's timeCodesPerSecond.
+        from pxr import Usd
+
+        stage = Usd.Stage.Open(self.exporter.export_path)
+        rate = stage.GetTimeCodesPerSecond()
+        samples = set()
+        for prim in stage.Traverse():
+            for attr in prim.GetAttributes():
+                if attr.GetName().startswith("xformOp:"):
+                    samples.update(attr.GetTimeSamples())
+        for shot in record["shots"]:
+            for edge in ("start", "end"):
+                code = round(shot[edge] * rate, 6)
+                self.assertIn(code, samples, f"{shot['clip']} {edge}")
+                self.assertTrue(stage.GetStartTimeCode() <= code <= stage.GetEndTimeCode(), code)
+
+    def test_a_shot_store_that_cannot_be_read_stops_no_usd_export(self):
+        """The USD write's sampling probe says a shot store's error and goes
+        on with no shot range, where the error stopped the export (a real
+        scene, 2026-12-06). ``FbxUtils.declared_takes`` still raises it, so an
+        FBX that splits takes never ships one whole-timeline take in their
+        place. Added: 2026-12-06"""
+        try:
+            cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+        except Exception:
+            self.skipTest("mayaUsdPlugin not available")
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        module, name, _method = FbxUtils.PRODUCERS[ptk.SceneRecords.SHOTS]
+        store = ptk.SceneRecords.resolve_class(module, name)
+        cmds.setKeyframe(self.cube, attribute="translateX", time=1, value=0)
+        cmds.setKeyframe(self.cube, attribute="translateX", time=10, value=10)
+        with patch.object(store, "declared_takes", side_effect=RuntimeError("unreadable")):
+            with self.assertRaises(RuntimeError):
+                FbxUtils.declared_takes()
+            with self.assertLogs(self.exporter.logger, level="WARNING") as logs:
+                done = self.exporter.perform_export(
+                    export_dir=self.temp_dir,
+                    objects=[self.cube],
+                    output_name="unreadable_store_usd",
+                    tasks={"output_format": "usd", "export_data_node": True},
+                )
+        self.assertTrue(done)
+        self.assertTrue(any("could not be read" in line for line in logs.output), logs.output)
+
     def test_usd_format_reports_the_fbx_only_knobs_as_inert(self):
         """A preset / takes / bake-range still selected are FBX-only -- said, not hidden."""
         try:
@@ -7819,11 +7936,17 @@ class TestTexturePathPipeline(MayaTkTestCase):
             cmds.loadPlugin("mayaUsdPlugin", quiet=True)
         except Exception:
             self.skipTest("mayaUsdPlugin not available")
+        from pxr import Sdf  # bundled with mayaUsd
+
         from mayatk.env_utils.usd import UsdUtils
+
+        def write_empty_layer(file_path=None, **_options):
+            Sdf.Layer.CreateNew(file_path).Save()
+            return file_path
 
         cmds.setKeyframe(self.cube, attribute="translateY", time=5, value=0)
         cmds.setKeyframe(self.cube, attribute="translateY", time=12, value=3)
-        with patch.object(UsdUtils, "export", return_value="x.usd") as m_export:
+        with patch.object(UsdUtils, "export", side_effect=write_empty_layer) as m_export:
             self.exporter.perform_export(
                 export_dir=self.temp_dir,
                 objects=[self.cube],
@@ -9392,7 +9515,7 @@ class TestOffsetParentMatrixWrite(MayaTkTestCase):
             )
 
         fold.assert_not_called()
-        stage = Usd.Stage.Open(os.path.join(self.out, "usd_offset.usd"))
+        stage = Usd.Stage.Open(os.path.join(self.out, "usd_offset.usdz"))
         leaf = prop.rsplit("|", 1)[-1]
         prim = next(p for p in stage.Traverse() if p.GetName() == leaf)
         worlds = []

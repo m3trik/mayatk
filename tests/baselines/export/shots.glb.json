@@ -43,86 +43,32 @@
    ],
    "version": 3
   },
-  "handoff": {
-   "assembly": [
-    {
-     "data": [],
-     "part": "text",
-     "spec": "text"
-    },
-    {
-     "data": [],
-     "part": "text",
-     "spec": "text"
-    },
-    {
-     "data": [],
-     "part": "text",
-     "spec": "text"
-    },
-    {
-     "data": [
-      "text"
-     ],
-     "part": "text",
-     "spec": "text"
-    },
-    {
-     "data": [
-      "text"
-     ],
-     "part": "text",
-     "spec": "text"
-    },
-    {
-     "data": [
-      "text"
-     ],
-     "part": "text",
-     "spec": "text"
-    },
-    {
-     "data": [
-      "text"
-     ],
-     "part": "text",
-     "spec": "text"
-    }
-   ],
-   "extras": {
-    "source": {
-     "application": "text",
-     "version": "text"
-    }
+  "rendering": {
+   "environment": {
+    "fallback": "text",
+    "intensity": 1.0,
+    "prefilter": "text",
+    "prefilterBlur": 0.04
    },
-   "instructions": "text",
-   "rendering": {
-    "environment": {
-     "fallback": "text",
-     "intensity": 1.0,
-     "prefilter": "text",
-     "prefilterBlur": 0.04
-    },
-    "keyLight": {
-     "color": [
-      1.0,
-      1.0,
-      1.0
-     ],
-     "intensity": 0.9,
-     "position": [
-      3,
-      6,
-      4
-     ],
-     "type": "text"
-    },
-    "renderer": {
-     "toneMapping": "text",
-     "toneMappingExposure": 1.0
-    }
+   "keyLight": {
+    "color": [
+     1.0,
+     1.0,
+     1.0
+    ],
+    "intensity": 0.9,
+    "position": [
+     3,
+     6,
+     4
+    ],
+    "type": "text"
    },
-   "version": 3
+   "renderer": {
+    "toneMapping": "text",
+    "toneMappingExposure": 1.0
+   },
+   "version": 1
   }
  },
  "format": "glb",
@@ -183,6 +129,24 @@
     0.0
    ]
   },
+  "RootNode/data_export": {
+   "rotation": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+   ],
+   "scale": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "translation": [
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
   "RootNode/mover": {
    "mesh": "mover",
    "rotation": [
@@ -202,6 +166,66 @@
     0.0
    ]
   }
+ },
+ "note": {
+  "assembly": [
+   {
+    "data": [],
+    "part": "text",
+    "spec": "text"
+   },
+   {
+    "data": [],
+    "part": "text",
+    "spec": "text"
+   },
+   {
+    "data": [],
+    "part": "text",
+    "spec": "text"
+   },
+   {
+    "data": [
+     "text"
+    ],
+    "part": "text",
+    "spec": "text"
+   },
+   {
+    "data": [
+     "text"
+    ],
+    "part": "text",
+    "spec": "text"
+   },
+   {
+    "data": [
+     "text"
+    ],
+    "part": "text",
+    "spec": "text"
+   },
+   {
+    "data": [
+     "text"
+    ],
+    "part": "text",
+    "spec": "text"
+   }
+  ],
+  "extras": {
+   "source": {
+    "application": "text",
+    "version": "text"
+   }
+  },
+  "instructions": "text",
+  "left_out": [],
+  "records": {
+   "animation": "size",
+   "rendering": "size"
+  },
+  "version": 4
  },
  "skins": {}
 }

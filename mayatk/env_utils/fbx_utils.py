@@ -708,6 +708,11 @@ class FbxUtils(ptk.HelpMixin):
         take selector is sticky, so it is left at :meth:`reset_import`'s
         per-file ``-1``.
 
+        Then what a reader says of the file (``ptk.FbxMedia.report``): each
+        record its note names and it lacks, or records with no note, a
+        warning; a plain file, the usual import, at DEBUG; a file holding all
+        its note names, nothing.
+
         Parameters:
             file_path: Source ``.fbx`` path (``$VAR``/``~`` expanded).
             namespace: If given, it is created if absent and set active so the
@@ -789,6 +794,11 @@ class FbxUtils(ptk.HelpMixin):
             f"Imported FBX: {file_path.replace(os.sep, '/')}"
             + (f" into namespace '{namespace}'" if namespace else "")
             + f" -- takes: {report}."
+        )
+        ptk.HandoffRecord.say(
+            lambda: ptk.FbxMedia.report(file_path),
+            log,
+            f"FBX {os.path.basename(file_path)}",
         )
         return new_nodes if return_new_nodes else []
 
@@ -2145,7 +2155,10 @@ class FbxUtils(ptk.HelpMixin):
 
         The store is the shots producer's class (:attr:`PRODUCERS`), resolved
         as every producer is -- lazily, so an uninstalled subsystem declares
-        nothing rather than blocking an export."""
+        nothing rather than blocking an export. A store that cannot be read
+        raises: an FBX that splits takes must not ship one whole-timeline take
+        in their place. A probe that can do without them catches it (the USD
+        write's sampling range)."""
         module, name, _method = FbxUtils.PRODUCERS[ptk.SceneRecords.SHOTS]
         try:
             store = ptk.SceneRecords.resolve_class(module, name)

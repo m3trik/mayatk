@@ -6039,6 +6039,36 @@ class TestSceneHasAnimation(MayaTkTestCase):
         cmds.setKeyframe(cam_shape, attribute="focalLength", time=10, value=80)
         self.assertTrue(AnimUtils.scene_has_animation())
 
+    def test_an_expression_that_reads_time_is_animation(self):
+        """Motion with no curve at all: an expression that reads time is wired to
+        the scene's time node, and a playblast captures what it moves."""
+        cube = cmds.polyCube(name="expr_cube")[0]
+        cmds.expression(s=f"{cube}.translateY = sin(time);")
+        self.assertFalse(
+            cmds.ls(type=["animCurveTL", "animCurveTA", "animCurveTU", "animCurveTT"])
+        )
+        self.assertTrue(AnimUtils.scene_has_animation())
+
+    def test_a_records_carrier_is_not_animation(self):
+        """The private records carrier is wired to the time node by a message
+        plug (``DataNodes``: its keep-alive input), which carries no value:
+        a scene holding it and nothing else that reads time is a still.
+        Before (2026-12-06, review), any scene that had stored a shot, a key
+        stash or a bake session read as animated, and Smart Bake baked an
+        unvetted driver over the whole range there. Added: 2026-12-06"""
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        cmds.polyCube(name="still_cube")
+        DataNodes.ensure_internal()
+        self.assertFalse(AnimUtils.scene_has_animation())
+
+    def test_a_constraint_alone_is_not_animation(self):
+        """A driver with nothing behind it that reads time holds one pose."""
+        target = cmds.spaceLocator(name="target_LOC")[0]
+        cube = cmds.polyCube(name="pinned_cube")[0]
+        cmds.parentConstraint(target, cube)
+        self.assertFalse(AnimUtils.scene_has_animation())
+
     def test_driven_key_only_is_not_time_animation(self):
         """A set-driven key (animCurveU*) is driver-based, not time-based, so it does
         not count as animation a playblast would capture."""

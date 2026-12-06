@@ -5138,6 +5138,42 @@ class TestPerObjectBakeRanges(unittest.TestCase):
 
         self.assertEqual(result.object_time_ranges[cube], result.time_range)
 
+    def test_an_unvetted_driver_bakes_one_frame_where_nothing_reads_time(self):
+        """Nothing in the scene reads time, so nothing in it can change with
+        the frame: a node the walk has no ruling on then costs no frames.
+        Measured on a real tube rig with no animation: 2,745 constant curves
+        of 11,251 keys each, 160 MB of a 166 MB FBX."""
+        cache = cmds.createNode("frameCache", name="fc_NODE")
+        cmds.setAttr(f"{cache}.stream", 3.0)
+        target = cmds.spaceLocator(name="fc_target_LOC")[0]
+        cmds.connectAttr(f"{cache}.varying", f"{target}.translateY")
+        cube = cmds.polyCube(name="fc_cube")[0]
+        cmds.pointConstraint(target, cube)
+
+        result = self._bake([cube])
+
+        self.assertEqual(result.object_time_ranges[cube], (1, 1))
+        self.assertEqual(self._keys(cube, "ty"), 1)
+
+    def test_an_unvetted_driver_keeps_the_global_range_beside_a_time_expression(
+        self,
+    ):
+        """An expression that reads time moves things with no curve anywhere,
+        so the scene can change with the frame and "unknown" stays unknown."""
+        expr_cube = cmds.polyCube(name="expr_cube")[0]
+        cmds.expression(s=f"{expr_cube}.ty = sin(time * 2) * 5;")
+        cache = cmds.createNode("frameCache", name="fc_NODE")
+        cmds.setAttr(f"{cache}.stream", 3.0)
+        target = cmds.spaceLocator(name="fc_target_LOC")[0]
+        cmds.connectAttr(f"{cache}.varying", f"{target}.translateY")
+        cube = cmds.polyCube(name="fc_cube")[0]
+        cmds.pointConstraint(target, cube)
+
+        result = self._bake([cube, expr_cube])
+
+        self.assertEqual(result.object_time_ranges[cube], (1, 200))
+        self.assertEqual(self._keys(cube, "ty"), 200)
+
     def test_a_narrowed_bake_reproduces_the_authored_world_everywhere(self):
         """The safety property the whole per-object range rests on: outside
         its own range the baked curve HOLDS its end value, and that has to be

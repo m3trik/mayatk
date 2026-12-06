@@ -168,6 +168,7 @@
    "type": "Null"
   }
  },
+ "note": null,
  "takes": {
   "Take 001": {
    "bone_1|Lcl Rotation|d|Z": [

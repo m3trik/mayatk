@@ -87,14 +87,15 @@ deliverable's fields, in the FBX and the GLB:
 | Record | Version | Kind | Owner | Reads | Read by | GLB block | Holds |
 |---|---|---|---|---|---|---|---|
 | `materials` | 2 | derived, transient | Export | `lightmaps` | unity, glb | -- | every material as glTF 2.0 states it, literally: a glTF document of the file's materials, textures, images (by file name) and samplers -- metal and roughness packed into one image, KHR_texture_transform, KHR_materials_unlit and KHR_materials_emissive_strength |
-| `animation` | 3 | derived | Shots | -- | unity, glb, verifier | v3 | shot definitions -- per shot its clip name, the name of the file's take for it, and what a clip cannot hold: its description and its metadata -- and the scene's frame rate (a scene that animates and declares no shot states the rate alone); the clip name is the join key to the imported animation clip |
+| `animation` | 3 | derived | Shots | -- | unity, glb, verifier, usd | v3 | shot definitions -- per shot its clip name, the name of the file's take for it, and what a clip cannot hold: its description and its metadata -- and the scene's frame rate (a scene that animates and declares no shot states the rate alone); the clip name is the join key to the imported animation clip |
 | `audio` | 3 | derived | Audio Clips | `animation` | unity, glb | v3 | the scene's sounds cut into cues per clip: each the sound (the delivered audio file's name), when it starts and stops in seconds from the clip's start, and where in the sound it starts; the cues are the source's, and what a Unity user adds in the model importer's Events tab is Unity's |
 | `lightmaps` | 4 | authored | Lightmap Baker | -- | unity, glb | v4 | per-object baked-lightmap records: map file name, scaleOffset, and the object's scene hierarchy (which tells apart objects that share a name); and the bake's reflection probe, when it captured one -- its HDR's file name, capture point and projection box -- with the bake's lights drawn in, the image without them, and copies of it for groups of receivers |
 | `shadows` | 4 | authored | Shadow Rig | -- | unity, glb | v4 | shadow planes: per plane its node name, the source and contact it follows, its horizon map, the projection model's constants and its fade's terms, and its projected silhouette (an extension) |
 | `lods` | 1 | derived | LODs | -- | unity | -- | LOD groups: per group its node name, its level nodes (LOD0, the most detailed, first) and each level's switch height, a fraction of the screen's height, the last the cull |
 | `articulation` | 2 | authored | Articulated Rig | -- | unity, glb | v2 | articulated rigs: per rig its joints (node name, parent joint, rest translate and rotation, the anchor frame its channels turn and slide in, rotate order, channels with limits and grab weights) and the parts a hand grabs, each with the joint it rides -- in meters |
 | `render_effects` | 2 | derived | Render Effects | `animation` | unity, glb, verifier | v2 | which nodes carry an animated render effect -- 'visibility', 'opacity', 'highlight' with its color stops 'highlight_color' and 'highlight_color_dim' -- and which materials an animated 'emission'; each curve rides the file's animated-value transport, per clip |
-| `handoff` | 3 | derived | Export | -- | glb, unity | -- | the standalone-reader contract: the approved scene part by part and the lighting it was approved under |
+| `rendering` | 1 | derived | Export | -- | glb, unity | v1 | the lighting the scene was approved under, by section: the reference viewer's recipe with the export's choices over it |
+| `handoff` | 4 | derived | Export | -- | glb | -- | the note: what the file is, the approved scene part by part, each record it holds by name and size, and what was left out |
 
 **`data_internal`** -- the private records:
 
@@ -143,26 +144,33 @@ channels, and embeds nothing a record names.
 ### GLB
 
 A GLB is built from the FBX (`ptk.GlbPipeline`: the Scene Exporter's GLB
-output, the WebXR preview). Each record is restated in glTF's own terms, then
-the FBX's copies leave the node extras (`MeshConvert.strip_fbx_records`) --
-the file states each thing once:
+output, the WebXR preview). Each record rides the same `data_export` node it
+rides in the FBX, its JSON text at the top of the node's `extras` (a stock
+importer, Blender's, brings it in as a custom property), or is restated in
+glTF's own terms; the converter's notes leave (`MeshConvert.strip_fbx_records`)
+-- the file states each thing once:
 
 | Record | In the GLB |
 |---|---|
-| `animation` | one animation per take, so per shot, named after it (the FBX's takes, converted as they stand), and `extras.animation`: the record itself, verbatim -- every shot as it states it, whatever clips the file holds, joined to its animation by name, and the scene's `fps` |
+| `animation` | one animation per take, so per shot, named after it (the FBX's takes, converted as they stand), and `data_export.animation`: the record itself, verbatim -- every shot as it states it, whatever clips the file holds, joined to its animation by name, and the scene's `fps` |
 | `materials` | the glTF materials themselves |
-| `lightmaps` | `extras.lightmaps`, the record itself, verbatim (its probe drawn with the bake's lights, as the FBX's), and each file it names -- each map, the probe, its highlight copies -- as the bufferView named by that file (`SceneRecords.GLB_MEDIA`); no material slot carries a map |
-| `shadows` | `extras.shadows`, the record itself, verbatim, and each file it names -- each plane's horizon map, its silhouette, the silhouette atlas -- as the bufferView named by that file (`SceneRecords.GLB_MEDIA`); nothing bound by index |
-| `articulation` | `extras.articulation`, bound to node indices |
-| `render_effects` | `extras.render_effects`, the record itself, and per clip from the FBX's own curve proxies: a STEP `scale` for presence (visibility, and opacity at 0), `KHR_animation_pointer` for opacity, highlight and a material's emission |
-| `handoff` | `extras.handoff`, in the GLB's addresses |
-| `audio` | `extras.audio`, the record itself, verbatim |
+| `lightmaps` | `data_export.lightmaps`, the record itself, verbatim (its probe drawn with the bake's lights, as the FBX's), and each file it names -- each map, the probe, its highlight copies -- as the bufferView named by that file (`SceneRecords.GLB_MEDIA`); no material slot carries a map |
+| `shadows` | `data_export.shadows`, the record itself, verbatim, and each file it names -- each plane's horizon map, its silhouette, the silhouette atlas -- as the bufferView named by that file (`SceneRecords.GLB_MEDIA`); nothing bound by index |
+| `articulation` | `data_export.articulation`, the record itself, verbatim: each joint and part by name |
+| `render_effects` | `data_export.render_effects`, the record itself, and per clip from the FBX's own curve proxies: a STEP `scale` for presence (visibility, and opacity at 0), `KHR_animation_pointer` for opacity, highlight and a material's emission |
+| `rendering` | `data_export.rendering`, the record itself, restated as the GLB's records use it (a lightmapped setting only where it holds lightmaps) |
+| `handoff` | `asset.extras.handoff`, the note at the head of the file, in the GLB's addresses |
+| `audio` | `data_export.audio`, the record itself, verbatim, and each sound its cues play as the bufferView named by its file (`SceneRecords.GLB_MEDIA`), the record's `media` digests restated from them |
 
 ### USD
 
-The Scene Exporter's USD output writes `data_export` as a prim with its
-string attributes; that every consumer receives them is not yet verified (the
-run says so once).
+The Scene Exporter's USD output is one `.usdz` package, its textures and
+sounds inside. Each record is JSON text on the `data_export` prim, in the
+attribute `userProperties:<key>` (the namespace hosts show as custom
+properties), and the note is the root layer's `customLayerData.handoff`. What
+USD states in its own terms is written so as well (a shot's frames are the
+stage's time codes); the USD column of `DELIVERABLE_FORMAT.md` says what each
+record carries there.
 
 Nothing rides beside any file. The Scene Exporter keeps its own record of each
 export -- the hierarchy it checks the next one against and a `data_export`
