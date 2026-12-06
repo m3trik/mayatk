@@ -1156,7 +1156,14 @@ class SceneExporter(ptk.SceneExporterBase):
         options.update(getattr(self, "_usd_options", None) or {})
         # Every frame a shot spans, as the FBX bakes it: the record states
         # each shot's range (OPENUSD_TAKES), so the samples hold it whole.
-        declared = FbxUtils.declared_takes()
+        try:
+            declared = FbxUtils.declared_takes()
+        except Exception as error:  # noqa: BLE001 -- a sampling probe never fails the write
+            self.logger.warning(
+                f"USD: the shots' takes could not be read ({error}): no shot "
+                "widens the frames sampled or has its range stated."
+            )
+            declared = []
         frame_range = UsdUtils.sampling_frame_range(selection, declared)
         if frame_range:
             options.setdefault("frameRange", frame_range)

@@ -7880,6 +7880,35 @@ class TestTexturePathPipeline(MayaTkTestCase):
                 self.assertIn(code, samples, f"{shot['clip']} {edge}")
                 self.assertTrue(stage.GetStartTimeCode() <= code <= stage.GetEndTimeCode(), code)
 
+    def test_a_shot_store_that_cannot_be_read_stops_no_usd_export(self):
+        """The USD write's sampling probe says a shot store's error and goes
+        on with no shot range, where the error stopped the export (a real
+        scene, 2026-12-06). ``FbxUtils.declared_takes`` still raises it, so an
+        FBX that splits takes never ships one whole-timeline take in their
+        place. Added: 2026-12-06"""
+        try:
+            cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+        except Exception:
+            self.skipTest("mayaUsdPlugin not available")
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        module, name, _method = FbxUtils.PRODUCERS[ptk.SceneRecords.SHOTS]
+        store = ptk.SceneRecords.resolve_class(module, name)
+        cmds.setKeyframe(self.cube, attribute="translateX", time=1, value=0)
+        cmds.setKeyframe(self.cube, attribute="translateX", time=10, value=10)
+        with patch.object(store, "declared_takes", side_effect=RuntimeError("unreadable")):
+            with self.assertRaises(RuntimeError):
+                FbxUtils.declared_takes()
+            with self.assertLogs(self.exporter.logger, level="WARNING") as logs:
+                done = self.exporter.perform_export(
+                    export_dir=self.temp_dir,
+                    objects=[self.cube],
+                    output_name="unreadable_store_usd",
+                    tasks={"output_format": "usd", "export_data_node": True},
+                )
+        self.assertTrue(done)
+        self.assertTrue(any("could not be read" in line for line in logs.output), logs.output)
+
     def test_usd_format_reports_the_fbx_only_knobs_as_inert(self):
         """A preset / takes / bake-range still selected are FBX-only -- said, not hidden."""
         try:

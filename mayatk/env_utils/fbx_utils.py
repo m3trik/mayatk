@@ -2155,20 +2155,17 @@ class FbxUtils(ptk.HelpMixin):
 
         The store is the shots producer's class (:attr:`PRODUCERS`), resolved
         as every producer is -- lazily, so an uninstalled subsystem declares
-        nothing rather than blocking an export, and a store that cannot be read
-        is said and declares nothing (blendertk's): a probe never fails a
-        write."""
+        nothing rather than blocking an export. A store that cannot be read
+        raises: an FBX that splits takes must not ship one whole-timeline take
+        in their place. A probe that can do without them catches it (the USD
+        write's sampling range)."""
         module, name, _method = FbxUtils.PRODUCERS[ptk.SceneRecords.SHOTS]
         try:
             store = ptk.SceneRecords.resolve_class(module, name)
         except ImportError:
             logger.debug("No shot store to declare takes.", exc_info=True)
             return []
-        try:
-            return store.declared_takes()
-        except Exception as error:  # noqa: BLE001 -- a probe must not fail a write
-            logger.warning(f"The shot store's takes could not be read: {error}")
-            return []
+        return store.declared_takes()
 
     @staticmethod
     def apply_takes_from_node(
