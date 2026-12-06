@@ -1012,7 +1012,7 @@ class TestShadowRig(_ShadowCase):
                 self.assertEqual(
                     cmds.keyframe(f"{plane}.{channel}", q=True, keyframeCount=True), 0
                 )
-        self.assertEqual(RenderEffects.visibility_tracks(), [])
+        self.assertEqual(RenderEffects.effect_curves(), {})
 
     def test_a_centimetre_rig_exported_in_metres_previews_the_records_fade(self):
         """Bug: the record's lengths are written in the export's unit (the
@@ -1044,7 +1044,7 @@ class TestShadowRig(_ShadowCase):
         """Bug: a plane baked under shadows v2 kept its keyed ``opacity`` and
         the visibility keys mirrored from it -- ``bake_planes`` skips a baked
         plane, and only Set Source and Unbake cleared them -- so its export
-        still shipped a ``render_effects`` track for it, and every v3 reader,
+        still shipped its fade in ``render_effects``, and every v3 reader,
         which evaluates the fade itself, faded it twice. The export strips
         them before any record is produced, holds the plane's fade at its
         intensity, and says so once. Added: 2026-11-07."""
@@ -1066,12 +1066,12 @@ class TestShadowRig(_ShadowCase):
         self.assertGreater(
             cmds.keyframe(f"{plane}.visibility", q=True, keyframeCount=True), 0
         )
-        self.assertIn(leaf, [t["node"] for t in RenderEffects.visibility_tracks()])
+        self.assertIn(leaf, [c["target"] for c in RenderEffects.effect_curves()["curves"]])
 
         with FbxUtils.export_prepared(FbxUtils.export_context()) as snapshot:
             effects = snapshot.produced.get("render_effects")
-        tracks = effects.payload.get("tracks", []) if effects is not None else []
-        self.assertNotIn(leaf, [t["node"] for t in tracks])
+        curves = effects.payload.get("curves", []) if effects is not None else []
+        self.assertNotIn(leaf, [c["target"] for c in curves])
         for channel in ("opacity", "visibility"):
             with self.subTest(channel=channel):
                 self.assertEqual(

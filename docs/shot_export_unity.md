@@ -134,8 +134,8 @@ hook (`FbxUtils.enable_export_producer`); the Audio system opts its own in via
 GameObject with distinct attrs — Shots' plain `animation`, Audio's
 JSON `audio` (baked from the keyed `audio_clip_*` authoring state on
 `data_internal`) — so a scene with both
-exports one FBX that Unity imports into both its shots and the audio cues
-its clips play. The hook is reference-counted: enable
+exports one file that gives Unity both its shots and the audio cues its
+clips play. The hook is reference-counted: enable
 either or both; each runs once per export, fault-isolated, **in the records'
 declared dependency order (`audio` reads `animation`, so shots
 first)** — the audio producer cuts each sound into cues per clip
@@ -152,8 +152,9 @@ included) and its `audio` record is cut again over that window
 (`FbxUtils.drop_undeclared_takes`). The scene's range never moves. A write
 that skips that step (the Game Exporter's `FBXExport`, which fires no scene
 event) ships the playback range as its window, and the cues stamped before it
-count from there too. The cues are the source's; what a Unity user adds in the
-model importer's Events tab is Unity's. Verified by
+count from there too. Unity plays the cues from the clip that plays and writes
+nothing into it, so what a user adds in the model importer's Events tab is
+untouched. Verified by
 `tests/test_audio_clips_export.py` (`TestAudioClipsRealExport`: real Scene
 Exporter, `FbxUtils.export` and raw `cmds.file` writes read back with
 `ptk.FbxFile`).

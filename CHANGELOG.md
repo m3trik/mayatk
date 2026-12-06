@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-06 -- Fixed: an object fading in stayed hidden in an FBX until its fade ended (pythontk's `FbxMedia.state_presence`, in the export's finish).** The exported `Visibility` is stated from the opacity itself; the scene's mirrored `visibility` keys are the viewport's and no delivery reads them.
+  - Removed: `OpacityAttributeMode.fade_windows` and the `windows` argument of `sync_visibility_from_opacity` (a moved-names row): they thinned the mirror for an importer that rebuilt a fade from it, which is gone.
+  - Tests: pythontk's `StatePresenceTestCase`; the RenderEffects sample exported again.
 - **2026-12-06 -- Changed: an export leaves the narration a sheet's Build keyed out of the delivery (`audio_utils/audio_clips/_audio_clips.py` `AudioClips.export_record`).** It plays from the sheet's own files (`ptk.ShotStore.without_narration`); a sound placed by hand ships as before, and the FBX's and the GLB's note name each line left out. The sounds that ship ride the FBX as FBX's own audio clips (`ptk.FbxMedia`), so a stock Maya import places them in the Time Editor.
   - Tests: `tests/test_audio_clips_export.py` `test_a_sheets_narration_stays_the_sheets_and_the_note_says_so` (a real build and export).
 - **2026-12-06 -- Changed: an export states the render effects' curves in the `render_effects` record and stages nothing in the scene (`mat_utils/render_opacity/render_effects.py` `RenderEffects.export_record`, `effect_curves`, new `enable_auto_export`; `mat_utils/emissive_groups.py`; `env_utils/fbx_utils.py`).** Each keyed visibility, opacity, highlight, emission and tint is cut per take, in seconds (pythontk's version 3), where a proxy node per channel was staged for the write and removed after. Authoring a channel or an emissive group's copy publishes the record before any FBX export of the session, a plain File > Export included, as authoring a shot or a sound does.

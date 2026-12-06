@@ -593,72 +593,6 @@ class TestOpacityVisibilityDriver(MayaTkTestCase):
         cmds.setAttr(f"{self.cube}.visibility", lock=False)
 
 
-class TestFadeWindows(MayaTkTestCase):
-    """A DENSE opacity ramp reduces to the visibility keys that bound its
-    fades — the opposite-value pairs Unity's importer rebuilds a fade from."""
-
-    def test_windows_bound_each_zero_run(self):
-        from mayatk.mat_utils.render_opacity.attribute_mode import (
-            OpacityAttributeMode,
-        )
-
-        # 1..3 full, 4..6 fading, 7..9 zero, 10..12 fading in, 13..15 full.
-        keys = (
-            [(t, 1.0) for t in (1, 2, 3)]
-            + [(4, 0.7), (5, 0.4), (6, 0.1)]
-            + [(t, 0.0) for t in (7, 8, 9)]
-            + [(10, 0.3), (11, 0.6), (12, 0.9)]
-            + [(t, 1.0) for t in (13, 14, 15)]
-        )
-        self.assertEqual(
-            OpacityAttributeMode.fade_windows(keys),
-            [(1.0, 1.0), (3.0, 1.0), (7.0, 0.0), (9.0, 0.0), (13.0, 1.0)],
-        )
-
-    def test_partial_ramp_keeps_one_visible_key(self):
-        """A ramp that never reaches zero still leaves keyed visibility, so
-        the GLB route publishes the ramp beside a track."""
-        from mayatk.mat_utils.render_opacity.attribute_mode import (
-            OpacityAttributeMode,
-        )
-
-        keys = [(1, 1.0), (2, 0.5), (3, 0.2), (4, 0.6), (5, 1.0)]
-        self.assertEqual(OpacityAttributeMode.fade_windows(keys), [(1.0, 1.0)])
-
-    def test_sync_windows_keys_visibility_sparsely(self):
-        """``sync_visibility_from_opacity(windows=True)`` on a per-frame
-        ramp writes the boundary keys, not one per frame."""
-        from mayatk.mat_utils.render_opacity.attribute_mode import (
-            OpacityAttributeMode,
-        )
-
-        loc = cmds.spaceLocator(name="fade_loc")[0]
-        OpacityAttributeMode.create([loc])
-        for t in range(1, 25):
-            # A dip to zero from frame 9 to 15, full outside 5..19.
-            if t <= 5 or t >= 19:
-                value = 1.0
-            elif 9 <= t <= 15:
-                value = 0.0
-            elif t < 9:
-                value = (9 - t) / 4.0
-            else:
-                value = (t - 15) / 4.0
-            cmds.setKeyframe(loc, attribute="opacity", t=t, v=value)
-        OpacityAttributeMode.sync_visibility_from_opacity([loc], windows=True)
-        times = cmds.keyframe(f"{loc}.visibility", q=True, timeChange=True)
-        values = cmds.keyframe(f"{loc}.visibility", q=True, valueChange=True)
-        self.assertEqual(
-            list(zip(times, values)),
-            [(1.0, 1.0), (5.0, 1.0), (9.0, 0.0), (15.0, 0.0), (19.0, 1.0)],
-        )
-        # The per-key mirror is unchanged: one visibility key per opacity key.
-        OpacityAttributeMode.sync_visibility_from_opacity([loc])
-        self.assertEqual(
-            cmds.keyframe(f"{loc}.visibility", q=True, keyframeCount=True), 24
-        )
-
-
 class TestChannelRecords(MayaTkTestCase):
     """``channel_records`` / ``apply_channel_records``: the hand-off's channel
     payload, read from and landed on real transforms."""
@@ -785,11 +719,9 @@ class TestTheRecordReadsTheSceneAsAuthored(MayaTkTestCase):
     def test_fewer_visibility_keys_than_opacity_keys_are_left_as_authored(self):
         """A sparse visibility encoding survives the export untouched.
 
-        Fewer visibility keys than opacity keys is the encoding ShadowRig
-        writes on purpose (``windows=True``: fade boundaries over a dense
-        ramp) and the shape an optimize pass leaves. The old
-        ``vis_keys < opa_keys`` rule rebuilt both on every export -- the
-        windows flattened to one key per frame, and the rebuild deleted the
+        Fewer visibility keys than opacity keys is the shape an optimize pass
+        leaves. The old ``vis_keys < opa_keys`` rule rebuilt both on every
+        export -- flattened to one key per frame, and the rebuild deleted the
         curve node out from under a production restore (2026-09-14)."""
         from mayatk.mat_utils.render_opacity.attribute_mode import (
             OpacityAttributeMode,
@@ -800,8 +732,9 @@ class TestTheRecordReadsTheSceneAsAuthored(MayaTkTestCase):
         for t in range(1, 25):
             value = 0.0 if 9 <= t <= 15 else 1.0
             cmds.setKeyframe(loc, attribute="opacity", t=t, v=value)
-        OpacityAttributeMode.sync_visibility_from_opacity([loc], windows=True)
         plug = f"{loc}.visibility"
+        for t, value in ((1, 1.0), (9, 0.0), (16, 1.0)):
+            cmds.setKeyframe(plug, t=t, v=value, itt="stepnext", ott="step")
         authored = list(
             zip(
                 cmds.keyframe(plug, q=True, timeChange=True),

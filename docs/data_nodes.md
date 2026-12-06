@@ -87,7 +87,7 @@ deliverable's fields, in the FBX and the GLB:
 |---|---|---|---|---|---|---|---|
 | `materials` | 2 | derived, transient | Export | `lightmaps` | unity, glb | -- | every material as glTF 2.0 states it, literally: a glTF document of the file's materials, textures, images (by file name) and samplers -- metal and roughness packed into one image, KHR_texture_transform, KHR_materials_unlit and KHR_materials_emissive_strength |
 | `animation` | 3 | derived | Shots | -- | unity, glb, verifier, usd | v3 | shot definitions -- per shot its clip name, the name of the file's take for it, and what a clip cannot hold: its description and its metadata -- and the scene's frame rate (a scene that animates and declares no shot states the rate alone); the clip name is the join key to the imported animation clip |
-| `audio` | 3 | derived | Audio Clips | `animation` | unity, glb, usd | v3 | the scene's sounds cut into cues per clip: each the sound (the delivered audio file's name), when it starts and stops in seconds from the clip's start, and where in the sound it starts; the cues are the source's, and what a Unity user adds in the model importer's Events tab is Unity's |
+| `audio` | 3 | derived | Audio Clips | `animation` | unity, glb, usd | v3 | the scene's sounds cut into cues per clip: each the sound (the delivered audio file's name), when it starts and stops in seconds from the clip's start, and where in the sound it starts |
 | `lightmaps` | 4 | authored | Lightmap Baker | -- | unity, glb | v4 | per-object baked-lightmap records: map file name, scaleOffset, and the object's scene hierarchy (which tells apart objects that share a name); and the bake's reflection probe, when it captured one -- its HDR's file name, capture point and projection box -- with the bake's lights drawn in, the image without them, and copies of it for groups of receivers |
 | `shadows` | 4 | authored | Shadow Rig | -- | unity, glb | v4 | shadow planes: per plane its node name, the source and contact it follows, its horizon map, the projection model's constants and its fade's terms, and its projected silhouette (an extension) |
 | `lods` | 1 | derived | LODs | -- | unity | -- | LOD groups: per group its node name, its level nodes (LOD0, the most detailed, first) and each level's switch height, a fraction of the screen's height, the last the cull |
@@ -299,10 +299,10 @@ deleted). The carrier's non-record attributes -- an audio track's keyed enum
    [feature guide](https://github.com/m3trik/unitytk/blob/main/docs/parts/feature.md)):
    the record's key on its line in `Core/UnitytkRecords.cs`, naming the importer
    that reads it (`// channel → <Importer>`); the importer's gate is the kernel's
-   one (`Imports.IsDelivery(assetPath)`: an FBX is a delivery), and past it the
-   feature acts when its record is present. The importer reads the record as an FBX user property on the `data_export`
-   GameObject -- see
-   [unitytk's package README](https://github.com/m3trik/unitytk/blob/main/com.m3trik.unitytk/README.md).
+   one (`Imports.IsDelivery(assetPath)`), and past it the feature acts when its
+   record is present. An FBX's record arrives as a user property on the
+   `data_export` GameObject; a GLB's or a USDZ's is read from the file itself --
+   see [unitytk's package README](https://github.com/m3trik/unitytk/blob/main/com.m3trik.unitytk/README.md).
 5. Run `python m3trik/scripts/sync_scene_records.py`: these tables,
    `DELIVERABLE_FORMAT.md`, the generated JS and C# readers, and the gates
    (Unity's channels, the two DCCs' producer tables).

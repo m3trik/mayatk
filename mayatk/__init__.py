@@ -908,6 +908,10 @@ MOVED_NAMES = {
     "RenderEffects.scope_export": ("mayatk.RenderEffects.export_record", "0.39.0"),
     "RenderEffects.remove_export_proxies": ("mayatk.RenderEffects.export_record (no proxy is staged)", "0.39.0"),
     "RenderEffects.prepare_for_export": ("mayatk.RenderEffects.export_record (no proxy is staged)", "0.39.0"),
+    "OpacityAttributeMode.fade_windows": (
+        "pythontk.FbxMedia.state_presence (a delivery's presence is stated from its record)",
+        "0.39.0",
+    ),
     "RenderEffects.finish_export": ("mayatk.RenderEffects.export_record (no proxy is staged)", "0.39.0"),
     "RenderEffects.PROXY_MARKER": ("mayatk.RenderEffects.export_record (no proxy is staged)", "0.39.0"),
     "RenderEffects.PROXY_SEPARATOR": ("mayatk.RenderEffects.export_record (no proxy is staged)", "0.39.0"),

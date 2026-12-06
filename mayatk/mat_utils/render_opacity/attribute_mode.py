@@ -32,9 +32,11 @@ class OpacityAttributeMode(ptk.LoggingMixin):
     Visibility is managed through **direct keyframe mirroring** rather than
     a condition-node driver, and only for the channel that *drives presence*
     (``opacity``).  When it is keyed (either manually or via the behavior
-    system), a matching visibility keyframe is set at the same time.  This
-    produces real animation curves on both channels that FBX can export and
-    game engines can read natively.
+    system), a matching visibility keyframe is set at the same time, so the
+    viewport hides what has faded out.  It is the scene's own: a delivery's
+    presence is stated from the opacity itself (the ``render_effects`` record,
+    ``ptk.FbxMedia.state_presence`` for an FBX's ``Visibility``), which a key
+    at each opacity key cannot say (a fade in is 0 at its first).
 
     The behavior system in ``shots.behaviors`` performs this mirroring
     automatically: when a template targets ``visibility`` and the object
@@ -537,76 +539,6 @@ class OpacityAttributeMode(ptk.LoggingMixin):
     # Visibility mirror (the presence channel only)
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def fade_windows(keys, eps: float = 1e-3) -> List[Tuple[float, float]]:
-        """Reduce a DENSE opacity curve to the sparse visibility keys that
-        bound each fade: ``[(time, 1.0|0.0), ...]``.
-
-        A per-frame ramp (a baked expression, say) mirrored key-for-key gives
-        the engines nothing to work with: Unity's opacity importer rebuilds a
-        fade from consecutive OPPOSITE-value visibility keys — the gap is the
-        fade window — so per-frame keys read as one-frame cuts. This keeps
-        only the boundaries: for every run of zero opacity, the last
-        fully-opaque key before it (fade-out start), the run's first and last
-        keys, and the first fully-opaque key after it (fade-in end). The
-        first key is always emitted so a ramp that never reaches zero still
-        leaves the node with keyed visibility — the GLB route publishes a
-        node's ``opacity`` ramp only beside a visibility track.
-
-        Partial fades (a ramp that never hits zero) are therefore visible in
-        the GLB, whose ramp is exact, and lost in Unity, whose fades are
-        boolean-derived — the documented approximation.
-
-        Parameters:
-            keys: ``(time, value)`` pairs, any order.
-            eps: Values at or below this are "zero"; at or above ``1 - eps``
-                are "full".
-
-        Returns:
-            Sorted ``(time, 1.0 | 0.0)`` pairs (empty for no keys).
-        """
-        keys = sorted((float(t), float(v)) for t, v in keys)
-        if not keys:
-            return []
-        n = len(keys)
-
-        def visible(v):
-            return v > eps
-
-        def full(v):
-            return v >= 1.0 - eps
-
-        out = [(keys[0][0], 1.0 if visible(keys[0][1]) else 0.0)]
-        i = 0
-        while i < n:
-            if visible(keys[i][1]):
-                i += 1
-                continue
-            i0 = i
-            while i + 1 < n and not visible(keys[i + 1][1]):
-                i += 1
-            i1 = i
-            if i0 > 0:
-                j = i0 - 1
-                while j > 0 and not full(keys[j][1]):
-                    j -= 1
-                out.append((keys[j][0], 1.0))
-                out.append((keys[i0][0], 0.0))
-            if i1 < n - 1:
-                k = i1 + 1
-                while k < n - 1 and not full(keys[k][1]):
-                    k += 1
-                out.append((keys[i1][0], 0.0))
-                out.append((keys[k][0], 1.0))
-            elif i0 > 0 or i1 > i0:
-                out.append((keys[i1][0], 0.0))
-            i += 1
-
-        merged: Dict[float, float] = {}
-        for t, v in out:
-            merged.setdefault(t, v)
-        return sorted(merged.items())
-
     @classmethod
     def _visibility_matches(cls, vis_attr, desired, eps: float = 1e-4) -> bool:
         """Whether *vis_attr*'s curve already IS the stepped mirror *desired*.
@@ -634,14 +566,12 @@ class OpacityAttributeMode(ptk.LoggingMixin):
         return all(t == "step" for t in out_tangents)
 
     @classmethod
-    def sync_visibility_from_opacity(cls, objects, windows: bool = False) -> None:
+    def sync_visibility_from_opacity(cls, objects) -> None:
         """Create visibility keyframes that mirror the opacity animation curve.
 
-        For each keyframe on ``opacity``, a matching keyframe is set on
-        ``visibility`` with the same value and tangent type.  This produces
-        real animation curves that FBX can export and game engines can read
-        natively — unlike the deprecated condition-node approach which was
-        Maya-only.
+        For each keyframe on ``opacity``, a stepped keyframe is set on
+        ``visibility``: on where its value is above 0.  Real animation curves,
+        unlike the deprecated condition-node approach, which no exporter read.
 
         Safe to call repeatedly: an object whose visibility curve already IS
         this mirror is skipped outright, so a no-op call writes nothing to the
@@ -651,9 +581,6 @@ class OpacityAttributeMode(ptk.LoggingMixin):
 
         Parameters:
             objects: Transforms carrying the ``opacity`` attribute.
-            windows: Mirror only the fade BOUNDARIES (:meth:`fade_windows`)
-                instead of every key — for a dense, baked ramp, whose
-                per-frame mirror the engines would read as one-frame cuts.
 
         .. warning:: This replaces **all** visibility keyframes with those
            derived from opacity.  Any hand-keyed visibility animation that
@@ -672,17 +599,12 @@ class OpacityAttributeMode(ptk.LoggingMixin):
             if not times:
                 continue
             values = cmds.keyframe(obj, attribute=cls.ATTR_NAME, q=True, vc=True)
-            pairs = (
-                cls.fade_windows(zip(times, values))
-                if windows
-                else list(zip(times, values))
-            )
 
             # Visibility is a binary stepped channel — it mirrors the opacity
             # key TIMES but always uses stepped tangents (not the opacity
             # curve's tangents).
             vis_attr = cls._long_plug(obj, "visibility")
-            desired = [(t, 1.0 if v > 0 else 0.0) for t, v in pairs]
+            desired = [(t, 1.0 if v > 0 else 0.0) for t, v in zip(times, values)]
             # Nothing to write when the curve already says exactly this.  The
             # rebuild below DELETES the animCurve node (``cutKey -clear``) and
             # creates a new one, so anything holding a reference to the old
@@ -719,9 +641,8 @@ class OpacityAttributeMode(ptk.LoggingMixin):
            a visibility curve is left alone.  Callers reach this from a
            ``SelectionChanged`` subscriber (``RenderEffectsSlots``), where
            rewriting the curve would silently discard hand-authored
-           visibility animation and the sparse ``windows=True`` encoding
-           :class:`~mayatk.rig_utils.shadow_rig.ShadowRig` writes — and would
-           drop the user's Graph Editor key selection with it.  Call
+           visibility animation — and would drop the user's Graph Editor key
+           selection with it.  Call
            :meth:`sync_visibility_from_opacity` explicitly to re-mirror.
         """
         needs_mirror = []
