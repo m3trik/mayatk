@@ -1,6 +1,11 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-05 -- Added: a USD delivery states each shot's range (`env_utils/scene_exporter/_scene_exporter.py` `_write_usd`).** The write hands the takes an FBX of the scene splits (`FbxUtils.declared_takes`) to pythontk's `SceneExporterBase._usd_records`, so the USD's `animation` record states each shot's `start` and `end` in seconds: OpenUSD has no takes yet (pythontk's stand-in `OPENUSD_TAKES`).
+  - Tests: `tests/test_scene_exporter.py` `test_a_usd_states_each_shots_range_where_an_fbx_holds_its_take` failed first (no `start`); each range lands on the stage's own samples.
+- **2026-12-05 -- Fixed: a shot running past the scene's authored range shipped cut short in a USD (`env_utils/usd.py` `UsdUtils.sampling_frame_range`).** The sampling range was clamped to the authored range while the FBX's bake range widens to cover the declared takes; `sampling_frame_range` takes the takes (`takes=`) and widens its clamp to cover them, and `_write_usd` passes `FbxUtils.declared_takes`.
+  - Tests: `test_a_usd_states_each_shots_range_where_an_fbx_holds_its_take`, its authored range now ending before the last shot, failed first (frame 40 unsampled).
+
 - **2026-12-05 -- Changed: the Scene Exporter's USD format writes one `.usdz` package, its records and media inside (`env_utils/scene_exporter/_scene_exporter.py` `_write_usd`; `_task_textures.py` `_texture_staging_dir`).** The layer mayaUsd writes is made in the run's stage and packaged by `ptk.UsdDelivery`: the records of every `data_export` carrier the write ships on one prim (one under a selected group included, as the FBX ships a selected node's subtree), the maps, lightmaps, probe and sounds inside. Nothing ships beside a deliverable now: a USD run's processed textures are scratch, as an FBX's are, where they were kept in `textures/` beside the layer.
   - Tests: `tests/test_scene_exporter.py` (the USD format, several roots, the offset, the LOD variants: each reads the package; `test_a_carrier_under_a_selected_group_is_stated_as_the_fbx_ships_it` new), `test_scene_exporter_dependencies.py`.
 

@@ -1236,7 +1236,9 @@ class UsdUtils(ptk.HelpMixin):
 
     @classmethod
     def sampling_frame_range(
-        cls, objects: Optional[List[str]] = None
+        cls,
+        objects: Optional[List[str]] = None,
+        takes: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[Tuple[float, float]]:
         """The frames a USD export is worth sampling, or ``None`` for a static one.
 
@@ -1253,16 +1255,29 @@ class UsdUtils(ptk.HelpMixin):
           range (a stray far-out key must not multiply the sample count, and
           frames outside the scene's own time are not what the user sees)
 
+        The playback range is the scene's authored one, widened to cover
+        *takes*.
+
         Only TIME-based curves count (``animCurveT*``): ``animCurveU*`` are
         set-driven keys whose "times" are driver *values*, not frames.
 
         Parameters:
             objects: Scope the question to these nodes' hierarchies (a selection
                 send). ``None`` asks the whole scene.
+            takes: The declared takes the delivery states
+                (``{"name", "start", "end"}`` in frames:
+                ``FbxUtils.declared_takes``): the scene's range widens to cover
+                them, as the FBX's bake range does, so a shot running past it
+                ships whole. ``None`` widens nothing.
         """
         from mayatk.anim_utils._anim_utils import AnimUtils
 
         playback = AnimUtils.scene_animation_range()
+        for take in takes or ():
+            playback = (
+                min(playback[0], math.floor(take["start"])),
+                max(playback[1], math.ceil(take["end"])),
+            )
         if objects:
             scope = list(objects) + (
                 cmds.listRelatives(objects, allDescendents=True, fullPath=True) or []

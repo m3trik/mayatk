@@ -7825,6 +7825,59 @@ class TestTexturePathPipeline(MayaTkTestCase):
             {"probe": {"held": 1}},
         )
 
+    def test_a_usd_states_each_shots_range_where_an_fbx_holds_its_take(self):
+        """A USD holds one timeline and no takes (OpenUSD has none yet: the
+        stand-in ``OPENUSD_TAKES``), so its animation record states each
+        shot's range, in seconds, as the takes an FBX of the scene splits
+        (the user's call, 2026-12-05). A shot past the scene's authored range
+        ships whole, as the FBX's take does: the samples cover it."""
+        try:
+            cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+        except Exception:
+            self.skipTest("mayaUsdPlugin not available")
+        from mayatk.anim_utils.shots._shots import ShotStore
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        cmds.setKeyframe(self.cube, attribute="translateX", time=1, value=0)
+        cmds.setKeyframe(self.cube, attribute="translateX", time=40, value=10)
+        cmds.playbackOptions(animationStartTime=1, animationEndTime=30, minTime=1, maxTime=30)
+        store = ShotStore()
+        ShotStore.set_active(store)
+        self.addCleanup(ShotStore.set_active, ShotStore())
+        store.define_shot("Intro", 1, 20, objects=[self.cube])
+        store.define_shot("Outro", 21, 40, objects=[self.cube])
+        self.assertTrue(
+            self.exporter.perform_export(
+                export_dir=self.temp_dir,
+                objects=[self.cube],
+                output_name="shots_usd",
+                tasks={"output_format": "usd", "export_data_node": True},
+            )
+        )
+        record = ptk.UsdDelivery.records(self.exporter.export_path, keys=["animation"])["animation"]
+        fps = record["fps"]
+        self.assertEqual(
+            [(s["clip"], round(s["start"] * fps, 6), round(s["end"] * fps, 6)) for s in record["shots"]],
+            [(t["name"], t["start"], t["end"]) for t in FbxUtils.declared_takes()],
+        )
+        self.assertEqual([s["clip"] for s in record["shots"]], ["Intro", "Outro"])
+        # Each range lands on the stage's own samples, inside its range: a
+        # reader cuts at seconds times the stage's timeCodesPerSecond.
+        from pxr import Usd
+
+        stage = Usd.Stage.Open(self.exporter.export_path)
+        rate = stage.GetTimeCodesPerSecond()
+        samples = set()
+        for prim in stage.Traverse():
+            for attr in prim.GetAttributes():
+                if attr.GetName().startswith("xformOp:"):
+                    samples.update(attr.GetTimeSamples())
+        for shot in record["shots"]:
+            for edge in ("start", "end"):
+                code = round(shot[edge] * rate, 6)
+                self.assertIn(code, samples, f"{shot['clip']} {edge}")
+                self.assertTrue(stage.GetStartTimeCode() <= code <= stage.GetEndTimeCode(), code)
+
     def test_usd_format_reports_the_fbx_only_knobs_as_inert(self):
         """A preset / takes / bake-range still selected are FBX-only -- said, not hidden."""
         try:

@@ -1140,6 +1140,7 @@ class SceneExporter(ptk.SceneExporterBase):
         sampled only across the frames that carry motion
         (:meth:`UsdUtils.sampling_frame_range` -- ``frameRange`` is a direct
         multiplier on export cost; a static export writes no time samples),
+        over the playback range widened to cover the declared takes,
         several exported roots under one root prim named after the file. The
         package then states the records of the ``data_export`` carriers the
         write ships on one prim of that name over the layer
@@ -1147,12 +1148,16 @@ class SceneExporter(ptk.SceneExporterBase):
         themselves out of every layer), and carries each file the layer or a
         record names, the sounds the cues play included.
         """
+        from mayatk.env_utils.fbx_utils import FbxUtils
         from mayatk.node_utils._node_utils import NodeUtils
 
         selection = cmds.ls(selection=True, long=True) or []
         options = dict(self.USD_EXPORT_OPTIONS)
         options.update(getattr(self, "_usd_options", None) or {})
-        frame_range = UsdUtils.sampling_frame_range(selection)
+        # Every frame a shot spans, as the FBX bakes it: the record states
+        # each shot's range (OPENUSD_TAKES), so the samples hold it whole.
+        declared = FbxUtils.declared_takes()
+        frame_range = UsdUtils.sampling_frame_range(selection, declared)
         if frame_range:
             options.setdefault("frameRange", frame_range)
             self.logger.info(
@@ -1185,7 +1190,6 @@ class SceneExporter(ptk.SceneExporterBase):
         # The record's materials over mayaUsd's own conversion (which drops a
         # bump2d / aiNormalMap normal map); Maya keeps its UV set names: map1.
         from mayatk.audio_utils._audio_utils import AudioUtils
-        from mayatk.env_utils.fbx_utils import FbxUtils
         from mayatk.env_utils.material_records import MaterialRecords
 
         # Where the delivery looks for a file a record names, as the FBX's does.
@@ -1205,10 +1209,13 @@ class SceneExporter(ptk.SceneExporterBase):
             for node, values in DataNodes.dump_export_nodes(decode=False).items()
             if any(node == root or node.startswith(root + "|") for root in selection)
         ]
+        # A USD holds no takes: its shots' ranges are the takes an FBX
+        # would split, stated in the record (OPENUSD_TAKES, a stand-in).
+        takes = declared if carriers else ()
         return ptk.UsdDelivery.package(
             written,
             usd_path,
-            self._usd_records(carriers),
+            self._usd_records(carriers, takes),
             search_dirs=dirs,
             walk_root=walk_root,
             track_files=AudioUtils.track_files,
