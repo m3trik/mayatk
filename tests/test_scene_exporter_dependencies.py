@@ -332,7 +332,10 @@ class TestSelfContainedUsd(_DeliveryCase):
         records = ptk.UsdDelivery.records(usdz)
         audio = ptk.SceneRecords.AUDIO.key
         self.assertIn(audio, records)
-        self.assertIn(ptk.SceneRecords.HANDOFF.key, records)
+        # The note is at the stage's head (its root layer's customLayerData),
+        # never among the records it describes.
+        self.assertNotIn(ptk.SceneRecords.HANDOFF.key, records)
+        self.assertEqual(ptk.UsdDelivery.note(usdz)["version"], ptk.SceneRecords.HANDOFF.version)
         self.assertEqual(
             json.loads(carrier.GetAttribute(f"userProperties:{audio}").Get()), records[audio]
         )
