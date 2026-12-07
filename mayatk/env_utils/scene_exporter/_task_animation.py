@@ -724,7 +724,7 @@ class _AnimationTasksMixin(_TaskDataMixin):
         if snapshot is None:
             return
         try:
-            summary = snapshot.summary()
+            summary = "" if self.run.plain else snapshot.summary()
             if summary:
                 self.logger.info(f"Embedded on data_export: {summary}.")
         except Exception:  # a summary must never break the export it describes
@@ -835,9 +835,9 @@ class _AnimationTasksMixin(_TaskDataMixin):
         if count:
             # The carrier ships WITH the clips, never instead of them: its
             # record names each shot by take name, so it is folded in only
-            # once takes were realized -- included unconditionally, it handed
-            # the carrier back to a user who had deliberately unchecked "Export
-            # Scene Data Node", on a scene with no shots at all.
+            # once takes were realized, by a run that never named the data node
+            # task (one that turned it off leaves the node out of the finished
+            # file: ``ExportRun.plain``).
             self._include_data_export_node()
             # Take splits + bake-complex are sticky global FBX exporter state
             # that must live THROUGH the write, so the cleanup is staged
@@ -853,8 +853,7 @@ class _AnimationTasksMixin(_TaskDataMixin):
                 self._realized_takes = tuple(realized)
                 self._require_range_coverage(*realized)
             self.logger.info(
-                f"Animation takes: {count} take(s), the ones the shots hold; shot "
-                "descriptions and metadata embedded on data_export."
+                f"Animation takes: {count} take(s), the ones the shots hold."
             )
         else:
             self._arm_whole_take()

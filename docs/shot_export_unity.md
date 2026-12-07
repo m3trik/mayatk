@@ -226,7 +226,8 @@ class ShotRecordPostprocessor : AssetPostprocessor
 - **Metadata is selection-dependent.** The carrier is a hidden node, so it
   exports automatically only with *export-all*. The Scene Exporter handles every
   mode for you via its default-on **"Export Scene Data Node"** option (refreshes
-  the carrier from shots *and* audio, then adds it to the export set). A native
+  the carrier from shots *and* audio, then adds it to the export set); turned
+  off, the file holds its takes and no metadata. A native
   File ▸ Export Selection still requires you to include `data_export` yourself.
 - **Naming strategy is scene-global** (`ShotStore.clip_name_strategy`,
   `"name"` default or `"sequence"`), resolved when the view is published.

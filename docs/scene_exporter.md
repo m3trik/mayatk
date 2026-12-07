@@ -84,7 +84,7 @@ Preset, Bake Range and Verify The Written File hide for USD.
 | Scope | Scope | All Scene Objects | All Scene Objects, All Visible Objects (animated visibility counts as visible), or Selected Objects Only |
 | | LODs | As Authored | As Authored, Most Detailed Only (LOD0 alone), or Generate Missing (a LOD group for each mesh that can take one) |
 | | LOD Output | Export Copies (Scene Untouched) | Whether the groups Generate Missing makes stay in the scene |
-| | Export Scene Data Node | on | Ships the `data_export` node, which carries the scene's records (see [What the file carries](#what-the-file-carries)); a scene with shots ships it with its takes either way |
+| | Export Scene Data Node | on | Ships the `data_export` node, which carries the scene's records (see [What the file carries](#what-the-file-carries)). Off, the file holds no such node and no file only a record names (lightmaps, shadow maps, a GLB's sounds); what the format states itself stays (materials, takes, presence, an FBX's and a USD's sounds), so any importer builds the same scene. A USD has no takes, so its shots are then one timeline |
 | Exclude | Groups | `temp` | Top-level groups to leave out: comma-separated name patterns, wildcards allowed; the option box's **Aa** matches case |
 | | HDR Environment | on | Leaves the Arnold skydome out |
 | | Rig Helpers | on | Drops the controls, IK handles and driver joints a bake has made redundant from the written file, whatever its format (never from the scene) |

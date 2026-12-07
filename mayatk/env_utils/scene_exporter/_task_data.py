@@ -472,6 +472,14 @@ class _TaskDataMixin:
             return []
         return cmds.ls([str(o) for o in self.objects], long=True) or []
 
+    def _shipped_objects(self) -> List[str]:
+        """:meth:`_live_objects` as the file holds them: no data node where the
+        run leaves it out (``ExportRun.plain``)."""
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        live = self._live_objects()
+        return [o for o in live if not DataNodes.is_carrier(o)] if self.run.plain else live
+
     @staticmethod
     def _repath_renamed(objects: List[str], uuids: List[str]) -> List[str]:
         """*objects* with every path a rename invalidated re-derived from *uuids*.

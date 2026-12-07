@@ -1005,20 +1005,6 @@ class SceneExporter(ptk.SceneExporterBase):
         # this point; a True return means the deliverable was written.
         return True
 
-    def _deliver(self, staged: str, destination: str) -> str:
-        """Put the finished *staged* file at *destination* (``ptk.FileUtils.deliver_file``).
-
-        Returns where the file is now: *destination* when it landed; else the
-        copy parked beside it, or *staged* itself when the output folder takes
-        nothing -- both named in the log, so the run's output is never lost
-        with its stage.
-        """
-        placed, reason = ptk.FileUtils.deliver_file(staged, destination)
-        if reason:
-            self.logger.error(f"Could not write {destination}: {reason}")
-            self.logger.warning(f"The finished file was kept at: {placed}")
-        return placed
-
     #: Token -> meaning for every placeholder the Output Filename accepts, in
     #: tooltip order (meanings are tooltip markup). A subclass extends the
     #: vocabulary here; pythontk supplies the universal clock/user tokens.
@@ -1205,7 +1191,9 @@ class SceneExporter(ptk.SceneExporterBase):
         from mayatk.env_utils.material_records import MaterialRecords
 
         # Where the delivery looks for a file a record names, as the FBX's does.
-        dirs, walk_root, _ = FbxUtils._dependency_inputs(written, None, None, (), self.logger)
+        dirs, walk_root, _ = FbxUtils._dependency_inputs(
+            written, self.task_manager._lightmap_search_dirs(), None, (), self.logger
+        )
 
         def read_inputs():
             # A USD names every map (an FBX embeds its material maps itself):
@@ -1232,6 +1220,15 @@ class SceneExporter(ptk.SceneExporterBase):
             walk_root=walk_root,
             track_files=AudioUtils.track_files,
             take_window=window,
+            # The run's lights in its probe, as the FBX pass draws them.
+            highlights=lambda record: ptk.MeshConvert.usd_highlight_probes(
+                written,
+                record,
+                lights=self.task_manager._highlight_lights(),
+                search_dirs=dirs,
+                logger=self.logger,
+            ),
+            plain=self.task_manager.run.plain,
             logger=self.logger,
         )["path"]
 
@@ -1475,7 +1472,9 @@ class SceneExporter(ptk.SceneExporterBase):
         a loaded preset (the default pins reset to binary); a preset owns
         content choices, never whether the deliverable's metadata can be read,
         so this pins binary over it the way :meth:`_pin_glb_requirements` pins
-        what a GLB needs, and says so.
+        what a GLB needs, and says so. A run that leaves the node out of its
+        file (``ExportRun.plain``) keeps ASCII and leaves it out of the write:
+        nothing can be taken out of an ASCII file once it is written.
 
         Returns:
             True when an ASCII setting was overridden.
@@ -1487,6 +1486,11 @@ class SceneExporter(ptk.SceneExporterBase):
         if not FbxUtils.export_flag("FBXExportInAscii"):
             return False
         shipped = cmds.ls(selection=True, long=True) or []
+        if self.task_manager.run.plain:
+            carriers = [node for node in shipped if DataNodes.is_carrier(node)]
+            if carriers:
+                cmds.select(carriers, deselect=True)
+            return False
         if DataNodes.EXPORT not in {CoreUtils.short_name(node) for node in shipped}:
             return False
         mel.eval("FBXExportInAscii -v false")

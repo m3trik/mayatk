@@ -121,6 +121,45 @@ class TestSelfContainedFbx(_DeliveryCase):
         embedded = {row["name"]: row["bytes"] for row in ptk.FbxMedia.embedded(fbx)}
         self.assertEqual(embedded.get(os.path.basename(png)), os.path.getsize(png))
 
+    def test_a_shot_that_only_fades_is_a_clip_with_the_data_node_off_too(self):
+        """The node holds still over a take that moves nothing, so an importer
+        makes a clip of it; off, the hold went with the node, and the gate
+        that finds it had no shots to hold the takes to. Added: 2026-12-07"""
+        from mayatk.anim_utils.shots._shots import ShotStore
+        from mayatk.env_utils.scene_exporter.task_manager import TaskManager
+        from mayatk.mat_utils.render_opacity.render_effects import RenderEffects
+
+        cube, _png = self._textured_cube()
+        lamp = cmds.polyCube(name="Lamp")[0]
+        cmds.parent(lamp, cmds.group(empty=True, name="Room"))
+        cmds.move(4, 5, 6, lamp)
+        RenderEffects.create(objects=[cube], mode="attribute")
+        for frame, value in ((1, 0.0), (30, 1.0), (60, 0.0)):
+            cmds.setKeyframe(cube, attribute="opacity", time=frame, value=value)
+        cmds.playbackOptions(minTime=1, maxTime=60)
+        store = ShotStore()
+        ShotStore.set_active(store)
+        self.addCleanup(ShotStore.clear_active)
+        store.define_shot("FadeIn", 1, 30)
+        store.define_shot("FadeOut", 31, 60)
+        reports, verify = [], TaskManager.verify_deliverables
+
+        def kept(manager, *paths, **options):
+            reports.append(verify(manager, *paths, **options))
+            return reports[-1]
+
+        with patch.object(TaskManager, "verify_deliverables", kept):
+            for name, on in (("whole", True), ("plain", False)):
+                ok, fbx = self._export([cube, "Room"], name, export_data_node=on, verify_deliverables=True)
+                self.assertTrue(ok and os.path.isfile(fbx))
+        for name, report in zip(("whole", "plain"), reports):
+            with self.subTest(file=name):
+                rows = {row.check: (row.status, row.detail) for row in report.rows}
+                self.assertEqual([rows[c][0] for c in ("fbx_takes", "fbx_take_channels")], ["PASS"] * 2, rows)
+        loaded = ptk.FbxFile.load(fbx, span_arrays=("KeyTime",))
+        held = {take: {key[0] for key in curves if key[1] == "Lcl Translation"} for take, curves in loaded.take_curves().items()}
+        self.assertEqual(held, {"FadeIn": {"Lamp"}, "FadeOut": {"Lamp"}})
+
     def test_the_fbx_names_no_folder_of_this_machine(self):
         """Bug: the delivered FBX carried the producer's user name and
         folders -- the staging file under the user's temp folder in its
@@ -379,17 +418,146 @@ class TestSelfContainedUsd(_DeliveryCase):
             with self.subTest(record=key):
                 self.assertEqual(from_usd[key], from_fbx[key])
 
-    def test_a_write_without_the_data_node_states_no_prim(self):
-        cube, _png = self._textured_cube()
-        ok, usdz = self._export_usd([cube], "plain", export_data_node=False)
-        self.assertTrue(ok and os.path.isfile(usdz))
-        self.assertEqual(ptk.UsdDelivery.records(usdz), {})
+    def test_the_probe_holds_the_lights_the_fbxs_does(self):
+        """A baked bench, its probe and the light that lit it: the USD shipped
+        the bake's own probe, where the FBX of the same scene ships it with
+        the light's highlight drawn in, and a copy for the bench. The two hold
+        the same files, each record naming the bench as its file does.
+        Added: 2026-12-07"""
+        try:
+            import cv2  # noqa: F401 -- it reads the probe
+            import numpy as np
+        except ImportError as error:
+            self.skipTest(str(error))
+        from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
+
+        bench, _png = self._textured_cube()
+        cmds.polyUVSet(bench, copy=True, uvSet="map1", newUVSet="lightmap")
+        maps = {}
+        for name, shape in (("Bench_Lightmap.exr", (8, 8, 3)), ("Bench_Probe.exr", (32, 64, 3))):
+            maps[name] = f"{self.images}/{name}"
+            with open(maps[name], "wb") as fh:
+                fh.write(ptk.ImgUtils.encode_hdr_exr_pixels(np.full(shape, 0.2, np.float32)))
+        LightmapRecords.commit({bench: maps["Bench_Lightmap.exr"]})
+        LightmapRecords.commit_probe(maps["Bench_Probe.exr"], (0, 120, 50), [(-200, -100, -200), (200, 250, 200)])
+        lamp = cmds.listRelatives(cmds.pointLight(name="Lamp", intensity=5.0), parent=True)[0]
+        cmds.move(30, 100, 20, lamp)
+        shipped = {}
+        for ok, path in (self._export([bench], "bench_fbx"), self._export_usd([bench], "bench_usd")):
+            self.assertTrue(ok and os.path.isfile(path), path)
+            reader = ptk.UsdDelivery if path.endswith(".usdz") else ptk.FbxMedia
+            probe = reader.records(path)["lightmaps"]["probe"]
+            folder = os.path.join(self.project, reader.__name__)
+            os.makedirs(folder)
+            files = reader.extract(path, folder, [probe["map"], probe["environment"], *(c["map"] for c in probe["highlights"])])
+            shipped[path] = {name: ptk.ImgUtils.cv2_read(each, -1) for name, each in files.items()}
+            self.assertEqual([[o["name"] for o in c["objects"]] for c in probe["highlights"]], [[bench]])
+        from_fbx, from_usd = shipped.values()
+        self.assertEqual(sorted(from_usd), ["Bench_Probe_Environment.exr", "Bench_Probe_Highlight1.exr", "Bench_Probe_Lights.exr"])
+        self.assertEqual(sorted(from_fbx), sorted(from_usd))
+        for name, image in from_usd.items():
+            with self.subTest(file=name):
+                np.testing.assert_allclose(image, from_fbx[name], rtol=1e-2, atol=1e-3)
+        lit, captured = (float(from_usd[f"Bench_Probe_{which}.exr"].max()) for which in ("Lights", "Environment"))
+        self.assertGreater(lit, 1.2 * captured, "the light is in it")
+
+    def test_a_map_is_the_exported_objects_own_whatever_else_the_scene_baked(self):
+        """The folders a USD's files were looked for in were the whole
+        scene's, most-read first, so the folder two objects outside the export
+        read came first, and an old copy of the exported one's map in it
+        shipped; an FBX looks in the export's own. Added: 2026-12-07"""
+        try:
+            import numpy as np
+        except ImportError as error:
+            self.skipTest(str(error))
+        from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
+
+        bench, _png = self._textured_cube()
+        others = [cmds.polyCube(name=name)[0] for name in ("Stool", "Shelf")]
+        own, old = (ptk.ImgUtils.encode_hdr_exr_pixels(np.full((8, 8, 3), v, np.float32)) for v in (0.2, 0.8))
+        for name, baked, other in (("Bench", [bench], "Room"), ("Room", others, "Bench")):
+            folder = f"{self.images}/{name}"
+            os.makedirs(folder)
+            for which, content in ((name, own), (other, old)):
+                with open(f"{folder}/{which}_Lightmap.exr", "wb") as fh:
+                    fh.write(content)
+            for each in baked:
+                cmds.polyUVSet(each, copy=True, uvSet="map1", newUVSet="lightmap")
+            LightmapRecords.commit({each: f"{folder}/{name}_Lightmap.exr" for each in baked})
+        for ok, path in (self._export([bench], "bench_fbx"), self._export_usd([bench], "bench_usd")):
+            self.assertTrue(ok and os.path.isfile(path), path)
+            reader = ptk.UsdDelivery if path.endswith(".usdz") else ptk.FbxMedia
+            folder = os.path.join(self.project, reader.__name__)
+            os.makedirs(folder)
+            with self.subTest(reader=reader.__name__):
+                inside = reader.extract(path, folder, ["Bench_Lightmap.exr"])["Bench_Lightmap.exr"]
+                with open(inside, "rb") as fh:
+                    self.assertEqual(fh.read(), own)
+
+    def test_the_data_node_turned_off_leaves_the_formats_own_scene(self):
+        """Export Scene Data Node off, the same scene as with it on but for
+        the node: its takes, its map and its sound stay where the format has
+        a place of its own for them. The row only left the node out of the
+        export set, so a scene with shots (or an All export) shipped it, in
+        every format. Added: 2026-12-07"""
         from pxr import Usd
 
-        stage = Usd.Stage.Open(usdz)
-        self.assertFalse(
-            [p.GetName() for p in stage.Traverse() if ptk.SceneStoreBase.is_carrier(p.GetName())]
-        )
+        from mayatk.anim_utils.shots._shots import ShotStore
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        cube, png, _wav, track = self._scene()
+        cmds.setKeyframe(cube, attribute="translateX", time=1, value=0)
+        cmds.setKeyframe(cube, attribute="translateX", time=20, value=5)
+        store = ShotStore()
+        ShotStore.set_active(store)
+        self.addCleanup(ShotStore.clear_active)
+        store.define_shot("Intro", 1, 10, objects=[cube])
+        store.define_shot("Outro", 11, 20, objects=[cube])
+        stated = {}
+        for name, on in (("whole", True), ("plain", False)):
+            ok, fbx = self._export([cube], name, output_format="fbx_glb", export_data_node=on)
+            self.assertTrue(ok and os.path.isfile(fbx))
+            ok, usdz = self._export_usd([cube], f"{name}_usd", export_data_node=on)
+            self.assertTrue(ok and os.path.isfile(usdz))
+            with open(fbx, "rb") as fh:
+                sounds = fh.read().count(b"RIFF")
+            loaded = ptk.FbxFile.load(fbx)
+            stage = Usd.Stage.Open(usdz)
+            stated[name] = {
+                "nodes": {r["props"][1] for r in loaded.iter_objects() if r["name"] == "Model"},
+                "takes": loaded.take_names(),
+                "media": {row["name"] for row in ptk.FbxMedia.embedded(fbx)},
+                "sounds": sounds,
+                "prims": {p.GetName() for p in stage.Traverse()},
+                "entries": [os.path.basename(arc) for arc in ptk.UsdFile.list_package(usdz)[2:]],
+            }
+            held = [ptk.FbxMedia.records(fbx), ptk.UsdDelivery.records(usdz)]
+            notes = [ptk.FbxMedia.note(fbx), ptk.UsdDelivery.note(usdz)]
+            glb = os.path.splitext(fbx)[0] + ".glb"
+            if os.path.isfile(glb):
+                with ptk.MeshConvert.open_glb(glb) as edit:
+                    held.append(ptk.SceneRecords.glb_held(edit.gltf))
+                    stated[name]["glb"] = {n["name"] for n in edit.gltf["nodes"]}
+                    stated[name]["clips"] = [a["name"] for a in edit.gltf["animations"]]
+                notes.append(ptk.MeshConvert.read_glb_handoff(glb))
+            for records, note in zip(held, notes):
+                self.assertEqual(bool(records), on, sorted(records))
+                self.assertEqual(sorted(note["records"]), sorted(records))
+                said = [line for line in note["left_out"] if line.startswith("records (animation")]
+                self.assertEqual(len(said), 0 if on else 1, note["left_out"])
+        whole, plain = stated["whole"], stated["plain"]
+        self.assertEqual({n.split(b"\x00")[0] for n in whole["nodes"] - plain["nodes"]}, {b"data_export"})
+        self.assertEqual(whole["prims"] - {"whole_usd"}, plain["prims"] - {"plain_usd"} | {"data_export"})
+        self.assertEqual(plain["takes"], ["Intro", "Outro"])
+        self.assertIn(os.path.basename(png), plain["media"] & set(plain["entries"]))
+        self.assertIn(f"{track}.wav", plain["entries"])
+        self.assertEqual((whole["sounds"], plain["sounds"]), (1, 1), "the FBX's own sound")
+        self.assertEqual(whole.get("glb", set()) - plain.get("glb", set()), {"data_export"} if "glb" in whole else set())
+        self.assertEqual(whole.get("clips"), plain.get("clips"))
+        # The scene is as it was, its node with it, and so is the next export's baseline.
+        self.assertTrue(DataNodes.dump_export_nodes())
+        paths = self.exporter.task_manager._build_full_hierarchy_set()
+        self.assertFalse([p for p in paths if ptk.SceneStoreBase.is_carrier(p)], paths)
 
     def test_a_map_of_a_type_a_package_does_not_take_stops_the_export_by_name(self):
         """Rule: a file of a type the container's standard does not list stops

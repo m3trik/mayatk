@@ -7855,7 +7855,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
             export_dir=self.temp_dir,
             objects=[group],
             output_name="nested",
-            tasks={"output_format": "usd", "export_data_node": False},
+            tasks={"output_format": "usd"},
         )
         self.assertTrue(result)
         self.assertEqual(
@@ -9216,11 +9216,10 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
         cube = cmds.polyCube(name=f"{name}_cube")[0]
         cmds.setKeyframe(cube, attribute="translateX", time=1, value=0)
         cmds.setKeyframe(cube, attribute="translateX", time=20, value=5)
-        if with_carrier:
-            store = ShotStore()
-            ShotStore.set_active(store)
-            self.addCleanup(ShotStore.clear_active)
-            store.define_shot("ShotA", 1, 20, objects=[cube])
+        store = ShotStore()
+        ShotStore.set_active(store)
+        self.addCleanup(ShotStore.clear_active)
+        store.define_shot("ShotA", 1, 20, objects=[cube])
         preset = os.path.join(self.out, "ascii.fbxexportpreset")
         with open(preset, "w") as fh:
             fh.write("; preset\n")
@@ -9264,10 +9263,16 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
         self.assertTrue(metadata and b"ShotA" in metadata[0])
 
     def test_an_ascii_preset_without_the_carrier_keeps_its_format(self):
-        """No metadata, nothing to protect: the preset's choice stands."""
+        """No metadata, nothing to protect: the preset's choice stands, and
+        the node is not written, an ASCII file being none it can be taken out
+        of."""
         path = self._ascii_preset_export("ascii_plain", with_carrier=False)
 
         self.assertFalse(ptk.FbxFile.is_fbx(path), "an ASCII preset was overridden")
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        self.assertNotIn("data_export", text)
+        self.assertIn("ShotA", text)
 
 
 class TestOffsetParentMatrixWrite(MayaTkTestCase):

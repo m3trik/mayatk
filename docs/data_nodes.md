@@ -183,6 +183,9 @@ Only an **export-all** picks it up by itself (`Visible` collects geometry;
 
 1. **Scene Exporter** (recommended) -- the default-on *Export Scene Data Node*
    task publishes the records and adds every carrier, in every export mode.
+   Turned off, the finished file lets go of every carrier and of the files only
+   a record names, and its note says so; what the records state in the format's
+   own terms stays.
 2. **A hand-off whose consumer reads the records** -- `MayaExportMixin`'s
    `include_data_export`: on for `WebXrPreview` and `UnityBridge`, off by
    default. The carrier joins the set (never the strip-materials duplicate)
@@ -207,7 +210,7 @@ one context produces the same records.
 
 | Path | Call | Refreshes |
 |---|---|---|
-| Scene Exporter | the *Export Scene Data Node* task: `FbxUtils.publish(ctx)` with the run's decisions (one publish before the write when the task is off) | every record |
+| Scene Exporter | the *Export Scene Data Node* task: `FbxUtils.publish(ctx)` with the run's decisions, the row on or off (a headless run that names no such task publishes once before the write) | every record |
 | Any FBX export | the `kBeforeExport` hook; authoring a shot, an audio track or an articulated rig, and the shadow preview, opt in (`FbxUtils.enable_export_producer`; `ShotStore` / `AudioClips.disable_auto_export()` opts out) | the opted-in records -- it never adds the carrier to the set |
 | Hand-off bridge | `FbxUtils.export_prepared(export_context(mode=HANDOFF, scope=...), stagers=...)` | the `derived` records only -- a bridge is not the authority on an authored one |
 | Authoring time | `FbxUtils.publish_authored({spec: payload})` from the tool | the tool's own records |

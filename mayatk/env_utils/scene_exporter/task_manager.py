@@ -182,8 +182,9 @@ class TaskManager(
     _get_top_level = staticmethod(SceneDataSidecar.get_top_level)
 
     def _build_full_hierarchy_set(self) -> set:
-        """Build a clean path set including all descendants of ``self.objects``."""
-        return SceneDataSidecar.build_full_path_set(self._live_objects())
+        """Build a clean path set including all descendants of ``self.objects``,
+        the data node left out of a run that leaves it out of the file."""
+        return SceneDataSidecar.build_full_path_set(self._shipped_objects())
 
     def _sidecar_kwargs(self) -> dict:
         """Return sidecar path-derivation kwargs based on versioning state.
@@ -194,12 +195,14 @@ class TaskManager(
         """
         return {"base_stem": bool(self.run.versioned)}
 
-    def _data_export_snapshot(self) -> dict:
-        """Decoded copy of every ``data_export`` channel, as shipped in the FBX.
+    def _data_export_snapshot(self, shipped: bool = True) -> dict:
+        """Decoded copy of every ``data_export`` channel, as shipped in the FBX
+        (*shipped* off: as the run published it, in the file or not).
 
         Empty dict when the carrier is absent, empty, or not part of the
         export set — the carrier is a hidden node, so outside the ``all``
-        mode it only ships when ``export_data_node`` folded it in, and the
+        mode it only ships when ``export_data_node`` folded it in — or the run
+        leaves it out of the file (``ExportRun.plain``): the
         record must only claim what actually shipped.  Never raises — the
         record must not break the export it records.
         """
@@ -208,7 +211,7 @@ class TaskManager(
 
             own = DataNodes.get_export_node(create=False)
             own = (cmds.ls(own, long=True) or [None])[0] if own else None
-            if own is None or own not in set(cmds.ls(list(self.objects or []), long=True) or []):
+            if own is None or (shipped and own not in self._shipped_objects()):
                 return {}  # the scene's own carrier (root level) did not ship
             return DataNodes.dump(decode=True).get(DataNodes.EXPORT) or {}
         except Exception:
@@ -437,6 +440,10 @@ class TaskManager(
             inputs["sidecar"] = SceneDataSidecar.manifest_path_for(
                 export_path, **self._sidecar_kwargs()
             )
+        if self.run.plain:
+            # Neither the file nor the sidecar holds the records, and the
+            # takes are still held to the shots the run published.
+            inputs["sidecar"] = {ptk.SceneStoreBase.name(ptk.Scope.DELIVERABLE): self._data_export_snapshot(shipped=False)}
         if max_image_bytes:
             inputs["max_image_bytes"] = max_image_bytes
 

@@ -103,8 +103,8 @@ class _TaskDefinitionsMixin:
                 "setToolTip": TooltipFormat.fmt(
                     title="Export Scene Data Node",
                     body="Ship the shared <b>data_export</b> carrier node inside "
-                    "the FBX, carrying whatever metadata the scene's subsystems "
-                    "have stamped on it.",
+                    "the file, whatever its format, carrying whatever metadata "
+                    "the scene's subsystems have stamped on it.",
                     bullets=[
                         "Shots writes <b>animation</b> (each shot's clip name, "
                         "description and metadata).",
@@ -112,6 +112,11 @@ class _TaskDefinitionsMixin:
                         "Any other producer's channel rides along the same way.",
                     ],
                     notes=[
+                        "Off, the file holds no such node and no file only it "
+                        "names (lightmaps, shadow maps). Materials, takes and "
+                        "whatever else the format states itself stay, so any "
+                        "importer builds the same scene. A USD has no takes: "
+                        "its shots are then one timeline.",
                         "The carrier is hidden, so the Visible and Selected scopes "
                         "would otherwise drop it.",
                         "Refreshed from the live scene at export; no-op when there "
