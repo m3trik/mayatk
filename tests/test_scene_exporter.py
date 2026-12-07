@@ -6091,12 +6091,28 @@ class TestExcludeRigHelpersOption(MayaTkTestCase):
         )
         self.assertTrue(os.path.isfile(kept), f"the kept GLB is gone: {kept}")
 
-    def test_a_usd_run_leaves_it_inert(self):
-        run, _tasks, notes = ptk.ExportRun.from_tasks(
-            {"output_format": "usd", "drop_rig_apparatus": True}
-        )
-        self.assertFalse(run.drop_rig_apparatus)
-        self.assertTrue(any("Exclude Rig Helpers" in m for _l, m in notes), notes)
+    def test_a_usd_export_drops_what_the_fbx_does(self):
+        """It was inert on a USD run, so the USD held the rig's controls and
+        helper groups the same scene's FBX does not. Added: 2026-12-06"""
+        from pxr import Usd
+
+        held = {}
+        for name, tasks in (("kept", {}), ("dropped", {"drop_rig_apparatus": True})):
+            path = os.path.join(self.temp_dir, f"{name}.usdz")
+            self.assertTrue(
+                self.exporter.perform_export(
+                    export_dir=self.temp_dir,
+                    objects=cmds.ls(["skel_root", "body", "rig", "artist_null", "marker_loc"], long=True),
+                    output_name=name,
+                    tasks=dict(tasks, output_format="usd"),
+                )
+            )
+            stage = Usd.Stage.Open(path)
+            held[name] = {p.GetName() for p in stage.TraverseAll()}
+        helpers = {"rig", "ctrl_GRP", "ctrl", "driver_jnt", "ik_curve", "up_loc", "aimed"}
+        self.assertLessEqual(helpers, held["kept"])
+        self.assertFalse(helpers & held["dropped"], sorted(helpers & held["dropped"]))
+        self.assertLessEqual({"skel_root", "body", "artist_null", "marker_loc"}, held["dropped"])
 
     def test_the_preview_payload_drops_what_the_row_drops(self):
         """The row is on by default, so the WebXR preview's payload drops the

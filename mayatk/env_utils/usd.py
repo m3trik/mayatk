@@ -134,6 +134,7 @@ class UsdUtils(ptk.HelpMixin):
         # legacy placement keeps them in every case (under the single root, or
         # beside the roots), and a referenced asset is namespaced by definition.
         "legacyMaterialScope": True,
+        # A hand-off's names stay the scene's (a deliverable's do not, below).
         # The exporter's default rewrites ``map1`` to ``st``; USD stores primvars
         # alphabetically, so a consumer can't tell the primary set by position
         # once a second set (``lightmap``) sorts ahead of it. ``map1`` by name
@@ -143,11 +144,14 @@ class UsdUtils(ptk.HelpMixin):
     }
 
     #: The interchange set for a deliverable beside its scene: textures
-    #: referenced relative to the layer where possible (the Scene Exporter's
-    #: USD format and Export Scene's).
+    #: referenced relative to the layer where possible, and each mesh's UV sets
+    #: named by their place (``st``, ``st1``), as USD's readers know them (the
+    #: Scene Exporter's USD format and Export Scene's). Blender's is named so by
+    #: ``ptk.UsdLayers.number_uv_sets``.
     DELIVERABLE_EXPORT_OPTIONS: Dict[str, Any] = dict(
         INTERCHANGE_EXPORT_OPTIONS,
         exportRelativeTextures="automatic",
+        preserveUVSetNames=False,
     )
 
     #: *USD Import* translator options every hand-off importer starts from:
@@ -204,12 +208,7 @@ class UsdUtils(ptk.HelpMixin):
         what the exporter actually writes. Mirror of blendertk's
         ``UsdUtils.sanitize_prim_name``; the pull templates carry dependency-free
         copies kept in step by hand."""
-        if not name:
-            return "_"
-        name = re.sub(r"[^A-Za-z0-9_]", "_", name)
-        if name[0].isdigit():
-            name = "_" + name
-        return name
+        return ptk.UsdLayers.spelled(name or "")
 
     @classmethod
     def export(
@@ -373,6 +372,10 @@ class UsdUtils(ptk.HelpMixin):
         # The lights the write carries, read before it: MtoA's chaser selects
         # its own options node on a session's first Arnold write.
         shipped = cmds.ls(selection=True, dag=True, long=True) if selection_only else None
+        if single_root and cls._skinned_roots(shipped, opts):
+            # The one case the flag is worth its cost (``single_root``).
+            stem = os.path.splitext(os.path.basename(file_path))[0]
+            opts = dict(opts, rootPrim=cls.sanitize_prim_name(stem), rootPrimType="xform")
         if ext == ".usdz":
             # Native mayaUSDExport has no self-contained usdz path; compose
             # the shared packager over a temp TEXT layer (its asset refs are
@@ -405,6 +408,28 @@ class UsdUtils(ptk.HelpMixin):
             cls.single_root(file_path)
         logger.info(f"Exported USD: {file_path}")
         return file_path
+
+    @staticmethod
+    def _skinned_roots(nodes: Optional[List[str]], opts: Dict[str, Any]) -> List[str]:
+        """The roots of the scene among those *nodes* stand under (None: all)
+        that are a joint or a skinned mesh, with *opts* writing skeletons:
+        mayaUsd makes a prim above a skin its ``SkelRoot`` and refuses the
+        whole export where there is none ("is a root prim, so it has no
+        ancestors"), which a ``rootPrim`` of the type ``xform`` gives it
+        (measured on 0.30; of the default type, the command fails)."""
+        if "none" in (opts.get("exportSkels", "none"), opts.get("exportSkin", "none")):
+            return []
+        roots = cmds.ls(assemblies=True, long=True) or []
+        if nodes is not None:
+            written = {"|" + node.split("|", 2)[1] for node in nodes if node.startswith("|")}
+            roots = [root for root in roots if root in written]
+
+        def skinned(root: str) -> bool:
+            shapes = cmds.listRelatives(root, shapes=True, type="mesh", noIntermediate=True, fullPath=True)
+            history = cmds.listHistory(shapes, pruneDagObjects=True) if shapes else None
+            return bool(history and cmds.ls(history, type="skinCluster"))
+
+        return [root for root in roots if cmds.nodeType(root) == "joint" or skinned(root)]
 
     @classmethod
     def _drop_locator_shapes(cls, layer_path: str, nodes: Optional[List[str]], opts: Dict[str, Any]) -> None:
@@ -635,8 +660,8 @@ class UsdUtils(ptk.HelpMixin):
     def name_materials_after_shaders(
         cls, file_path: str, mapping: Optional[Dict[str, str]] = None
     ) -> int:
-        """Rename the layer's ``Material`` prims from their SHADING GROUP to their
-        SURFACE SHADER; return the rename count.
+        """Make the layer's ``Material`` prims one per SURFACE SHADER, named after it,
+        from one per SHADING GROUP; return how many were renamed or folded.
 
         ``mayaUSDExport`` names a Material prim after the shading engine
         (``crate_matSG``), but every other carrier and consumer identifies a
@@ -646,13 +671,19 @@ class UsdUtils(ptk.HelpMixin):
         FBX gave ``crate_mat``). One spelling per material across carriers, or a
         re-bake on the other carrier can never overwrite its own maps.
 
-        *mapping* is ``{material prim name: new name}``; by default it is read
+        Several groups of one shader (a part's faces, combined parts) are one
+        material, as those carriers hold it: the prims of the same surface,
+        displacement and volume fold into the highest of them, whatever scope
+        the exporter wrote each in, and what they were bound to is bound to it.
+        A group whose displacement differs is a material of its own.
+
+        *mapping* is ``{material prim name: new name}``, a name given twice being
+        one material; by default it is read
         off the open scene's shading engines, spelled as the exporter spells
         them (:meth:`sanitize_prim_name` -- a namespace survives as ``ns_x``,
-        it is not stripped). A rename whose target already exists in the layer,
-        or that another rename in the same pass also wants (two shaders
-        sanitizing alike), is skipped with a warning rather than merged or
-        failed. An ``Sdf`` namespace rename moves the
+        it is not stripped). A name another material has or wants (two shaders
+        sanitizing alike, a group with a displacement of its own) is skipped with
+        a warning: a reader knows a material by it. An ``Sdf`` namespace rename moves the
         subtree but fixes up NOTHING that points at it (probed), so every
         relationship target and attribute connection in the layer is remapped
         here -- ``material:binding`` on meshes and subsets, the material's own
@@ -660,54 +691,59 @@ class UsdUtils(ptk.HelpMixin):
         """
         from pxr import Sdf, Usd
 
+        # ``{prim name: (the name it gets, what makes it that material)}``
+        wanted: Dict[str, Tuple[str, Any]] = {name: (new, new) for name, new in (mapping or {}).items()}
         if mapping is None:
-            mapping = {}
             for sg in cmds.ls(type="shadingEngine") or []:
-                shaders = (
-                    cmds.listConnections(
-                        f"{sg}.surfaceShader", source=True, destination=False
-                    )
-                    or []
-                )
-                if shaders:
-                    mapping[cls.sanitize_prim_name(sg)] = cls.sanitize_prim_name(
-                        shaders[0]
-                    )
+                inputs = [
+                    (cmds.listConnections(f"{sg}.{slot}", source=True, destination=False, plugs=True) or [""])[0]
+                    for slot in ("surfaceShader", "displacementShader", "volumeShader")
+                ]
+                if inputs[0]:
+                    shader = cls.sanitize_prim_name(inputs[0].split(".", 1)[0])
+                    wanted[cls.sanitize_prim_name(sg)] = (shader, tuple(inputs))
         layer = Sdf.Layer.FindOrOpen(str(file_path))
-        if layer is None or not mapping:
+        if layer is None or not wanted:
             return 0
         stage = Usd.Stage.Open(layer)
-        renames: List[Tuple[Sdf.Path, Sdf.Path]] = []
+        found = [p.GetPath() for p in stage.Traverse() if p.GetTypeName() == "Material" and p.GetName() in wanted]
+        moves: Dict[Sdf.Path, Sdf.Path] = {}  # each prim to where its material is
+        folded: List[Sdf.Path] = []
+        home: Dict[Any, Sdf.Path] = {}
         claimed: set = set()
-        for prim in stage.Traverse():
-            if prim.GetTypeName() != "Material":
+        for path in sorted(found, key=lambda p: p.pathElementCount):  # the highest keeps it
+            new_name, material = wanted[path.name]
+            if material in home:
+                moves[path] = home[material]
+                folded.append(path)
                 continue
-            new_name = mapping.get(prim.GetName())
-            if not new_name or new_name == prim.GetName():
-                continue
-            new_path = prim.GetPath().GetParentPath().AppendChild(new_name)
-            if stage.GetPrimAtPath(new_path) or new_path in claimed:
+            new_path = path.GetParentPath().AppendChild(new_name)
+            if new_path != path and (stage.GetPrimAtPath(new_path) or new_name in claimed):
                 logger.warning(
-                    f"USD material {prim.GetPath()} keeps its shading-group name: "
-                    f"{new_path} is already taken in the layer."
+                    f"USD material {path} keeps its shading-group name: "
+                    f"{new_name} is already taken in the layer."
                 )
-                continue
-            claimed.add(new_path)
-            renames.append((prim.GetPath(), new_path))
-        if not renames:
+                new_path = path
+            claimed.add(new_path.name)
+            home[material] = new_path
+            if new_path != path:
+                moves[path] = new_path
+        if not moves:
             return 0
 
         edit = Sdf.BatchNamespaceEdit()
-        for old, new in renames:
-            edit.Add(Sdf.NamespaceEdit.Rename(old, new.name))
+        for path in folded:
+            edit.Add(Sdf.NamespaceEdit.Remove(path))
+        for old, new in moves.items():
+            if old not in folded:
+                edit.Add(Sdf.NamespaceEdit.Rename(old, new.name))
         if not layer.Apply(edit):
             raise RuntimeError("USD material rename failed to apply.")
 
         def remap(path: Sdf.Path) -> Sdf.Path:
-            prim_path = path.GetPrimPath()
-            for old, new in renames:
-                if prim_path == old or prim_path.HasPrefix(old):
-                    return path.ReplacePrefix(old, new)
+            for old in path.GetPrimPath().GetPrefixes():
+                if old in moves:
+                    return path.ReplacePrefix(old, moves[old])
             return path
 
         for prim in stage.Traverse():
@@ -724,7 +760,7 @@ class UsdUtils(ptk.HelpMixin):
                 if fixed != sources:
                     attr.SetConnections(fixed)
         layer.Save()
-        return len(renames)
+        return len(moves)
 
     #: ``mayaUSDExport`` flags that put prims somewhere other than their DAG path,
     #: sample other than every whole frame, hide what moves from the one-frame
@@ -1460,7 +1496,8 @@ class UsdUtils(ptk.HelpMixin):
 
         A pass after the write, not ``mayaUSDExport``'s ``rootPrim``: that flag
         moves prims, which sends an animated export through one slow pass
-        (:attr:`_UNSPLIT_FLAGS`). Copies, not a namespace edit: moving the
+        (:attr:`_UNSPLIT_FLAGS`), taken only where a skin at the scene's root
+        cannot be written without it (:meth:`_skinned_roots`). Copies, not a namespace edit: moving the
         roots one by one is quadratic in their count (10,000 roots: 7.4 s
         edited, 0.8 s copied). blendertk uses its exporter's own
         ``root_prim_path``.

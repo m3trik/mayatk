@@ -433,19 +433,19 @@ class FbxUtils(ptk.HelpMixin):
         scope: Optional[Iterable[str]] = None,
         logger: Optional[logging.Logger] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Remove the apparatus of the rigs a written FBX baked, in place.
+        """Remove the apparatus of the rigs a written FBX or USD layer baked, in place.
 
         A carrier ships every node of the scene, so a baked rig arrives twice:
         its motion on the joints and meshes, and the controls, IK, constraint
         helpers, dead joints and the groups holding only those -- each still
         animated, and each baked again by FBX2glTF at every frame (measured on a
         production assembly: ~600 of ~2480 GLB nodes, half its animation data).
-        This is the FBX half of the rule the Blender bridge applies after its
+        This is the file's half of the rule the Blender bridge applies after its
         import: :meth:`RigGraphExtractor.machinery` names what this scene's rigs
-        left inert, and ``ptk.FbxMedia.drop_apparatus`` removes what the file
-        agrees on -- refusing, by name, anything it can see is still
-        load-bearing (a mesh below, a live skin influence, a scene-record
-        carrier). The Scene Exporter's Exclude Rig Helpers row and the WebXR
+        left inert, and ``ptk.FbxMedia.drop_apparatus`` (a USD layer:
+        ``ptk.UsdDelivery.drop_apparatus``) removes what the file agrees on --
+        refusing, by name, anything it can see is still load-bearing (a mesh
+        below, a live skin influence, a scene-record carrier). The Scene Exporter's Exclude Rig Helpers row and the WebXR
         preview both run it between their write and the GLB conversion.
 
         The scene is never touched: the apparatus still drives the motion the
@@ -454,14 +454,14 @@ class FbxUtils(ptk.HelpMixin):
         costs the deliverable.
 
         Parameters:
-            file_path: The FBX just written from this scene.
+            file_path: The FBX, or the USD layer, just written from this scene.
             scope: The export's DAG roots -- what was selected for the write;
                 ``None`` reads the whole scene.
             logger: Where the outcome is said; this module's otherwise.
 
         Returns:
-            ``ptk.FbxMedia.drop_apparatus``'s report (``"models"``, ``"kinds"``,
-            ``"refused"``, ``"objects"``, ``"connections"``) plus ``"kept"``:
+            The pass's report (``"models"``, ``"kinds"``, ``"refused"``; an
+            FBX's ``"objects"`` and ``"connections"`` too) plus ``"kept"``:
             the apparatus kept because a surviving node shares its short name.
             ``None`` when the pass failed. The file is not rewritten when
             nothing qualifies.
@@ -469,25 +469,29 @@ class FbxUtils(ptk.HelpMixin):
         from mayatk.rig_utils.rig_graph_extract import RigGraphExtractor
 
         log = logger or logging.getLogger(__name__)
+        usd = ptk.UsdFile.is_usd_file(file_path)
         try:
             section, kept = RigGraphExtractor().machinery(
                 scope=None if scope is None else list(scope)
             )
-            report = ptk.FbxMedia.drop_apparatus(file_path, section=section)
+            report = (ptk.UsdDelivery if usd else ptk.FbxMedia).drop_apparatus(
+                file_path, section=section
+            )
         except Exception as error:  # noqa: BLE001 -- a cleanup, never the export
-            log.warning(f"Rig helpers: the FBX keeps them -- the pass failed: {error}")
+            log.warning(f"Rig helpers: the file keeps them -- the pass failed: {error}")
             log.debug("Rig-helper pass failed.", exc_info=True)
             return None
         report["kept"] = list(kept)
         if report["models"]:
             kinds = ", ".join(f"{n} {kind}" for kind, n in report["kinds"].items())
             log.info(
-                f"Rig helpers: excluded {report['models']} node(s) from the FBX "
+                f"Rig helpers: excluded {report['models']} node(s) from the file "
                 f"({kinds}); their motion is already on what they drove."
             )
-            # Their keys left with them: a shotless take declares what the
-            # file still holds (a no-op when it already does).
-            FbxUtils.drop_undeclared_takes(file_path, logger=log)
+            if not usd:
+                # Their keys left with them: a shotless take declares what the
+                # file still holds (a no-op when it already does).
+                FbxUtils.drop_undeclared_takes(file_path, logger=log)
         else:
             log.debug("Rig helpers: the export carries none.")
         spared = sorted(set(report["refused"]) | set(report["kept"]))
@@ -697,6 +701,10 @@ class FbxUtils(ptk.HelpMixin):
           in Key Stash (:attr:`TAKE_STASH`) as a clip named after it:
           export-inert, previewable, retrievable onto the imported objects.
 
+        A material named as one of Maya's own (``standardSurface1``) is imported
+        under a free number, from a scoped copy too
+        (:meth:`_default_named_materials`).
+
         Not undoable, as Maya's own import is not: the import clears the undo
         queue, so nothing after it is recorded either (the repointed media, the
         parked takes). Recorded, each was a Ctrl+Z that unpicked the import.
@@ -785,6 +793,7 @@ class FbxUtils(ptk.HelpMixin):
         try:
             with CoreUtils.undo_disabled():
                 new_nodes, report = cls._import_takes(file_path, load, stash, log)
+                settings = cls._drop_format_settings(new_nodes)
         finally:
             if restore_ns is not None:
                 cmds.namespace(setNamespace=restore_ns)
@@ -794,12 +803,38 @@ class FbxUtils(ptk.HelpMixin):
             + (f" into namespace '{namespace}'" if namespace else "")
             + f" -- takes: {report}."
         )
+        if settings:
+            log.debug(f"FBX's own node settings removed from {ptk.StrUtils.counted(settings, 'instance')}.")
         ptk.HandoffRecord.say(
             lambda: ptk.FbxMedia.report(file_path),
             log,
             f"FBX {os.path.basename(file_path)}",
         )
         return new_nodes if return_new_nodes else []
+
+    @staticmethod
+    def _drop_format_settings(nodes: Iterable[str]) -> int:
+        """Remove FBX's own node settings (``ptk.FbxFile.own_properties``) from the
+        custom attributes of *nodes*; return how many nodes had them.
+
+        For a mesh several nodes share, Maya's importer gives every node after the
+        first each setting the format keeps on a node as an attribute, 124 of them
+        (measured, Maya 2025 / FBX 2020.3.6). Nobody made them, and the next file
+        states them as a person's properties: through Blender such a part came back
+        at the world's origin. A node's own attributes stay.
+        """
+        marked = {
+            plug.rsplit(".", 1)[0] for plug in cmds.ls("*.InheritType", recursive=True, long=True) or []
+        } & set(cmds.ls(list(nodes), long=True) or [])
+        for node in marked:
+            for name in ptk.FbxFile.own_properties(cmds.listAttr(node, userDefined=True) or []):
+                if cmds.attributeQuery(name, node=node, exists=True):  # a child goes with its parent
+                    try:
+                        cmds.setAttr(f"{node}.{name}", lock=False)
+                        cmds.deleteAttr(node, attribute=name)
+                    except RuntimeError as error:
+                        logging.getLogger(__name__).debug(f"{node}.{name} kept: {error}")
+        return len(marked)
 
     @classmethod
     def _import_takes(
@@ -851,6 +886,14 @@ class FbxUtils(ptk.HelpMixin):
                     index = next(
                         t["index"] for t in layout["takes"] if t["name"] == live[0]
                     )
+            taken = cls._default_named_materials(fbx) if fbx is not None else {}
+            if taken:
+                copy = os.path.join(scratch.dir_path(), os.path.basename(file_path))
+                try:
+                    ptk.FbxMedia.rename_materials(path, taken, copy)
+                    path = ptk.AppLauncher.ansi_safe_path(copy)
+                except (OSError, ValueError) as error:
+                    log.warning(f"Maya's own {', '.join(taken)} may take this file's look: {error}")
             mel.eval(f"FBXImportSetTake -ti {index}")
             try:
                 nodes = load(path)
@@ -881,6 +924,26 @@ class FbxUtils(ptk.HelpMixin):
                 if missed:  # each already warned about
                     report += "; NOT parked: " + ", ".join(repr(t) for t in missed)
         return nodes, report
+
+    @staticmethod
+    def _default_named_materials(fbx: Any) -> Dict[str, str]:
+        """``{name: a free one}`` of *fbx*'s materials named as one of Maya's own
+        (``standardSurface1``, ``lambert1``), numbered as Maya numbers a clash.
+
+        The importer makes no second node of such a name: it hangs the file's
+        shading groups and textures on Maya's own, which every object of the
+        scene with no material of its own wears (measured, Maya 2025).
+        """
+        held = set(fbx.object_names("Material"))
+        found: Dict[str, str] = {}
+        for name in sorted(held & set(cmds.ls(defaultNodes=True) or [])):
+            stem = name.rstrip("0123456789")
+            number = int(name[len(stem) :] or 0) + 1
+            while f"{stem}{number}" in held or cmds.objExists(f"{stem}{number}"):
+                number += 1
+            found[name] = f"{stem}{number}"
+            held.add(found[name])
+        return found
 
     @staticmethod
     def _take_layout(file_path: str, log: logging.Logger) -> Tuple[Any, Any]:
@@ -1680,6 +1743,10 @@ class FbxUtils(ptk.HelpMixin):
         ships displaced. The Scene Exporter's Flatten Sheared Chains
         re-anchors before its write, which leaves this nothing to do.
 
+        Of a node's meshes the plug-in writes the first, construction history or
+        not: the one Maya draws is put before it, and back
+        (:meth:`_drawn_meshes_first`).
+
         Undo is not recorded, and the selection (the export set), the current
         frame and a held viewport are kept.
 
@@ -1695,7 +1762,7 @@ class FbxUtils(ptk.HelpMixin):
 
         log = logger or logging.getLogger(__name__)
         plan = plan if plan is not None else cls.write_plan()
-        roots = cmds.ls(selection=True, long=True) if objects is None else objects
+        roots = cmds.ls(selection=True, long=True) or [] if objects is None else list(objects)
         shipped = cls._shipped_transforms(roots) if roots else []
         bake_range = None
         if plan.bakes and shipped:
@@ -1754,7 +1821,8 @@ class FbxUtils(ptk.HelpMixin):
                 if declined:
                     cls._warn_offsets_dropped(declined, plan, log)
         try:
-            yield folded
+            with cls._drawn_meshes_first(roots):
+                yield folded
         finally:
             if restore is not None:
                 try:
@@ -1763,6 +1831,45 @@ class FbxUtils(ptk.HelpMixin):
                             log.warning(f"offsetParentMatrix restore: {warning}")
                 except Exception as error:  # noqa: BLE001 -- never masks the write's
                     log.error(f"offsetParentMatrix: the fold was not undone: {error}")
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _drawn_meshes_first(roots: Iterable[str]):
+        """Hold the mesh each node under *roots* draws before the history it was
+        made from; put each back on the way out.
+
+        Maya's plug-in writes a node's first mesh shape. An edit leaves its input as a
+        hidden mesh behind the drawn one, but instancing and unparenting can leave it
+        in front: the part then shipped as it was before the edit (measured on a
+        production scene, 8 points for 15).
+        """
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        moved: List[Tuple[str, int]] = []
+        roots = list(roots)  # handed nothing, ``ls`` reads the whole scene
+        under = dict(dag=True, allPaths=True, type="mesh", intermediateObjects=True, long=True)
+        history = cmds.ls(roots, **under) or [] if roots else []
+        try:
+            with CoreUtils.undo_disabled():
+                for node in sorted({path.rsplit("|", 1)[0] for path in history}):
+                    children = cmds.listRelatives(node, children=True, fullPath=True) or []
+                    meshes = [c for c in children if cmds.nodeType(c) == "mesh"]
+                    drawn = next((m for m in meshes if not cmds.getAttr(f"{m}.intermediateObject")), None)
+                    if drawn and drawn != meshes[0]:
+                        try:
+                            cmds.reorder(drawn, front=True)
+                        except RuntimeError as error:
+                            logger.warning(f"{node}: ships the mesh it was made from, not the one it draws ({error}).")
+                        else:
+                            moved.append((drawn, children.index(drawn)))
+            yield
+        finally:
+            with CoreUtils.undo_disabled():
+                for drawn, place in moved:
+                    try:
+                        cmds.reorder(drawn, relative=place)
+                    except Exception as error:  # noqa: BLE001 -- never masks the write's
+                        logger.warning(f"{drawn}: not put back among its siblings ({error}).")
 
     @staticmethod
     def _shipped_transforms(roots: Iterable[str]) -> List[str]:

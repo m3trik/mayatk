@@ -431,9 +431,7 @@ class OpacityAttributeMode(ptk.LoggingMixin):
         curve = cls._curve_of(plug)
         written.extend((curve, float(t)) for t, _v in keys)
         if mirror:
-            cls._mirror_visibility(obj, keys)
-            vis = cls._curve_of(cls._long_plug(obj, "visibility"))
-            written.extend((vis, float(t)) for t, _v in keys)
+            written.extend(cls._mirror_visibility(obj, [(t, v, tangent) for t, v in keys]))
         return written
 
     @staticmethod
@@ -442,14 +440,16 @@ class OpacityAttributeMode(ptk.LoggingMixin):
         return (cmds.keyframe(plug, q=True, name=True) or [plug])[0]
 
     @classmethod
-    def _mirror_visibility(cls, obj, keys) -> None:
-        """Set stepped ``visibility`` keys mirroring ``keys`` (``(time, value)``)."""
+    def _mirror_visibility(cls, obj, keys) -> List[Tuple[str, float]]:
+        """Set the stepped ``visibility`` keys that follow *keys* (``(time, value,
+        tangent)``, ``ptk.RampKeys.switch``); ``(anim curve, time)`` for each."""
         vis_plug = cls._long_plug(obj, "visibility")
-        for t, v in keys:
+        switched = ptk.RampKeys.switch(keys)
+        for t, shown in switched:
             cmds.setKeyframe(
                 vis_plug,
                 time=t,
-                value=1.0 if v > 0 else 0.0,
+                value=float(shown),
                 inTangentType="stepnext",
                 outTangentType="step",
             )
@@ -460,6 +460,8 @@ class OpacityAttributeMode(ptk.LoggingMixin):
                 inTangentType="stepnext",
                 outTangentType="step",
             )
+        curve = cls._curve_of(vis_plug)
+        return [(curve, t) for t, _shown in switched]
 
     @classmethod
     def _clear_visibility_keys(cls, obj) -> None:
@@ -570,7 +572,8 @@ class OpacityAttributeMode(ptk.LoggingMixin):
         """Create visibility keyframes that mirror the opacity animation curve.
 
         For each keyframe on ``opacity``, a stepped keyframe is set on
-        ``visibility``: on where its value is above 0.  Real animation curves,
+        ``visibility``, on while the curve is above 0: one that rises from 0
+        turns it on a frame later (``ptk.RampKeys.switch``).  Real animation curves,
         unlike the deprecated condition-node approach, which no exporter read.
 
         Safe to call repeatedly: an object whose visibility curve already IS
@@ -604,7 +607,8 @@ class OpacityAttributeMode(ptk.LoggingMixin):
             # key TIMES but always uses stepped tangents (not the opacity
             # curve's tangents).
             vis_attr = cls._long_plug(obj, "visibility")
-            desired = [(t, 1.0 if v > 0 else 0.0) for t, v in zip(times, values)]
+            tangents = cmds.keyTangent(obj, attribute=cls.ATTR_NAME, q=True, outTangentType=True)
+            desired = [(t, float(shown)) for t, shown in ptk.RampKeys.switch(zip(times, values, tangents))]
             # Nothing to write when the curve already says exactly this.  The
             # rebuild below DELETES the animCurve node (``cutKey -clear``) and
             # creates a new one, so anything holding a reference to the old

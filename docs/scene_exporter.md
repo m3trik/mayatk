@@ -71,7 +71,7 @@ From the top:
 A row that cannot apply to what is chosen is hidden, and keeps its value:
 Texture Output shows once Optimize Textures or a Texture Template is set, LOD
 Output only for Generate Missing, the GLB-only rows for a GLB format, and FBX
-Preset, Bake Range, Rig Helpers and Verify The Written File hide for USD.
+Preset, Bake Range and Verify The Written File hide for USD.
 
 ### Settings
 
@@ -87,7 +87,7 @@ Preset, Bake Range, Rig Helpers and Verify The Written File hide for USD.
 | | Export Scene Data Node | on | Ships the `data_export` node, which carries the scene's records (see [What the file carries](#what-the-file-carries)); a scene with shots ships it with its takes either way |
 | Exclude | Groups | `temp` | Top-level groups to leave out: comma-separated name patterns, wildcards allowed; the option box's **Aa** matches case |
 | | HDR Environment | on | Leaves the Arnold skydome out |
-| | Rig Helpers | on | Drops the controls, IK handles and driver joints a bake has made redundant from the written FBX (never from the scene) |
+| | Rig Helpers | on | Drops the controls, IK handles and driver joints a bake has made redundant from the written file, whatever its format (never from the scene) |
 | | Audio | off | Ships no sound: the audio record and the sound files stay out, and the FBX preset's Audio include is turned off. Off, the preset decides the FBX's own audio layer: a Time Editor clip, named by a path beside the file |
 
 ## The file name

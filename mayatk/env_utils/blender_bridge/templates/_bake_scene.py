@@ -11,12 +11,12 @@ identically no matter which DCC the row came from. The mirror of blendertk's
 
 The source branches on extension. A ``.usd*`` intermediate imports natively through the
 mayaUsd translator -- visibility and UV sets arrive natively -- then ``apply_instances``
-rebuilds real Maya instances from the conversion sidecar (the USD is written flat because
+rebuilds real Maya instances from the conversion's manifest (the USD is written flat because
 Blender's ``use_instancing`` yields read-only prototypes, not the shared-shape model a Maya
 artist edits; see the export template). An ``.fbx`` intermediate (a raw ``.fbx`` source, or
 the ``via="fbx"`` route) takes the classic path: FBX import + texture-manifest replay.
 
-Both routes therefore carry a ``.manifest.json`` -- they just carry different things in it
+Both routes therefore carry a manifest (``ptk.HandoffManifest``) with different things in it
 (FBX: textures; USD: instance grouping) -- and ``BlenderSceneImport.import_payload``, the
 SAME consumer the direct import runs, replays it (empties, instances, materials, the scene
 clock, shots, the rig).
@@ -26,7 +26,7 @@ saved ``.ma``'s existence -- NOT the exit code (standalone teardown is a known c
 hence the hard exit below, ``_exit``, which skips it).
 
 Materials (FBX branch only): FBX carries only the classic model, so the conversion's
-``.manifest.json`` sidecar is replayed through the SAME engine the direct-import path uses
+manifest is replayed through the SAME engine the direct-import path uses
 (:meth:`BlenderSceneImport._apply_texture_manifest`) rather than a second copy of that
 logic. ``EXTRA_SYS_PATH`` carries the parent Maya's ``sys.path`` into this child (same Maya
 version, same interpreter -- the entries are valid), so mayatk is normally importable. When
@@ -56,6 +56,12 @@ MEDIA_HOME = r"__MEDIA_HOME__"
 # what the import resolves from "the scene's project" (an FBX's embedded media
 # it cannot extract beside the source) lands in the project the bake serves.
 PROJECT = r"__PROJECT__"
+# How the keys a conversion samples per frame are reduced before the save: an
+# ``AnimUtils.OPTIMIZE_LEVELS`` key, None keeps them all (a child without mayatk does).
+REDUCE_KEYS = __REDUCE_KEYS__
+# Whether the intermediate carries a manifest, as the parent read it: a child
+# without mayatk cannot read one.
+HAS_MANIFEST = __HAS_MANIFEST__
 
 USD_EXTENSIONS = (".usd", ".usda", ".usdc", ".usdz")
 
@@ -191,24 +197,23 @@ def restore_usd_locators(cmds, new_nodes):
 
 
 def apply_instances():
-    """Refuse a USD sidecar the child cannot replay (no mayatk): GUARANTEED-OR-FAIL.
+    """Refuse a USD's manifest the child cannot replay (no mayatk): GUARANTEED-OR-FAIL.
 
     Without the rebuild, a foreign scene REFERENCED through the bake would carry N
     independent shapes -- a scene that renders correctly and only betrays itself
     when an artist edits one "instance" and its siblings don't follow. So a present
-    sidecar raises: main() exits 1 with NO artifact written, and the parent's
+    one raises: main() exits 1 with NO artifact written, and the parent's
     judged-by-artifact contract reports a failed bake instead of caching a
     flattened .ma. (With mayatk, ``import_payload`` replays it.)
 
-    A MISSING sidecar is a hand-fed USD with nothing to replay -- allowed; the
-    bridge's own conversions always ship one (v2 contract, enforced upstream
-    by bake_scene).
+    A USD without one is hand-fed, with nothing to replay -- allowed; the
+    bridge's own conversions always carry one (enforced upstream by bake_scene).
     """
-    if not os.path.isfile(SRC_FILE + ".manifest.json"):
+    if not HAS_MANIFEST:
         return
     raise RuntimeError(
         "mayatk is unavailable in this child (see the traceback above), so "
-        "the USD sidecar's instances cannot be rebuilt; refusing to bake a "
+        "the USD's instances cannot be rebuilt; refusing to bake a "
         "flattened scene."
     )
 
@@ -244,6 +249,7 @@ def main():
             adopt_scene=True,
             step=lambda done, total, text: _progress(1 + 2 * done // total, 4, text),
             media_home=MEDIA_HOME or None,
+            reduce_keys=REDUCE_KEYS,
         )
     else:
         imported = import_source(cmds)

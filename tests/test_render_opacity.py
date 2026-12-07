@@ -234,7 +234,9 @@ class TestOpacityVisibilityDriver(MayaTkTestCase):
         )
 
     def test_sync_mirrors_opacity_to_visibility(self):
-        """sync_visibility_from_opacity copies opacity keys to visibility."""
+        """The visibility follows the opacity curve: on while it is above 0, so from the
+        frame after a rise begins. It came on at the rise's END, and the object popped
+        in whole. Fixed: 2026-12-07"""
         from mayatk.mat_utils.render_opacity.attribute_mode import OpacityAttributeMode
 
         RenderEffects.create(objects=[self.cube], mode="attribute")
@@ -250,9 +252,8 @@ class TestOpacityVisibilityDriver(MayaTkTestCase):
         # picking up the shape's visibility attribute in the query).
         vis_times = cmds.keyframe(f"{self.cube}.visibility", q=True, tc=True)
         vis_values = cmds.keyframe(f"{self.cube}.visibility", q=True, vc=True)
-        self.assertEqual(vis_times, [1.0, 15.0])
-        self.assertAlmostEqual(vis_values[0], 0.0)
-        self.assertAlmostEqual(vis_values[1], 1.0)
+        self.assertEqual(vis_times, [1.0, 2.0, 15.0])
+        self.assertEqual(vis_values, [0.0, 1.0, 1.0])
 
     def test_sync_coerces_visibility_to_boolean(self):
         """Visibility mirror should use stepped 0/1 values, not raw opacity."""
@@ -292,7 +293,7 @@ class TestOpacityVisibilityDriver(MayaTkTestCase):
         times = cmds.keyframe(plug, q=True, tc=True)
         values = cmds.keyframe(plug, q=True, vc=True)
         self.assertEqual(
-            sorted(zip(times, values)), [(1, 0.0), (10, 1.0), (20, 1.0), (30, 1.0)]
+            sorted(zip(times, values)), [(1, 0.0), (2, 1.0), (10, 1.0), (20, 1.0), (30, 1.0)]
         )
 
     def test_sync_does_not_key_shape_visibility(self):
@@ -329,7 +330,7 @@ class TestOpacityVisibilityDriver(MayaTkTestCase):
         OpacityAttributeMode.sync_visibility_from_opacity([self.cube])
 
         vis_times = cmds.keyframe(f"{self.cube}.visibility", q=True, tc=True)
-        self.assertEqual(len(vis_times), 2, "Should still be exactly 2 keys")
+        self.assertEqual(vis_times, [1.0, 2.0, 15.0])
 
     # ------------------------------------------------------------------
     # Non-destructive sync / ensure_connections
@@ -423,7 +424,7 @@ class TestOpacityVisibilityDriver(MayaTkTestCase):
 
         self.assertEqual(
             cmds.keyframe(vis_plug, q=True, tc=True),
-            [1.0, 20.0],
+            [1.0, 2.0, 20.0],
             "ensure_connections overwrote a hand-edited visibility curve",
         )
 
@@ -441,7 +442,7 @@ class TestOpacityVisibilityDriver(MayaTkTestCase):
 
         RenderEffects.ensure_connections([self.cube])
 
-        self.assertEqual(cmds.keyframe(vis_plug, q=True, tc=True), [1.0, 15.0])
+        self.assertEqual(cmds.keyframe(vis_plug, q=True, tc=True), [1.0, 2.0, 15.0])
 
     def test_remove_restores_visibility(self):
         """Removing opacity should reset visibility to True with no drivers."""
@@ -1011,7 +1012,7 @@ class TestHighlightChannel(MayaTkTestCase):
 
         vis_times = cmds.keyframe(f"{self.cube}.visibility", q=True, tc=True)
         self.assertEqual(
-            vis_times, [10.0, 20.0], "old vis keys cleared, mirror written"
+            vis_times, [10.0, 11.0, 20.0], "old vis keys cleared, mirror written"
         )
 
     def test_a_pulse_does_not_touch_visibility(self):
@@ -1075,7 +1076,7 @@ class TestEffectWriters(MayaTkTestCase):
         opacity, vis = self._curve("opacity"), self._curve("visibility")
         self.assertEqual(
             sorted(written),
-            sorted([(opacity, 0.0), (opacity, 10.0), (vis, 0.0), (vis, 10.0)]),
+            sorted([(opacity, 0.0), (opacity, 10.0), (vis, 0.0), (vis, 1.0), (vis, 10.0)]),
         )
 
     def test_a_ghost_dips_opacity_and_the_part_stays_present(self):
@@ -1450,7 +1451,7 @@ class TestWholeFrameKeys(MayaTkTestCase):
         RenderEffects.key_fade([self.cube], start=10.4, end=25.6, direction="in")
 
         self.assertEqual(self._times("opacity"), [10.0, 26.0])
-        self.assertEqual(self._times("visibility"), [10.0, 26.0])
+        self.assertEqual(self._times("visibility"), [10.0, 11.0, 26.0])
 
     def test_a_fractional_pulse_keys_whole_frames_only(self):
         RenderEffects.key_pulse([self.cube], start=10.4, end=110.6, period=self.PERIOD)

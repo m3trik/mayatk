@@ -2,7 +2,7 @@
 
 """Bake the bridged Maya selection's lightmaps in a headless Blender; return them to Maya.
 
-The send-to-bake operation: the same FBX payload and ``.manifest.json`` sidecar every
+The send-to-bake operation: the same FBX payload, carrying the same manifest, every
 Blender hand-off uses, delivered to ``blender --background``, which rebuilds the materials,
 lights the scene, and runs blendertk's :class:`LightmapBaker` -- generate + pack the
 lightmap UVs, bake, denoise, atlas-by-material. What comes back is **scene state, not a
@@ -58,7 +58,7 @@ travels separately, per instance.
    the sent hierarchy, like meshes), and ``INCLUDE_HIDDEN_LIGHTS`` (off) the hidden
    ones too, switched on. The Maya side decides which lights it states; this side
    builds whatever arrives. Each light crosses as its statement in UsdLux's terms
-   (the sidecar's ``lights`` section) on the null the FBX placed -- see
+   (the manifest's ``lights`` section) on the null the FBX placed -- see
    :func:`rebuild_scene_lights`, which also explains why the light's aim has to
    travel with it -- and its power is the measured conversion of Arnold's to
    Cycles' (pythontk's light factor table), so a bake matches Maya's render.
@@ -190,7 +190,7 @@ LIGHTMAP_SUFFIX = __LIGHTMAP_SUFFIX__
 ENVIRONMENT_HDR = __ENVIRONMENT_HDR__
 WORLD_STRENGTH = __WORLD_STRENGTH__
 EMISSION_STRENGTH = __EMISSION_STRENGTH__
-# The scene's own Maya lights: sidecarred = __INCLUDE_LIGHTS__ (the Maya side decides
+# The scene's own Maya lights: sent = __INCLUDE_LIGHTS__ (the Maya side decides
 # whether to WRITE the records; this side rebuilds them and rebalances the result).
 SCENE_LIGHT_STRENGTH = __SCENE_LIGHT_STRENGTH__
 # Which of them: every scene light, or only the send's (Include Scene Lighting), and
@@ -218,16 +218,23 @@ def _extend_sys_path():
             sys.path.insert(0, entry)
 
 
+def payload_manifest():
+    """The manifest the payload carries (``ptk.HandoffManifest``)."""
+    import pythontk as ptk
+
+    return ptk.HandoffManifest.read(FBX_PATH)
+
+
 def apply_texture_manifest(new_objects):
-    """Replay the sidecar through blendertk's applier.
+    """Replay the manifest's materials through blendertk's applier.
 
     Not optional here the way it is for a plain import: a lightmap bakes the *materials'*
-    response to light, so an unshaded (gray) import would bake a gray room. A missing
-    sidecar is still tolerated (a flat-colored scene bakes fine); a present-but-failing
+    response to light, so an unshaded (gray) import would bake a gray room. A payload
+    without one is still tolerated (a flat-colored scene bakes fine); a present-but-failing
     one is logged loudly.
     """
-    manifest = FBX_PATH + ".manifest.json"
-    if not os.path.isfile(manifest):
+    manifest = payload_manifest()
+    if not manifest.present:
         print("No texture manifest; baking the FBX-carried materials.")
         return
     from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
@@ -250,9 +257,9 @@ def apply_texture_manifest(new_objects):
 
 
 def rebuild_scene_lights():
-    """Build the sidecar's lights on the imported nodes through blendertk's applier.
+    """Build the manifest's lights on the imported nodes through blendertk's applier.
 
-    The scene's own Maya lights reach the bake as statements beside the FBX, not
+    The scene's own Maya lights reach the bake as statements in the manifest, not
     as FBX light objects: one FBX light aborts Blender 5.1's importer outright
     (``lamp.cycles.cast_shadow``, removed in Cycles 5.x -- geometry and all), and
     FBX cannot represent Arnold light types at any version. Their TRANSFORMS do
@@ -267,19 +274,18 @@ def rebuild_scene_lights():
 
     Returns the light objects built -- none when the send carried no lights.
     """
-    manifest = FBX_PATH + ".manifest.json"
     try:
         from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
 
         build = getattr(MayaSceneImport, "build_lights", None)
         if build is None:
-            # A blendertk from before sidecar version 5 (mayatk publishes first).
+            # A blendertk from before manifest version 5 (mayatk publishes first).
             print(
                 "This blendertk builds no version 5 light statements; baking "
                 "without the scene's lights. Update blendertk."
             )
             return []
-        built, notices = build(manifest, list(bpy.data.objects))
+        built, notices = build(payload_manifest(), list(bpy.data.objects))
         for notice in notices:
             print(notice)
         return built
@@ -300,15 +306,7 @@ def lightmap_records(meshes):
     stays its own). A missing or older manifest reads as neither -- the bake then runs
     as it did before the records crossed.
     """
-    manifest = FBX_PATH + ".manifest.json"
-    section = {}
-    if os.path.isfile(manifest):
-        try:
-            with open(manifest, "r", encoding="utf-8") as fh:
-                section = (json.load(fh) or {}).get("lightmap") or {}
-        except (OSError, ValueError):
-            print("Manifest unreadable; baking without the scene's lightmap records:")
-            traceback.print_exc()
+    section = payload_manifest().get("lightmap") or {}
     by_name = {obj.name: obj for obj in meshes}
     excluded = [by_name[n] for n in section.get("exclude") or () if n in by_name]
     claims = {
@@ -389,7 +387,7 @@ def light_scene():
     apply_world = getattr(MayaSceneImport, "apply_world", None)
     if apply_world is not None:
         world = apply_world(
-            FBX_PATH + ".manifest.json", hdri=ENVIRONMENT_HDR, strength=WORLD_STRENGTH
+            payload_manifest(), hdri=ENVIRONMENT_HDR, strength=WORLD_STRENGTH
         )
     else:
         # A blendertk from before the dome traveled (mayatk publishes first): the
@@ -787,7 +785,7 @@ def main():
         filepath=FBX_PATH,
         use_anim=False,  # a lightmap is static; animation only slows the import
         # Off deliberately. The textures either ride the FBX as embedded media or are
-        # rebuilt from the sidecar manifest below, which names their real paths -- so the
+        # rebuilt from the manifest below, which names their real paths -- so the
         # only thing a search adds is a recursive walk of the project's texture tree for
         # every unresolved image, which on a production sourceimages folder costs more
         # than the bake it precedes.

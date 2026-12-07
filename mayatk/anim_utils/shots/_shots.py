@@ -992,7 +992,7 @@ class _MayaShotTransfer(object):
     (``pythontk.ShotTransfer``) names a Maya curve and finds a key.
 
     Neither FBX nor USD carries a shot, so the Blender bridge's
-    ``.manifest.json`` sidecar does (``ptk.ShotStore.export_transfer`` /
+    manifest does (``ptk.ShotStore.export_transfer`` /
     ``apply_transfer``); these only say how Maya spells it.
     """
 

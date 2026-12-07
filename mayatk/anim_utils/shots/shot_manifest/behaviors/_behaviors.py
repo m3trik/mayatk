@@ -319,32 +319,11 @@ class Behaviors(_PyBehaviors, _BehaviorsInternal):
                         outTangentType=tan,
                     )
                     written.append((_BehaviorsInternal._curve_of(attr_plug), k["time"]))
-                    # Mirror: set a matching visibility keyframe so FBX
-                    # export produces a real visibility animation curve.
-                    # Use explicit attr path to target the transform only —
-                    # the kwarg form also hits the shape node.
-                    if mirror_to_vis:
-                        # Use longName to target only the transform —
-                        # short names also match the shape node.
-                        vis_plug = f"{long_node}.visibility"
-                        t = k["time"]
-                        cmds.setKeyframe(
-                            vis_plug,
-                            time=t,
-                            value=1.0 if k["value"] > 0 else 0.0,
-                            inTangentType="stepnext",
-                            outTangentType="step",
-                        )
-                        # Belt-and-suspenders: cmds.setKeyframe may not
-                        # honor stepnext on creation — force via keyTangent.
-                        cmds.keyTangent(
-                            vis_plug,
-                            edit=True,
-                            time=(t, t),
-                            inTangentType="stepnext",
-                            outTangentType="step",
-                        )
-                        written.append((_BehaviorsInternal._curve_of(vis_plug), t))
+                # The stepped visibility keys that go with them, so the viewport and
+                # a plain export show the object while it is not at 0.
+                if mirror_to_vis:
+                    ramp = [(k["time"], k["value"], k["tangent"]) for k in keys]
+                    written.extend(OpacityAttributeMode._mirror_visibility(node, ramp))
         return written
 
     @staticmethod

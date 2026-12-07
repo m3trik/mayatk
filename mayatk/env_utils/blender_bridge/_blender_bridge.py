@@ -25,7 +25,7 @@ artifact goes. ``save_as`` (:meth:`~pythontk.ScriptLaunchBridge.save_as`) hands 
 ``.blend`` (``templates/_save_scene.py``); ``round_trip``
 (:meth:`~pythontk.ScriptLaunchBridge.round_trip`, wrapped as :meth:`BlenderBridge.bake_lightmaps`)
 hands ``templates/bake_lightmaps.py``'s manifest to :meth:`~BlenderBridge._ingest`, which folds it
-into this scene and leaves no deliverable at all. Same FBX, same material sidecar, no second export
+into this scene and leaves no deliverable at all. Same FBX, same material manifest, no second export
 path.
 
 **The bake is a round trip, and it stops at the scene.** It sends the selection, bakes in a
@@ -68,7 +68,6 @@ DEFAULTS: Dict[str, Any] = {
     "SCOPE": "selected",
     "CARRIER": "fbx",
     "INCLUDE_MATERIALS": True,
-    "EMBED_TEXTURES": True,
     "APPLY_UNIT_SCALE": True,
     "INCLUDE_ANIMATION": False,
     "INCLUDE_LIGHTS": True,
@@ -232,6 +231,9 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
     # take, and the shots cross as manifest data (the ``shots`` section) that
     # blendertk lands in the Shot Sequencer.
     split_takes = False
+    # Both scenes are on this machine: Blender's materials name this scene's own
+    # files. An embedded one was packed into the Blender scene as a copy.
+    embed_textures = False
 
     def __init__(self, blender_path: Optional[str] = None):
         super().__init__(app_path=blender_path)
@@ -282,11 +284,16 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         # 3.13 stdlib). Not a user-facing PARAM, so it rides the render context
         # alongside FBX_PATH.
         context["EXTRA_SYS_PATH"] = repr(self.import_roots("blendertk", "pythontk"))
+        # What the Blender side names the files after that this scene has no file for.
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        scene = DataNodes.scene_path() or "untitled.ma"
+        context["SOURCE_SCENE"] = ptk.ScriptTemplate.child_path(scene)
         return context
 
     # ------------------------------------------------------------------ payload
     def _produce(self, objects, request):
-        """Export the FBX (via the mixin), then sidecar the texture manifest.
+        """Export the FBX (via the mixin), then put the manifest in it.
 
         The FBX is NOT lossy here. Probed end-to-end (Maya 2025 -> Blender 5.1):
         Maya writes StingrayPBS texture bindings as ``Maya|TEX_color_map`` /
@@ -300,7 +307,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         would mean parsing the FBX independently. The manifest carries
         each textured material's ORIGINAL image files; the Blender-side
         ``import`` template replays it through blendertk's existing
-        ``MayaSceneImport._apply_texture_manifest`` -- the same sidecar contract
+        ``MayaSceneImport._apply_texture_manifest`` -- the same manifest contract
         the pull direction has always used, and the exact mirror of
         ``btk.MayaBridge._produce``. Best-effort: a manifest failure must never
         cost the user the send itself. The bake is the exception, refused
@@ -409,6 +416,8 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                     ),
                     light_proxies=proxies,
                     include_hidden_lights=hidden_lights,
+                    # A bake ships no undrawn mesh (_bakeable).
+                    include_hidden_state=not bake,
                     # Each light keyed by its path in the payload, aimed where
                     # the carrier loses its rotation (FBX's, measured).
                     carrier=self.carrier(request),
@@ -416,12 +425,12 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             except Exception as error:  # noqa: BLE001
                 if bake:
                     self.logger.error(
-                        f"Bake refused: its manifest sidecar failed ({error}).",
+                        f"Bake refused: its manifest could not be written ({error}).",
                         exc_info=True,
                     )
                     return None
                 self.logger.warning(
-                    "Manifest sidecar failed; Blender keeps the FBX-carried materials.",
+                    "No manifest written; Blender keeps the FBX-carried materials.",
                     exc_info=True,
                 )
             return payload
@@ -459,8 +468,9 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         light_proxies: Optional[Dict[str, str]] = None,
         include_hidden_lights: bool = False,
         carrier: str = "fbx",
+        include_hidden_state: bool = False,
     ) -> None:
-        """Write ``<fbx>.manifest.json`` for *objects* (no-op when there is nothing to say).
+        """Write the payload's manifest for *objects* (no-op when there is nothing to say).
 
         Same schema as the pull direction's collector in
         ``blendertk/env_utils/maya_bridge/templates/_import_scene.py`` (kept in
@@ -519,7 +529,9 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         switched on (:meth:`_contributing_lights`): the bake's Include Hidden
         Lights. *carrier* is the payload's: each light is keyed by its path
         in it, with its aim where it loses the rotation
-        (:meth:`_manifest_lights`).
+        (:meth:`_manifest_lights`). *include_hidden_state* adds ``visibility``:
+        the objects the screen does not show for a reason the payload does not
+        state (:meth:`_manifest_undrawn`).
         """
         import maya.cmds as cmds
 
@@ -559,6 +571,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             self._manifest_lightmap(transforms, _leaf) if include_lightmap else None
         )
         stepped = self.stepped_keys(transforms, _leaf) if include_animation else {}
+        undrawn = self._manifest_undrawn(transforms, _leaf) if include_hidden_state else {}
         if not include_materials:
             self._dump_manifest(
                 fbx_path,
@@ -570,6 +583,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                 scene_data,
                 lightmap,
                 stepped,
+                undrawn,
             )
             return
 
@@ -624,7 +638,61 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             scene_data,
             lightmap,
             stepped,
+            undrawn,
         )
+
+    def _manifest_undrawn(self, transforms: List[str], leaf) -> Dict[str, int]:
+        """``{name: 0}``: each of *transforms* (long names) the screen does not show
+        for a reason the payload does not state -- a drawing override, its own or one
+        above it (a display layer drives its members'), or its shapes hidden by
+        themselves.
+
+        An object whose own visibility is keyed or driven is left to that. A name
+        some of whose objects are drawn is left out and said: the far side finds an
+        object by its name.
+        """
+        import maya.cmds as cmds
+
+        above: Dict[str, bool] = {"": False}
+
+        def off(node: str) -> bool:
+            return bool(
+                cmds.getAttr(f"{node}.overrideEnabled")
+                and not cmds.getAttr(f"{node}.overrideVisibility")
+            )
+
+        def switched(node: str) -> bool:
+            return bool(
+                cmds.listConnections(
+                    f"{node}.visibility", source=True, destination=False
+                )
+            )
+
+        def under(node: str) -> bool:
+            if node not in above:
+                above[node] = off(node) or under(node.rpartition("|")[0])
+            return above[node]
+
+        states: Dict[str, set] = {}
+        for node in transforms:
+            hidden = under(node)
+            if not hidden:
+                shapes = cmds.listRelatives(
+                    node, shapes=True, noIntermediate=True, fullPath=True
+                )
+                hidden = bool(shapes) and all(
+                    off(s)
+                    or not (cmds.getAttr(f"{s}.visibility") or switched(s))
+                    for s in shapes
+                )
+            states.setdefault(leaf(node), set()).add(hidden and not switched(node))
+        mixed = sorted(name for name, held in states.items() if len(held) > 1)
+        if mixed:
+            self.logger.warning(
+                f"{ptk.StrUtils.counted(len(mixed), 'name')} shared by an object the screen "
+                f"shows and one it does not; each arrives shown: {ptk.StrUtils.listed(mixed)}."
+            )
+        return {name: 0 for name, held in states.items() if held == {True}}
 
     #: The manifest section only this bridge's bake template reads: the scene's
     #: lightmap Exclude set and map claims, spelled the way Blender names the
@@ -739,7 +807,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
 
     @staticmethod
     def _manifest_node_types(transforms: List[str], spell=None) -> Dict[str, str]:
-        """``{leaf name: "locator" | "group"}`` for the node-type sidecar, the
+        """``{leaf name: "locator" | "group"}`` for the manifest, the
         leaves spelled by *spell* (:meth:`_manifest_spelling`; FBX by default).
 
         A shapeless transform is a group; one whose shapes are all locators is
@@ -968,10 +1036,10 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         placed: Optional[Dict[str, str]] = None,
         carrier: str = "fbx",
     ) -> List[Dict[str, Any]]:
-        """The sidecar's ``lights`` section: one ``ptk.LightTransfer`` entry per
+        """The manifest's ``lights`` section: one ``ptk.LightTransfer`` entry per
         light under *transforms*, its statement read by ``LightStatements``.
 
-        **Why the sidecar and not the carrier.** The light OBJECT never travels
+        **Why the manifest and not the carrier.** The light OBJECT never travels
         in the FBX: Blender 5.1's bundled importer sets
         ``lamp.cycles.cast_shadow``, which Cycles 5.x removed, so a single light
         in the FBX raises inside ``IMPORT_SCENE_OT_fbx.execute`` and aborts the
@@ -1204,14 +1272,15 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         scene_data: Optional[Dict[str, Any]] = None,
         lightmap: Optional[Dict[str, Any]] = None,
         stepped: Optional[Dict[str, Dict[str, List[float]]]] = None,
+        undrawn: Optional[Dict[str, int]] = None,
     ) -> None:
-        """Write the sidecar (shared by the materials-on and materials-off
+        """Write the manifest (shared by the materials-on and materials-off
         paths) -- atomically, through ``ptk.HandoffManifest``: a send that died
-        mid-write must not leave a truncated sidecar the consumer would read
+        mid-write must not leave a truncated manifest the consumer would read
         as a producer with nothing to say.  *scene_data* is
         ``DataNodes.transfer_sections``' sections, merged in whole; *lightmap* is
         the bake's :attr:`LIGHTMAP_SECTION`; *stepped* is the ``stepped_keys``
-        section."""
+        section, *undrawn* the ``visibility`` one."""
         manifest_cls = ptk.HandoffManifest
         lights = lights or []
         scene_data = scene_data or {}
@@ -1223,6 +1292,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             or scene_data
             or lightmap
             or stepped
+            or undrawn
         ):
             return
         manifest_cls.build(
@@ -1235,6 +1305,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                 manifest_cls.WORLD: world or None,
                 self.LIGHTMAP_SECTION: lightmap,
                 manifest_cls.STEPPED_KEYS: stepped or None,
+                manifest_cls.VISIBILITY: undrawn or None,
                 **scene_data,
             }
         ).write(fbx_path)
@@ -1248,13 +1319,14 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             + (f", sky dome {world['name']} as the world" if world else "")
             + (f", scene data ({', '.join(carried)})" if carried else "")
             + (f", stepped keys on {len(stepped)} object(s)" if stepped else "")
+            + (f", {len(undrawn)} object(s) hidden on screen" if undrawn else "")
             + (
                 f", {len(lightmap['exclude'])} excluded mesh(es) and "
                 f"{len(lightmap['claims'])} claimed map name(s)"
                 if lightmap
                 else ""
             )
-            + " sidecarred."
+            + " carried."
         )
 
     # ------------------------------------------------------------------ lightmap bake
@@ -2063,7 +2135,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             entry = entries[blender]
             path, layout = entry.get("map") or "", _layout(entry)
             if not layout:
-                self.logger.warning(f"{maya}: no UV layout in the sidecar; skipped.")
+                self.logger.warning(f"{maya}: no UV layout in the manifest; skipped.")
             elif not os.path.isfile(path):
                 self.logger.warning(f"{maya}: lightmap missing at {path!r}; skipped.")
             else:

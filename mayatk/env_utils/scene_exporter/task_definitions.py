@@ -199,7 +199,7 @@ class _TaskDefinitionsMixin:
                     body="Drop the parts of a rig that only drove the animation — "
                     "controls, IK handles, up-vector locators, driver and proxy "
                     "joints, and the groups holding only those — from the written "
-                    "FBX, and so from the GLB built from it.",
+                    "file, whatever its format.",
                     notes=[
                         "The bake has already put their motion on the joints and "
                         "meshes they drove; in the file they draw nothing and "
@@ -210,7 +210,6 @@ class _TaskDefinitionsMixin:
                         "scene's own groups and locators are never touched — "
                         "only what a rig's graph names.",
                         "The scene is not changed; only the written file is.",
-                        "No effect on a USD export.",
                     ],
                 ),
                 "setChecked": True,

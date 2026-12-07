@@ -356,7 +356,7 @@ def _material_entry(bpy, mat, files, objects, images=None):
     Each map is stated by the channel it drives and how it reaches it (the
     output read, an inversion), its file spelled as ``_material_files`` spells
     one (on disk, a tile set by its first tile, in a form Maya opens); a map
-    whose image is not on disk is left out, and said in ``unread``. ``files``
+    whose image is not on disk names it as this scene does. ``files``
     are the images no map states: the Maya side places each by its name.
 
     Where the material cannot be read (pythontk is not importable) the entry is
@@ -396,9 +396,8 @@ def collect_texture_manifest(bpy):
     Principled BSDF's, ``props``: a carrier's own material model holds a color
     and little else); one with no image and no value to state is skipped, and
     the carrier's material stands. A material whose images are all off disk
-    has an entry with no file that says so in ``unread`` (a stated map's by
-    its channel, the rest in one line: ``MaterialReading.entry``), so the
-    Maya side warns BY NAME.
+    has an entry that names those its maps read, and says of the rest in one
+    ``unread`` line (``MaterialReading.entry``), so the Maya side warns BY NAME.
     """
     entries = []
     by_material = {}

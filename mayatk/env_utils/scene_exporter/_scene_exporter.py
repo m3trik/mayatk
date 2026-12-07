@@ -557,7 +557,7 @@ class SceneExporter(ptk.SceneExporterBase):
         )
         glb_only, create_glb_enabled, usd = run.glb_only, run.create_glb, run.usd
         verify_deliverables = run.verify_deliverables
-        drop_rig_apparatus = run.drop_rig_apparatus  # already off for a USD run
+        drop_rig_apparatus = run.drop_rig_apparatus
 
         # Resolve the export path. A {n} counter in the name takes the next
         # version among the files this format ships.
@@ -768,7 +768,7 @@ class SceneExporter(ptk.SceneExporterBase):
                 # request (see _emit_progress).
                 self._progress_cancellable = False
                 if usd:
-                    self._write_usd(fbx_write_path)
+                    self._write_usd(fbx_write_path, drop_rig_apparatus)
                 else:
                     from mayatk.env_utils.fbx_utils import FbxUtils
 
@@ -1130,7 +1130,7 @@ class SceneExporter(ptk.SceneExporterBase):
     #: relative to the layer where possible, unlike a scratch payload.
     USD_EXPORT_OPTIONS: Dict[str, Any] = UsdUtils.DELIVERABLE_EXPORT_OPTIONS
 
-    def _write_usd(self, usd_path: str) -> str:
+    def _write_usd(self, usd_path: str, drop_rig_apparatus: bool = False) -> str:
         """Write the current selection as the USD delivery at *usd_path* (the
         ``usd`` output format): one ``.usdz`` package, its records and its
         media inside (``ptk.UsdDelivery``).
@@ -1140,7 +1140,8 @@ class SceneExporter(ptk.SceneExporterBase):
         (:meth:`UsdUtils.sampling_frame_range` -- ``frameRange`` is a direct
         multiplier on export cost; a static export writes no time samples),
         over the playback range widened to cover the declared takes,
-        several exported roots under one root prim named after the file. The
+        several exported roots under one root prim named after the file, with
+        *drop_rig_apparatus* less what Exclude Rig Helpers drops. The
         package then states the records of the ``data_export`` carriers the
         write ships on one prim of that name over the layer
         (:meth:`_usd_records`; :meth:`UsdUtils.export` leaves the nodes
@@ -1194,9 +1195,12 @@ class SceneExporter(ptk.SceneExporterBase):
             single_root=True,
         )
         self.logger.info(f"USD layer written: {written}")
+        if drop_rig_apparatus:  # the nodes the scene's FBX ships, and no more
+            self._progress_step("Excluding rig helpers…")
+            FbxUtils.drop_rig_apparatus(written, selection, logger=self.logger)
         self._author_lod_variants(written, selection)
         # The record's materials over mayaUsd's own conversion (which drops a
-        # bump2d / aiNormalMap normal map); Maya keeps its UV set names: map1.
+        # bump2d / aiNormalMap normal map); its UV sets are st, st1 by their place.
         from mayatk.audio_utils._audio_utils import AudioUtils
         from mayatk.env_utils.material_records import MaterialRecords
 
@@ -1208,7 +1212,7 @@ class SceneExporter(ptk.SceneExporterBase):
             # each found as the file the scene uses, else where the delivery looks.
             return MaterialRecords.entries(selection), list(dirs) + EnvUtils.texture_search_dirs(), walk_root
 
-        self._state_usd_materials(written, ("map1",), read_inputs)
+        self._state_usd_materials(written, ("st",), read_inputs)
         # Every carrier the write ships, as an FBX would: one selected, or under
         # a selected node, the FBX shipping each selected node's whole subtree
         # (long paths: one at the scene's root has no parent in its path).

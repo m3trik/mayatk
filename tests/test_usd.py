@@ -84,6 +84,46 @@ class TestUsdExportImport(MayaTkTestCase):
             ["crate_matSG"],
         )
 
+    def test_a_shader_of_several_shading_groups_is_one_material(self):
+        """``mayaUSDExport`` writes a Material per shading group. Every one after the
+        first kept its group's name, which nothing knows it by, so the materials
+        record named none of them, and what they cover shipped with no surface. FBX
+        and GLB hold one material per shader.
+        A group that adds a displacement is another material. Fixed: 2026-12-07"""
+        from pxr import Usd, UsdShade
+
+        shader = cmds.shadingNode("standardSurface", asShader=True, name="crate_mat")
+
+        def group(name, members):
+            sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=name)
+            cmds.connectAttr(f"{shader}.outColor", f"{sg}.surfaceShader", force=True)
+            cmds.sets(members, edit=True, forceElement=sg)
+            return sg
+
+        cubes = [cmds.polyCube(name=f"usd_part_{i}")[0] for i in range(4)]
+        roots = [cmds.group(cubes[0], cubes[1], name="usd_moving"), cmds.group(cubes[2], cubes[3], name="usd_still")]
+        paths = cmds.ls(cubes, long=True)
+        group("crate_matSG", [paths[0]])
+        group("secondSG", [f"{paths[1]}.f[0:2]"])
+        group("thirdSG", [f"{paths[1]}.f[3:5]", paths[2]])
+        bumped = group("raisedSG", [paths[3]])
+        cmds.connectAttr(cmds.shadingNode("displacementShader", asShader=True) + ".displacement", f"{bumped}.displacementShader")
+        out = os.path.join(self.tempdir, "one_mat.usda")
+        UsdUtils.export(out, objects=roots)
+        stage = Usd.Stage.Open(out)
+        materials = {p.GetName(): p for p in stage.Traverse() if p.GetTypeName() == "Material"}
+        self.assertEqual(sorted(materials), ["crate_mat", "raisedSG"])
+        bound = {}
+        for prim in stage.Traverse():
+            targets = prim.GetRelationship("material:binding").GetTargets() if prim.HasRelationship("material:binding") else []
+            for target in targets:
+                self.assertTrue(UsdShade.Material(stage.GetPrimAtPath(target)).ComputeSurfaceSource()[0], str(target))
+                bound.setdefault(target.name, set()).add(prim.GetName())
+        self.assertEqual(bound.pop("raisedSG"), {"usd_part_3"})
+        self.assertEqual(list(bound), ["crate_mat"])
+        self.assertLessEqual({"usd_part_0", "usd_part_2"}, bound["crate_mat"])
+        self.assertEqual(len(bound["crate_mat"]), 4, "both halves of the split part as well")
+
     def test_namespaced_materials_rename_as_the_exporter_spells_them(self):
         """``ns:crate_matSG`` exports as ``ns_crate_matSG`` (the namespace sanitized,
         not stripped) -- the mapping must be spelled the same way to match; and two
@@ -231,6 +271,25 @@ class TestUsdExportImport(MayaTkTestCase):
             UsdUtils._DEFAULT_EXPORT_OPTIONS,
         ):
             self.assertIs(table.get("preserveUVSetNames"), True)
+
+    def test_a_deliverable_names_its_uv_sets_as_usds_readers_know_them(self):
+        """``st``, ``st1`` by the set's place: a reader that knows UV sets by those names alone (Unity's) read none of
+        a second set named ``lightmap``, so a delivered room was lit by no map (2026-12-07)."""
+        from pxr import Usd, UsdGeom
+
+        cube = cmds.polyCube(name="uv_room")[0]
+        cmds.polyUVSet(cube, copy=True, uvSet="map1", newUVSet="lightmap")
+        cmds.select(cube)
+        out = UsdUtils.export(
+            os.path.join(self.tempdir, "uv_room.usda"),
+            options=UsdUtils.DELIVERABLE_EXPORT_OPTIONS,
+            selection_only=True,
+            single_root=True,
+        )
+        stage = Usd.Stage.Open(out)
+        mesh = next(p for p in stage.Traverse() if p.GetTypeName() == "Mesh")
+        names = [v.GetPrimvarName() for v in UsdGeom.PrimvarsAPI(mesh).GetPrimvars() if v.GetTypeName().role == "TextureCoordinate"]
+        self.assertEqual(sorted(names), ["st", "st1"])
 
     def test_primary_uv_set_travels_by_name_and_invisible_prims_land_hidden(self):
         """Production pull 2026-08-22: a Blender layer landed every mesh on UV set
@@ -1636,6 +1695,40 @@ class TestSingleRoot(_AuthoredLayers):
             if UsdShade.MaterialBindingAPI(m).ComputeBoundMaterial()[0]
         ]
         return len(meshes), len(bound)
+
+    def test_a_skeleton_or_a_skinned_mesh_at_the_scenes_root_is_written(self):
+        """mayaUsd makes a parent of the skin the SkelRoot, and refused the
+        whole export where the scene's root holds it: a character beside its
+        joints, the commonest layout there is. The delivery's one root prim is
+        that parent. Added: 2026-12-06"""
+        from pxr import Usd
+
+        for grouped in ((), ("root_jnt",), ("body",)):
+            with self.subTest(grouped=grouped):
+                cmds.file(new=True, force=True)
+                root = cmds.joint(position=(0, 0, 0), name="root_jnt")
+                tip = cmds.joint(position=(0, 2, 0), name="tip_jnt")
+                body = cmds.polyCube(name="body", constructionHistory=False)[0]
+                cmds.skinCluster(root, tip, body, toSelectedBones=True)
+                for frame, angle in ((1, 0), (10, 45)):
+                    cmds.setKeyframe(tip, attribute="rotateZ", time=frame, value=angle)
+                for each in grouped:
+                    cmds.group(each, name=f"{each}_grp")
+                path = UsdUtils.export(
+                    os.path.join(self.tempdir, f"char{len(grouped)}{''.join(grouped)}.usdc"),
+                    objects=cmds.ls(assemblies=True, long=True)[-2:],
+                    options=dict(UsdUtils.DELIVERABLE_EXPORT_OPTIONS, frameRange=(1, 10)),
+                    single_root=True,
+                )
+                stage = Usd.Stage.Open(path)
+                roots = [str(p.GetPath()) for p in stage.GetPseudoRoot().GetChildren()]
+                name = os.path.splitext(os.path.basename(path))[0]
+                self.assertEqual(roots, [f"/{name}"])
+                self.assertEqual(stage.GetDefaultPrim().GetPath(), f"/{name}")
+                kinds = {p.GetName(): str(p.GetTypeName()) for p in stage.Traverse()}
+                self.assertEqual((kinds["root_jnt"], kinds["body"], kinds[name]), ("Skeleton", "Mesh", "SkelRoot"))
+                (skinned,) = [p for p in stage.Traverse() if p.GetName() == "body"]
+                self.assertTrue(skinned.GetAttribute("primvars:skel:jointIndices").HasAuthoredValue())
 
     def test_an_export_of_two_roots_is_kept_whole_through_a_reference(self):
         from pxr import Usd

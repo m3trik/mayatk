@@ -668,6 +668,34 @@ class TestDropRigApparatus(MayaTkTestCase):
         # Named, never deleted: the scene still has the rig that drove the bake.
         self.assertTrue(cmds.objExists("|rig|ctrl_GRP|ctrl"))
 
+    def test_a_written_usd_layer_loses_the_same_rig(self):
+        """A USD holds the nodes the same scene's FBX does: it shipped the
+        controls, locators and dead joints. Added: 2026-12-06"""
+        from mayatk.env_utils.usd import UsdUtils
+        from pxr import Usd
+
+        def nodes(path):
+            stage = Usd.Stage.Open(path)
+            return {p.GetName() for p in stage.TraverseAll()}
+
+        roots = ["skel_root", "body", "rig", "artist_null", "marker_loc"]
+        cmds.select(roots)
+        path = UsdUtils.export(
+            os.path.join(self.tempdir, "rigged.usdc"),
+            options=UsdUtils.DELIVERABLE_EXPORT_OPTIONS,
+            single_root=True,
+        )
+        before = nodes(path)
+        self.assertLessEqual({"rig", "ctrl", "up_loc", "driver_jnt"}, before)
+        report = FbxUtils.drop_rig_apparatus(path, cmds.ls(roots, long=True))
+        after = nodes(path)
+        self.assertTrue(
+            {"rig", "ctrl_GRP", "ctrl", "driver_jnt", "ik_curve", "up_loc", "aimed"}.isdisjoint(after),
+            sorted(after),
+        )
+        self.assertLessEqual({"skel_root", "body", "artist_null", "marker_loc"}, after)
+        self.assertGreater(report["models"], 0)
+
     def test_a_failure_keeps_the_file_and_never_raises(self):
         junk = os.path.join(self.tempdir, "not_an.fbx")
         with open(junk, "wb") as fh:
@@ -793,6 +821,40 @@ class TestFbxUtilsImport(MayaTkTestCase):
         self.assertIn("IMP_BOX", leaves)
         # Nothing leaked to the root namespace.
         self.assertFalse(cmds.ls("IMP_ROOT") or cmds.ls("IMP_BOX"))
+
+    def test_a_shared_mesh_brings_no_attribute_nobody_made(self):
+        """Maya's importer gives every node after the first that shares a mesh each
+        setting FBX keeps on a node as an attribute (124, Maya 2025 / FBX 2020.3.6).
+        The next file states them as a person's properties, and through Blender such
+        a part came back at the world's origin. A person's own attribute stays.
+        Added: 2026-12-07"""
+        group = cmds.group(empty=True, name="shared_grp")
+        first = cmds.parent(cmds.polyCube(name="shared_a")[0], group)[0]
+        second = cmds.instance(first, name="shared_b")[0]
+        cmds.setAttr(f"{second}.translate", 5, 0, 0)
+        cmds.addAttr(second, longName="part_number", dataType="string")
+        cmds.setAttr(f"{second}.part_number", "A-12", type="string")
+        path = os.path.join(self.tempdir, "shared.fbx")
+        FbxUtils.export(path, objects=[group], selection_only=True, options={"FBXExportInstances": True})
+
+        raw = None
+        for imported in (False, True):
+            cmds.file(new=True, force=True)
+            if imported:
+                FbxUtils.import_scene(path)
+            else:  # the plug-in alone, so the test fails if it stops doing this
+                mel.eval("FBXResetImport")
+                mel.eval("FBXImportMode -v add")
+                mel.eval('FBXImport -f "{}"'.format(path.replace(os.sep, "/")))
+                raw = {a for n in ("shared_a", "shared_b") for a in cmds.listAttr(n, userDefined=True) or []}
+        self.assertIn("InheritType", raw)
+        self.assertEqual(
+            [cmds.listAttr(n, userDefined=True) for n in ("shared_a", "shared_b")],
+            # The UV set in use, which a fresh mesh's node gets from the importer too.
+            [["currentUVSet"], ["currentUVSet", "part_number"]],
+        )
+        self.assertEqual(cmds.getAttr("shared_b.part_number"), "A-12")
+        self.assertEqual(cmds.xform("shared_b", query=True, worldSpace=True, translation=True), [5, 0, 0])
 
     def test_import_without_namespace_at_root(self):
         FbxUtils.import_scene(self.fbx_path)
@@ -2036,6 +2098,45 @@ class TestOffsetsFolded(MayaTkTestCase):
         (shipped,) = cmds.ls("carried_cube", long=True, type="transform")
         got = cmds.getAttr(f"{shipped}.worldMatrix[0]")
         self.assertLess(max(abs(a - b) for a, b in zip(world, got)), 1e-4)
+
+
+class TestAWriteShipsTheMeshDrawn(MayaTkTestCase):
+    """Maya's plug-in writes a node's first mesh shape. An edit's input is a hidden
+    mesh that instancing or unparenting can leave before the drawn one, and the part
+    shipped as it was before the edit. Fixed: 2026-12-07."""
+
+    def test_history_listed_first_ships_the_drawn_mesh_and_is_put_back(self):
+        part = cmds.polyCube(name="edited", constructionHistory=False)[0]
+        cmds.polyExtrudeFacet(f"{part}.f[0]", localTranslateZ=1)
+        child = cmds.parent(cmds.group(empty=True, name="held"), part)[0]
+        drawn = cmds.listRelatives(part, shapes=True, noIntermediate=True)[0]
+        cmds.reorder(f"{part}|{drawn}", back=True)
+        order = cmds.listRelatives(part, children=True)
+        self.assertNotEqual(order[0], drawn)
+        points = cmds.polyEvaluate(drawn, vertex=True)
+        store = ptk.TempArtifacts("fbx_drawn_mesh", policy="scoped")
+        self.addCleanup(store.cleanup)
+        path = FbxUtils.export(store.path(extension=".fbx"), objects=[part])
+        self.assertEqual(cmds.listRelatives(part, children=True), order)
+        self.assertIn(child, order)
+        cmds.file(new=True, force=True)
+        FbxUtils.import_scene(path)
+        self.assertEqual(cmds.polyEvaluate("edited", vertex=True), points)
+
+    def test_a_mesh_that_cannot_be_put_back_hides_neither_the_writes_error_nor_the_others(self):
+        parts = []
+        for name in ("edited_a", "edited_b"):
+            part = cmds.polyCube(name=name, constructionHistory=False)[0]
+            cmds.polyExtrudeFacet(f"{part}.f[0]", localTranslateZ=1)
+            drawn = cmds.listRelatives(part, shapes=True, noIntermediate=True)[0]
+            cmds.reorder(f"{part}|{drawn}", back=True)
+            parts.append(part)
+        order = cmds.listRelatives("edited_b", children=True)
+        with self.assertRaisesRegex(RuntimeError, "the write's own"):
+            with FbxUtils._drawn_meshes_first(parts):
+                cmds.delete("edited_a")
+                raise RuntimeError("the write's own")
+        self.assertEqual(cmds.listRelatives("edited_b", children=True), order)
 
 
 class TestAShotlessTakeDeclaresWhatItHolds(MayaTkTestCase):
