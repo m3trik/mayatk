@@ -2,6 +2,7 @@
 
 ## 2026
 - **2026-12-07 -- Changed: a delivered USD holds one material per shader, and its UV sets are `st`, `st1` (`env_utils/usd.py` `UsdUtils.name_materials_after_shaders`, `DELIVERABLE_EXPORT_OPTIONS`).** mayaUsd writes one per shading group, so a shader worn by several parts came as several materials, one of them alone under its name; they are one now, as in an FBX. A second UV set kept its own name, which Unity's importer knows no set by. Transfers keep the scene's UV set names. Tests: `tests/test_usd.py`, `test_scene_exporter.py`.
+- **2026-12-07 -- Fixed: an animated USD's first frame is the animation's (`env_utils/usd.py` `UsdUtils.export`).** A value set over a driven channel and never keyed lasts until the time changes, a saved file opens with it, and mayaUsd writes the frame the scene stands on without setting it: a part of a real rig was 130 degrees round on that frame alone. Tests: `tests/test_usd.py` `test_a_pose_never_keyed_is_in_no_frame`.
 - **2026-12-07 -- Fixed, from the review of the sends.**
   - A send states what the screen hides by a display layer, an override or the shape alone.
   - A collection excluded from Blender's view layer is brought in hidden, not left out.

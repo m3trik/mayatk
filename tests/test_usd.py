@@ -967,6 +967,30 @@ class TestSampledExport(MayaTkTestCase):
     #: pull diffed sample for sample).
     PROVEN_MAYAUSD = "0.30.0"
 
+    def test_a_pose_never_keyed_is_in_no_frame(self):
+        """A value set over a driven channel and never keyed shows until the time
+        changes, and a saved file opens with it. mayaUsd writes its first frame
+        without a change of time where the scene stands on it, so a real rig's part
+        was written 130 degrees round on that frame alone (2026-12-07)."""
+        from pxr import Usd, UsdGeom
+
+        cube = cmds.polyCube(name="driven_part")[0]
+        for frame, value in ((1, 0.0), (30, 29.0)):
+            cmds.setKeyframe(cube, attribute="translateX", time=frame, value=value, itt="linear", ott="linear")
+        cmds.currentTime(1)
+        for flags in ({}, {"staticSingleSample": True}):  # the split export, and one pass
+            cmds.setAttr(cube + ".translateX", 50.0)
+            path = os.path.join(self.out, "posed.usd")
+            UsdUtils.export(
+                path,
+                options=dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, frameRange=self.FRAMES, **flags),
+                selection_only=False,
+            )
+            stage = Usd.Stage.Open(path)
+            part = UsdGeom.Xformable(next(p for p in stage.Traverse() if p.GetName() == "driven_part"))
+            across = [part.GetLocalTransformation(t).ExtractTranslation()[0] for t in (1, 2, 30)]
+            self.assertEqual([round(x, 4) for x in across], [0.0, 1.0, 29.0], flags)
+
     def test_the_visibility_rule_was_proven_on_the_loaded_mayausd(self):
         """A tripwire, not a feature test: the restated visibility writer can only
         be checked at the first frame, and a prim it misses whose first value

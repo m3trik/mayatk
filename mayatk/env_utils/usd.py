@@ -818,10 +818,12 @@ class UsdUtils(ptk.HelpMixin):
         opts = dict(opts)
         if opts.get("exportBlendShapes") and not cmds.ls(type="blendShape"):
             opts["exportBlendShapes"] = False
-        if opts.get("frameRange") and cls._sampled_export(
-            file_path, selection_only, opts, prune_static
-        ):
-            return None
+        if opts.get("frameRange"):
+            # A value set over a driven channel and never keyed lasts until the time
+            # is set, and mayaUsd does not set the frame the scene stands on.
+            cmds.currentTime(cmds.currentTime(query=True), update=True)
+            if cls._sampled_export(file_path, selection_only, opts, prune_static):
+                return None
         return cls._mayausd(file_path, selection_only, opts)
 
     @staticmethod
