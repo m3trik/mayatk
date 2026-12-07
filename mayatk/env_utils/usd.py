@@ -382,6 +382,7 @@ class UsdUtils(ptk.HelpMixin):
             tmp_layer = store.path(extension=".usda")
             try:
                 cls._maya_usd_export(tmp_layer, selection_only, opts, prune_static)
+                cls._drop_locator_shapes(tmp_layer, shipped, opts)
                 if material_names == "shader":
                     cls.name_materials_after_shaders(tmp_layer)
                 cls._state_lights(tmp_layer, shipped, opts, file_path)
@@ -396,6 +397,7 @@ class UsdUtils(ptk.HelpMixin):
             return result
 
         cls._maya_usd_export(file_path, selection_only, opts, prune_static)
+        cls._drop_locator_shapes(file_path, shipped, opts)
         if material_names == "shader":
             cls.name_materials_after_shaders(file_path)
         cls._state_lights(file_path, shipped, opts)
@@ -403,6 +405,36 @@ class UsdUtils(ptk.HelpMixin):
             cls.single_root(file_path)
         logger.info(f"Exported USD: {file_path}")
         return file_path
+
+    @classmethod
+    def _drop_locator_shapes(cls, layer_path: str, nodes: Optional[List[str]], opts: Dict[str, Any]) -> None:
+        """Take the prim mayaUsd writes for a locator's shape out of the layer
+        at *layer_path*, for the locators of *nodes* (None: the scene).
+
+        USD has no locator, so a shape that is not merged into its transform
+        (the transform has another child) is an ``Xform`` holding nothing: an
+        empty object under every pivot in each importer, where the scene's FBX
+        has none. Not mayaUsd's ``filterTypes``: it takes a type with those it
+        is the base of, and Arnold's lights are locators (measured on 0.30).
+        """
+        from pxr import Sdf
+
+        found = cmds.ls(*([nodes] if nodes is not None else []), type="locator", long=True) or []
+        shapes = [s for s in found if cmds.nodeType(s) == "locator"]
+        layer = Sdf.Layer.FindOrOpen(str(layer_path)) if shapes else None
+        if layer is None:
+            return
+        dropped = False
+        for transform in dict.fromkeys(s.rsplit("|", 1)[0] for s in shapes):
+            children = cmds.listRelatives(transform, children=True, fullPath=True) or []
+            if len(children) == 1 and opts.get("mergeTransformAndShape", True):
+                continue  # merged: the prim is the transform's own
+            spec = layer.GetPrimAtPath(cls.light_prim_path(transform, opts))
+            if spec and not spec.properties and not spec.nameChildren:
+                del spec.nameParent.nameChildren[spec.name]
+                dropped = True
+        if dropped:
+            layer.Save()
 
     @classmethod
     def _state_lights(

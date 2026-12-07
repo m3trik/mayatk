@@ -1157,12 +1157,14 @@ class SceneExporter(ptk.SceneExporterBase):
         # each shot's range (OPENUSD_TAKES), so the samples hold it whole.
         try:
             declared = FbxUtils.declared_takes()
+            # With no shot, the range the records of its one take count from.
+            window = None if declared else FbxUtils._take_window(ptk.ExportContext(animated=True))
         except Exception as error:  # noqa: BLE001 -- a sampling probe never fails the write
             self.logger.warning(
                 f"USD: the shots' takes could not be read ({error}): no shot "
                 "widens the frames sampled or has its range stated."
             )
-            declared = []
+            declared, window = [], None
         frame_range = UsdUtils.sampling_frame_range(selection, declared)
         if frame_range:
             options.setdefault("frameRange", frame_range)
@@ -1225,6 +1227,7 @@ class SceneExporter(ptk.SceneExporterBase):
             search_dirs=dirs,
             walk_root=walk_root,
             track_files=AudioUtils.track_files,
+            take_window=window,
             logger=self.logger,
         )["path"]
 

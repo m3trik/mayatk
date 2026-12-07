@@ -1,6 +1,10 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-06 -- Fixed: a USD of a scene with no shots played its effects and sounds late (`env_utils/scene_exporter/_scene_exporter.py` `_write_usd`).** The stage states the playback range its records count from (pythontk's `UsdDelivery.package(take_window=)`), not the frames that move alone.
+  - Tests: `tests/test_scene_exporter.py` `test_a_shotless_usd_plays_its_effects_on_the_frames_the_scene_does`, failed first.
+- **2026-12-06 -- Fixed: a USD held an empty object under every locator with children (`env_utils/usd.py` `UsdUtils.export`, new `_drop_locator_shapes`).** mayaUsd writes a locator's shape as an empty Xform; a production course had 40.
+  - Tests: `tests/test_usd.py` `test_a_locator_is_its_transform_and_no_empty_object_under_it`, failed first.
 - **2026-12-06 -- Fixed: an object fading in stayed hidden in an FBX until its fade ended (pythontk's `FbxMedia.state_presence`, in the export's finish).** The exported `Visibility` is stated from the opacity itself; the scene's mirrored `visibility` keys are the viewport's and no delivery reads them.
   - Removed: `OpacityAttributeMode.fade_windows` and the `windows` argument of `sync_visibility_from_opacity` (a moved-names row): they thinned the mirror for an importer that rebuilt a fade from it, which is gone.
   - Tests: pythontk's `StatePresenceTestCase`; the RenderEffects sample exported again.

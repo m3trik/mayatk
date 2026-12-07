@@ -7751,6 +7751,37 @@ class TestTexturePathPipeline(MayaTkTestCase):
         names = {prim.GetName() for prim in stage.Traverse()}
         self.assertIn(self.cube.split("|")[-1], names)
 
+    def test_a_shotless_usd_plays_its_effects_on_the_frames_the_scene_does(self):
+        """The layer samples only the frames that move (10-20) and the records count
+        from the playback range (1-30): the stage stated the samples' range, so every
+        effect and cue landed 9 frames late of its own. Added: 2026-12-06"""
+        try:
+            cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+            from pxr import Usd
+        except Exception:  # noqa: BLE001
+            self.skipTest("mayaUsdPlugin not available")
+        cmds.playbackOptions(min=1, max=30, ast=1, aet=30)
+        cmds.setKeyframe(self.cube, attribute="translateX", time=10, value=0)
+        cmds.setKeyframe(self.cube, attribute="translateX", time=20, value=5)
+        cmds.addAttr(self.cube, longName="opacity", attributeType="double", min=0, max=1, defaultValue=1, keyable=True)
+        for frame, value in ((12, 1.0), (18, 0.0)):
+            cmds.setKeyframe(self.cube, attribute="opacity", time=frame, value=value)
+        cmds.keyTangent(f"{self.cube}.opacity", inTangentType="linear", outTangentType="linear")
+        self.assertTrue(
+            self.exporter.perform_export(
+                export_dir=self.temp_dir,
+                objects=[self.cube],
+                output_name="usd_window",
+                tasks={"output_format": "usd", "export_data_node": True},
+            )
+        )
+        stage = Usd.Stage.Open(self.exporter.export_path)
+        self.assertEqual((stage.GetStartTimeCode(), stage.GetEndTimeCode()), (1, 30))
+        name = self.cube.split("|")[-1]
+        (cube,) = [p for p in stage.Traverse() if p.GetName() == name and p.HasAttribute("visibility")]
+        shown = cube.GetAttribute("visibility")
+        self.assertEqual([shown.Get(f) for f in (1, 12, 17, 18, 30)], ["inherited"] * 3 + ["invisible"] * 2)
+
     def test_a_usd_deliverable_of_several_roots_stands_under_one_root_prim(self):
         """A stage referencing a file receives its default prim alone: two
         exported roots sharing a material arrived as one mesh with no material

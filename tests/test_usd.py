@@ -339,6 +339,22 @@ class TestUsdExportStatesTheScene(MayaTkTestCase):
         self.assertEqual(len(DataNodes.get_export_nodes()), 2)
         return group
 
+    def test_a_locator_is_its_transform_and_no_empty_object_under_it(self):
+        """USD has no locator: mayaUsd wrote its shape as an empty Xform beside the
+        transform's children, an empty object under each pivot of a real delivery in
+        every importer (40 of them), where its FBX has none. Added: 2026-12-06"""
+        pin = cmds.spaceLocator(name="pin")[0]
+        cmds.parent(cmds.polyCube(name="cube")[0], pin)
+        cmds.spaceLocator(name="alone")
+        for name in ("loc.usda", "loc.usdz"):
+            with self.subTest(name):
+                cmds.select([pin, "alone"])
+                prims = self._prims(UsdUtils.export(os.path.join(self.tempdir, name)))
+                self.assertEqual(
+                    [p for p in prims if p.rsplit("/", 1)[-1] in ("pin", "cube", "alone", "pinShape", "aloneShape")],
+                    ["/alone", "/pin", "/pin/cube"],
+                )
+
     def test_a_selected_carrier_is_left_out_of_every_container(self):
         from mayatk.node_utils.data_nodes import DataNodes
 
