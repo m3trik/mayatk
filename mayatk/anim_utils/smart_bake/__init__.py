@@ -1,6 +1,5 @@
 # !/usr/bin/python
 # coding=utf-8
-"""
-Direct import is not necessary or wanted.
-Modules are lazy loaded and their exposure is defined in the package's root level main __init__.
+"""Smart Bake: animation analyzed and baked before export (``SmartBake``), and the session that keeps what it changed,
+so a restore undoes it (``BakeSessionStore``).
 """

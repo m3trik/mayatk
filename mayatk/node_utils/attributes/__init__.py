@@ -1,6 +1,5 @@
 # !/usr/bin/python
 # coding=utf-8
-"""
-Direct import is not necessary or wanted.
-Modules are lazy loaded and their exposure is defined in the package's root level main __init__.
+"""Attributes: read, set, templated and kept as presets (``Attributes``, ``AttributeTemplate``, ``Preset``);
+:mod:`.channels` (``Channels``) queries, filters, classifies and edits a node's channels for a channel panel.
 """

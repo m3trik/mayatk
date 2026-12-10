@@ -1,9 +1,10 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Instancing utilities for Maya.
+"""The Auto Instancer: geometrically identical meshes made instances of one (``AutoInstancer``).
 
-All classes are lazy-loaded via mayatk root package.
-Import from mayatk directly: from mayatk import CoreUtils, MeshDiagnostics, etc.
+- ``GeometryMatcher``: shells compared and matched; ``AssemblyReconstructor``: a combined mesh separated into its
+  repeated assemblies and reassembled.
+- ``instancing_strategy``: pythontk's instancing engine, at its mayatk path.
 """
 
 # Lazy-loaded via parent package - no explicit imports needed

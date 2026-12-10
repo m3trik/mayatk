@@ -1,6 +1,19 @@
 # !/usr/bin/python
 # coding=utf-8
-"""
-Direct import is not necessary or wanted.
-Modules are lazy loaded and their exposure is defined in the package's root level main __init__.
+"""Scene Exporter, FBX and USD, ``MayaConnection``, scene files, workspace, namespace sandbox, references,
+hierarchy sync, the Blender and Unity bridges, the live WebXR preview.
+
+- ``EnvUtils``: the scene file and its settings (units, frame rate).
+- ``FbxUtils``, ``UsdUtils``: FBX's MEL commands and options, and USD through Maya's ``mayaUsd``, with
+  ``upstream_patches`` (the mayaUsd defects corrected) and ``UsdJointTrees``.
+- ``NamespaceSandbox``: a file imported into a namespace of its own, for analysis, and cleared.
+- ``WorkspaceManager``, ``WorkspaceMap``: workspaces, and Maya's adapter for pythontk's workspace map.
+- ``MaterialRecords``, ``MayaExportMixin``: the ``materials`` record's producer, and the export hooks the hand-off
+  bridges share.
+- ``WebXrPreview``: the selection pushed to a live browser preview.
+- ``MayaConnection``, ``MayaSceneFiles``: Maya reached for tests (a command port or standalone), and the ``maya``
+  operation host the tooling runs.
+- ``DevTools``, ``ScriptConsole``: Maya's environment searched, and its Script Editor output mirrored.
+- :mod:`.blender_bridge`, :mod:`.unity_bridge`, :mod:`.scene_exporter`, :mod:`.hierarchy_sync`,
+  :mod:`.reference_manager`: the hand-offs, the export, the hierarchy diff, and references.
 """

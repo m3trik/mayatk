@@ -1,9 +1,9 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Transform utilities for Maya.
+"""Transforms, reversible freeze, pivots, matrices, pivot watcher.
 
-All classes are lazy-loaded via mayatk root package.
-Import from mayatk directly: from mayatk import XformUtils, Matrices
+Transforms: ``XformUtils``, the public index of mayatk's transform operations (freezing, pivots, measuring and placing,
+the stored-transform record), with ``Matrices`` for matrix math and ``PivotWatcher`` for pivot changes as they happen.
 """
 
 # Lazy-loaded via parent package - no explicit imports needed

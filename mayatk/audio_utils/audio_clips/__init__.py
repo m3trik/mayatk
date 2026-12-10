@@ -1,6 +1,3 @@
 # !/usr/bin/python
 # coding=utf-8
-"""
-Direct import is not necessary or wanted.
-Modules are lazy loaded and their exposure is defined in the package's root level main __init__.
-"""
+"""``AudioClips``: the scene's audio events, managed scene-wide, a thin facade over :mod:`mayatk.audio_utils`."""

@@ -1,9 +1,9 @@
 # !/usr/bin/python
 # coding=utf-8
-"""NURBS utilities for Maya.
+"""NURBS surfaces, ``ImageTracer``, curve to tube.
 
-All classes are lazy-loaded via mayatk root package.
-Import from mayatk directly: from mayatk import NurbsUtils, ImageTracer
+NURBS: curves lofted, revolved and measured (``NurbsUtils``), a tube swept along a curve (``CurveToTube``), and images
+traced into curves and meshes (``ImageTracer``).
 """
 
 # Lazy-loaded via parent package - no explicit imports needed

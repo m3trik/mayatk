@@ -1,6 +1,16 @@
 # !/usr/bin/python
 # coding=utf-8
-"""
-Direct import is not necessary or wanted.
-Modules are lazy loaded and their exposure is defined in the package's root level main __init__.
+"""``GameShader``, shader converter, Arnold preview, render effects (per-object opacity and highlight), shader
+templates, emissive groups, the Marmoset and Substance bridges.
+
+- ``MatUtils``: assignment, queries, duplicates, opacity, shading networks, texture files and paths, each in its
+  internal module.
+- ``GameShader``, ``ShaderConverter``, ``ShaderAttributeMap``: game shader networks built from texture maps, materials
+  retyped to an exportable PBR shader, each channel's attribute per shader.
+- ``MatUpdater``, ``TexturePathEditor``, ``MatManifest``, ``MatSnapshot``: materials updated with new textures,
+  texture paths repaired, the material-to-texture manifest, a material's state kept and restored.
+- ``TextureBaker``, ``EmissiveGroups``, ``BakeSet``: a shaded surface baked to a texture, emissive groups, the bake sets.
+- ``ArnoldBridge``: Arnold's render bridge.
+- :mod:`.marmoset_bridge`, :mod:`.substance_bridge`, :mod:`.shader_templates`, :mod:`.render_opacity`,
+  :mod:`.image_to_plane`: the Toolbag and Painter bridges, shader templates, render effects, images on planes.
 """

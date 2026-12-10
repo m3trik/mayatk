@@ -1,9 +1,12 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Lighting utilities for Maya.
+"""Lightmap Baker, light rigs, light layer baker, HDR manager, lights from geometry.
 
-All classes are lazy-loaded via mayatk root package.
-Import from mayatk directly: from mayatk import LightUtils
+- ``LightRig``: named light rigs saved, swapped and restored.
+- ``LightStatements``: Maya's read and build of pythontk's ``LightStatement``.
+- ``LightLayerBaker``: each light of a rig baked alone, for a look match.
+- ``HdrManager``: Arnold's HDR environment.
+- :mod:`.lightmap_baker`: lightmaps baked for game engines.
 """
 
 # Lazy-loaded via parent package - no explicit imports needed

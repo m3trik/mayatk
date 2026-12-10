@@ -1,6 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
-"""
-Direct import is not necessary or wanted.
-Modules are lazy loaded and their exposure is defined in the package's root level main __init__.
+"""Nodes, attributes, deformer-safe history, the Channels engine, scene data nodes.
+
+Nodes: types and relations queried (``NodeUtils``), and the scene store (``DataNodes``, two carrier nodes behind
+pythontk's ``SceneStoreBase``); :mod:`.attributes` for attributes.
 """

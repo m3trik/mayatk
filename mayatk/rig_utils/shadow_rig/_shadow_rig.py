@@ -196,10 +196,10 @@ class ShadowRig(ptk.LoggingMixin):
 
     #: Rig types, in the order the panel lists them -- the record's
     #: (``ptk.ShadowRecord.RIG_TYPES``). ``projected`` draws one
-    #: silhouette the expression re-places; ``horizon`` adds a coverage-aware
-    #: horizon map (``pythontk.ShadowHorizon``) the engine samples per frame
-    #: so the outline follows a runtime light — see
-    #: ``mayatk/docs/shadow_rig_morphing.md``.
+    #: silhouette the expression re-places; ``horizon`` adds a height-field
+    #: map (``pythontk.ShadowHorizon``) the engine marches per frame so the
+    #: outline follows a runtime light — see
+    #: ``pythontk/docs/reference/formats/shadow_planes.md``.
     RIG_TYPES = ptk.ShadowRecord.RIG_TYPES
     _TYPE_ATTR = "shadowRigType"
     #: The engine places the quad from the source node at runtime while this
@@ -2716,7 +2716,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
     @classmethod
     def plane_record(cls, plane):
         """One plane's ``shadows`` v4 record (the engine contract in
-        ``mayatk/docs/shadow_rig_morphing.md``), every length in meters: the
+        ``pythontk/docs/reference/formats/shadow_planes.md``), every length in meters: the
         join key, the source and contact nodes the engine reads at runtime,
         the projection model's inputs and the canvas it places, the fade's
         terms (the source's ramp ``ptk.ShadowRecord.SOURCE_RAMP``, which the

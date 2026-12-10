@@ -8,7 +8,7 @@ in the scene; a **deliverable** record rides every export.
 | Part | Where | What it decides |
 |---|---|---|
 | **The declaration** | `ptk.SceneRecords` ([`scene_records.py`](https://github.com/m3trik/pythontk/blob/main/pythontk/core_utils/engines/scene_export/scene_records.py)) | a record's key, scope, version, kind, owner, readers and description -- once, for both DCCs, the GLB build and the Unity importers |
-| **The store** | `mtk.DataNodes` (this page) / `btk.DataNodes` ([Blender](https://github.com/m3trik/blendertk/blob/main/docs/data_nodes.md)) | where a record's text lives -- strings only |
+| **The store** | `mtk.DataNodes` (this page) / `btk.DataNodes` ([Blender](https://github.com/m3trik/blendertk/blob/main/docs/reference/data_nodes.md)) | where a record's text lives -- strings only |
 | **The producers** | `FbxUtils.PRODUCERS` (one row per deliverable per DCC) | how a deliverable is computed from the live scene -- returned, never written |
 
 Encoding, the version envelope, tolerant decoding and clear-on-empty belong to
@@ -56,8 +56,7 @@ data_export                transform, name + channels locked,   DELIVERABLE -- r
 Both nodes are created on demand **outside the undo queue** (a tool's undo
 would otherwise delete the carrier with every record written since).
 `keepAlive` is a permanent input: Maya deletes a `network` node whose only
-input's source goes (cutting an audio track's last key once took every record
-with it). Names are locked, nodes are not; `ensure_export` heals a plain
+input's source goes, and every record with it. Names are locked, nodes are not; `ensure_export` heals a plain
 `data_export` to the full protection set, so *Optimize Scene Size* never
 deletes it. The scene's carrier is the root-level `data_export`: one under a
 group is a grouped module's own, as a referenced module keeps its own
@@ -78,7 +77,7 @@ one write and is cleared after it. *Reads*: the records its producer reads.
 *Crosses*: what another scene's copy becomes beside this one's
 ([Crossing into another scene](#crossing-into-another-scene)). Every
 deliverable's fields, in the FBX and the GLB:
-[`DELIVERABLE_FORMAT.md`](https://github.com/m3trik/pythontk/blob/main/pythontk/core_utils/engines/scene_export/DELIVERABLE_FORMAT.md).
+[`deliverable_format.md`](https://github.com/m3trik/pythontk/blob/main/docs/reference/formats/deliverable_format.md).
 
 <!-- scene-records:begin -->
 **`data_export`** -- the deliverable records:
@@ -168,7 +167,7 @@ sounds inside. Each record is JSON text on the `data_export` prim, in the
 attribute `userProperties:<key>` (the namespace hosts show as custom
 properties), and the note is the root layer's `customLayerData.handoff`. What
 USD states in its own terms is written so as well (a shot's frames are the
-stage's time codes); the USD column of `DELIVERABLE_FORMAT.md` says what each
+stage's time codes); the USD column of `deliverable_format.md` says what each
 record carries there.
 
 Nothing rides beside any file. The Scene Exporter keeps its own record of each
@@ -244,7 +243,7 @@ save stamps every `""` with the file it writes.
 
 **Files written since the last save.** The same save hook, after the
 re-spelling, commits `ptk.PendingFiles`: a tool that writes files the saved
-scene reads (the Lightmap Baker, [Saved with the scene](lightmap_baker.md#saved-with-the-scene))
+scene reads (the [Lightmap Baker](https://github.com/m3trik/tentacle/blob/main/docs/tools/lightmap_baker.md))
 writes them to a session folder, and the save of the open scene moves the ones
 it still reads home -- a Save As whose source is still on disk without
 writing over a file the source reads. An autosave or a `.ma` export is a copy
@@ -299,7 +298,7 @@ deleted). The carrier's non-record attributes -- an audio track's keyed enum
    `portable=True` to ride a hand-off, `paths=True` for path values. State kept
    beside it? One `DataNodes.OWNERS` row per DCC.
 4. **Read by Unity?** Add `"unity"` to `consumers`, then, in unitytk (its
-   [feature guide](https://github.com/m3trik/unitytk/blob/main/docs/parts/feature.md)):
+   [feature guide](https://github.com/m3trik/unitytk/blob/main/docs/design/feature.md)):
    the record's key on its line in `Core/UnitytkRecords.cs`, naming the importer
    that reads it (`// channel → <Importer>`); the importer's gate is the kernel's
    one (`Imports.IsDelivery(assetPath)`), and past it the feature acts when its
@@ -307,33 +306,39 @@ deleted). The carrier's non-record attributes -- an audio track's keyed enum
    `data_export` GameObject; a GLB's or a USDZ's is read from the file itself --
    see [unitytk's package README](https://github.com/m3trik/unitytk/blob/main/com.m3trik.unitytk/README.md).
 5. Run `python m3trik/scripts/sync_scene_records.py`: these tables,
-   `DELIVERABLE_FORMAT.md`, the generated JS and C# readers, and the gates
+   `deliverable_format.md`, the generated JS and C# readers, and the gates
    (Unity's channels, the two DCCs' producer tables).
 
-> See **[shot_export_unity.md](shot_export_unity.md)** for the Shots → FBX →
-> Unity contract (the clip-name join, the C# reader, coexistence with Audio).
+## The API
 
-## API quick reference
+`api.describe` gives each signature.
 
 | Member | Purpose |
 |---|---|
-| `ptk.SceneRecords.<RECORD>` | the declaration (`.key`, `.scope`, `.version`, `.kind`); `.load(DataNodes, default)`, `.save(DataNodes, payload)`, `.make(payload)`, `.is_present(DataNodes)`, `.clear(DataNodes)` |
-| `FbxUtils.publish_authored({spec: payload})` | commit records in hand (authoring time), `handoff` restamped; no stager runs |
-| `FbxUtils.publish(ctx=None, only=None)` | assemble every producer's record and commit once; returns the `ptk.ExportSnapshot` |
-| `FbxUtils.export_context(mode=PIPELINE, **decisions)` | a context with this scene's provenance; decisions `rendering`, `scope` |
-| `FbxUtils.export_prepared(ctx=None, only=None, stagers=None)` / `stage(names=None)` | the bracket: stage, publish (given a context or `only`), finish after the block; `stage` alone runs every `prepare` now |
-| `FbxUtils.enable_export_producer(spec)` / `register_export_stager(name, prepare, finish)` | the session opt-ins |
-| `FbxUtils.finish_deliverable(file_path, glb=None)` | the finishing passes on a written FBX |
-| `DataNodes.read` / `write` / `remove` / `values` / `discard_if_empty` | the store contract (`ptk.SceneStoreBase`), per scope; a falsy `text` clears and never creates |
-| `DataNodes.dump(decode=True)` / `format_dump()` / `dump_export_nodes()` | what the two carriers hold, by carrier; every deliverable carrier, by node |
-| `DataNodes.ensure_internal()` / `ensure_export()` | get-or-create each node (idempotent, healing) |
-| `DataNodes.get_internal_node(create=True)` / `get_export_node(create=True)` / `get_export_nodes()` | resolve a carrier (`create=False`: never create); the plural is for shipping |
-| `DataNodes.transfer_sections(spell, objects)` / `receive_sections(manifest, resolve=None, **adapters)` | the portable records as hand-off sections, and landing them |
-| `DataNodes.carriers_in(namespace)` / `merge_plan(carriers)` / `merge_carriers(carriers, rename=None)` / `discard_carriers(carriers)` | another scene's carriers: find them, preview a merge, merge or drop them |
-| `DataNodes.project_root()` / `rebase_paths(old, new)` / `install_path_rebase()` / `writer_stamp()` / `written_here(stamp)` | path spelling and writer stamps |
-| `DataNodes.OWNERS` | record key -> the DCC class keeping state beside it (its crossing hooks) |
+| `ptk.SceneRecords.<RECORD>` | the declaration (`key`, `scope`, `version`, `kind`); `load`, `save`, `make`, `is_present`, `clear` |
+| `FbxUtils.publish_authored` | commit records in hand (authoring time), `handoff` restamped; no stager runs |
+| `FbxUtils.publish` | assemble every producer's record and commit once; returns the `ptk.ExportSnapshot` |
+| `FbxUtils.export_context` | a context with this scene's provenance; decisions `rendering`, `scope` |
+| `FbxUtils.export_prepared`, `stage` | the bracket: stage, publish, finish after the block; `stage` alone runs every `prepare` now |
+| `FbxUtils.enable_export_producer`, `register_export_stager` | the session opt-ins |
+| `FbxUtils.finish_deliverable` | the finishing passes on a written FBX |
+| `DataNodes.read`, `write`, `remove`, `values`, `discard_if_empty` | the store contract (`ptk.SceneStoreBase`), per scope; an empty text clears and never creates |
+| `DataNodes.dump`, `format_dump`, `dump_export_nodes` | what the two carriers hold, by carrier; every deliverable carrier, by node |
+| `DataNodes.ensure_internal`, `ensure_export` | get or create each node (idempotent, healing) |
+| `DataNodes.get_internal_node`, `get_export_node`, `get_export_nodes` | resolve a carrier (`create=False`: never create); the plural is for shipping |
+| `DataNodes.transfer_sections`, `receive_sections` | the portable records as hand-off sections, and landing them |
+| `DataNodes.carriers_in`, `merge_plan`, `merge_carriers`, `discard_carriers` | another scene's carriers: find them, preview a merge, merge or drop them |
+| `DataNodes.project_root`, `rebase_paths`, `install_path_rebase`, `writer_stamp`, `written_here` | path spelling and writer stamps |
+| `DataNodes.OWNERS` | record key to the DCC class keeping state beside it (its crossing hooks) |
 
-Legacy: pre-`DataNodes` audio carriers and the single-enum `audio_trigger`
-schema migrate through `mayatk.audio_utils.migrate.migrate_legacy_triggers`; a
-record still stored as a retired `mirror_attr` proxy pair is healed on its
-next write (a plain attribute replaces it), clear or remove (both dropped).
+Older carriers heal on their own: pre-`DataNodes` audio carriers and the single-enum `audio_trigger` schema migrate
+through `mayatk.audio_utils.migrate.migrate_legacy_triggers`; a record stored as a `mirror_attr` proxy pair is healed
+on its next write (a plain attribute replaces it), clear or remove (both dropped).
+
+## Links
+
+- [Shots to Unity](shot_export_unity.md): the clip-name join, the C# reader, and how the clips share a take with audio.
+- [The deliverable format](https://github.com/m3trik/pythontk/blob/main/docs/reference/formats/deliverable_format.md): every
+  deliverable record's fields, in each file.
+- [blendertk's data nodes](https://github.com/m3trik/blendertk/blob/main/docs/reference/data_nodes.md): what differs
+  in Blender.

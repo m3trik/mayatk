@@ -2,7 +2,7 @@
 
 Every feature of both packages, by package, as the front pages' tables list them. blendertk mirrors mayatk by name, so one row serves both; Hosts says where a feature lives in one only.
 
-**Nav**: [← mayatk](../README.md) · [User guide](../USER_GUIDE.md) · [blendertk](https://github.com/m3trik/blendertk/blob/main/docs/README.md) · [blendertk's user guide](https://github.com/m3trik/blendertk/blob/main/docs/USER_GUIDE.md) · [Structure map](https://github.com/m3trik/blendertk/blob/main/docs/STRUCTURE.md)
+**Nav**: [← mayatk](../README.md) · [User guide](../USER_GUIDE.md) · [blendertk](https://github.com/m3trik/blendertk/blob/main/docs/README.md) · [blendertk's user guide](https://github.com/m3trik/blendertk/blob/main/docs/USER_GUIDE.md) · [Structure map](https://github.com/m3trik/blendertk/blob/main/docs/design/structure.md)
 
 A feature's name links to its guide, where one exists; each guide covers both hosts. Signatures are read live: `api_describe`, or `help()`.
 
@@ -10,8 +10,8 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 
 | Feature | Hosts | What it does |
 |---|---|---|
-| [Shot Sequencer](../shot_sequencer.md) | both | Edits shots on one timeline: define, slide, resize, split, merge, pad and respace them, each object's keys rippling with its shot and the gaps held; each edit is one undo step, written back to the scene |
-| [Shot Manifest](../shot_manifest.md) | both | Builds the scene's shots from a procedure's build sheet (a CSV or a Google Sheets link), one per step with its objects, fades and highlights keyed; Build brings them back in line without touching an animator's keys |
+| [Shot Sequencer](https://github.com/m3trik/tentacle/blob/main/docs/tools/shot_sequencer.md) | both | Edits shots on one timeline: define, slide, resize, split, merge, pad and respace them, each object's keys rippling with its shot and the gaps held; each edit is one undo step, written back to the scene |
+| [Shot Manifest](https://github.com/m3trik/tentacle/blob/main/docs/tools/shot_manifest.md) | both | Builds the scene's shots from a procedure's build sheet (a CSV or a Google Sheets link), one per step with its objects, fades and highlights keyed; Build brings them back in line without touching an animator's keys |
 | Shot store and detection | both | The one shot model the sequencer, the manifest and the exporter read, kept in the scene and out of every export; shots found from the animation or from selected keys |
 | [Smart Bake](../USER_GUIDE.md#smart-bake) | both | Finds what drives each channel (constraints, driven keys, expressions, IK, motion paths; in Blender drivers and driven shape keys too) and bakes only that, over the drivers' own range; Restore takes it back, after a reopen too |
 | World-fit bake | Maya | Reparents nodes and keys the transforms that reproduce their sampled world matrices, so a sheared chain exports as plain translate, rotate and scale |
@@ -122,11 +122,11 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 
 | Feature | Hosts | What it does |
 |---|---|---|
-| [Scene Exporter](../scene_exporter.md) | both | Exports through tasks and checks: a failed check stops the run before a file is written, what a target needs is changed for the file only and put back, each target a preset |
-| FBX, [shots in Unity](../shot_export_unity.md) | both | FBX with presets, each shot a named take Unity imports as a clip, media embedded, the scene's records in its user properties |
+| [Scene Exporter](https://github.com/m3trik/tentacle/blob/main/docs/tools/scene_exporter.md) | both | Exports through tasks and checks: a failed check stops the run before a file is written, what a target needs is changed for the file only and put back, each target a preset |
+| FBX, [shots in Unity](shot_export_unity.md) | both | FBX with presets, each shot a named take Unity imports as a clip, media embedded, the scene's records in its user properties |
 | GLB and USD | both | GLB (from the checked FBX in Maya, Blender's own writer in Blender) and USD, with the same verbs on both hosts |
 | [Maya and Blender bridges](https://github.com/m3trik/blendertk/blob/main/docs/USER_GUIDE.md#the-maya-bridge) | both | Sends the selection to the other app, writes its native scene with no window, imports its scenes, and carries the rig (rebuilt where it can be), the lights and the scene's settings; Maya also imports glTF with no Blender |
-| [WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/webxr_preview.md) | both | The selection in a browser or headset tab that swaps on each push, built by the exporter's own GLB pipeline |
+| [WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/reference/webxr_preview.md) | both | The selection in a browser or headset tab that swaps on each push, built by the exporter's own GLB pipeline |
 | Unity bridge | both | The exporter's checked delivery handed to a Unity project through the Unity Scripts app |
 | Hierarchy Sync | both | Diffs a scene against a reference and repairs it: stubs, quarantine, renames, reparents, objects pulled in fresh; each repair one undo step |
 | Scene-data sidecar | both | The record written beside each export, versioned and compared the same on both hosts |
@@ -145,9 +145,9 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 
 | Feature | Hosts | What it does |
 |---|---|---|
-| [Lightmap Baker](../lightmap_baker.md) | both | Real lightmaps (Arnold in Maya, Cycles in Blender) on a second UV set, the material untouched; moving parts left out, only what changed re-baked, a reflection probe captured, each map wired for Unity and the web |
+| [Lightmap Baker](https://github.com/m3trik/tentacle/blob/main/docs/tools/lightmap_baker.md) | both | Real lightmaps (Arnold in Maya, Cycles in Blender) on a second UV set, the material untouched; moving parts left out, only what changed re-baked, a reflection probe captured, each map wired for Unity and the web |
 | Lightmap records | both | The markers and manifest a bake leaves, and the files they name repaired, renamed or relocated, each one undo step |
-| [Light Rig](../light_rig.md) | both | Named light rigs saved, applied, swapped and restored, each light kept in UsdLux's terms so a rig lands as saved in any scene, in either app |
+| [Light Rig](https://github.com/m3trik/tentacle/blob/main/docs/tools/light_rig.md) | both | Named light rigs saved, applied, swapped and restored, each light kept in UsdLux's terms so a rig lands as saved in any scene, in either app |
 | Light statements | both | Lights read as host-neutral statements, and built from them |
 | HDR Manager | both | The scene's HDR environment: map, intensity, exposure, rotation, backdrop, resolution |
 | Lights from geometry | both | A real area light per light-fixture mesh, yours to edit; Maya re-fits placement and keeps your intensity and color |
@@ -159,7 +159,7 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 | Feature | Hosts | What it does |
 |---|---|---|
 | Game Shader | both | A PBR network built from a texture set by map type: StingrayPBS, Standard Surface or OpenPBR in Maya, Principled in Blender, per engine profile |
-| [Emissive groups](../emissive_groups.md) | both | Keyable glow for a group of faces, which wear a copy of their material made for the group, the base untouched |
+| [Emissive groups](https://github.com/m3trik/tentacle/blob/main/docs/tools/emissive_groups.md) | both | Keyable glow for a group of faces, which wear a copy of their material made for the group, the base untouched |
 | Render effects | both | Keyable opacity and highlight per object, carried to the engines, the authored material never duplicated |
 | Material Updater | both | A material's textures reprocessed (format, size, optimization) and the materials rewired to the results |
 | Texture Path Editor | both | Every texture with its path: relocate, respell, find and copy, rename, fix lightmap paths, each one undo step |
@@ -181,7 +181,7 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 
 | Feature | Hosts | What it does |
 |---|---|---|
-| [Scene data nodes](../data_nodes.md) | both | Tool data kept in the scene: a private record no export carries, and a deliverable record that rides every export |
+| [Scene data nodes](data_nodes.md) | both | Tool data kept in the scene: a private record no export carries, and a deliverable record that rides every export |
 | Channels | both | The Channels panel's engine: shared attributes, connections, values, keys, locks and freezes |
 | Instances | both | Finds, creates and breaks instances; an instanced shape edited without moving its siblings |
 | Node queries | both | Types, parents, children, shapes, sets (collections in Blender), locks, a selection summary |
@@ -209,9 +209,9 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 
 | Feature | Hosts | What it does |
 |---|---|---|
-| [Articulated Rig](../articulated_rig.md) | both | A prop of rigid parts rigged from how they touch (hinge, swivel, ball, slide), each control keyed in its joint's angle, with an IK end control and a grab tool; edits keep the animation |
+| [Articulated Rig](https://github.com/m3trik/tentacle/blob/main/docs/tools/articulated_rig.md) | both | A prop of rigid parts rigged from how they touch (hinge, swivel, ball, slide), each control keyed in its joint's angle, with an IK end control and a grab tool; edits keep the animation |
 | Tube rig | both | Hoses, cables, pistons and tails rigged by strategy, the rig recorded so it is found after a restart |
-| [Shadow rig](../shadow_rig_morphing.md) | both | The target's projected shadow on a ground plane that follows a light, for Unity and WebXR |
+| [Shadow rig](https://github.com/m3trik/tentacle/blob/main/docs/tools/shadow_rig.md) | both | The target's projected shadow on a ground plane that follows a light, for Unity and WebXR |
 | Wheel, telescope rigs | both | Wheels that roll with their control's travel; segments that telescope between two handles |
 | Rig transfer | both | A rig read into a host-neutral graph and rebuilt in the other app where it can be, the rest baked; nothing that drives the scene is skipped |
 | Controls, locators, space switches | both | Control shapes from presets, objects under zeroed locators, switch attributes driving constraints |
@@ -239,7 +239,7 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 
 | Feature | Hosts | What it does |
 |---|---|---|
-| [Texture Combine](../texture_combine.md) | both | Several materials into one atlas and one material, in place; the originals recorded, so a combine restores exactly or re-reads into the same layout |
+| [Texture Combine](https://github.com/m3trik/tentacle/blob/main/docs/tools/texture_combine.md) | both | Several materials into one atlas and one material, in place; the originals recorded, so a combine restores exactly or re-reads into the same layout |
 | Texture Transfer | both | Textures moved between UV layouts by texel remap: no rays, no bake |
 | Unwrap and unfold | both | Auto-unwrap (hard surface or organic), unfold along seams, cylinder and tube unwraps, with what blocked reported |
 | Packing | both | Shells packed into UDIM tiles without re-cutting, under one no-overlap check, as one undo step |
