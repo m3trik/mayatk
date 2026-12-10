@@ -381,7 +381,7 @@ point with the bake's own settings, written beside the maps as
   placed for a group of receivers -- the room's shell keeps the probe as
   captured -- in the GLB and the FBX alike, reading them at the export
   (`LightmapRecords.highlight_lights`; the record holds no light list). The
-  GLB carries no light; the FBX keeps the native lights its writer writes
+  GLB and the FBX carry the lights they were exported with, and the web viewer leaves a file's own lights off over its bake
   ([Highlights](https://github.com/m3trik/pythontk/blob/main/docs/webxr_preview.md#highlights-the-bakes-lights-drawn-into-the-probe)).
   They are the lights the bake used, as the bake record holds them: a light
   Include Scene Lighting left out gets no highlight, and a hidden one Include
@@ -427,7 +427,7 @@ those.
 The Preset combo is uitk's preset template:
 
 - **Save** (the disk icon) stores the current settings under a name you type.
-- The **⋯** menu renames, deletes, or opens the preset folder.
+- The **menu button** renames, deletes, or opens the preset folder.
 - A **\*** after the name means a setting has changed since the preset loaded.
 - The built-ins (**preview**, **mobile**, **desktop**, **hero**) are italic
   and read-only.

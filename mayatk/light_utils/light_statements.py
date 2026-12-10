@@ -27,6 +27,7 @@ management, unclamped; the build sets it in the scene's rendering space.
 What a statement cannot hold, and what a build cannot make, is said by name.
 """
 
+import logging
 import math
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -695,6 +696,95 @@ class _LightStatementsInternal(object):
                 "Maya does not hold; they were not built."
             )
         return notices
+
+    # ------------------------------------------------------------- written files
+    @staticmethod
+    def _animated(transform: str) -> bool:
+        """Whether something upstream of *transform*'s light shape changes
+        with time (a time curve, an expression, the time node): its statement
+        may move. Its whole history is read: a key on an animation layer
+        reaches the light through a blend node, one on a utility node's input
+        through that node, and a driven key moves only with a keyed driver
+        (measured on Maya 2025); ``cmds.keyframe`` lists no curve of an
+        Arnold control, which is no keyable channel (MtoA 5.4). A layer's
+        curves count while it can move the value: a muted layer, or one whose
+        weight is 0, each with no input, holds them still."""
+        shape = (cmds.listRelatives(transform, shapes=True, fullPath=True) or [None])[0]
+        if not shape:
+            return False
+        history = cmds.listHistory(shape) or []
+        # The time curves are ``AnimUtils.TIME_CURVE_TYPES``, a layer above this one.
+        timed = ["animCurveTA", "animCurveTL", "animCurveTT", "animCurveTU", "expression", "time"]
+        moving = set(cmds.ls(history, type=timed) or [])
+        for layer in cmds.ls(history, type="animLayer") if moving else ():
+
+            def held(attr: str, still: float) -> bool:
+                plug = f"{layer}.{attr}"
+                return cmds.getAttr(plug) == still and not cmds.listConnections(plug, source=True, destination=False)
+
+            if held("mute", True) or held("weight", 0.0):  # its curves and its own keys
+                moving -= set(cmds.animLayer(layer, query=True, animCurves=True) or [])
+                moving -= set(cmds.listConnections(layer, source=True, destination=False) or [])
+        return bool(moving)
+
+    @classmethod
+    def _file_entries(
+        cls, nodes: Optional[Union[str, Iterable[str]]] = None
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]]]:
+        """The entries a pass over a file Maya's FBX writer wrote joins its
+        lights by (``ptk.MeshConvert.state_fbx_lights``): each light under
+        *nodes* (a write's DAG nodes, what is under them included; default
+        every light of the scene) :meth:`read` states, keyed by its DAG path
+        root to node, each name with its namespace, which is the path the
+        writer gives its node (a selection's ancestors included), once per
+        instance (the writer gives each its own light: measured on Maya
+        2025); none hidden (a file states every light it holds).
+
+        Returns:
+            tuple: ``(entries, refused)``: the entries, and ``{name: the
+            read's notices}`` for each light the read states nothing of.
+        """
+        from mayatk.light_utils._light_utils import LightUtils
+
+        scope = None
+        if nodes is not None:
+            nodes = [nodes] if isinstance(nodes, str) else list(nodes)
+            # Guarded: an empty list makes ``ls`` list every node.
+            scope = set(cmds.ls(nodes, dag=True, long=True) or []) if nodes else set()
+        entries: List[Dict[str, Any]] = []
+        refused: Dict[str, List[str]] = {}
+        for shape in LightUtils.all_lights():
+            leaf = shape.rsplit("|", 1)[-1]
+            for transform in cmds.listRelatives(shape, allParents=True, fullPath=True) or []:
+                if scope is not None and not scope & {transform, f"{transform}|{leaf}"}:
+                    continue
+                pairs, notices = cls.read([transform])
+                if pairs:
+                    path = transform.strip("|").split("|")
+                    entries.append(ptk.LightTransfer.entry(path, pairs[0][1]))
+                else:
+                    refused[transform.rsplit("|", 1)[-1]] = notices
+        return entries, refused
+
+    @classmethod
+    def _name_animated(cls, form: str, stated: Iterable[str], logger=None) -> List[str]:
+        """Name, once on *logger* under the file's *form* (``"FBX"``), each
+        light of *stated* (the DAG paths a pass over a written file reports
+        stated) whose shape the scene keys or drives (:meth:`_animated`).
+        Maya's FBX writer keys a light's intensity and color, and the pass
+        leaves a light the file animates as written, so one it stated moves
+        by what the writer keys none of (an Arnold control: exposure, color
+        temperature; measured 2026-12-08), and the file states it at the
+        scene's frame. Returns the names."""
+        names = [cls._name(path) for path in stated if cmds.objExists(path) and cls._animated(path)]
+        if names:
+            (logger or logging.getLogger(__name__)).info(
+                "%s: %s animated, stated at frame %g (its writer keys none of what animates it).",
+                form,
+                ", ".join(names),
+                cmds.currentTime(query=True),
+            )
+        return names
 
 
 

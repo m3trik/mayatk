@@ -6,8 +6,8 @@ Each entry maps a placeholder token (e.g. ``__APPLY_UNIT_SCALE__``) to a widget 
 scans the selected template for these tokens, shows only the matching widgets, and substitutes the
 user values into the template before launching Blender (via :func:`StrUtils.replace_delimited`).
 
-Export-affecting knobs (``CARRIER`` / ``INCLUDE_MATERIALS`` / ``EMBED_TEXTURES`` /
-``TRIANGULATE`` / ``INCLUDE_ANIMATION``) are read by :class:`BlenderBridge` to configure the
+Export-affecting knobs (``CARRIER`` / ``INCLUDE_MATERIALS`` / ``TRIANGULATE`` /
+``INCLUDE_ANIMATION``) are read by :class:`BlenderBridge` to configure the
 Maya-side export (FBX or USD per ``CARRIER``);
 import-affecting knobs (``APPLY_UNIT_SCALE`` / ``INCLUDE_ANIMATION`` / ``CLEAR_SCENE`` /
 ``FRAME_VIEW``) are substituted into the Blender import template. Each template references the
@@ -42,16 +42,9 @@ PARAMS: "dict[str, AttributeSpec]" = {
         kind="bool",
         default=DEFAULTS["INCLUDE_MATERIALS"],
         tooltip=(
-            "Carry materials/shading across. When off, the selection is exported with only\n"
-            "the default shader (materials stripped Maya-side); geometry only."
+            "Carry the materials across; Blender's read this scene's own texture files.\n"
+            "Off sends the geometry alone."
         ),
-    ),
-    "EMBED_TEXTURES": AttributeSpec(
-        key="EMBED_TEXTURES",
-        label="Embed Textures",
-        kind="bool",
-        default=DEFAULTS["EMBED_TEXTURES"],
-        tooltip="Embed the texture files inside the FBX so Blender resolves the maps.",
     ),
     "APPLY_UNIT_SCALE": AttributeSpec(
         key="APPLY_UNIT_SCALE",
@@ -82,9 +75,9 @@ PARAMS: "dict[str, AttributeSpec]" = {
             "A send carries the lights INSIDE the sent hierarchy; the bake carries every\n"
             "scene light while Include Scene Lighting is on.\n"
             "Turn it off for a pure asset hand-off where Blender does its own lighting.\n\n"
-            "The lights travel as DATA beside the FBX, not inside it: an FBX light crashes\n"
-            "Blender 5.1's importer outright, and FBX cannot represent Arnold lights at\n"
-            "any version. Point / spot / directional / area — including aiAreaLight — all\n"
+            "Each light travels as data in the file's header, in USD's light terms, not as\n"
+            "an FBX light: those crash Blender 5.1's importer, and FBX cannot represent\n"
+            "Arnold's at any version. Point / spot / directional / area — including aiAreaLight — all\n"
             "come across. Ambient and volume lights have no Cycles equivalent and are\n"
             "skipped; a StingrayPBS IBL is not a light object at all, so use Environment\n"
             "HDRI for that."
@@ -101,8 +94,8 @@ PARAMS: "dict[str, AttributeSpec]" = {
             "memberships, markers, locked gaps and the samples planted on shot bounds)\n"
             "and the Emissive Groups (slots, defaults, face membership) -- rebuilt 1:1 on\n"
             "the far side.\n\n"
-            "Neither FBX nor USD can hold them, so they travel as data beside the file\n"
-            "(the same manifest the materials and lights ride). Memberships are scoped to\n"
+            "FBX and USD have no place of their own for them, so they travel as data in\n"
+            "the file's header (with the materials and lights). Memberships are scoped to\n"
             "what is sent; the shots themselves always cross. A scene that already has\n"
             "shots or groups gains the sent ones beside its own instead of losing them,\n"
             "and anything renamed or re-slotted on the way is named in the log.\n\n"

@@ -28,7 +28,7 @@ it predates curve support and keeps its name for compatibility.
 import os
 import bisect
 from contextlib import contextmanager
-from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 try:
     import maya.cmds as cmds
@@ -1880,9 +1880,11 @@ class SkinUtils(ptk.HelpMixin):
                 joints do not move: only their axes are relabeled (a constant
                 ``R`` folded into the fitted keys), and each skinCluster's
                 ``bindPreMatrix`` moves by ``R^-1`` so the deformation is
-                untouched. Axis-aligned by construction, which permutes a diagonal
-                scale instead of shearing it. Declined, with a warning, for a skin
-                whose ``bindPreMatrix`` is driven.
+                untouched, and what hangs on the joint (a clip on a hose) is
+                fitted to its new axes, standing where it stood
+                (:meth:`_hung_on`). Axis-aligned by construction, which permutes a
+                diagonal scale instead of shearing it. Declined, with a warning,
+                for a skin whose ``bindPreMatrix`` is driven.
             root_parent: Where the root joint lives. ``"ancestor"``: under the
                 first skinned mesh's parent, so the skeleton rides exactly what the
                 un-pinned mesh rides -- what mayaUsd's SkelRoot placement and
@@ -1914,6 +1916,8 @@ class SkinUtils(ptk.HelpMixin):
         if skin_clusters is None:
             skin_clusters = cmds.ls(type="skinCluster") or []
         skins: List[Tuple[str, List[str], List[str]]] = []
+        for sc in [str(sc) for sc in ptk.make_iterable(skin_clusters)]:
+            cls._off_own_joints(sc)
         for sc in ptk.make_iterable(skin_clusters):
             sc = str(sc)
             shapes = [
@@ -1998,7 +2002,9 @@ class SkinUtils(ptk.HelpMixin):
                     orient.update({path: rotation for path, _, _, _ in plan})
             plans.append((root, group["meshes"], plan))
         every = [entry for _, _, plan in plans for entry in plan]
-        rows = WorldFitBake.sample_locals(every, frames, orient=orient or None)
+        hung = cls._hung_on(orient, {path for path, _, _, _ in every})
+        joints = {path: uuid for path, uuid, _, _ in every}
+        rows = WorldFitBake.sample_locals(every + hung, frames, orient=orient or None)
         # The joints are keyed next; what drove them must not be found again.
         # Held as handles, not names: the census has to run before the
         # reparents, and a handle parented under an influence that moves is
@@ -2036,10 +2042,59 @@ class SkinUtils(ptk.HelpMixin):
                 for mesh in meshes:
                     cls._unpin_skinned_mesh(mesh)
             result[root] = placed
+        turned = {path for placed in result.values() for path in placed}
+        for path, uuid, joint, _ in hung:
+            node = (cmds.ls(uuid, long=True) or [None])[0]
+            target = (cmds.ls(joints[joint], long=True) or [None])[0]
+            if not node or target not in turned:
+                continue
+            fitted = rows[(path, joint)]
+            still = all(abs(a - b) < 1e-6 for row in fitted for a, b in zip(row, fitted[0]))
+            try:
+                WorldFitBake.bake_node(node, target, frames, fitted, reparent=False, keys=not still)
+            except RuntimeError as error:
+                cmds.warning(f"flatten_influences: {node} is off its joint ({error}).")
         stale += CoreUtils.resolve_handles(handles)
         if stale:
             cmds.delete(stale)
         return result
+
+    @staticmethod
+    def _hung_on(
+        joints: Iterable[str], influences: Iterable[str]
+    ) -> List[Tuple[str, str, str, bool]]:
+        """What hangs on *joints* and follows them, no influence itself, as entries of a
+        ``WorldFitBake`` plan: ``(path, UUID, the joint, False)``. Not what rides a joint to
+        drive it (a constraint, an IK effector or handle), nor a node that ignores its
+        parent."""
+        joints, influences = list(joints), set(influences)
+        children = (cmds.listRelatives(joints, children=True, type="transform", fullPath=True) or []) if joints else []
+        out = []
+        for child in dict.fromkeys(children):
+            kinds = cmds.nodeType(child, inherited=True) or []
+            if child in influences or {"constraint", "ikEffector", "ikHandle"}.intersection(kinds):
+                continue
+            if cmds.getAttr(f"{child}.inheritsTransform"):
+                out.append((child, cmds.ls(child, uuid=True)[0], child.rsplit("|", 1)[0], False))
+        return out
+
+    @classmethod
+    def _off_own_joints(cls, skin_cluster: str) -> None:
+        """Move each mesh of *skin_cluster* that is parented under one of its influences beside the
+        topmost of them, its own channels as they are: its skeleton is to stand on what it rides, which
+        cannot be a joint of that skeleton."""
+        influences = set(cls.get_influences(skin_cluster, long_names=True))
+        for shape in cmds.ls(cmds.skinCluster(skin_cluster, query=True, geometry=True) or [], type="mesh", long=True):
+            names = shape.split("|")[:-1]
+            above = ["|".join(names[:i]) for i in range(2, len(names))]
+            joint = next((p for p in above if p in influences), None)
+            if joint is None:
+                continue
+            mesh, home = "|".join(names), joint.rpartition("|")[0]
+            try:
+                cmds.parent(mesh, home, relative=True) if home else cmds.parent(mesh, world=True, relative=True)
+            except RuntimeError as error:
+                cmds.warning(f"flatten_influences: {mesh} stays under its own joint ({error}).")
 
     #: Proper rotations whose SECOND row is the named joint-local axis: the
     #: constant that re-frames a joint so its bone runs down +Y, which is the axis

@@ -369,8 +369,8 @@ class ArnoldBridge(ptk.LoggingMixin, _ArnoldBridgeInternal):
         if not weight:
             return plug
         owner, _, real = weight[0].partition(".")
-        entry = ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.get(cmds.nodeType(owner))
-        return weight[0] if entry and entry[0] == real else plug
+        attr = ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.get(cmds.nodeType(owner))
+        return weight[0] if attr and attr == real else plug
 
     @classmethod
     def unrenderable_materials(cls) -> List[str]:
@@ -741,8 +741,10 @@ class ArnoldBridge(ptk.LoggingMixin, _ArnoldBridgeInternal):
         material was dimmed after its bridge was built, and the bake lit what
         the export no longer showed. Idempotent, so a bridge built before the
         link gets it when :meth:`add` passes it again; a gain something else
-        drives keeps its driver. A gate weight (on or off) and an emission no
-        map drives keep a copy, taken at the build (*copy*) and never again.
+        drives keeps its driver. A weight in another unit (a luminance in
+        nits, :meth:`ShaderAttributeMap.emission_weight_scale`) and an
+        emission no map drives keep a copy of the weight, taken at the build
+        (*copy*) and never again.
         Returns True when it made the link. An authored bridge with no
         ``emission`` (an ``aiFlat``, a mix) is left as it is.
         """
@@ -758,13 +760,14 @@ class ArnoldBridge(ptk.LoggingMixin, _ArnoldBridgeInternal):
         )
         node = src[0].split(".")[0] if src else None
         gain = f"{node}.alphaGain" if node else ""
-        entry = ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.get(cmds.nodeType(material))
-        weight_plug = f"{material}.{entry[0]}" if entry else ""
+        material_type = cmds.nodeType(material)
+        attr = ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.get(material_type)
+        weight_plug = f"{material}.{attr}" if attr else ""
         if (
             gain
             and cmds.objExists(gain)
-            and entry
-            and entry[1] == "multiply"
+            and attr
+            and ShaderAttributeMap.emission_weight_scale(material_type) == 1.0
             and cmds.objExists(weight_plug)
         ):
             if cmds.listConnections(gain, source=True, destination=False):

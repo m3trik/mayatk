@@ -24,7 +24,7 @@ self-contained (mesh UV2 samples it directly, any engine); an atlas
 additionally carries one scaleOffset rect per object -- per INSTANCE -- on the
 marker, applied at sample time (Unity ``lightmapScaleOffset`` / glTF
 ``KHR_texture_transform``). A small manifest rides the FBX on the shared
-``data_export`` carrier (no sidecar file); in Unity, the unitytk package's
+``data_export`` carrier (no sidecar file); in Unity, a records-aware
 Lightmaps importer reads it and binds the *native* lightmap slots.
 
 :meth:`LightmapBaker.bake` is the whole workflow, the same one the panel runs:
@@ -1715,8 +1715,7 @@ class LightmapBaker(ptk.LoggingMixin):
         would reflect the room on its side. Written beside the bake's maps as
         ``<scene>_Probe.exr`` and recorded (:meth:`LightmapRecords.commit_probe`);
         the lightmap manifest carries it into the GLB
-        (``ptk.MeshConvert.apply_glb_lightmaps``) and Unity (unitytk's
-        ``Lightmaps.Apply``).
+        (``ptk.MeshConvert.apply_glb_lightmaps``) and Unity.
 
         Parameters:
             maps: ``{object: map path}`` this bake wrote; the probe lands in the

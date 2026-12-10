@@ -27,32 +27,18 @@ class _TaskDataMixin:
     The base of each phase mixin (``_task_scene``, ``_task_textures``,
     ``_task_animation``, ``_task_checks``): the run's modes, the markers one
     task leaves for a later one, the caches derived from the export set, and
-    what a task and its paired check judge through: the texture-pass resolvers
-    (container, size clamp, assessment) and the orig-shape faults.
+    what a task and its paired check judge through (the orig-shape faults).
+    What names no Maya is ``ptk.SceneTasksBase``'s, which the manager is.
     """
 
-    #: The modes of the run in flight -- adopted by :meth:`begin_run` from
-    #: what ``perform_export`` parsed (``ptk.ExportRun.from_tasks``). A
-    #: manager driven directly reads the defaults: no deliverable path, an
-    #: FBX run, every pass at its off / staged setting.
-    run: ptk.ExportRun = ptk.ExportRun()
-
     # Markers one task leaves for a later one (or for the post-write API),
-    # declared with the value a fresh run has and reset by begin_run -- never
+    # declared with the value a fresh run has and reset by _reset_run -- never
     # as a side effect of assigning ``objects``, which tasks do mid-run.
-    #: The scene records ``export_data_node`` published this run (``None`` until
-    #: a task publishes; ``apply_declared_takes`` publishes when none did).
-    _scene_snapshot: Optional[Any] = None  # the ptk.ExportSnapshot this run published
     #: ``check_hierarchy_vs_existing_fbx`` ran this run, so the sidecar write
     #: rolls its baseline forward.
     _hierarchy_check_ran: bool = False
     #: The diff that check found, for the sidecar to record.
     _hierarchy_last_diff: Optional[Dict[str, Any]] = None
-    #: The frame spans claimed through ``_require_range_coverage``, which
-    #: ``set_bake_animation_range`` widens to cover.
-    _required_range_coverage: Optional[Tuple[float, float]] = None
-    #: The delivery-only-container note's once-per-run throttle.
-    _delivery_only_clamp_said: bool = False
     #: The workspace ``set_workspace`` switched AWAY from -- the one the run
     #: hands back after the write. None when no switch was staged. A path edit
     #: kept past the run must resolve in this one, not the switched one.
@@ -90,60 +76,15 @@ class _TaskDataMixin:
     #: ``drop`` the levels the write leaves out. None: no level-named node.
     #: Per-run.
     _lod_plan: Optional[Dict[str, Any]] = None
-    _assess_cache: Dict[tuple, Any]
+    #: The lights this run's deliverables draw as highlights, read at the
+    #: first (``_highlight_lights``).
+    _highlight_lights_read: Optional[List[Dict[str, Any]]] = None
 
-    # -- report lines a plain logger can carry ------------------------------
-    # A TaskManager driven directly takes any logger, and the toolkit's report
-    # extras (links, grouped listings) exist only on a LoggerExt-patched one:
-    # called unguarded, they raised AttributeError the moment a task or check
-    # had something to report. Each falls back to plain text instead.
-
-    def _log_link(self, text: str, action: str, **params: str) -> str:
-        """``logger.log_link`` where the logger builds links, else plain text:
-        *text*, with the file a link would open."""
-        build = getattr(self.logger, "log_link", None)
-        if build is not None:
-            return build(text, action, **params)
-        return f"{text}: {params['filepath']}" if "filepath" in params else text
-
-    def _log_group(self, title: str, items: List[str]) -> None:
-        """``logger.log_group`` where the logger has it, else ONE plain INFO
-        record: *title*, then each item on its own indented line."""
-        group = getattr(self.logger, "log_group", None)
-        if group is not None:
-            group(title, items)
-        else:
-            self.logger.info("\n".join([title, *(f"  {item}" for item in items)]))
-
-    @property
-    def export_path(self) -> str:
-        """The deliverable this run writes (``run.export_path``).
-
-        Empty for a manager driven directly, which every reader treats as
-        "nothing durable to stage beside".
-        """
-        return self.run.export_path
-
-    def begin_run(self, run: ptk.ExportRun) -> None:
-        """Adopt *run*'s modes and reset every per-run marker -- the ONE reset.
-
-        ``perform_export`` calls this after resolving the output path and
-        before seeding the export set, so a run with no task checked still
-        starts clean: left standing, a previous run's claimed frame spans
-        would widen this run's bake range.
-        """
-        self.run = run
-        self._scene_snapshot = None
+    def _reset_run(self) -> None:
+        """Reset this host's per-run markers (``SceneTasksBase.begin_run``)."""
         self._hierarchy_check_ran = False
         self._hierarchy_last_diff = None
-        # The lightmap manifest this run's GLB build corrected to what the GLB
-        # ships (``GlbPipeline.build``'s report), for the scene's record.
-        self._glb_lightmap_manifest = None
-        # The lights this run's deliverables draw as highlights, read at the
-        # first (``_highlight_lights``).
         self._highlight_lights_read = None
-        self._required_range_coverage = None
-        self._delivery_only_clamp_said = False
         self._home_workspace = None
         self._bake_session_id = None
         self._bake_override_layer = None
@@ -156,103 +97,11 @@ class _TaskDataMixin:
         self._invalidate_material_caches()
         self._invalidate_keyframe_cache()
 
-    def _scene_safe_output_type(self, path: str, template: str) -> Optional[str]:
-        """The container the optimization pass may write for *path* under
-        *template* — clamped to what a scene file node can read.
-
-        A template's per-map-type :class:`~pythontk.OutputSpec` can name a
-        delivery-only container (:attr:`~pythontk.ImgUtils.DELIVERY_ONLY_FORMATS`
-        — KTX2, WebP) that the DCC viewport cannot display and no FBX importer
-        reads — those stay with the GLB texture pass
-        (:meth:`pythontk.ExportRun.glb_texture_params`). Returns the source's own extension to pin
-        the container in that case, None otherwise (an explicit ``output_type``
-        outranks the profile's, so None lets the profile drive).
-        """
-        map_type = ptk.MapFactory.resolve_map_type(path, key=True)
-        spec_ext = (
-            (ptk.OutputTemplates.resolve(map_type, template).ext or "")
-            .lower()
-            .lstrip(".")
-        )
-        if spec_ext in ptk.ImgUtils.DELIVERY_ONLY_FORMATS:
-            return self._source_container(path)
-        return None
-
-    @staticmethod
-    def _source_container(path: str) -> Optional[str]:
-        """*path*'s own container — what "keep what the scene can already read"
-        resolves to, for both the template and the Texture File Type dial."""
-        return os.path.splitext(path)[1].lower().lstrip(".") or None
-
-    def _resolved_output_type(
-        self, path: str, template: Optional[str]
-    ) -> Optional[str]:
-        """The container the optimization pass writes for *path*.
-
-        Binds the per-run ``run.texture_file_type`` mode (the Texture File Type
-        combo, stamped by ``perform_export`` — never a dispatched task) to the
-        shared rule: :meth:`pythontk.OutputTemplates.resolve_selection` owns
-        "a concrete container outranks the profile's template", so naming a
-        file type here writes every map as that, while the template still
-        supplies the budget and bit depth. Falsy (Original) defers to
-        :meth:`_scene_safe_output_type` — the template's own per-map-type
-        container, clamped to what a scene file node can read.
-
-        Distinct from :meth:`pythontk.ExportRun.glb_texture_params`, which reads the same dial for
-        the converted ``.glb``'s embedded copies; this is the container the
-        textures shipping BESIDE (or inside) the FBX are written in.
-        """
-        _, chosen = ptk.OutputTemplates.resolve_selection(
-            template, self.run.texture_file_type
-        )
-        if chosen:
-            # A delivery-only container (KTX2, WebP) gets the same clamp a
-            # template's would: no scene file node or FBX importer reads it, so
-            # the scene's own maps keep their container and that choice lands on
-            # the GLB carrier instead (``ExportRun.glb_texture_params``). WebP joined
-            # this clamp on measurement (2026-08-25): a Maya `file` node reports
-            # a .webp as 0x0, and a shipped hand-off exported with Texture File
-            # Type = WEBP embedded webp maps in its FBX -- textures that bind in
-            # no consumer, with nothing in the log to say so. Said once per run.
-            if chosen in ptk.ImgUtils.DELIVERY_ONLY_FORMATS:
-                if not self._delivery_only_clamp_said:
-                    self._delivery_only_clamp_said = True
-                    self.logger.info(
-                        f"{chosen.upper()} is a delivery-only container: no DCC "
-                        f"texture node or FBX importer reads it, so the scene's "
-                        f"own maps keep their container"
-                        + (
-                            " (the GLB still carries it)."
-                            if chosen in ptk.MeshConvert.GLB_IMAGE_FORMATS
-                            else "."
-                        )
-                    )
-                return self._source_container(path)
-            return chosen
-        return self._scene_safe_output_type(path, template) if template else None
-
     #: ``run.texture_max_size`` sentinel: clamp to the active template's own
     #: :class:`~pythontk.DeliveryBudget` (``enforce_budget``) rather than to a
     #: pixel ceiling. Aliases the shared resolver's own sentinel so the combo
     #: row, the exporter and the optimizer cannot drift apart on its value.
     TEXTURE_MAX_SIZE_TEMPLATE = ptk.MapOptimizer.SIZE_CLAMP_TEMPLATE
-
-    def _texture_size_clamp(self, template: Optional[str]) -> Dict[str, Any]:
-        """The resize rule the optimization pass applies under *template*.
-
-        Binds the per-run ``run.texture_max_size`` mode (the Optimize Textures
-        combo's size half, stamped by ``perform_export`` — never a dispatched
-        task) to the shared resolver, which owns the rule: see
-        :meth:`pythontk.MapOptimizer.resolve_size_clamp` for the modes and
-        why the budget's POT flag is deliberately not adopted.
-
-        Returns:
-            dict of keyword arguments for ``MapOptimizer.assess`` /
-            ``optimize_map``. Empty when no clamp applies.
-        """
-        return ptk.MapOptimizer.resolve_size_clamp(
-            self.run.texture_max_size, template, logger=self.logger
-        )
 
     #: Texture File Type token for KTX2 PLUS a core-readable PNG/JPEG twin of
     #: every map (``optimize_glb_textures(ktx2_fallback=True)``). The export
@@ -266,124 +115,10 @@ class _TaskDataMixin:
     # Exporters and the WebXR preview call, so the same rows make the same
     # images wherever the GLB is built (``create_glb`` passes this run's).
 
-    def _texture_size_clamp_desc(self, template: Optional[str]) -> str:
-        """Human-readable form of :meth:`_texture_size_clamp` for log lines."""
-        return ptk.MapOptimizer.describe_size_clamp(
-            self.run.texture_max_size, template, logger=self.logger
-        )
-
-    def _assess_optimization(self, path: str, template: Optional[str]):
-        """What the optimization pass would do to *path* — judged once.
-
-        The one criterion the task (skip already-optimal sources) and the
-        check (name residuals) share, via
-        ``ptk.MapOptimizer.assess``: the per-map-type pass (mode / bit depth),
-        plus the *template*'s per-map-type container when one is active, plus
-        the size ceiling when one is set
-        (:meth:`_texture_size_clamp`). Without a clamp the template's
-        :class:`~pythontk.DeliveryBudget` stays ADVISORY — assess reports it in
-        ``warnings`` and nothing here plans a resample.
-
-        Returns:
-            None when the file cannot be read (missing / unreadable is
-            :meth:`check_valid_paths`' domain); else a dict with ``needed``
-            (bool), ``reasons`` (list[str], including a container change the
-            plan itself does not model), ``warnings`` (list[str] —
-            advisory budget notes, declined-lossy notes, channel loss), and
-            ``predicted_name`` (str — the basename ``optimize_map`` would
-            write for *path* under this *template*; the same resolve call
-            ``optimize_map`` itself makes, so a caller can key a collision
-            decision on the OUTPUT name before ever touching disk).
-        """
-        output_type = self._resolved_output_type(path, template)
-        clamp = self._texture_size_clamp(template)
-        # Memoised per run on the file's identity (path + mtime + size) and
-        # the pass it is judged against: ``assess`` decodes the image every
-        # time, and one export asks the same question of the same file more
-        # than once (the task's plan and the check, which judges the staged
-        # copy too). A rewritten file changes its stat and misses.
-        try:
-            st = os.stat(path)
-            key = (
-                os.path.normcase(os.path.normpath(path)),
-                st.st_mtime_ns,
-                st.st_size,
-                template,
-                output_type,
-                tuple(sorted(clamp.items())),
-            )
-        except OSError:
-            key = None
-        cache = self._assess_cache
-        if key in cache:
-            return cache[key]
-        result = ptk.MapOptimizer.assess(
-            path,
-            output_profile=template,
-            output_type=output_type,
-            optimize_bit_depth=True,
-            **clamp,
-        )
-        if result.get("error"):
-            return None
-        reasons = list(result["reasons"])
-        src_ext = os.path.splitext(path)[1].lower().lstrip(".")
-        new_ext = (result["predicted"].get("ext") or src_ext).lower().lstrip(".")
-        if new_ext != src_ext:
-            reasons.append(f"Container: {src_ext} -> {new_ext} (template)")
-        predicted_path = result["predicted"].get("path") or path
-        verdict = {
-            "needed": bool(reasons),
-            "reasons": reasons,
-            "warnings": list(result["warnings"]),
-            "output_type": output_type,
-            "predicted_name": os.path.basename(predicted_path),
-        }
-        if key is not None:
-            cache[key] = verdict
-        return verdict
-
-    @staticmethod
-    def _is_tiled_path(path: str) -> bool:
-        """Does *path* name a tile/frame SET? The exporter's name for the
-        shared classifier.
-
-        It listed ``<udim>|<f>|<uvtile>`` privately, so ``<u>_<v>`` and
-        ``<frame>`` — which every other stage resolves — arrived here untiled,
-        skipped the representative collapse, and left the scan unclassified.
-        """
-        return ptk.TiledPath.has_token(os.path.basename(path or ""))
-
-    @staticmethod
-    def _tiled_representative(resolved: str) -> Optional[str]:
-        """One concrete file standing in for a tiled/sequence texture *resolved* path.
-
-        The exporter's name for ``ptk.TiledPath.representative`` (what
-        :meth:`MatUtils.probe_texture_path` delegates to), where this rule
-        lives in full: ``<udim>`` resolves to its first
-        tile, ``1001``, while ``<uvtile>`` resolves to ITS OWN first tile,
-        ``u1_v1`` — the two numberings are not interchangeable, and folding
-        both onto ``"1001"`` pointed a ``<uvtile>`` set at a file that was
-        never written. ``<f>`` has no fixed "first" value, so it globs.
-
-        This was a second implementation of that collapse, listing three of
-        the six tokens; the stand-in it produced had to agree with the one the
-        shared probe produces (the token table says so in as many words), and
-        two copies of a rule that MUST agree is one copy too many.
-
-        Returns:
-            The representative path (for the fixed tokens it may not exist —
-            the caller's own ``os.path.isfile`` check is what gates that), or
-            ``None`` when a frame token's glob finds no file (distinct from
-            the fixed-token miss: the caller tells the two apart by this
-            return value, so they must not be conflated).
-        """
-        return ptk.TiledPath.representative(resolved)
-
     def _export_texture_sources(
-        self, include_tiled: bool = False
+        self, include_tiled: bool = False, say: bool = True
     ) -> Dict[str, Dict[str, Any]]:
-        """Deduplicated shipping textures: ``{key: {"path", "nodes", "tiled"}}``.
+        """Deduplicated shipping textures: ``{key: {"path", "users", "tiled"}}``.
 
         Scoped to the file nodes feeding the export materials and read from
         their CURRENT stored paths, so post-task callers (checks) see what a
@@ -398,7 +133,8 @@ class _TaskDataMixin:
         budget check wants to MEASURE a tiled set it cannot fix, so an
         oversized one fails aloud instead of slipping past the gate. Paths
         Maya cannot resolve are skipped either way (missing files are
-        :meth:`check_valid_paths`' domain).
+        :meth:`check_valid_paths`' domain). *say* off leaves the notes out: they
+        are the optimizer's, and a pass that only reads the names has none.
         """
         sources: Dict[str, Dict[str, Any]] = {}
         skipped_tokens: List[str] = []
@@ -435,17 +171,19 @@ class _TaskDataMixin:
                     continue
             key = os.path.normcase(os.path.normpath(resolved))
             entry = sources.setdefault(
-                key, {"path": resolved, "nodes": [], "tiled": tiled}
+                key, {"path": resolved, "users": [], "tiled": tiled}
             )
-            entry["nodes"].append(node)
+            entry["users"].append(node)
+        if not say:
+            return sources
         if skipped_tokens:
-            self.logger.info(
+            self._info_once(
                 f"{len(skipped_tokens)} tiled texture node(s) "
                 f"(<UDIM>/uvTilingMode) skipped — tiled sets are not "
                 f"optimized: {', '.join(sorted(skipped_tokens))}"
             )
         if no_frame_nodes:
-            self.logger.info(
+            self._info_once(
                 f"{len(no_frame_nodes)} tiled texture node(s) with a <f> "
                 f"frame token had no frame file on disk — skipped: "
                 f"{', '.join(sorted(no_frame_nodes))}"
@@ -471,6 +209,14 @@ class _TaskDataMixin:
         if not self.objects:
             return []
         return cmds.ls([str(o) for o in self.objects], long=True) or []
+
+    def _shipped_objects(self) -> List[str]:
+        """:meth:`_live_objects` as the file holds them: no data node where the
+        run leaves it out (``ExportRun.plain``)."""
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        live = self._live_objects()
+        return [o for o in live if not DataNodes.is_carrier(o)] if self.run.plain else live
 
     @staticmethod
     def _repath_renamed(objects: List[str], uuids: List[str]) -> List[str]:
@@ -614,7 +360,6 @@ class _TaskDataMixin:
         """
         self._cached_materials = None
         self._cached_export_file_nodes = None
-        self._assess_cache = {}
 
     def _get_all_materials(self) -> List[str]:
         """Return a list of all materials assigned to the specified objects.

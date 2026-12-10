@@ -98,7 +98,7 @@ class LightmapRecords(ptk.LoggingMixin):
     # lightmap, regenerated from the per-transform markers, rides the FBX as a
     # user property: the ``ptk.SceneRecords.LIGHTMAPS`` record, its key and
     # version the declaration's -- purely informational unless consumed; the
-    # unitytk package's Lightmaps importer reads it and binds Unity's *native*
+    # Unity-side Lightmaps importer reads it and binds Unity's *native*
     # lightmap slots ("sidecar benefits, no sidecar file").
 
     # ------------------------------------------------------------------
@@ -1701,8 +1701,10 @@ class LightmapRecords(ptk.LoggingMixin):
         # A refused record (a lightmap set off the second slot) clears the
         # channel, said with its fix, and the bake or revert goes on.
         record = ptk.LightmapRecord.unless_refused(cls._record, cls.logger)
-        FbxUtils.publish_authored({ptk.SceneRecords.LIGHTMAPS: record})
-        return record.text if record is not None else None
+        # What the commit stored; one it refused is said there, left as stored.
+        return FbxUtils.publish_authored({ptk.SceneRecords.LIGHTMAPS: record}).published(
+            ptk.SceneRecords.LIGHTMAPS
+        )
 
     #: What a refused record's message tells its user to do with a lightmap
     #: set off the second slot (``ptk.LightmapRecord.check_uv_sets``):
@@ -1728,7 +1730,7 @@ class LightmapRecords(ptk.LoggingMixin):
         version stamped -- is the record's model's
         (``ptk.LightmapRecord.payload``), which blendertk's producer
         publishes through too: the lights reach the highlight pass in memory
-        (:meth:`highlight_lights`). The unitytk package's
+        (:meth:`highlight_lights`). A Unity-side
         Lightmaps importer reads it and binds Unity's native lightmap slots
         (``renderer.lightmapScaleOffset`` per entry). Returns ``None`` when no
         lightmapped mesh remains (the publisher then clears the channel).

@@ -4,7 +4,7 @@
 
 :class:`MayaExportMixin` supplies the two DCC-specific :class:`pythontk.HandoffBridge`
 hooks that every Maya-originating bridge shares -- read the selection and export it
-in the request's carrier, FBX (including the strip-materials path) or USD -- so the
+in the request's carrier, FBX or USD -- so the
 Blender bridge, the Unity bridge, and any future Maya->X bridge don't each
 re-implement them.
 
@@ -15,7 +15,7 @@ ships, and where an optional package installs.
 Per-bridge specifics (target discovery, delivery, export option tweaks) stay on the
 bridge subclass; only the genuinely shared Maya plumbing lives here. ``import
 maya.cmds`` is deferred so the engine surface still resolves headlessly; ``FbxUtils``
-/ ``UsdUtils`` / ``CoreUtils`` / ``NodeUtils`` are import-safe without a running Maya.
+/ ``UsdUtils`` / ``NodeUtils`` are import-safe without a running Maya.
 """
 
 from __future__ import annotations
@@ -31,7 +31,6 @@ except ModuleNotFoundError:
 import pythontk as ptk
 from pythontk import Payload
 
-from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.node_utils._node_utils import NodeUtils
 from mayatk.env_utils.fbx_utils import FbxUtils
 from mayatk.env_utils.usd import UsdUtils
@@ -42,8 +41,7 @@ class MayaExportMixin:
 
     Supplies the two DCC-specific :class:`pythontk.HandoffBridge` steps every
     Maya-originating bridge shares -- read the selection and produce the
-    :class:`pythontk.Payload` in the request's carrier (FBX, incl. the
-    strip-materials path, or USD). Bridges needing side artifacts (manifests,
+    :class:`pythontk.Payload` in the request's carrier (FBX or USD). Bridges needing side artifacts (manifests,
     staged textures) override :meth:`_produce` and call :meth:`_export_payload`
     themselves with a path whose extension names the carrier.
     """
@@ -60,13 +58,8 @@ class MayaExportMixin:
     include_data_export: bool = False
 
     #: ``FbxUtils.STAGERS`` names this bridge's write runs.  A stager mutates
-    #: the scene for the write and undoes it after; it produces no record.  A
-    #: bridge whose consumer READS the render-effects transport (the GLB route
-    #: strips the curve proxies, the Unity importer rebinds them) names
-    #: ``"render_effects"``: it stages one proxy child per keyed channel for
-    #: the write and removes them after.  Not the default: a bake or DCC
-    #: hand-off (Marmoset, Substance, the Blender bridge) has no consumer for
-    #: a ``<node>__opacity`` child and would ship it as a stray transform.
+    #: the scene for the write and undoes it after; it produces no record.
+    #: None by default: what a stager stages serves one consumer.
     #:
     #: Which RECORDS a hand-off refreshes is not a bridge decision any more:
     #: the export bracket runs with a HANDOFF context, which refreshes exactly
@@ -77,6 +70,22 @@ class MayaExportMixin:
     #: authority on a bake the scene's markers no longer describe (measured: a
     #: full refresh wiped a lightmap manifest and previewed the asset unlit).
     export_stagers: Tuple[str, ...] = ()
+
+    #: Embed the textures in the FBX when the request does not say: the
+    #: ``EMBED_TEXTURES`` param wins whenever it is given. On where the file
+    #: travels alone (the WebXR preview's GLB). A DCC hand-off opts out
+    #: (``BlenderBridge``): both scenes are on one machine, so the receiving scene's
+    #: materials name the sending scene's own files. Mirror of blendertk's flag of the
+    #: same name.
+    embed_textures: bool = True
+
+    #: Whether this bridge plays a send that carries no animation on a take
+    #: of its own (the WebXR page plays such a file as one clip): its context
+    #: then states that take, the playback range (``ExportContext.take_window``),
+    #: so the records that count from a take's start (``audio``,
+    #: ``render_effects``) state their cues and curves as an animated send's
+    #: do. Off by default: a receiver that plays no clip has no take.
+    plays_still_take: bool = False
 
     #: Whether an animated write splits the scene's declared shots into one
     #: FBX take each (:meth:`FbxUtils.apply_takes_from_node`). On where the far
@@ -136,15 +145,20 @@ class MayaExportMixin:
         carrier the send writes, which states the records' unit; *animated*
         whether that write carries animation (``ptk.ExportContext.animated``),
         as the write's own settings say (:meth:`_export_fbx`); ``None`` lets
-        ``FbxUtils.export_context`` read the writer's settings as they stand."""
+        ``FbxUtils.export_context`` read the writer's settings as they stand.
+        A still send of a bridge that plays one take (:attr:`plays_still_take`)
+        states it, the playback range."""
         roots = cmds.ls([str(t) for t in transforms], long=True) if transforms else []
         decisions = {} if animated is None else {"animated": bool(animated)}
-        return FbxUtils.export_context(
+        ctx = FbxUtils.export_context(
             mode=ptk.ExportContext.HANDOFF,
             writer=writer,
             scope=tuple(roots or ()),
             **decisions,
         )
+        if ctx.animated is False and self.plays_still_take:
+            ctx.take_window = FbxUtils._take_window(ptk.ExportContext())  # the playback range
+        return ctx
 
     def _includes_animation(self, params: Dict[str, Any]) -> bool:
         """Whether this send carries animation: ``INCLUDE_ANIMATION`` when
@@ -356,7 +370,9 @@ class MayaExportMixin:
             # its bake will not match. blendertk's twin has always set
             # ``use_tspace``.
             "FBXExportTangents": True,
-            "FBXExportEmbeddedTextures": bool(params.get("EMBED_TEXTURES", True)),
+            "FBXExportEmbeddedTextures": bool(
+                params.get("EMBED_TEXTURES", self.embed_textures)
+            ),
             "FBXExportTriangulate": bool(params.get("TRIANGULATE", False)),
             "FBXExportAnimationOnly": False,
             "FBXExportCameras": False,
@@ -404,17 +420,11 @@ class MayaExportMixin:
     ) -> None:
         """Export *transforms* to *fbx_path*; restore the PRIOR selection afterwards.
 
-        When ``INCLUDE_MATERIALS`` is False the selection is duplicated, the copies
-        are forced onto ``initialShadingGroup``, exported, then deleted -- the
-        originals are untouched (FBX has no "exclude materials" export flag). The
-        whole strip runs inside an undo chunk. Only what holds a shading
-        assignment is copied (:meth:`_holds_shading`): the rest -- a camera, a
-        locator, a group of them -- has nothing to strip, and ships as itself.
-
-        The ``data_export`` carrier (when :attr:`include_data_export`) joins the
-        export set but never the strip duplication -- it is a locked, hidden,
-        shapeless node, so duplicating it and forcing it into a shading group would
-        be nonsense; only the meshes need stripping.
+        With ``INCLUDE_MATERIALS`` off the shading is taken out of the written
+        file (``ptk.FbxMedia.drop_materials``; the FBX exporter has no flag for
+        it), so the objects ship as themselves, under the names the scene's
+        records join them by. The ``data_export`` carrier (when
+        :attr:`include_data_export`) joins the export set.
         """
         # Inside the export bracket, like the Scene Exporter: the stagers
         # (:attr:`export_stagers`) prepare on entry and the DERIVED records are
@@ -563,74 +573,22 @@ class MayaExportMixin:
                     self.logger.debug(
                         f"Animation: bake range {plan.range} ({plan.reason})."
                     )
-                if bool(params.get("INCLUDE_MATERIALS", True)):
-                    FbxUtils.export(
-                        file_path=fbx_path,
-                        objects=list(transforms) + carrier,
-                        options=options,
-                        selection_only=True,
-                        plan=plan,
+                shaded = bool(params.get("INCLUDE_MATERIALS", True))
+                if not shaded:
+                    options["FBXExportEmbeddedTextures"] = False  # none to embed
+                FbxUtils.export(
+                    file_path=fbx_path,
+                    objects=list(transforms) + carrier,
+                    options=options,
+                    selection_only=True,
+                    plan=plan,
+                )
+                if not shaded:
+                    ptk.FbxMedia.drop_materials(fbx_path)
+                if self.drop_rig_apparatus:
+                    FbxUtils.drop_rig_apparatus(
+                        fbx_path, list(transforms) + carrier, logger=self.logger
                     )
-                    if self.drop_rig_apparatus:
-                        FbxUtils.drop_rig_apparatus(
-                            fbx_path, list(transforms) + carrier, logger=self.logger
-                        )
-                else:
-                    with CoreUtils.undo_chunk("Handoff: strip materials"):
-                        duplicates = []
-                        try:
-                            # Static copies (full paths, no deformer wiring). The
-                            # export set is ANY transform -- ``save_as`` hands over
-                            # DAG roots -- so a group's subtree is the payload and
-                            # must come along. The strip then has to reach every
-                            # mesh UNDER the copies, not just the roots: forcing
-                            # only the roots left a group's child meshes with their
-                            # original materials, the one thing this path exists
-                            # to remove.
-                            #
-                            # Only what holds a shading assignment, though: the
-                            # rest has nothing to strip, and a copy of it would
-                            # ship under Maya's uniquified name -- a camera the
-                            # WebXR preview starts its views at, found by name,
-                            # would arrive as ``user_pos1`` and be found by
-                            # nothing. It ships as itself.
-                            shaded, unshaded = [], []
-                            for t in transforms:
-                                (shaded if self._holds_shading(t) else unshaded).append(
-                                    t
-                                )
-                            for orig in shaded:
-                                duplicates.append(
-                                    NodeUtils.static_copy(orig, strip_children=False)
-                                )
-                            # Guarded: handed an empty list, a Maya command
-                            # reads the SELECTION instead.
-                            if duplicates:
-                                copied_meshes = (
-                                    cmds.listRelatives(
-                                        duplicates,
-                                        allDescendents=True,
-                                        type="mesh",
-                                        fullPath=True,
-                                        noIntermediate=True,
-                                    )
-                                    or []
-                                )
-                                cmds.sets(
-                                    copied_meshes or duplicates,
-                                    edit=True,
-                                    forceElement="initialShadingGroup",
-                                )
-                            FbxUtils.export(
-                                file_path=fbx_path,
-                                objects=duplicates + unshaded + carrier,
-                                options=options,
-                                selection_only=True,
-                                plan=plan,
-                            )
-                        finally:
-                            if duplicates:
-                                cmds.delete(duplicates)
                 if wants_animation and takes:
                     # One take per shot: Maya's whole-timeline take leaves the
                     # file, as it leaves the Scene Exporter's.
@@ -643,10 +601,10 @@ class MayaExportMixin:
                     # Idempotent, so running it for a scene that declared no takes
                     # costs one MEL call and clears anything a previous run left.
                     FbxUtils.reset_takes()
-                # FbxUtils.export selects what it exports (and the strip path deletes its
-                # temp copies), so put the user's own selection back. Filtered through
-                # ``ls`` because a node captured before the export may be gone by now
-                # (a stripped duplicate, or anything the export chain removed) and
+                # FbxUtils.export selects what it exports, so put the user's own
+                # selection back. Filtered through ``ls`` because a node captured
+                # before the export may be gone by now (anything the export chain
+                # removed) and
                 # ``select`` raises on a missing node -- which would mask the real error
                 # when this finally runs on an exception path.
                 existing = cmds.ls(prior, long=True) if prior else []
@@ -654,19 +612,6 @@ class MayaExportMixin:
                     cmds.select(existing, replace=True)
                 else:
                     cmds.select(clear=True)
-
-    @staticmethod
-    def _holds_shading(root: str) -> bool:
-        """Whether *root*, or anything under it, sits in a shading group.
-
-        The materials strip's test for what it has to copy: a mesh or a NURBS
-        surface does (``initialShadingGroup`` at the least), a camera, a locator
-        or a curve does not.
-        """
-        nodes = [root] + (
-            cmds.listRelatives(root, allDescendents=True, fullPath=True) or []
-        )
-        return bool(cmds.listConnections(nodes, type="shadingEngine"))
 
     def _usd_options(
         self, params: Dict[str, Any], transforms: Optional[List[str]] = None
@@ -677,17 +622,17 @@ class MayaExportMixin:
         set, reasons documented there), not a new guess.
 
         Params map where USD has a native answer and are reported where it has
-        none: ``INCLUDE_MATERIALS`` off is ``shadingMode='none'`` (no strip
-        duplicates needed); ``INCLUDE_LIGHTS``, where the send says it is off,
+        none: ``INCLUDE_MATERIALS`` off is ``shadingMode='none'``; ``INCLUDE_LIGHTS``, where the send says it is off,
         filters the light types out (``filterTypes``: each light's shape is
         left out and its transform written as a plain Xform, its children
         kept, the FBX route's null; mayaUsd's ``excludeExportTypes``
         ``Lights`` drops the transform and everything under it, both measured
         on 0.30); ``INCLUDE_ANIMATION`` samples only the frames that
         carry motion (:meth:`UsdUtils.sampling_frame_range` -- ``frameRange`` is a
-        direct multiplier on export cost); ``EMBED_TEXTURES`` / ``TRIANGULATE``
-        have no USD export flag and are logged as inert rather than silently
-        dropped. Bridges needing a different surface override this.
+        direct multiplier on export cost); ``TRIANGULATE`` has no USD export
+        flag and is logged as inert rather than silently dropped. A layer names
+        the texture files by absolute path: there is nothing to embed. Bridges
+        needing a different surface override this.
         """
         options = dict(
             UsdUtils.INTERCHANGE_EXPORT_OPTIONS,
@@ -711,11 +656,6 @@ class MayaExportMixin:
             self.logger.warning(
                 "TRIANGULATE has no USD export flag and is not applied on the USD carrier."
             )
-        if not bool(params.get("EMBED_TEXTURES", True)):
-            self.logger.info(
-                "USD references texture files by absolute path; EMBED_TEXTURES "
-                "does not apply (a .usdz package would embed them)."
-            )
         return options
 
     def _export_usd(
@@ -723,9 +663,8 @@ class MayaExportMixin:
     ) -> None:
         """Export *transforms* to *usd_path*; restore the PRIOR selection afterwards.
 
-        The USD twin of :meth:`_export_fbx`. No strip path: ``INCLUDE_MATERIALS``
-        off exports with ``shadingMode='none'``, so the originals are never
-        touched. No ``data_export`` carrier rides it (:meth:`UsdUtils.export`
+        The USD twin of :meth:`_export_fbx`; ``INCLUDE_MATERIALS`` off exports
+        with ``shadingMode='none'``. No ``data_export`` carrier rides it (:meth:`UsdUtils.export`
         leaves every one out): the records travel with the FBX route.
 
         Refuses an instanced selection unless :attr:`usd_flattens_instances`:

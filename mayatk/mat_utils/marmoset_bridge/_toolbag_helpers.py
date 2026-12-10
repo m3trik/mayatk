@@ -247,18 +247,29 @@ class ToolbagHelpers(_ToolbagHelpersInternal):
             pass
 
     @staticmethod
-    def find_material(name, scene_mats):
-        """Return the Toolbag material whose name matches *name*.
+    def find_material(name, scene_mats, verbose=False):
+        """Return the one Toolbag material *name* names, else ``None``.
 
-        FBX importers sometimes append suffixes (``_ncl1_1``, ``(Instance)``,
-        etc.), so we try an exact match first, then fall back to substring.
+        The one of that exact name, else the one whose name holds it: FBX
+        importers append suffixes (``_ncl1_1``, ``(Instance)``, etc.) and keep
+        a namespace in front, so the second rung is a substring match, looser
+        than the leaf a record's name binds by (pythontk's ``NodeNames``, which
+        Toolbag's Python cannot import). Two at one rung are a tie, never
+        guessed, as a record's tie binds no node: ``None``, and the log names
+        them. With *verbose*, a name nothing answers is logged too.
         """
-        for m in scene_mats:
-            if m.name == name:
-                return m
-        for m in scene_mats:
-            if m.name.startswith(name) or name in m.name:
-                return m
+        found = [m for m in scene_mats if m.name == name] or [
+            m for m in scene_mats if name in m.name
+        ]
+        if len(found) == 1:
+            return found[0]
+        if found:
+            names = ", ".join(repr(m.name) for m in found)
+            ToolbagHelpers.log(
+                f"  SKIP  '{name}' -- {names} answer it alike; none is wired."
+            )
+        elif verbose:
+            ToolbagHelpers.log(f"  SKIP  '{name}' -- no matching Toolbag material.")
         return None
 
     @staticmethod
@@ -342,12 +353,8 @@ class ToolbagHelpers(_ToolbagHelpersInternal):
 
         wired = 0
         for mat_name, slots in mat_map.items():
-            tb_mat = ToolbagHelpers.find_material(mat_name, scene_mats)
+            tb_mat = ToolbagHelpers.find_material(mat_name, scene_mats, verbose)
             if tb_mat is None:
-                if verbose:
-                    ToolbagHelpers.log(
-                        f"  SKIP  '{mat_name}' -- no matching Toolbag material."
-                    )
                 continue
             if verbose:
                 ToolbagHelpers.log(f"  Wiring '{mat_name}' -> '{tb_mat.name}'")

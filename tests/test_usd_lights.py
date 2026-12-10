@@ -274,6 +274,57 @@ class TestUsdExportStatesEachLight(_LightScene):
         still = stage.GetPrimAtPath("/sun").GetAttribute("inputs:intensity")
         self.assertEqual(still.GetTimeSamples(), [])  # a light that holds still has none
 
+    def test_a_light_keyed_in_an_arnold_control_keeps_its_samples(self):
+        """REGRESSION (2026-12-08): ``cmds.keyframe`` lists no curve of an
+        Arnold control (``aiExposure`` is not keyable, measured on MtoA 5.4),
+        so a light keyed in its exposure alone was stated at one frame for
+        every frame."""
+        from pxr import Usd
+
+        self.build()
+        shape = cmds.listRelatives("|fill", shapes=True, fullPath=True)[0]
+        cmds.setKeyframe(shape, attribute="aiExposure", time=1, value=0.0)
+        cmds.setKeyframe(shape, attribute="aiExposure", time=5, value=2.0)
+        out = UsdUtils.export(
+            os.path.join(self.tempdir, "exposed.usda"),
+            selection_only=False,
+            options=dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, frameRange=(1, 5)),
+        )
+        stage = Usd.Stage.Open(out)
+        attr = stage.GetPrimAtPath("/fill").GetAttribute("inputs:exposure")
+        self.assertEqual(attr.GetTimeSamples(), [1.0, 2.0, 3.0, 4.0, 5.0])
+        self.assertAlmostEqual(attr.Get(Usd.TimeCode(5)), 2.0, places=6)
+
+    def test_a_light_keyed_on_an_animation_layer_keeps_its_samples(self):
+        """REGRESSION (2026-12-09): a key on an animation layer reaches the
+        light through a blend node, which the read of the light's own inputs
+        did not see past, so the light was stated at one frame for every
+        frame."""
+        from pxr import Usd, UsdGeom
+
+        from mayatk.light_utils.light_statements import LightStatements
+
+        self.build()
+        shape = cmds.listRelatives("|fill", shapes=True, fullPath=True)[0]
+        layer = cmds.animLayer("lift")
+        cmds.animLayer(layer, edit=True, attribute=f"{shape}.intensity")
+        cmds.setKeyframe(shape, attribute="intensity", time=1, value=4.0, animLayer=layer)
+        cmds.setKeyframe(shape, attribute="intensity", time=5, value=8.0, animLayer=layer)
+        out = UsdUtils.export(
+            os.path.join(self.tempdir, "layered.usda"),
+            selection_only=False,
+            options=dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, frameRange=(1, 5)),
+        )
+        stage = Usd.Stage.Open(out)
+        mpu = UsdGeom.GetStageMetersPerUnit(stage)
+        attr = stage.GetPrimAtPath("/fill").GetAttribute("inputs:intensity")
+        self.assertEqual(attr.GetTimeSamples(), [1.0, 2.0, 3.0, 4.0, 5.0])
+        for frame in (1, 5):
+            cmds.currentTime(frame)
+            statement = dict(LightStatements.read(["|fill"])[0])["|fill"]
+            got = attr.Get(Usd.TimeCode(frame)) / ptk.UsdLightPass.intensity_scale(statement, mpu)
+            self.assertAlmostEqual(got, statement["intensity"], delta=1e-5 * statement["intensity"])
+
     def test_an_area_plate_scaled_over_the_range_keeps_its_size_at_each_frame(self):
         """REGRESSION (2026-12-05 review): a Maya area light's plate is its world
         scale, so a scale keyed 1 to 2 (on the light or an ancestor) grows it;

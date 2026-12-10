@@ -12,11 +12,12 @@ A copy is tagged on the shader node itself: ``emissiveGroup`` (the group),
 The emission scalar a copy keys is the shader's own
 (``ShaderAttributeMap.EMISSION_WEIGHT_ATTRS``: Standard Surface's and
 aiStandardSurface's ``emission``, openPBR's ``emissionLuminance``,
-StingrayPBS's ``emissive_intensity``). openPBR's is a luminance in nits,
-which only gates its emission (the map's ``gate`` mode): the copy keys its
-nits, so the viewport dims with the weight, and its ``render_effects`` entry
-states the strength the ``materials`` record states its base at, 1
-(:meth:`MayaEmissiveGroups.published_strength`). A Lambert, Blinn or Phong glows by
+StingrayPBS's ``emissive_intensity``). openPBR's is a luminance in nits: the
+copy keys its nits, so the viewport dims with the weight, and its
+``render_effects`` entry states the strength the ``materials`` record states
+its base at, the luminance as a weight (x 0.001,
+``ShaderAttributeMap.VALUE_SCALES``;
+:meth:`MayaEmissiveGroups.published_strength`). A Lambert, Blinn or Phong glows by
 its ``incandescence`` colour (the materials record's glTF emissive colour):
 its copy's incandescence is the base's times the weight, keyed per channel,
 the base's colour kept on the copy (``emissiveGroupColour``) as what the
@@ -62,8 +63,9 @@ class _MayaEmissiveGroupsInternal:
     TAG_STATES = "emissiveGroupStates"
     #: The colour a Lambert, Blinn or Phong glows by.
     COLOUR_ATTR = "incandescence"
-    #: Marks the weight proxies this tool stages (beside the transport's own
-    #: ``curveProxy`` marker), so its cleanup takes only its own.
+    #: Marked the weight proxies exports staged before the ``render_effects``
+    #: record stated the curves: one left in a scene by an interrupted export
+    #: is said (:meth:`extra_warnings`), its fix to delete it.
     PROXY_MARKER = "emissiveGroupProxy"
     #: A shading group's inputs a copy's own group takes from its base's.
     SG_INPUTS = ("displacementShader", "volumeShader", "aiSurfaceShader", "aiVolumeShader")
@@ -160,8 +162,7 @@ class _MayaEmissiveGroupsInternal:
     def _emission_attr(material: str) -> Optional[str]:
         from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
 
-        entry = ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.get(cmds.nodeType(material))
-        return entry[0] if entry else None
+        return ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.get(cmds.nodeType(material))
 
     @classmethod
     def _colour_shader(cls, material: str) -> bool:
@@ -293,8 +294,8 @@ class _MayaEmissiveGroupsInternal:
     @classmethod
     def _copy_keys(cls, src: str, dst: str, factor: float) -> None:
         """*src*'s keys onto *dst*, their shape kept, values times *factor*,
-        through a copy of its curve: never the key clipboard, which every
-        export's proxy staging overwrote under the user."""
+        through a copy of its curve: never the key clipboard, which is the
+        user's."""
         curves = cmds.listConnections(src, source=True, destination=False, type="animCurve") or []
         if not curves:
             return
@@ -425,6 +426,11 @@ class MayaEmissiveGroups(_MayaEmissiveGroupsInternal, ptk.PureEmissiveGroupsHost
         cmds.connectAttr(f"{base}.message", f"{copy}.{self.TAG_BASE}", force=True)
         if self._colour_shader(copy):
             self._set_reference(copy, self._reference(base))
+        # A copy's keyed weight rides the render_effects record, which a
+        # File > Export carries only when its producer runs for that write.
+        from mayatk.mat_utils.render_opacity.render_effects import RenderEffects
+
+        RenderEffects.enable_auto_export()
 
     def _set_reference(self, copy: str, colour) -> None:
         if not cmds.attributeQuery(self.TAG_COLOUR, node=copy, exists=True):
@@ -591,17 +597,14 @@ class MayaEmissiveGroups(_MayaEmissiveGroupsInternal, ptk.PureEmissiveGroupsHost
 
     def published_strength(self, material: str, strength: float) -> float:
         # As the materials record states the shader's weight
-        # (``ShaderAttributeMap.emission_weight``): a ``gate`` scalar --
-        # openPBR's emissionLuminance, in nits -- decides whether it emits and
-        # never scales it; a ``multiply`` one (Standard Surface,
-        # aiStandardSurface, StingrayPBS) and a colour shader's 1 are the
-        # strength as they stand.
+        # (``ShaderAttributeMap.emission_weight``): the scalar times its
+        # scale -- openPBR's emissionLuminance, in nits, x 0.001; a weight
+        # (Standard Surface, aiStandardSurface, StingrayPBS) and a colour
+        # shader's 1 as they stand.
         from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
 
-        entry = ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.get(cmds.nodeType(material))
-        if entry is not None and entry[1] == "gate":
-            return 1.0 if float(strength) > 0.0 else 0.0
-        return float(strength)
+        scale = ShaderAttributeMap.emission_weight_scale(cmds.nodeType(material))
+        return float(strength) * scale
 
     def key_emission(
         self, material: str, value: float, frame: Optional[float] = None, stepped: bool = False
@@ -732,42 +735,6 @@ class MayaEmissiveGroups(_MayaEmissiveGroupsInternal, ptk.PureEmissiveGroupsHost
             elif not self._driven(plug):
                 cmds.setAttr(plug, float(cmds.getAttr(plug)) * factor)
 
-    # Export --------------------------------------------------------------
-
-    def stage_emission_proxy(
-        self, material: str, name: str, factor: float, tint: Optional[int] = None
-    ) -> Optional[str]:
-        if cmds.objExists(name):
-            return None
-        carrier = str(DataNodes.ensure_export())
-        proxy = cmds.createNode("transform", name=name, parent=carrier, skipSelect=True)
-        proxy = (cmds.ls(proxy, long=True) or [proxy])[0]
-        for marker in (ptk.MeshConvert.CURVE_PROXY_MARKER, self.PROXY_MARKER):
-            cmds.addAttr(proxy, longName=marker, attributeType="bool")
-            cmds.setAttr(f"{proxy}.{marker}", True)
-        if tint is None:
-            source, scale = self._lead(material)
-        else:  # the tint's channel: its colour channel over the base's
-            source, scale = self._tint_plugs(material)[tint], self._tint_reference(material)[tint]
-        self._copy_keys(source, f"{proxy}.scaleX", factor / scale)
-        return proxy
-
-    def emission_proxies(self) -> List[str]:
-        return [
-            node.split("|")[-1]
-            for node in cmds.ls(f"*.{self.PROXY_MARKER}", objectsOnly=True, long=True, recursive=True) or []
-        ]
-
-    def remove_emission_proxies(self, names=None) -> List[str]:
-        wanted = None if names is None else set(names)
-        removed = []
-        for node in cmds.ls(f"*.{self.PROXY_MARKER}", objectsOnly=True, long=True, recursive=True) or []:
-            leaf = node.split("|")[-1]
-            if cmds.objExists(node) and (wanted is None or leaf in wanted):
-                removed.append(leaf)
-                cmds.delete(node)
-        return removed
-
     def undo_step(self, label: str):
         from mayatk.core_utils._core_utils import CoreUtils
 
@@ -818,8 +785,8 @@ class MayaEmissiveGroups(_MayaEmissiveGroupsInternal, ptk.PureEmissiveGroupsHost
 
     def extra_warnings(self) -> List[str]:
         return [
-            f"Leftover export curve proxy {node!r} (an export was interrupted) -- "
-            "remove_export_proxies() clears it."
+            f"Leftover export curve proxy {node!r} (an earlier export was interrupted): "
+            "nothing reads it now; delete it."
             for node in cmds.ls(f"*.{self.PROXY_MARKER}", objectsOnly=True, recursive=True) or []
         ]
 

@@ -602,6 +602,19 @@ class DataNodes(ptk.SceneStoreBase):
             logger.warning("Could not delete the foreign carrier %s.", carrier)
 
     @classmethod
+    def _drop_carrier_channels(cls, carrier: str, keys) -> None:
+        """Delete the attributes *keys* from another scene's carrier -- what a
+        merge brought in -- so it holds only the records that did not merge;
+        a node lock is lifted first, its name lock kept."""
+        if not cmds.objExists(carrier):
+            return
+        if (cmds.lockNode(carrier, query=True, lock=True) or [False])[0]:
+            cmds.lockNode(carrier, lock=False, lockName=True)
+        for key in keys:
+            if cmds.attributeQuery(key, node=carrier, exists=True):
+                cmds.deleteAttr(f"{carrier}.{key}")
+
+    @classmethod
     def _crossing(cls):
         """One undo step for a settle."""
         from mayatk.core_utils._core_utils import CoreUtils

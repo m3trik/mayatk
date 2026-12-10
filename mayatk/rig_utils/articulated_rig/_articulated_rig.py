@@ -319,7 +319,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
     """
 
     #: The plan the rig was built from, JSON on the rig group, in its space.
-    DATA_ATTR = "articulatedRigData"
+    DATA_ATTR = ptk.ArticulationPlan.DATA_ATTR
     #: Message links from the rig group to every DG node the build made
     #: (utility nodes, the solver, controller tags, the controls set):
     #: ownership by connection, so a teardown deletes exactly those, however
@@ -2085,10 +2085,11 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         from mayatk.env_utils.fbx_utils import FbxUtils
 
         record = cls.export_record(ptk.ExportContext(mode=ptk.ExportContext.AUTHORING))
-        FbxUtils.publish_authored({ptk.SceneRecords.ARTICULATION: record})
+        snapshot = FbxUtils.publish_authored({ptk.SceneRecords.ARTICULATION: record})
         if record is not None:
             FbxUtils.enable_export_producer(ptk.SceneRecords.ARTICULATION)
-        return record.text if record is not None else None
+        # What the commit stored; one it refused is said there, left as stored.
+        return snapshot.published(ptk.SceneRecords.ARTICULATION)
 
     # ================================================================== grab
     def _space(self) -> Tuple["om.MMatrix", "om.MQuaternion"]:

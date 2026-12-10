@@ -557,7 +557,7 @@ class SceneExporter(ptk.SceneExporterBase):
         )
         glb_only, create_glb_enabled, usd = run.glb_only, run.create_glb, run.usd
         verify_deliverables = run.verify_deliverables
-        drop_rig_apparatus = run.drop_rig_apparatus  # already off for a USD run
+        drop_rig_apparatus = run.drop_rig_apparatus
 
         # Resolve the export path. A {n} counter in the name takes the next
         # version among the files this format ships.
@@ -725,9 +725,8 @@ class SceneExporter(ptk.SceneExporterBase):
             # when the run ends, unless it holds the only copy of a deliverable
             # whose placement failed (``keep``).
             stage_store = stage_raw = stage_dir = None
-            # The export bracket stages the scene (the curve-proxy transport
-            # nodes; a preview standing down) for the write and undoes it in the
-            # ``finally`` below, AFTER the GLB conversion has read the scene;
+            # The export bracket stages the scene (a preview standing down)
+            # for the write and undoes it in the ``finally`` below, AFTER the GLB conversion has read the scene;
             # the session's before/after hooks stand down while it is open.
             # Opened with no context: the scene records were published ONCE
             # by the ``export_data_node`` task, with this run's decisions as
@@ -769,7 +768,7 @@ class SceneExporter(ptk.SceneExporterBase):
                 # request (see _emit_progress).
                 self._progress_cancellable = False
                 if usd:
-                    self._write_usd(fbx_write_path)
+                    self._write_usd(fbx_write_path, drop_rig_apparatus)
                 else:
                     from mayatk.env_utils.fbx_utils import FbxUtils
 
@@ -810,6 +809,11 @@ class SceneExporter(ptk.SceneExporterBase):
                     # the GLB is converted from this file, one animation per
                     # take, a GLB-only run's intermediate included.
                     self.task_manager.ship_declared_takes(fbx_write_path)
+                    # Each light as its statement, before the GLB reads the
+                    # file: the FBX, its GLB and a USD state one light
+                    # (mirror of blendertk). The write's own nodes, so a light
+                    # left out of it is never joined by its name.
+                    FbxUtils.state_lights(fbx_write_path, shipped, logger=self.logger)
                 export_succeeded = True
 
                 # GLB conversion. For GLB-only, convert the temp FBX then move the
@@ -1006,20 +1010,6 @@ class SceneExporter(ptk.SceneExporterBase):
         # this point; a True return means the deliverable was written.
         return True
 
-    def _deliver(self, staged: str, destination: str) -> str:
-        """Put the finished *staged* file at *destination* (``ptk.FileUtils.deliver_file``).
-
-        Returns where the file is now: *destination* when it landed; else the
-        copy parked beside it, or *staged* itself when the output folder takes
-        nothing -- both named in the log, so the run's output is never lost
-        with its stage.
-        """
-        placed, reason = ptk.FileUtils.deliver_file(staged, destination)
-        if reason:
-            self.logger.error(f"Could not write {destination}: {reason}")
-            self.logger.warning(f"The finished file was kept at: {placed}")
-        return placed
-
     #: Token -> meaning for every placeholder the Output Filename accepts, in
     #: tooltip order (meanings are tooltip markup). A subclass extends the
     #: vocabulary here; pythontk supplies the universal clock/user tokens.
@@ -1059,79 +1049,13 @@ class SceneExporter(ptk.SceneExporterBase):
             folder=os.path.basename(os.path.dirname(scene_path)),
         )
 
-    def resolve_export_path(
-        self,
-        pattern: Optional[str] = None,
-        export_dir: Optional[str] = None,
-        output_format: str = "fbx",
-        *,
-        report: bool = True,
-    ) -> Dict[str, Any]:
-        """Resolve the Output Filename field into the file(s) an export writes.
-
-        ONE call behind the write (:meth:`perform_export`,
-        :meth:`generate_export_path`) and the panel's "writes" preview, so the
-        two cannot disagree: this scene's tokens (:meth:`name_context`) through
-        ``ptk.ExportProfile.resolve_output_path``, the rule both DCC panels
-        share (wildcard, ``{n}`` counter, the files the format ships).
-
-        Parameters:
-            pattern: The Output Filename text.
-            export_dir: The folder written to; the counter scans it.
-            output_format: An :attr:`OUTPUT_EXTENSIONS` key.
-            report: Log what the pattern hit. The tooltip passes False: it
-                resolves on every hover and shows the diagnostics itself.
-
-        Returns:
-            ``ExportProfile.resolve_output_path``'s dict (``path``, ``paths``,
-            ``n``, ``expanded``, ...) plus ``"context"``, the token values it
-            resolved against.
-        """
-        context = self.name_context()
-        resolved = ptk.ExportProfile.resolve_output_path(
-            pattern,
-            context,
-            export_dir or "",
-            output_format=output_format,
-        )
-        if report:
-            for level, message in ptk.ExportProfile.naming_report(
-                resolved, self.NAME_TOKENS
-            ):
-                getattr(self.logger, level)(message)
-        return dict(resolved, context=context)
-
-    def generate_export_path(
-        self,
-        *,
-        extension: str = ".fbx",
-        output_format: Optional[str] = None,
-    ) -> str:
-        """The full export path, from the fields :meth:`perform_export` stamps.
-
-        A view of :meth:`resolve_export_path`, which the panel's preview calls
-        too.
-
-        Parameters:
-            extension: ``.usdz`` (or ``.usd``) selects the USD format when
-                *output_format* is not given; anything else FBX.
-            output_format: An :attr:`OUTPUT_EXTENSIONS` key.
-        """
-        if output_format is None:
-            output_format = "usd" if extension.lower() in (".usdz", ".usd") else "fbx"
-        return self.resolve_export_path(
-            self.output_name,
-            self.export_dir,
-            output_format=output_format,
-        )["path"]
-
     #: ``mayaUSDExport`` flags for the USD output format: the shared interchange
     #: set for a deliverable (``UsdUtils.DELIVERABLE_EXPORT_OPTIONS``; a
     #: MaterialX network is an ``usd_options`` override), textures referenced
     #: relative to the layer where possible, unlike a scratch payload.
     USD_EXPORT_OPTIONS: Dict[str, Any] = UsdUtils.DELIVERABLE_EXPORT_OPTIONS
 
-    def _write_usd(self, usd_path: str) -> str:
+    def _write_usd(self, usd_path: str, drop_rig_apparatus: bool = False) -> str:
         """Write the current selection as the USD delivery at *usd_path* (the
         ``usd`` output format): one ``.usdz`` package, its records and its
         media inside (``ptk.UsdDelivery``).
@@ -1141,7 +1065,8 @@ class SceneExporter(ptk.SceneExporterBase):
         (:meth:`UsdUtils.sampling_frame_range` -- ``frameRange`` is a direct
         multiplier on export cost; a static export writes no time samples),
         over the playback range widened to cover the declared takes,
-        several exported roots under one root prim named after the file. The
+        several exported roots under one root prim named after the file, with
+        *drop_rig_apparatus* less what Exclude Rig Helpers drops. The
         package then states the records of the ``data_export`` carriers the
         write ships on one prim of that name over the layer
         (:meth:`_usd_records`; :meth:`UsdUtils.export` leaves the nodes
@@ -1158,12 +1083,14 @@ class SceneExporter(ptk.SceneExporterBase):
         # each shot's range (OPENUSD_TAKES), so the samples hold it whole.
         try:
             declared = FbxUtils.declared_takes()
+            # With no shot, the range the records of its one take count from.
+            window = None if declared else FbxUtils._take_window(ptk.ExportContext(animated=True))
         except Exception as error:  # noqa: BLE001 -- a sampling probe never fails the write
             self.logger.warning(
                 f"USD: the shots' takes could not be read ({error}): no shot "
                 "widens the frames sampled or has its range stated."
             )
-            declared = []
+            declared, window = [], None
         frame_range = UsdUtils.sampling_frame_range(selection, declared)
         if frame_range:
             options.setdefault("frameRange", frame_range)
@@ -1193,21 +1120,26 @@ class SceneExporter(ptk.SceneExporterBase):
             single_root=True,
         )
         self.logger.info(f"USD layer written: {written}")
+        if drop_rig_apparatus:  # the nodes the scene's FBX ships, and no more
+            self._progress_step("Excluding rig helpers…")
+            FbxUtils.drop_rig_apparatus(written, selection, logger=self.logger)
         self._author_lod_variants(written, selection)
         # The record's materials over mayaUsd's own conversion (which drops a
-        # bump2d / aiNormalMap normal map); Maya keeps its UV set names: map1.
+        # bump2d / aiNormalMap normal map); its UV sets are st, st1 by their place.
         from mayatk.audio_utils._audio_utils import AudioUtils
         from mayatk.env_utils.material_records import MaterialRecords
 
         # Where the delivery looks for a file a record names, as the FBX's does.
-        dirs, walk_root, _ = FbxUtils._dependency_inputs(written, None, None, (), self.logger)
+        dirs, walk_root, _ = FbxUtils._dependency_inputs(
+            written, self.task_manager._lightmap_search_dirs(), None, (), self.logger
+        )
 
         def read_inputs():
             # A USD names every map (an FBX embeds its material maps itself):
             # each found as the file the scene uses, else where the delivery looks.
             return MaterialRecords.entries(selection), list(dirs) + EnvUtils.texture_search_dirs(), walk_root
 
-        self._state_usd_materials(written, ("map1",), read_inputs)
+        self._state_usd_materials(written, ("st",), read_inputs)
         # Every carrier the write ships, as an FBX would: one selected, or under
         # a selected node, the FBX shipping each selected node's whole subtree
         # (long paths: one at the scene's root has no parent in its path).
@@ -1226,6 +1158,16 @@ class SceneExporter(ptk.SceneExporterBase):
             search_dirs=dirs,
             walk_root=walk_root,
             track_files=AudioUtils.track_files,
+            take_window=window,
+            # The run's lights in its probe, as the FBX pass draws them.
+            highlights=lambda record: ptk.MeshConvert.usd_highlight_probes(
+                written,
+                record,
+                lights=self.task_manager._highlight_lights(),
+                search_dirs=dirs,
+                logger=self.logger,
+            ),
+            plain=self.task_manager.run.plain,
             logger=self.logger,
         )["path"]
 
@@ -1253,11 +1195,12 @@ class SceneExporter(ptk.SceneExporterBase):
     _SELF_CONTAINED_FBX_OPTIONS = {"FBXExportEmbeddedTextures": True}
     #: What Exclude Audio turns off over a loaded preset or the defaults
     #: (:meth:`_pin_excluded_audio`): the FBX plug-in's own Audio include,
-    #: which writes the Time Editor's audio clips into the file by path --
-    #: measured 2026-11-25 (Maya 2025, FBX 2020.3.6): ``AudioLayer`` and
-    #: ``Audio`` objects naming the clip's file, and ``FBXResetExport`` turns
-    #: the include on. The Time Slider's sound and a DG ``audio`` node it
-    #: writes nothing of; those ship through the ``audio`` record alone.
+    #: which writes the Time Editor's audio clips into the file -- measured
+    #: 2026-11-25 (Maya 2025, FBX 2020.3.6): ``AudioLayer`` and ``Audio``
+    #: objects naming the clip's file, and ``FBXResetExport`` turns the
+    #: include on. The Time Slider's sound and a DG ``audio`` node it writes
+    #: nothing of; the ``audio`` record states those, and the delivery's pass
+    #: writes them in the same objects (``ptk.FbxMedia.embed_dependencies``).
     _EXCLUDE_AUDIO_FBX_OPTIONS = {"FBXExportAudio": False}
 
     def _default_fbx_options(self, glb_deliverable: bool) -> Dict[str, Any]:
@@ -1302,11 +1245,14 @@ class SceneExporter(ptk.SceneExporterBase):
         (``WebXrPreview._fbx_options``): the viewer opens its views through
         the start camera (the deliverer's ``user_pos``) and the highlight pass
         aims its eye from it; elsewhere they are ordinary content. Lights:
-        the delivered FBX keeps the native lights its writer writes (Unity's
-        importer builds them), and the GLB build strips each from the GLB,
-        naming it, its node kept (``ptk.GlbPipeline``) -- a GLB's
-        ``KHR_lights_punctual`` would land on top of the light already in its
-        lightmaps. Triangulation keeps its factory value everywhere -- the
+        a file carries the lights it is exported with -- the delivered FBX
+        keeps the lights its writer writes, each set from its statement by
+        ``MeshConvert.FBX_LIGHT_CONVENTION`` right after the write
+        (``FbxUtils.state_lights``: the writer knows no Arnold exposure or
+        color temperature), and the GLB build states each as
+        ``KHR_lights_punctual`` (``MeshConvert.state_glb_lights``); leaving
+        lights out is the export's choice, never a converter's.
+        Triangulation keeps its factory value everywhere -- the
         converter triangulates on the way to glTF anyway, and Maya refuses it
         alongside smoothing groups.
 
@@ -1468,7 +1414,9 @@ class SceneExporter(ptk.SceneExporterBase):
         a loaded preset (the default pins reset to binary); a preset owns
         content choices, never whether the deliverable's metadata can be read,
         so this pins binary over it the way :meth:`_pin_glb_requirements` pins
-        what a GLB needs, and says so.
+        what a GLB needs, and says so. A run that leaves the node out of its
+        file (``ExportRun.plain``) keeps ASCII and leaves it out of the write:
+        nothing can be taken out of an ASCII file once it is written.
 
         Returns:
             True when an ASCII setting was overridden.
@@ -1480,6 +1428,11 @@ class SceneExporter(ptk.SceneExporterBase):
         if not FbxUtils.export_flag("FBXExportInAscii"):
             return False
         shipped = cmds.ls(selection=True, long=True) or []
+        if self.task_manager.run.plain:
+            carriers = [node for node in shipped if DataNodes.is_carrier(node)]
+            if carriers:
+                cmds.select(carriers, deselect=True)
+            return False
         if DataNodes.EXPORT not in {CoreUtils.short_name(node) for node in shipped}:
             return False
         mel.eval("FBXExportInAscii -v false")

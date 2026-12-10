@@ -7,7 +7,6 @@ entry allows.
 
 import os
 import math
-import logging
 from typing import Optional, Dict, Any, List, Union
 
 try:
@@ -33,7 +32,6 @@ class _TaskChecksMixin(_TaskDataMixin):
     """The pre-export validation checks -- each returns ``(passed, messages)``
     and is hoisted to the earliest point its ``ptk.ExportProfile.CHECK_DEPENDENCIES`` entry allows."""
 
-    _MAX_LISTED_OBJECTS = 25
     _DEFAULT_FLOOR_TOLERANCE = 0.5
 
     def _obj_link(
@@ -51,21 +49,14 @@ class _TaskChecksMixin(_TaskDataMixin):
         """
         return self._log_link(label or node.rsplit("|", 1)[-1], action, node=node)
 
-    def _truncate_obj_entries(
-        self, entries: List[str], limit: Optional[int] = None
-    ) -> List[str]:
-        """Cap per-object log entries with a summary tail when the list is long.
+    def _material_entries(self) -> List[Dict[str, Any]]:
+        """The export's materials record entries (:class:`MaterialRecords`, the
+        one reader of the scene's materials)."""
+        from mayatk.env_utils.material_records import MaterialRecords
 
-        Returns the entries unchanged when ``len(entries) <= limit``; otherwise
-        returns the first ``limit`` entries followed by ``"... and N more (omitted)"``.
-        """
-        cap = self._MAX_LISTED_OBJECTS if limit is None else limit
-        if len(entries) <= cap:
-            return entries
-        remaining = len(entries) - cap
-        return entries[:cap] + [f"... and {remaining} more (omitted)"]
+        return MaterialRecords.entries(self._live_objects())
 
-    def _texture_node_links(self, nodes: List[str]) -> str:
+    def _texture_user_names(self, nodes: List[str]) -> str:
         """Comma-joined select links for texture *nodes* that outlive the run.
 
         Texture checks run between ``convert_textures``' staged rewire and its
@@ -88,36 +79,6 @@ class _TaskChecksMixin(_TaskDataMixin):
                     self._obj_link(target, "select") if target else node
                 )
         return ", ".join(links.values())
-
-    def _texture_size_limit_remedy(self) -> str:
-        """What would bring an over-limit map under :meth:`check_texture_file_size`.
-
-        Keyed on the Optimize Textures dial this run used (stamped by
-        ``perform_export``): it is the export's only fix for an oversized map,
-        and a failure right after an "Optimize" run otherwise reads as if the
-        pass never ran -- without a ceiling it never resamples, by design, so
-        it cannot bring a map under a byte limit. blendertk mirrors it.
-        """
-        if not self.run.optimize_textures:
-            return (
-                "Optimize Textures is OFF: an 'Optimize + Max …' ceiling "
-                "downsamples the maps this export ships. Or raise this limit."
-            )
-        # The ceiling in pixels, 0 for none: the resolution the GLB pass takes,
-        # which also reads the budget sentinel under an unbudgeted template as
-        # no ceiling at all.
-        ceiling = self.run.glb_max_size(logger=self.logger)
-        if not ceiling:
-            return (
-                "Optimize Textures ran with no size ceiling, and without one the "
-                "pass never resamples. Choose an 'Optimize + Max …' ceiling (or "
-                "'Optimize + Template Budget' with a budgeted Textures template), "
-                "or raise this limit."
-            )
-        return (
-            f"Still over the limit with Optimize Textures clamped to {ceiling} px. "
-            "Lower the ceiling, or raise this limit."
-        )
 
     def check_root_default_transforms(self) -> tuple:
         """Check if all root group nodes have default transforms.
@@ -202,138 +163,6 @@ class _TaskChecksMixin(_TaskDataMixin):
 
         return True, log_messages  # All checks passed, no non-default transforms
 
-    def check_material_compatibility(self, template) -> tuple:
-        """Every mask map matches the chosen texture template (post-conversion).
-
-        The check half of the Texture Template combobox: armed only when a
-        template is selected, alongside :meth:`convert_textures`. Checks run
-        after the task phase, so this validates the **converted** state -- it
-        fails only for a mask map the conversion could not bring to the
-        template (unreadable source, missing inputs, an unsupported material
-        type), naming the residuals rather than blocking the fix. The override
-        button skips it like any other check.
-
-        The judgment is pythontk's (``MapFactory.foreign_packings``), asked
-        of the maps the export's materials record names
-        (:meth:`MaterialRecords.entries`, the one reader of the scene's
-        materials) and keyed by the registry workflow the combobox named --
-        so no engine name or channel layout is spelled out here and
-        blendertk's twin cannot drift from it.
-
-        Returns:
-            tuple: (status: bool, messages: list)
-        """
-        if not template:
-            return True, []
-        from mayatk.env_utils.material_records import MaterialRecords
-
-        log_messages = []
-        try:
-            entries = MaterialRecords.entries(self._live_objects())
-        except Exception:  # noqa: BLE001 — a read failure must not block an export
-            self.logger.warning("Material compatibility check skipped.", exc_info=True)
-            return True, log_messages
-
-        foreign = ptk.MapFactory.foreign_packings(
-            ptk.MaterialFamilies.source_files(entries),  # the authored maps, not the record's packed ORM
-            workflow=template,
-        )
-        if not foreign:
-            return True, log_messages
-
-        # Count header then indented offenders, as check_path_length does.
-        log_messages.append(
-            f"{len(foreign)} mask map(s) do not match the {template!r} template "
-            "after conversion:"
-        )
-        log_messages.extend(
-            f"  - {map_type}: {os.path.basename(path)}"
-            for path, map_type in sorted(foreign.items())
-        )
-        log_messages.append(
-            "See the Map Updater log above for why these did not convert, or "
-            "set Textures back to 'As Authored' to ship them as they are."
-        )
-        return False, log_messages
-
-    def check_texture_optimization(self, template) -> tuple:
-        """Every shipping texture is optimized for its map type (post-task).
-
-        The check half of the Optimize Textures checkbox: armed alongside
-        :meth:`optimize_textures` by the same setting, judged through the same
-        :meth:`_assess_optimization`, and — because checks run after tasks —
-        validating the **staged/written** state the export will actually
-        read. It FAILS only for a texture the task should have optimized but
-        could not (a per-texture failure), naming the residuals rather than
-        blocking the fix.
-
-        Everything the pass deliberately does not touch is reported without
-        failing: tiled/UDIM sets (measured via their 1001 tile — the task is
-        single-file), and the active template's ``DeliveryBudget`` advisories
-        — advisory means REPORTED, not resampled, and never a blocked export.
-        With a size ceiling set the resize IS part of the pass, so
-        an over-size residual the task could not shrink fails here like any
-        other unoptimized map. Those notes are logged directly (the runner only surfaces
-        messages from failing checks). Unreadable or missing files are
-        :meth:`check_valid_paths`' domain and are skipped here.
-
-        Returns:
-            tuple: (status: bool, messages: list)
-        """
-        if not template:
-            return True, []
-        tpl = template if isinstance(template, str) else None
-
-        offenders: List[str] = []
-        notes: List[str] = []
-        advisories: Dict[str, List[str]] = {}  # warning text -> texture names
-        # include_tiled: the task cannot TOUCH a tiled set, but the gate
-        # should still measure it (via its 1001 tile) so an unoptimized one
-        # is at least reported instead of slipping past the scan.
-        for _key, entry in sorted(
-            self._export_texture_sources(include_tiled=True).items()
-        ):
-            verdict = self._assess_optimization(entry["path"], tpl)
-            if verdict is None:
-                continue
-            name = os.path.basename(entry["path"])
-            if verdict["needed"]:
-                links = self._texture_node_links(entry["nodes"])
-                line = f"  - {links} -> {name}: {'; '.join(verdict['reasons'])}"
-                if entry["tiled"]:
-                    notes.append(line + " (tiled set — not auto-optimized)")
-                else:
-                    offenders.append(line)
-            for warning in verdict["warnings"]:
-                advisories.setdefault(warning, []).append(name)
-
-        # One line per advisory, not one per texture: a 4K set over a 2K budget
-        # printed the same sentence 49 times (measured 2026-09-13), burying the
-        # tiled-set notes it shared the group with.
-        limit = 8
-        for warning, names in advisories.items():
-            more = len(names) - limit
-            notes.append(
-                f"  - {warning} -- {len(names)} texture(s): {', '.join(names[:limit])}"
-                + (f" (+{more} more)" if more > 0 else "")
-            )
-
-        # Advisory tier: budget notes and untouchable residuals inform, never
-        # gate. Logged directly — the runner only surfaces messages from
-        # FAILING checks, so returning them on a pass would be a silent no-op.
-        if notes and self.logger.isEnabledFor(logging.INFO):
-            self._log_group(f"Texture optimization notes ({len(notes)})", notes)
-
-        if offenders:
-            pass_desc = f"the {tpl!r} template" if tpl else "their map type"
-            header = [
-                f"{len(offenders)} texture(s) are not optimized for "
-                f"{pass_desc} after the optimization task:"
-            ]
-            return False, header + self._truncate_obj_entries(offenders)
-
-        return True, []
-
     def check_path_length(self, max_length: Optional[int] = None) -> tuple:
         """Check that no export path exceeds the OS path-length limit.
 
@@ -415,7 +244,7 @@ class _TaskChecksMixin(_TaskDataMixin):
             # but its path length is still this check's).
             resolved = absolute(MatUtils.resolve_path(path, search=False) or path)
             if ptk.FileUtils.exceeds_path_length(resolved, limit):
-                link = self._texture_node_links([node])
+                link = self._texture_user_names([node])
                 offenders.append(f"  - {link} ({len(resolved)} chars) -> {resolved}")
 
         if offenders:
@@ -425,72 +254,6 @@ class _TaskChecksMixin(_TaskDataMixin):
             return False, header + self._truncate_obj_entries(offenders)
 
         return True, []
-
-    def _deliverable_paths(self) -> List[str]:
-        """The files this run will write, in the order it writes them.
-
-        A GLB-only run writes its FBX to a throwaway temp dir, so only the
-        ``.glb`` is a destination there; every other mode writes the export
-        path itself, plus a sibling ``.glb`` when one is produced.
-        """
-        export_path = self.export_path or ""
-        if not export_path:
-            return []
-        glb_only = bool(self.run.glb_only)
-        paths = [] if glb_only else [export_path]
-        if glb_only or self.run.create_glb:
-            paths.append(os.path.splitext(export_path)[0] + ".glb")
-        return paths
-
-    def check_output_writable(self) -> tuple:
-        """Check that every file this run will write can actually be replaced.
-
-        Windows refuses to delete a file, or rename onto it, while another
-        process holds it open -- so a deliverable someone is previewing fails
-        the write with ``[WinError 32]``. The cost is not the failure but its
-        TIMING: the write is the last thing an export does, so a file handle
-        that was there all along discards the entire pipeline's work, and
-        (for GLB-only) a finished conversion with it.
-
-        Which is why this check declares no task dependencies: it is decidable
-        before the first mutation, the scheduler hoists it ahead of everything,
-        and a locked destination stops the run in milliseconds with the name of
-        the process to close rather than in minutes with an errno.
-
-        A path that does not exist yet cannot be held, but its folder must take
-        a new file: ``FileUtils.describe_unwritable`` proves it with a probe
-        file, since ``os.access`` passes a folder whose ACL denies this user.
-
-        Returns:
-            tuple: (status: bool, messages: list)
-        """
-        # Resolved rather than called directly: mayatk and pythontk update
-        # independently, and an older pythontk would raise AttributeError
-        # HERE -- aborting the very export this check exists to protect. One
-        # that predates describe_unwritable still answers for a held file.
-        describe = getattr(ptk.FileUtils, "describe_unwritable", None) or getattr(
-            ptk.FileUtils, "describe_lock", None
-        )
-        if describe is None:
-            self.logger.warning(
-                "Output-writability check skipped: this pythontk predates "
-                "FileUtils.describe_lock. A destination held open by another "
-                "process will not be caught until the write fails."
-            )
-            return True, []
-        blocked = [(path, describe(path)) for path in self._deliverable_paths()]
-        blocked = [(path, why) for path, why in blocked if why]
-        if not blocked:
-            return True, []
-        return False, [
-            f"{len(blocked)} destination file(s) cannot be written:",
-        ] + [
-            f"  - {os.path.basename(path)}: {why} -> {path}" for path, why in blocked
-        ] + [
-            "Close whatever holds the file (a viewer, the WebXR preview, an "
-            "engine import), make a read-only one writable (check it out), or "
-            "export to a folder you can write to -- and re-run.",
-        ]
 
     def check_valid_paths(self) -> tuple:
         """Check that every export texture and scene reference resolves on disk
@@ -602,7 +365,7 @@ class _TaskChecksMixin(_TaskDataMixin):
             all_valid = False
             entries = []
             for path in sorted(missing_textures):
-                links = self._texture_node_links(missing_textures[path])
+                links = self._texture_user_names(missing_textures[path])
                 entries.append(f"Missing Texture: {links} -> {path}")
             log_messages.extend(self._truncate_obj_entries(entries))
 
@@ -620,7 +383,7 @@ class _TaskChecksMixin(_TaskDataMixin):
             )
             entries = []
             for path in sorted(fbx_unlocatable):
-                links = self._texture_node_links(fbx_unlocatable[path])
+                links = self._texture_user_names(fbx_unlocatable[path])
                 entries.append(f"Not locatable at write time: {links} -> {path}")
             log_messages.extend(self._truncate_obj_entries(entries))
 
@@ -636,7 +399,7 @@ class _TaskChecksMixin(_TaskDataMixin):
             )
             entries = []
             for path in sorted(unresolved_tokens):
-                links = self._texture_node_links(unresolved_tokens[path])
+                links = self._texture_user_names(unresolved_tokens[path])
                 entries.append(f"Unresolved tile/frame pattern: {links} -> {path}")
             log_messages.extend(self._truncate_obj_entries(entries))
 
@@ -724,7 +487,7 @@ class _TaskChecksMixin(_TaskDataMixin):
         staged copies the write reads. One file reached through several paths
         -- a staged conversion's byte-identical copy beside the scene's own
         map -- is one offender with every consumer linked
-        (:meth:`_texture_node_links`, which also keeps links off nodes the
+        (:meth:`_texture_user_names`, which also keeps links off nodes the
         staged restore deletes). A failure ends with the remedy for the
         Optimize Textures dial the run used (:meth:`_texture_size_limit_remedy`).
 
@@ -813,7 +576,7 @@ class _TaskChecksMixin(_TaskDataMixin):
                 )
 
         offenders = [
-            f"  - {self._texture_node_links(g['nodes'])} -> {g['name']} "
+            f"  - {self._texture_user_names(g['nodes'])} -> {g['name']} "
             f"({g['size'] / (1024 * 1024):.2f} MB)"
             for same_key in groups.values()
             for g in same_key

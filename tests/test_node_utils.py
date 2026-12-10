@@ -1514,6 +1514,154 @@ class TestNodeUtils(MayaTkTestCase):
         )
 
 
+class TestUpstreamAnimCurves(MayaTkTestCase):
+    """``Attributes.upstream_anim_curves``: exactly the curves that drive the
+    attribute asked for, through layers and utility nodes, and nothing of
+    another attribute or another node."""
+
+    @staticmethod
+    def _curves(plug: str) -> list:
+        return cmds.listConnections(plug, source=True, destination=False) or []
+
+    def _layered_pair(self):
+        """Two cubes keyed on the base layer and on one animation layer."""
+        cubes = [cmds.polyCube(name=name)[0] for name in ("up_a", "up_b")]
+        for cube in cubes:
+            cmds.setKeyframe(cube, attribute="translateX", time=1, value=0)
+            cmds.setKeyframe(cube, attribute="translateX", time=10, value=5)
+            cmds.setKeyframe(cube, attribute="rotateX", time=1, value=0)
+        cmds.setKeyframe(cubes[0], attribute="translateY", time=1, value=1)
+        layer = cmds.animLayer("up_layer")
+        cmds.select(cubes)
+        cmds.animLayer(layer, edit=True, addSelectedObjects=True)
+        for cube in cubes:
+            for attr, value in (("translateX", 9), ("rotateX", 30)):
+                cmds.setKeyframe(
+                    cube, attribute=attr, time=5, value=value, animLayer=layer
+                )
+        return cubes, layer
+
+    def _layer_curves(self, cube: str, attr: str) -> set:
+        """The base and layer curves of *cube*.*attr*, read off its blend node."""
+        blend = self._curves(f"{cube}.{attr}")[0]
+        self.assertTrue(cmds.nodeType(blend).startswith("animBlendNode"), blend)
+        curves = cmds.listConnections(
+            blend, source=True, destination=False, type="animCurve"
+        )
+        self.assertEqual(len(curves), 2, curves)
+        return set(curves)
+
+    def test_a_key_on_an_animation_layer_is_found_through_its_blend_node(self):
+        (cube, other), layer = self._layered_pair()
+        for attr in ("translateX", "rotateX"):
+            want = self._layer_curves(cube, attr)
+            self.assertEqual(
+                set(Attributes.upstream_anim_curves(f"{cube}.{attr}")), want, attr
+            )
+        # A keyed layer weight drives the attribute too.
+        cmds.setKeyframe(f"{layer}.weight", time=1, value=1)
+        weight = self._curves(f"{layer}.weight")
+        self.assertEqual(
+            set(Attributes.upstream_anim_curves(f"{cube}.translateX")),
+            self._layer_curves(cube, "translateX") | set(weight),
+        )
+
+    def test_no_curve_of_another_node_keyed_on_the_same_layer(self):
+        (cube, other), _ = self._layered_pair()
+        theirs = set().union(
+            *(self._layer_curves(other, attr) for attr in ("translateX", "rotateX"))
+        )
+        for plug_precise in (True, False):
+            for target, depth in ((f"{cube}.translateX", None), (cube, 8)):
+                found = set(
+                    Attributes.upstream_anim_curves(
+                        target, plug_precise=plug_precise, depth=depth
+                    )
+                )
+                self.assertTrue(found, (target, plug_precise))
+                self.assertFalse(found & theirs, (target, plug_precise, found))
+        # Read off the node, every curve of its own channels and none of the other's.
+        ty_blend = self._curves(f"{cube}.translateY")[0]
+        mine = (
+            self._layer_curves(cube, "translateX")
+            | self._layer_curves(cube, "rotateX")
+            | set(cmds.listConnections(ty_blend, source=True, type="animCurve"))
+        )
+        found = set(Attributes.upstream_anim_curves(cube))
+        self.assertTrue(mine <= found, found)
+        self.assertFalse(found & theirs, found)
+
+    def test_utility_nodes_and_compound_connections_keep_to_the_one_attribute(self):
+        ctrl = cmds.spaceLocator(name="up_ctrl")[0]
+        cmds.addAttr(ctrl, longName="switch", attributeType="double", keyable=True)
+        cmds.addAttr(ctrl, longName="relay", attributeType="double", keyable=True)
+        cmds.setKeyframe(ctrl, attribute="switch", time=1, value=0)
+        cmds.setKeyframe(ctrl, attribute="switch", time=10, value=1)
+        cmds.connectAttr(f"{ctrl}.switch", f"{ctrl}.relay")
+        reverse = cmds.createNode("reverse", name="up_reverse")
+        cmds.connectAttr(f"{ctrl}.relay", f"{reverse}.inputX")
+        cmds.setKeyframe(ctrl, attribute="translateZ", time=1, value=0)
+        cmds.setKeyframe(ctrl, attribute="rotateY", time=1, value=0)
+        cube = cmds.polyCube(name="up_driven")[0]
+        cmds.connectAttr(f"{reverse}.outputX", f"{cube}.visibility")
+        cmds.connectAttr(f"{ctrl}.translate", f"{cube}.translate")
+        switch = self._curves(f"{ctrl}.switch")
+        tz = self._curves(f"{ctrl}.translateZ")
+
+        self.assertEqual(Attributes.upstream_anim_curves(f"{cube}.visibility"), switch)
+        self.assertEqual(Attributes.upstream_anim_curves(f"{cube}.translateZ"), tz)
+        self.assertEqual(Attributes.upstream_anim_curves(f"{cube}.translateX"), [])
+        # A key under a pairBlend (keyed and constrained): its own curve, and
+        # the constraint ends the branch when only passthrough nodes are walked.
+        loc = cmds.spaceLocator(name="up_target")[0]
+        cmds.setKeyframe(loc, attribute="translateX", time=20, value=4)
+        blended = cmds.polyCube(name="up_blended")[0]
+        cmds.setKeyframe(blended, attribute="translateX", time=1, value=0)
+        own = self._curves(f"{blended}.translateX")
+        cmds.pointConstraint(loc, blended)
+        self.assertEqual(
+            Attributes.upstream_anim_curves(
+                f"{blended}.translateX", passthrough_types=Attributes.PASSTHROUGH_TYPES
+            ),
+            own,
+        )
+        self.assertEqual(
+            set(Attributes.upstream_anim_curves(f"{blended}.translateX")),
+            set(own) | set(self._curves(f"{loc}.translateX")),
+        )
+
+    def test_a_deformer_chain_and_a_matrix_network_reach_the_keys(self):
+        cmds.select(clear=True)
+        root = cmds.joint(position=(0, 0, 0), name="up_root")
+        tip = cmds.joint(position=(0, 5, 0), name="up_tip")
+        cmds.setKeyframe(tip, attribute="translateY", time=1, value=5)
+        cmds.setKeyframe(tip, attribute="translateY", time=10, value=8)
+        curve = cmds.curve(degree=1, point=[(0, 0, 0), (0, 5, 0)], name="up_curve")
+        cmds.skinCluster(root, tip, curve)
+        info = cmds.arclen(curve, constructionHistory=True)
+        tip_ty = self._curves(f"{tip}.translateY")
+        for plug_precise in (True, False):
+            self.assertEqual(
+                Attributes.upstream_anim_curves(
+                    f"{info}.arcLength", plug_precise=plug_precise
+                ),
+                tip_ty,
+            )
+
+        ctrl = cmds.spaceLocator(name="up_matrix_ctrl")[0]
+        cmds.setKeyframe(ctrl, attribute="translateZ", time=1, value=0)
+        cmds.addAttr(ctrl, longName="unused", attributeType="double", keyable=True)
+        cmds.setKeyframe(ctrl, attribute="unused", time=1, value=0)
+        mult = cmds.createNode("multMatrix", name="up_mult")
+        cmds.connectAttr(f"{ctrl}.worldMatrix[0]", f"{mult}.matrixIn[0]")
+        cube = cmds.polyCube(name="up_opm")[0]
+        cmds.connectAttr(f"{mult}.matrixSum", f"{cube}.offsetParentMatrix")
+        self.assertEqual(
+            Attributes.upstream_anim_curves(f"{cube}.offsetParentMatrix"),
+            self._curves(f"{ctrl}.translateZ"),
+        )
+
+
 class TestInstancedShapeHelpers(MayaTkTestCase):
     """Instanced-shape detection and the safe uninstance path."""
 

@@ -3,7 +3,7 @@
 """Import the bridged FBX into a headless Blender and save it as a ``.blend``.
 
 The ``save_as`` half of the Maya->Blender hand-off: same FBX payload and same
-``.manifest.json`` sidecar the interactive ``import`` template consumes, but delivered to
+manifest the interactive ``import`` template consumes, but delivered to
 ``blender --background`` so the Maya artist ends up with a real ``.blend`` on disk instead
 of an open Blender session. Nothing here re-implements the send -- ``BlenderBridge``
 produces the payload exactly once, for both modes.
@@ -22,16 +22,16 @@ the other direction.
 
 Materials: the FBX is not lossy at the format level, but Blender's importer discards
 Maya's ``Maya|TEX_*`` bindings by design, so textured materials arrive unshaded (see
-``import.py`` for the full finding). The sidecar carries each material's ORIGINAL image
+``import.py`` for the full finding). The manifest carries each material's ORIGINAL image
 files and is replayed through the ONE existing applier,
 ``blendertk.MayaSceneImport._apply_texture_manifest`` -- the established
 template->paired-engine contract. Without blendertk importable in the child, the FBX's
 classic-model materials are kept and a console line says so.
 
-With ``EMBED_TEXTURES`` on, images the manifest does NOT cover are read from the FBX's
-``.fbm`` sidecar dir beside the TEMP payload, which is swept: the saved file would point
-into temp. :func:`pack_payload_images` packs every such image into the ``.blend``, so the
-file is whole wherever it is opened (the interactive send leaves the session to save).
+The payload is removed when this run ends, so the saved file names nothing of it. The
+textures are the sending scene's own files. A USD whose deforming objects stream their
+points (no key can own those) is copied beside the .blend and named relative to it
+(:func:`stream_home`).
 
 Underscore-prefixed: hidden from the bridge panel's template list (this is not a
 user-pickable send recipe; it belongs to ``BlenderBridge.save_as``).
@@ -52,7 +52,13 @@ import bpy
 # ``import`` template makes the identical call -- a drift test pins the two).
 FBX_PATH = r"__PAYLOAD_PATH__"
 USD_EXTENSIONS = (".usd", ".usda", ".usdc", ".usdz")
+# Written to the staged file; the user gets it under its own name.
 OUT_FILE = r"__OUT_FILE__"
+# What the save writes before it renames to OUT_FILE, its last step: a Blender that
+# dies part way through its save leaves no OUT_FILE, so the run fails and the user's
+# file stands (the exit code cannot say it: success is judged by the artifact).
+OUT_PART = r"__OUT_PART__"
+ARTIFACT_FILE = r"__ARTIFACT_FILE__"
 # Roots for blendertk + pythontk, resolved in the parent Maya. Blender ignores
 # PYTHONPATH, so without these the manifest replay below can never import.
 EXTRA_SYS_PATH = __EXTRA_SYS_PATH__
@@ -65,6 +71,19 @@ def _extend_sys_path():
     for entry in reversed(EXTRA_SYS_PATH or []):
         if entry and entry not in sys.path:
             sys.path.insert(0, entry)
+
+
+def scene_import():
+    """blendertk's importer. Raises ImportError where it, or the pythontk it runs on, is
+    absent or older than the sender's: an older one finds no document inside the
+    payload, and would land the geometry alone without a word."""
+    _extend_sys_path()
+    import pythontk
+    from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
+
+    if not (hasattr(pythontk.HandoffManifest, "HOLDERS") and hasattr(MayaSceneImport, "release_payload")):
+        raise ImportError("the blendertk or pythontk here is older than the sender's: update both")
+    return MayaSceneImport
 
 
 # The send's own FBX import settings, over the consumer's defaults: the Maya->Blender send
@@ -82,6 +101,12 @@ SEND_FBX_OPTIONS = {
 }
 
 
+def stream_home():
+    """Where a USD the saved file streams points from (a deformer no key can own) goes,
+    the payload being scratch: beside the .blend, named after it."""
+    return os.path.splitext(ARTIFACT_FILE)[0] + ".points.usd"
+
+
 def import_payload():
     """Import the payload (FBX or USD) and apply its manifest; return the new objects.
 
@@ -90,12 +115,12 @@ def import_payload():
     own pull (the scene import and the Reference Manager's .blend bake) -- so each manifest
     section (group / locator identity, textures, lights, a USD payload's owned animation
     and stripped materials scope) replays the same way wherever a Maya scene enters
-    Blender. Without blendertk on this Blender the bare importer runs and the payload
-    carries only what its format does (a console line says so).
+    Blender; where the points of a deforming object go is each mode's own
+    (:func:`stream_home`). Without blendertk on this Blender the bare importer runs and
+    the payload carries only what its format does (a console line says so).
     """
-    _extend_sys_path()
     try:
-        from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
+        engine = scene_import()
     except Exception as error:
         print("blendertk unavailable ({}); importing the payload bare.".format(error))
         before = set(bpy.data.objects)
@@ -106,36 +131,39 @@ def import_payload():
         else:
             bpy.ops.import_scene.fbx(filepath=FBX_PATH, **SEND_FBX_OPTIONS)
         return [o for o in bpy.data.objects if o not in before]
-    return MayaSceneImport(log_level="WARNING").import_payload(
+    return engine(log_level="WARNING").import_payload(
         FBX_PATH,
         fbx_options=SEND_FBX_OPTIONS,
         usd_options={"apply_unit_conversion_scale": bool(APPLY_UNIT_SCALE)},
         reduce_keys=False,
+        stream_home=stream_home(),
     )
 
 
-def pack_payload_images():
-    """Pack every image still read from beside the temp payload into the .blend.
-
-    The FBX importer extracts embedded media into ``<payload>.fbm`` next to the
-    payload, in TEMP; a .blend saved pointing there loses its textures to the temp
-    sweep. Images anywhere else (the manifest's ORIGINAL files) stay linked.
-    """
-    payload_dir = os.path.normcase(os.path.dirname(os.path.abspath(FBX_PATH)))
-    for image in list(bpy.data.images):
-        if image.packed_file is not None or image.source != "FILE":
-            continue
-        path = os.path.normcase(os.path.abspath(bpy.path.abspath(image.filepath)))
-        if not (path.startswith(payload_dir + os.sep) and os.path.isfile(path)):
-            continue
-        try:
-            image.pack()
-        except Exception:
-            print("Could not pack {}:".format(image.filepath))
-            traceback.print_exc()
+def seal_streams():
+    """Name the streams copied to :func:`stream_home` relative to the .blend, so the two
+    move together; a stream still read from the payload fails the save, which would lose
+    that motion with it."""
+    try:
+        engine = scene_import()
+    except Exception:  # noqa: BLE001 -- imported bare, as import_payload said
+        return
+    engine._seal_bake_streams(stream_home())
 
 
 def main():
+    """Save the payload as a scene; a run that fails takes back the stream it wrote."""
+    held = os.path.exists(stream_home())
+    try:
+        save()
+    except Exception:
+        if not held and os.path.exists(stream_home()):
+            bpy.ops.wm.read_factory_settings(use_empty=True)  # lets go of the file
+            os.remove(stream_home())
+        raise
+
+
+def save():
     # Empty scene: the factory startup cube/camera/light must not enter the saved file.
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
@@ -148,11 +176,13 @@ def main():
     except Exception:
         print("make_paths_absolute skipped:")
         traceback.print_exc()
-    pack_payload_images()
+    seal_streams()
 
+    # Beside OUT_FILE, so a path the file names relative to itself holds.
     bpy.ops.wm.save_as_mainfile(
-        filepath=OUT_FILE, check_existing=False, relative_remap=False
+        filepath=OUT_PART, check_existing=False, relative_remap=False
     )
+    os.replace(OUT_PART, OUT_FILE)  # last: OUT_FILE exists once the save finished
     print("Saved {} object(s) into {}".format(len(new), OUT_FILE))
 
 

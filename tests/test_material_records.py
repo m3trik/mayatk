@@ -14,6 +14,7 @@ strength, unlit and the UV transform -- and a real export's FBX record and the
 GLB built from it state the same materials (``TestTheRecordIsLiteralGltf``).
 """
 
+import logging
 import os
 import struct
 import unittest
@@ -567,6 +568,157 @@ class TestTheRecordIsLiteralGltf(_Scene):
         built = ptk.GlbPipeline.build(path, os.path.join(self.dir, "real.glb"), downsize=False)
         with ptk.MeshConvert.open_glb(built["glb"]) as edit:
             assert_materials_are_the_records(self, edit, record)
+
+
+class TestAUsdPreviewSurfaceIsAMetallicRoughnessSurface(_Scene):
+    """What Maya's USD import (mayaUsd) builds: a ``usdPreviewSurface``, which
+    Maya's FBX writer writes as a bare lambert. It is read in the ``pbr``
+    family's terms, its maps through the one channel table
+    (``ShaderAttributeMap``), so the record -- and the GLB built from it --
+    carries its textures. Measured 2026-12-09: no row named it, and the GLB
+    an export wrote of such a scene carried no texture. Added: 2026-12-09"""
+
+    def setUp(self):
+        super().setUp()
+        cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+
+    def _preview(self, name="CRATE"):
+        """A usdPreviewSurface with a color map, as mayaUsd's import wires one."""
+        mat = cmds.shadingNode("usdPreviewSurface", asShader=True, name=name)
+        color = self._file(f"{name}_BaseColor")
+        cmds.connectAttr(f"{color}.outColor", f"{mat}.diffuseColor", force=True)
+        cmds.setAttr(f"{mat}.metallic", 0.25)
+        cmds.setAttr(f"{mat}.roughness", 0.6)
+        cmds.setAttr(f"{mat}.emissiveColor", 0.5, 0.25, 0.0, type="double3")
+        return self._assign(mat, name), mat, color
+
+    def test_its_maps_and_values_are_stated(self):
+        from mayatk.env_utils.material_records import MaterialRecords
+
+        cube, mat, _ = self._preview()
+        normal = self._file("CRATE_Normal")
+        cmds.connectAttr(f"{normal}.outColor", f"{mat}.normal", force=True)
+        notes = []
+        (entry,) = MaterialRecords.entries([cube], notes=notes)
+        self.assertEqual(entry["name"], "CRATE")
+        self.assertEqual(os.path.basename(entry["baseColorTexture"]), "CRATE_BaseColor.png")
+        self.assertEqual(entry["baseColorFactor"], [1.0, 1.0, 1.0, 1.0])
+        self.assertEqual(os.path.basename(entry["normalTexture"]), "CRATE_Normal.png")
+        self.assertAlmostEqual(entry["metallicFactor"], 0.25, places=6)
+        self.assertAlmostEqual(entry["roughnessFactor"], 0.6, places=6)
+        self.assertEqual([round(c, 4) for c in entry["emissiveFactor"]], [0.5, 0.25, 0.0])
+        self.assertEqual(entry["alphaMode"], "OPAQUE")
+        self.assertEqual(notes, [])
+
+    def test_an_opacity_threshold_is_a_cutout(self):
+        """UsdPreviewSurface's ``opacityThreshold`` above 0 cuts at it: glTF's
+        MASK, its alpha the color map's."""
+        cube, mat, color = self._preview("LEAF")
+        cmds.connectAttr(f"{color}.outAlpha", f"{mat}.opacity", force=True)
+        cmds.setAttr(f"{mat}.opacityThreshold", 0.4)
+        entry = self._entries([cube])["LEAF"]
+        self.assertEqual(entry["alphaMode"], "MASK")
+        self.assertAlmostEqual(entry["alphaCutoff"], 0.4, places=6)
+        self.assertEqual(entry["baseColorFactor"][3], 1.0, "its alpha rides the color map")
+
+    def test_a_partial_opacity_blends(self):
+        cube, mat, _ = self._preview("GLASS")
+        cmds.setAttr(f"{mat}.opacity", 0.5)
+        entry = self._entries([cube])["GLASS"]
+        self.assertEqual(entry["alphaMode"], "BLEND")
+        self.assertAlmostEqual(entry["baseColorFactor"][3], 0.5, places=6)
+
+
+class TestASceneExport(_Scene):
+    """A Scene Exporter run, end to end: what its GLB carries, and what its log
+    says. Added: 2026-12-09"""
+
+    def setUp(self):
+        super().setUp()
+        cmds.loadPlugin("fbxmaya", quiet=True)
+
+    def _export(self, objects, name, output_format="glb"):
+        """``(written, the GLB's path, every distinct log record at WARNING or
+        above)`` of a GLB export of *objects* (*output_format* ``fbx_glb``:
+        the FBX beside it), from any logger: its carrier shipped, as the
+        panel's Export Scene Data Node row ships it."""
+        from mayatk.env_utils.scene_exporter._scene_exporter import SceneExporter
+
+        exporter = SceneExporter(log_level="WARNING")
+        said = {}
+        handler = logging.Handler(level=logging.WARNING)
+        handler.emit = lambda record: said.setdefault(id(record), record.getMessage())
+        for log in (logging.getLogger(), exporter.logger):
+            log.addHandler(handler)
+            self.addCleanup(log.removeHandler, handler)
+        out = os.path.join(self.dir, "out")
+        os.makedirs(out, exist_ok=True)
+        written = exporter.perform_export(
+            export_dir=out,
+            objects=list(objects),
+            output_name=name,
+            tasks={"output_format": output_format, "export_data_node": True},
+        )
+        return written, os.path.join(out, f"{name}.glb"), list(said.values())
+
+    def test_a_map_outside_the_project_and_the_scenes_folder_reaches_both_files(self):
+        """A map only the record states (Maya's FBX writer writes a
+        usdPreviewSurface bare) reached the FBX and its GLB only from the
+        project's sourceimages or the saved scene's folder, though the
+        record's statement gives its path: kept anywhere else, both shipped
+        without it (measured 2026-12-09). Added: 2026-12-09"""
+        cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+        mat = cmds.shadingNode("usdPreviewSurface", asShader=True, name="FAR")
+        color = self._file("FAR_BaseColor")  # a temp folder; the scene unsaved
+        cmds.connectAttr(f"{color}.outColor", f"{mat}.diffuseColor", force=True)
+        cube = self._assign(mat, "FAR")
+        written, glb, _ = self._export([cube], "far", output_format="fbx_glb")
+        self.assertTrue(written)
+        with ptk.MeshConvert.open_glb(glb) as edit:
+            (material,) = [m for m in edit.materials if m.get("name") == "FAR"]
+            info = material["pbrMetallicRoughness"].get("baseColorTexture")
+            self.assertIsNotNone(info, material)
+            label = edit.image_label(edit.image_for_texture(info["index"]))
+        self.assertEqual(
+            os.path.splitext(os.path.basename(label))[0].casefold(), "far_basecolor"
+        )
+        read = os.path.join(self.dir, "read")
+        os.makedirs(read)
+        fbx = os.path.splitext(glb)[0] + ".fbx"
+        self.assertIn(
+            "FAR_BaseColor.png", ptk.FbxMedia.extract(fbx, read, ["FAR_BaseColor.png"])
+        )
+
+    def test_a_usd_preview_surfaces_texture_reaches_the_glb(self):
+        cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+        mat = cmds.shadingNode("usdPreviewSurface", asShader=True, name="CRATE")
+        color = self._file("CRATE_BaseColor")
+        cmds.connectAttr(f"{color}.outColor", f"{mat}.diffuseColor", force=True)
+        cube = self._assign(mat, "CRATE")
+        # Saved beside its map: the delivery finds a map the record names by its
+        # file name, in the scene's folder and the project's sourceimages.
+        cmds.file(rename=os.path.join(self.dir, "crate.ma"))
+        cmds.file(save=True, type="mayaAscii")
+        written, glb, _ = self._export([cube], "crate")
+        self.assertTrue(written)
+        with ptk.MeshConvert.open_glb(glb) as edit:
+            (material,) = [m for m in edit.materials if m.get("name") == "CRATE"]
+            info = material["pbrMetallicRoughness"].get("baseColorTexture")
+            self.assertIsNotNone(info, material)
+            label = edit.image_label(edit.image_for_texture(info["index"]))
+        self.assertEqual(
+            os.path.splitext(os.path.basename(label))[0].casefold(), "crate_basecolor"
+        )
+
+    def test_a_note_is_said_once(self):
+        """Every note of the run's publish was logged twice: by the assembly,
+        and again by the exporter's own report (measured 2026-12-09)."""
+        mat = cmds.shadingNode("rampShader", asShader=True, name="RAMP")
+        cube = self._assign(mat, "RAMP")
+        written, _, said = self._export([cube], "ramp")
+        self.assertTrue(written)
+        notes = [line for line in said if "no family states a rampShader" in line]
+        self.assertEqual(len(notes), 1, said)
 
 
 def assert_materials_are_the_records(case, edit, record):

@@ -584,7 +584,8 @@ class TestExportRoundTrip(MayaTkTestCase):
 
     def test_the_exporter_names_the_stale_shots_it_ships_or_leaves_out(self):
         """The warning names them and links the Shots window, whose All Shots
-        group deletes them or leaves them out (``TaskManager.NOTE_PANELS``)."""
+        group deletes them or leaves them out (the ``NOTE_PANELS`` the panel
+        declares on its task manager)."""
         from mayatk.env_utils.scene_exporter._scene_exporter import SceneExporter
 
         cube, store = self._keyed_shots("exportForkCube")
@@ -599,6 +600,7 @@ class TestExportRoundTrip(MayaTkTestCase):
                 store.drop_stale_shots = drop
                 exporter = SceneExporter(log_level="WARNING")
                 tm = exporter.task_manager
+                tm.NOTE_PANELS = {ptk.SceneRecords.SHOTS.key: ("Open Shots", "shots")}
                 tm.objects = [keep]
                 try:
                     with self.assertLogs(exporter.logger, "WARNING") as logged:
@@ -626,6 +628,7 @@ class TestExportRoundTrip(MayaTkTestCase):
 
         exporter = SceneExporter(log_level="WARNING")
         tm = exporter.task_manager
+        tm.NOTE_PANELS = {ptk.SceneRecords.SHOTS.key: ("Open Shots", "shots")}
         tm.objects = [keep]
         try:
             with self.assertLogs(exporter.logger, "WARNING") as logged:

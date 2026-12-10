@@ -2772,6 +2772,29 @@ class TestAnimUtils(MayaTkTestCase):
 
         self.assertIn(("delete", crv, [10.0]), log)
 
+    def test_reduce_to_extremes_keeps_an_eased_move_between_sparse_keys(self):
+        """A baked stretch followed by a move eased over 60 frames on two keys: the
+        bake's tweens go and the eased move plays as it did. Its keys were read as
+        samples of a straight line. Fixed: 2026-12-07."""
+        obj = cmds.polyCube(name="extremes_mixed")[0]
+        for f in range(1, 31):
+            cmds.setKeyframe(obj, attribute="tx", t=f, v=5 * math.sin(f / 30 * math.pi))
+        cmds.setKeyframe(obj, attribute="tx", t=90, v=40)
+        for t in (30, 90):
+            cmds.keyTangent(obj, attribute="tx", e=True, t=(t, t), itt="flat", ott="flat")
+        curve = cmds.listConnections(f"{obj}.tx", type="animCurve")[0]
+
+        def played():
+            return [cmds.getAttr(f"{obj}.tx", t=t) for t in range(1, 91)]
+
+        before, removed = played(), []
+        AnimUtils.reduce_to_extremes([obj], max_error=0.01, quiet=True, on_delete=lambda c, t: removed.extend(t))
+        self.assertLess(cmds.keyframe(curve, q=True, keyframeCount=True), 12)
+        self.assertLess(max(abs(a - b) for a, b in zip(before, played())), 0.011)
+        self.assertTrue(removed and all(t <= 30 for t in removed), removed)
+        cmds.undo()
+        self.assertEqual(cmds.keyframe(curve, q=True, keyframeCount=True), 31)
+
     def test_reduce_to_extremes_reports_the_tweens_it_removes(self):
         obj = cmds.polyCube(name="extremes_keys")[0]
         for t in range(21):

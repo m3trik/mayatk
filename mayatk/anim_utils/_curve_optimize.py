@@ -9,6 +9,7 @@ reduce-to-extremes with refit tangents, and the corrupted-curve repair.
 Reached through :class:`mayatk.AnimUtils`; nothing here is called directly.
 """
 
+import math
 from typing import Any, Callable, Dict, List, Sequence
 
 try:
@@ -438,6 +439,29 @@ class _CurveOptimizeInternal:
             on_delete=on_delete,
         )
 
+    @staticmethod
+    def _eased_gap_samples(curve, times, values, range_kw):
+        """``[(time, value)]`` of what *curve* plays between its keys where it eases
+        over more than their usual step: a move of its own in a bake, which the
+        keys alone say is a straight line (mirror of blendertk's ``_eased_spans``)."""
+        steps = [b - a for a, b in zip(times, times[1:])]
+        step = sorted(steps)[len(steps) // 2]
+        near = 1e-5 * max(1.0, max(values) - min(values))
+
+        def played(at):
+            return cmds.keyframe(curve, query=True, eval=True, **{range_kw: [(t, t) for t in at]}) or []
+
+        samples = []
+        for i, gap in enumerate(steps):
+            if step <= 0 or gap <= 1.5 * step:
+                continue
+            start, rise = times[i], values[i + 1] - values[i]
+            probes = [start + gap * part for part in (0.25, 0.5, 0.75)]
+            if any(abs(v - (values[i] + rise * p)) > near for v, p in zip(played(probes), (0.25, 0.5, 0.75))):
+                at = [start + n * step for n in range(1, math.ceil(gap / step - 1e-6))]
+                samples += zip(at, played(at))
+        return samples
+
     @classmethod
     def _reduce_to_extremes(
         cls,
@@ -493,12 +517,18 @@ class _CurveOptimizeInternal:
             times, values = pairs[0::2], pairs[1::2]
             if len(times) < 3 or len(values) != len(times):
                 continue
+            own = set(times)
+            eased = cls._eased_gap_samples(curve, times, values, range_kw)
+            if eased:
+                times, values = map(list, zip(*sorted([*zip(times, values), *eased])))
 
             keep, in_slopes, out_slopes = ptk.MathUtils.reduce_samples(
                 times, values, value_tolerance=value_tolerance, max_error=max_error
             )
-            if len(keep) == len(times):
+            if len(keep) >= len(own):
                 continue
+            if eased:  # keys for now, as the samples they are: the play unchanged
+                cmds.setKeyframe(curve, insert=True, **{range_kw: [t for t, _v in eased]})
 
             if fn.isWeighted:
                 cmds.keyTangent(curve, edit=True, weightedTangents=False)
@@ -531,12 +561,12 @@ class _CurveOptimizeInternal:
                     for index in range(len(times) - 1, -1, -1):
                         if index not in kept:
                             fn.remove(index, **recorder.anim)
-                keys_removed += len(times) - len(keep)
+                keys_removed += len(own) - len(keep)
                 if time_input and on_delete is not None:
                     kept_set = set(keep)
                     on_delete(
                         curve,
-                        [times[i] for i in range(len(times)) if i not in kept_set],
+                        [t for i, t in enumerate(times) if i not in kept_set and t in own],
                     )
 
                 # setTangent reads x as UI-time frames and y as UI value units

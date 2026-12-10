@@ -1502,6 +1502,31 @@ class TestExportScene(MayaTkTestCase):
         with self.assertRaises(ValueError):
             EnvUtils.export_scene(self.out, "abc")
 
+    def test_an_fbx_states_each_light_it_writes_as_its_statement(self):
+        """As the Scene Exporter's FBX does (``FbxUtils.state_lights``): Maya's
+        writer knows no Arnold exposure, and wrote this light at a quarter of
+        its statement. Added: 2026-12-08"""
+        try:
+            cmds.loadPlugin("mtoa", quiet=True)
+        except RuntimeError:
+            self.skipTest("mtoa does not load: Arnold's light attributes are absent")
+        from mayatk.light_utils.light_statements import LightStatements
+
+        node = cmds.rename(cmds.shadingNode("pointLight", asLight=True), "scene_key")
+        shape = cmds.listRelatives(node, shapes=True, fullPath=True)[0]
+        cmds.setAttr(f"{shape}.intensity", 10.0)
+        cmds.setAttr(f"{shape}.aiExposure", 2.0)
+        cmds.select(node, replace=True)
+        out = os.path.join(self.store.dir_path(), "scene.fbx")
+        EnvUtils.export_scene(out, "fbx", selection_only=True, include_lights=True, embed_textures=False)
+        read = self.ptk.FbxFile.load(out, raw_payloads=False)
+        (light,) = read.lights()
+        statement = LightStatements.read([node])[0][0][1]
+        want = self.ptk.MeshConvert.fbx_light_values(
+            self.ptk.LightStatement.punctual(statement), read.meters_per_unit()
+        )
+        self.assertAlmostEqual(light["rows"]["Intensity"] / want["Intensity"], 1.0, places=6)
+
     def test_obj_writes_the_file(self):
         cmds.polyCube(name="obj_scene_cube")
         out = os.path.join(self.store.dir_path(), "scene.obj")

@@ -1302,6 +1302,7 @@ class EnvUtils(ptk.HelpMixin):
                 (``FBXExport -s``). Defaults to False (entire scene).
             **fbx_options: Additional FBX export options as MEL commands (e.g., FBXExportIncludeChildren=True).
         """
+        Plugins.load("fbxmaya")  # its MEL commands below exist only once it is loaded
         # Set comprehensive default FBX export options
         default_options = {
             "FBXExportCameras": False,  # Export cameras
@@ -1497,8 +1498,8 @@ class EnvUtils(ptk.HelpMixin):
         ``BlenderSceneImport`` here. Twin of blendertk's (its ``MayaSceneImport``).
 
         Its ``import_scene(src, via=...)`` converts a .blend in a fresh headless
-        Blender, imports a USD natively and a glTF through Blender (else pythontk's
-        glTF -> FBX); ``SCENE_EXTENSIONS`` are the scene files it converts.
+        Blender, imports a USD natively and a glTF through pythontk's glTF -> FBX
+        (never Blender); ``SCENE_EXTENSIONS`` are the scene files it converts.
         """
         from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
 
@@ -1702,7 +1703,9 @@ class EnvUtils(ptk.HelpMixin):
 
     @classmethod
     def _write_scene_fbx(cls, file_path, options, progress):
-        """Export Scene's FBX: :meth:`export_scene_as_fbx` with its options."""
+        """Export Scene's FBX: :meth:`export_scene_as_fbx` with its options;
+        each light it writes then its statement (``FbxUtils.state_lights``),
+        as the Scene Exporter's FBX states it. Twin of blendertk's."""
         cls.export_scene_as_fbx(
             file_path=file_path,
             selection_only=options["selection_only"],
@@ -1712,6 +1715,11 @@ class EnvUtils(ptk.HelpMixin):
             FBXExportTangents=options["include_tangents"],
             FBXExportEmbeddedTextures=options["embed_textures"],
         )
+        if options["include_lights"]:
+            from mayatk.env_utils.fbx_utils import FbxUtils
+
+            scope = cmds.ls(selection=True, long=True) if options["selection_only"] else None
+            FbxUtils.state_lights(file_path, scope)
 
     @classmethod
     def _write_scene_obj(cls, file_path, options, progress):

@@ -17,369 +17,42 @@ importer wires into native shading. ``export_textures`` stays off so the artifac
 references the ORIGINAL files -- texture edits flow through on cache hits, and there
 is no textures/ folder to lose in the cache promotion. An image stored in the .blend
 with no on-disk file is written out to TEX_DIR first (``open_source``, as on the FBX
-route), so the artifact references that file.
-
-A glTF source (.glb/.gltf) is opened by IMPORT into an emptied factory scene instead
-(``open_source``). Its images are packed by definition, so they are written out to
-TEX_DIR -- a persistent, SOURCE-keyed dir the Maya side owns, not the conversion
-scratch -- before the export. KEEP then references those files, which is exactly why
-the unpack cannot write beside the USD: that folder is what the cache promotion loses.
+route), so the artifact references that file. TEX_DIR is a persistent, SOURCE-keyed
+dir the Maya side owns, not the conversion scratch: KEEP references what is written
+there, and a folder beside the USD is what the cache promotion loses.
 
 Underscore-prefixed: hidden from the bridge panel's template list (this is not a
 user-pickable send recipe; it belongs to the pull engine).
 """
 
 # Dependency-free Blender Python at module scope: no mayatk/blendertk/pythontk imports
-# (only Blender's own bundled modules are guaranteed in the child process). blendertk
-# is imported OPTIONALLY, inside ``scene_data_sections``, and its absence is never fatal.
+# (EXTRA_SYS_PATH is applied inside main). pythontk is the parent Maya's own, so the
+# passes over the written layer are its (``ptk.UsdLayers``, ``UsdObjects``, ``UsdJoints``),
+# the ones ``btk.UsdUtils.export`` runs. blendertk is imported OPTIONALLY, inside
+# ``scene_data_sections``, and its absence is never fatal.
 import math
 import os
 import re
-import sys
+import sys  # noqa: F401 - the readers' text placed below uses it
 import traceback
 
 SRC_PATH = r"__SRC_PATH__"
 OUT_USD = r"__OUT_USD__"
+# What the export and its passes write before it is renamed to OUT_USD, the
+# conversion's last step: a Blender that dies part way leaves no OUT_USD.
+OUT_PART = r"__OUT_PART__"
 INCLUDE_ANIMATION = __INCLUDE_ANIMATION__
 TEX_DIR = r"__TEX_DIR__"
-# Roots for blendertk + pythontk, resolved in the parent Maya. Blender ignores
-# PYTHONPATH, so the one OPTIONAL toolkit pass below (``scene_data_sections``) could
-# not import otherwise; the core conversion never needs them.
+# Roots for blendertk + pythontk, resolved in the parent Maya: Blender ignores
+# PYTHONPATH.
 EXTRA_SYS_PATH = __EXTRA_SYS_PATH__
 # Rig transfer (schema section 15): the mode, and the CONSUMER's capability
 # manifest (JSON; empty unless the mode is "rig") this side plans against.
 RIG_MODE = __RIG_MODE__
 RIG_CAPABILITY = __RIG_CAPABILITY__
 
-# glTF containers the conversion opens by IMPORT rather than by open_mainfile.
-_GLTF_EXTENSIONS = (".glb", ".gltf")
 
-# Blender file_format -> the extension its saved file must carry. A glTF's images
-# are named without one ("Image_0"), and image.save() picks the encoder from the
-# extension, so guessing wrong writes a PNG called .jpg that Maya then misreads.
-_IMAGE_EXTENSIONS = {
-    "PNG": ".png",
-    "JPEG": ".jpg",
-    "JPEG2000": ".jp2",
-    "TARGA": ".tga",
-    "TARGA_RAW": ".tga",
-    "TIFF": ".tif",
-    "OPEN_EXR": ".exr",
-    "OPEN_EXR_MULTILAYER": ".exr",
-    "HDR": ".hdr",
-    "BMP": ".bmp",
-    "WEBP": ".webp",
-}
-
-
-def _image_filename(image, taken, classified=None):
-    """A unique, filesystem-safe filename for *image* inside TEX_DIR.
-
-    *classified* is the map-type-bearing stem from _classified_names when the image
-    feeds a recognized PBR socket; it is what makes the file classifiable on the
-    Maya side. Falling back to the datablock name is deliberate rather than fatal --
-    an unrecognized socket then behaves exactly like an oddly-named .blend texture.
-
-    Datablock names are not filenames (a glTF's are often "Image_0", and Blender
-    de-duplicates with a ".001" suffix that reads as an extension), and two
-    datablocks can collide once sanitized -- so the extension comes from the
-    ENCODER and uniqueness is enforced here rather than trusted.
-    """
-    if classified:
-        # Already a stem by construction -- never splitext it. A Blender material
-        # named "Mat.001" (the norm for any duplicate) would otherwise have its
-        # whole map suffix read as an extension: "Mat.001_Base_Color" -> stem
-        # "Mat", written as "Mat.png", which classifies as NOTHING on the Maya
-        # side -- silently undoing the rename this function exists to perform.
-        stem, ext = classified, ""
-    else:
-        stem, ext = os.path.splitext(os.path.basename(image.name or "image"))
-    stem = re.sub(r"[^A-Za-z0-9_.-]", "_", stem).strip("._") or "image"
-    # The encoder decides, never the name: a glTF names images freely (WebP
-    # lightmaps shipped as "x_Lightmap.png"), and a reader trusts the extension.
-    ext = _IMAGE_EXTENSIONS.get(image.file_format) or (
-        ext if ext.lower() in _IMAGE_EXTENSIONS.values() else ".png"
-    )
-    name, n = stem + ext, 1
-    while name.lower() in taken:
-        name, n = "%s_%d%s" % (stem, n, ext), n + 1
-    taken.add(name.lower())
-    return name
-
-
-# Image formats Maya cannot read (a file node pointed at one reports 0 x 0); an
-# unpacked image in one is written as PNG instead.
-_MAYA_UNREADABLE_FORMATS = ("WEBP",)
-
-
-# Principled inputs whose upstream image identifies the map. Both the pre-4.x and
-# 4.x+ emission spellings are listed; only the one this Blender has will resolve.
-_PBR_SOCKETS = (
-    "Base Color",
-    "Metallic",
-    "Roughness",
-    "Normal",
-    "Emission Color",
-    "Emission",
-    "Alpha",
-)
-
-# Read off the "glTF Material Output" node group instead of the Principled BSDF --
-# see _classified_names.
-_GLTF_OUTPUT_SOCKETS = ("Occlusion",)
-
-
-def _images_feeding(socket, seen=None):
-    """Every image datablock upstream of *socket* (through Separate Color, Normal
-    Map, Mix, node groups -- whatever the glTF importer wired in between)."""
-    found, seen = [], set() if seen is None else seen
-    for link in getattr(socket, "links", ()) or ():
-        node = link.from_node
-        if node in seen:
-            continue
-        seen.add(node)
-        if node.bl_idname == "ShaderNodeTexImage":
-            if node.image is not None and node.image not in found:
-                found.append(node.image)
-            continue
-        for inp in node.inputs:
-            for image in _images_feeding(inp, seen):
-                if image not in found:
-                    found.append(image)
-    return found
-
-
-def _map_suffix(sockets):
-    """The canonical map-type name for an image feeding *sockets*, or None.
-
-    This is the whole reason the unpack renames rather than reusing datablock
-    names: the Maya side classifies a manifest file by FILENAME (the shared
-    ptk.MapFactory taxonomy), and a glTF's images are named "Image_0" -- they
-    would classify as nothing and every PBR slot would be left empty, which is
-    an untextured material with no warning at all. The socket a texture feeds is
-    the authoritative signal, and it is only available HERE, in the node tree.
-    """
-    if "Base Color" in sockets:
-        return "Base_Color"
-    # ANY two of occlusion/roughness/metallic sharing one image is an ORM: its
-    # canonical layout (R=AO, G=Roughness, B=Metallic) is exactly glTF's packing,
-    # so this covers occlusionRoughnessMetallic and the metallicRoughness-only
-    # and occlusionRoughness subsets alike, without naming a channel that is
-    # there after one that is not.
-    if len(sockets & {"Metallic", "Roughness", "Occlusion"}) > 1:
-        return "ORM"
-    if "Metallic" in sockets:
-        return "Metallic"
-    if "Roughness" in sockets:
-        return "Roughness"
-    if "Occlusion" in sockets:
-        return "Ambient_Occlusion"
-    if "Normal" in sockets:
-        return "Normal_OpenGL"  # glTF normals are OpenGL-convention by spec
-    if sockets & {"Emission Color", "Emission"}:
-        return "Emissive"
-    if "Alpha" in sockets:
-        return "Opacity"
-    return None
-
-
-def _classified_names(bpy):
-    """``{image: "<material>_<Map_Type>"}`` for every image on a recognized socket.
-
-    First claim wins when two materials share an image, and it HAS to: an image
-    datablock carries exactly one filepath, so one file is all that can be written
-    for it. Materials sharing an image in the same role (the norm) all resolve to
-    the same map type either way; the pathological cross-role case (base color in
-    one material, roughness in another) is unrepresentable, not merely unhandled.
-    """
-    names, roles = {}, {}
-
-    def claim(mat_name, socket, role):
-        if socket is None:
-            return
-        for image in _images_feeding(socket):
-            roles.setdefault((mat_name, image), set()).add(role)
-
-    for mat in bpy.data.materials:
-        tree = getattr(mat, "node_tree", None)
-        if tree is None:
-            continue
-        for node in tree.nodes:
-            if node.bl_idname == "ShaderNodeBsdfPrincipled":
-                for socket_name in _PBR_SOCKETS:
-                    claim(mat.name, node.inputs.get(socket_name), socket_name)
-            elif node.bl_idname == "ShaderNodeGroup":
-                # Occlusion never reaches the Principled BSDF: the glTF importer
-                # hangs it off a "glTF Material Output" group, so a walk of
-                # Principled inputs alone is BLIND to a separate AO texture.
-                # Blender's own exporter merges occlusion into the roughness
-                # image (verified on 5.1), but Substance / Maya glTF exporters
-                # ship a standalone one, and it would arrive unclassified.
-                if (getattr(node.node_tree, "name", "") or "").startswith("glTF"):
-                    for socket_name in _GLTF_OUTPUT_SOCKETS:
-                        claim(mat.name, node.inputs.get(socket_name), socket_name)
-    for (mat_name, image), sockets in roles.items():
-        suffix = _map_suffix(sockets)
-        if suffix and image not in names:
-            names[image] = "%s_%s" % (mat_name, suffix)
-    return names
-
-
-def _unpack_images(bpy, missing_only=False):
-    """Write every PACKED image to TEX_DIR and repoint its datablock at the file.
-
-    Load-bearing for a glTF source: the container holds its images, so without this
-    every one of them resolves to no on-disk file -- the FBX route would write a
-    file-less texture manifest (a NAMED warning and gray materials on the Maya side)
-    and the USD route's KEEP texture mode would reference nothing. A .blend's
-    images point at files already, all but one stored in it whose own file is not
-    on disk: *missing_only* writes those alone.
-
-    Each file is named for the MAP TYPE its socket implies (see _map_suffix), not for
-    the datablock -- the Maya-side rebuild classifies by filename, and "Image_0" is
-    not a classification. An image feeding no recognized socket keeps its datablock
-    name and degrades exactly as an oddly-named .blend texture already does.
-
-    TEX_DIR is a persistent, source-keyed dir the Maya side owns (BlenderSceneImport
-    ._texture_dir), deliberately NOT the conversion scratch: the intermediate is
-    promoted into a cache slot and outlives that scratch, so textures written beside
-    it would be swept out from under the payload referencing them.
-
-    Best-effort per image -- one unwritable datablock degrades to the existing
-    file-less-entry warning instead of failing the whole conversion.
-    """
-    if not TEX_DIR:
-        return
-    os.makedirs(TEX_DIR, exist_ok=True)
-    classified = _classified_names(bpy)
-    taken, saved = set(), 0
-    for image in bpy.data.images:
-        if image.packed_file is None:
-            continue
-        if missing_only and _resolved_image_file(bpy, image):
-            continue
-        if image.file_format in _MAYA_UNREADABLE_FORMATS:
-            # Re-encoded on save (measured on 5.1): a glTF's WebP map written as
-            # WebP is a file node reading 0 x 0 on the Maya side.
-            image.file_format = "PNG"
-        path = os.path.join(
-            TEX_DIR, _image_filename(image, taken, classified.get(image))
-        )
-        try:
-            image.filepath_raw = path
-            # Unconditional: this runs only on a conversion cache MISS (a full
-            # Blender launch), so skipping a write that "looks done" saves nothing
-            # measurable and would silently adopt a truncated file left by a
-            # killed or half-failed earlier run.
-            image.save()
-            saved += 1
-            print("  unpacked %r -> %s" % (image.name, os.path.basename(path)))
-        except Exception as e:
-            print("could not unpack image %r: %s" % (image.name, e))
-    print("unpacked %d packed image(s) to %s" % (saved, TEX_DIR))
-
-
-def _import_gltf(bpy):
-    """Import SRC_PATH, tolerant of the importer's home moving between versions.
-
-    ``import_scene.gltf`` is the long-standing spelling; Blender's newer file
-    handlers register importers under ``wm.*``, so the ``wm.gltf_import`` fallback
-    keeps a rename from breaking the pull -- the same per-version tolerance the
-    export call applies to its kwargs.
-    """
-    missing = []
-    for name, op in (
-        ("import_scene.gltf", getattr(bpy.ops.import_scene, "gltf", None)),
-        ("wm.gltf_import", getattr(bpy.ops.wm, "gltf_import", None)),
-    ):
-        if op is None:
-            continue
-        try:
-            op(filepath=SRC_PATH)
-            return
-        except Exception as e:
-            # Only an UNREGISTERED spelling moves on to the next one. A registered
-            # importer that refuses the file has said why, and that reason is the
-            # error -- trying the other spelling would bury it under "could not
-            # be found" (measured: KHR_texture_basisu, reported three times over).
-            if "could not be found" not in str(e):
-                raise RuntimeError(re.sub(r"^Error:\s*", "", str(e).strip())) from None
-            missing.append(name)
-    raise RuntimeError(
-        "no glTF importer in this Blender (tried %s)" % ", ".join(missing or ["none"])
-    )
-
-
-def _drop_material_extras(bpy):
-    """Remove the custom properties the glTF importer copies onto MATERIALS from
-    their ``extras``.
-
-    Blender's FBX exporter writes a material's custom properties, and Maya's FBX
-    importer cannot place one of them: it errors per property per mesh
-    ("setAttr: No object matches name: ...|<material>.fromFBX" -- 56 lines for one
-    FBX2glTF deliverable, every material of which carries ``extras.fromFBX``). They
-    describe the file the glTF was converted FROM, not the scene. Object extras
-    stay: those land as attributes.
-    """
-    dropped = 0
-    for mat in bpy.data.materials:
-        for key in list(mat.keys()):
-            del mat[key]
-            dropped += 1
-    if dropped:
-        print("dropped %d glTF material extra(s)" % dropped)
-
-
-def open_source(bpy):
-    """Load SRC_PATH into the conversion session.
-
-    A .blend REPLACES the session (``open_mainfile``). A glTF is *imported* into it,
-    so the factory startup scene is emptied first -- ``--factory-startup`` still
-    loads the default cube/camera/light, which would otherwise ride the intermediate
-    straight into the user's Maya scene. Nothing downstream can tell the two source
-    kinds apart after this.
-    """
-    if os.path.splitext(SRC_PATH)[1].lower() not in _GLTF_EXTENSIONS:
-        bpy.ops.wm.open_mainfile(filepath=SRC_PATH, load_ui=False)
-        # An image stored in the .blend with no file on disk would cross as
-        # nothing: no reader of the manifest can open it.
-        _unpack_images(bpy, missing_only=True)
-        return
-    bpy.ops.wm.read_factory_settings(use_empty=True)
-    _import_gltf(bpy)
-    _drop_material_extras(bpy)
-    _unpack_images(bpy)
-
-
-def _reads_time(bpy):
-    """Whether anything in the scene changes with the frame: Blender's own answer,
-    the data-blocks its dependency graph re-evaluates when only the frame moves (a
-    keyed channel, a driver that reads the frame, a simulation, a cache, a modifier
-    that runs on time). A constraint, a driver between two properties and an
-    armature with no key are not among them: where nothing reads time each holds
-    one pose, and the scene crosses as a still, however long its playback range.
-
-    The mirror of the rule blendertk's Maya half applies (its ``_reads_time``); the
-    same text in both conversion templates. Measured on a skinned rig with no key:
-    the FBX bake keyed every bone, 90 curves on 10 joints in Maya. It steps one
-    frame and returns: this scene is a throwaway process, never saved. A graph
-    that cannot be asked counts as moving.
-    """
-    scene = bpy.context.scene
-    here = scene.frame_current
-    seen = []
-
-    def note(_scene, depsgraph=None):
-        seen.append(len(depsgraph.updates) if depsgraph is not None else 1)
-
-    scene.frame_set(here)  # current before the step that is measured
-    bpy.app.handlers.frame_change_post.append(note)
-    try:
-        scene.frame_set(here + 1)
-    finally:
-        bpy.app.handlers.frame_change_post.remove(note)
-        scene.frame_set(here)
-    return not seen or any(seen)
+__SCENE_READERS__
 
 
 def _narrow_frame_range(bpy):
@@ -492,22 +165,6 @@ def _unit_options(scene_meters, stage_meters):
     return {"convert_scene_units": "CUSTOM", "meters_per_unit": ratio}
 
 
-def _state_stage_unit(filepath, meters):
-    """State *meters* as the ``metersPerUnit`` of the layer at *filepath*.
-    Dependency-free copy of ``btk.UsdUtils._state_stage_unit`` (pinned by AST
-    identity)."""
-    from pxr import Usd, UsdGeom
-
-    meters = float(f"{meters:.7g}")
-    stage = Usd.Stage.Open(str(filepath), Usd.Stage.LoadNone)
-    if stage.HasAuthoredMetadata(UsdGeom.Tokens.metersPerUnit) and (
-        UsdGeom.GetStageMetersPerUnit(stage) == meters
-    ):
-        return
-    UsdGeom.SetStageMetersPerUnit(stage, meters)
-    stage.GetRootLayer().Save()
-
-
 def export_usd(bpy):
     """Whole-scene USD export with per-kwarg tolerance across Blender versions.
 
@@ -520,7 +177,7 @@ def export_usd(bpy):
     was animated.
     """
     kwargs = {
-        "filepath": OUT_USD,
+        "filepath": OUT_PART,  # renamed to OUT_USD last (main)
         "selected_objects_only": False,
         "visible_objects_only": False,  # pre-5.x only; dropped elsewhere
         "export_materials": True,
@@ -566,67 +223,67 @@ def export_usd(bpy):
         "export_global_forward_selection": "NEGATIVE_Z",
         "export_global_up_selection": "Y",
     }
-    # Blender 5.1 drops an animated object's Mesh when merged + animated (see
-    # fold_single_mesh_xforms): export unmerged, then fold back.
+    # Blender 5.1 drops an animated object's Mesh when merged + animated (a keyed
+    # cube is a bare Xform; probed): export unmerged, then fold.
     fold = bool(kwargs["export_animation"])
     if fold:
         kwargs["merge_parent_xform"] = False
-    # No carrier rides the payload (drop_carriers). First: a carrier is hidden,
-    # and nothing below may hold a removed object.
+    # No carrier rides the payload (drop_carriers). First: nothing below may hold
+    # a removed object.
     dropped = drop_carriers(bpy)
     if dropped:
         print("USD export: {} data_export carrier(s) left out".format(dropped))
-    # The hidden set travels hidden, as it does through FBX. Blender's exporter
-    # has no such mode: it skips an object by ``hide_render`` in its RENDER
-    # evaluation and by ``hide_viewport`` / the eye in VIEWPORT evaluation
-    # (probed on 5.1 -- a hidden bake-source set arrived in Maya VISIBLE), so
-    # every hide flag is cleared for the call and the viewport-hidden set's
-    # prims are stamped invisible afterwards (btk.UsdUtils.export's contract).
-    # A KEYED show/hide travels as keys (the manifest's visibility section).
-    hidden = [o for o in hidden_objects(bpy) if not hide_is_animated(o)]
     # Blender's USD camera writer supports perspective only -- an ORTHO camera
     # leaves a bare Xform (probed on 5.1), which is how a production module's one
     # authored camera never reached Maya. Written as perspective, re-authored
     # orthographic below.
     ortho = _as_perspective(bpy.data.objects)
-    for obj in bpy.data.objects:  # this Blender is disposable: no state to restore
-        obj.hide_viewport = False
-        obj.hide_render = False
-        try:
-            obj.hide_set(False)
-        except RuntimeError:
-            pass
+    _name_data_apart(bpy.data.objects)
+    _extend_sys_path()
+    from pythontk.file_utils.usd.joints import UsdJoints
+    from pythontk.file_utils.usd.layers import UsdLayers
+    from pythontk.file_utils.usd.objects import UsdObjects
+
     while True:
         try:
             bpy.ops.wm.usd_export(**kwargs)
             if "convert_scene_units" in kwargs:  # first: the passes below read it
-                _state_stage_unit(OUT_USD, MAYA_UNIT)
+                UsdLayers.state_unit(OUT_PART, MAYA_UNIT)
             if fold:
-                fold_single_mesh_xforms(OUT_USD)
-            # After the fold, which RENAMES prims; both address them by path.
-            pinned = pin_primvar_indices(OUT_USD)
+                print("USD export: folded {} pair(s)".format(UsdObjects.fold(OUT_PART)))
+            # After the fold, which RENAMES prims; these address them by path. An
+            # object with children keeps its data in a prim of its own, which says
+            # whose it is, so Maya reads the two as the one object they are.
+            UsdObjects.mark(
+                OUT_PART,
+                [
+                    export_prim_path(o) + "/" + sanitize_prim_name(o.data.name)
+                    for o in bpy.data.objects
+                    if o.data is not None and o.type != "ARMATURE"
+                ],
+            )
+            pinned = UsdLayers.pin_primvar_indices(OUT_PART)
             if pinned:
                 print("USD export: pinned {} primvar index array(s)".format(pinned))
             if fold:  # an animated export: every object holding an action is sampled
-                held = collapse_static_xforms(OUT_USD)
+                held = UsdLayers.collapse_static_xforms(OUT_PART)
                 if held:
                     print("USD export: held {} static transform(s)".format(held))
-            marked = mark_skinning_methods(bpy, OUT_USD)
+            marked = UsdObjects.set_skinning_methods(OUT_PART, skinning_methods(bpy.data.objects))
             if marked:
                 print("USD export: stamped {} skinning method(s)".format(marked))
-            containers = mark_container_skeletons(OUT_USD)
+            # mayaUsd makes a joint of every Skeleton prim not so marked
+            # (``btk.UsdUtils.CONTAINER_KEY``, where the measurement is).
+            containers = UsdJoints.mark_containers(OUT_PART, "Maya:generated")
             if containers:
                 print("USD export: marked {} container skeleton(s)".format(containers))
             if ortho:
+                # ``ortho_scale`` as both apertures, the inverse of Blender's own reader;
+                # mayaUsd reads ``orthographicWidth`` as the aperture / 10.
+                apertures = {export_prim_path(o): o.data.ortho_scale for o in ortho}
                 print(
                     "USD export: {} orthographic camera(s) re-authored".format(
-                        mark_orthographic(OUT_USD, ortho)
-                    )
-                )
-            if hidden:
-                print(
-                    "USD export: {} hidden object(s) stamped invisible".format(
-                        mark_invisible(OUT_USD, hidden)
+                        UsdObjects.set_orthographic(OUT_PART, apertures)
                     )
                 )
             return fold
@@ -638,21 +295,6 @@ def export_usd(bpy):
                 del kwargs[key]
                 continue
             raise
-
-
-def hidden_objects(bpy):
-    """The viewport-hidden objects: ``hide_viewport`` (the monitor toggle) or
-    the view layer's eye (``hide_get``) -- what Maya's ``visibility`` off means.
-    Dependency-free copy of ``btk.UsdUtils.hidden_objects`` (pinned equal)."""
-    out = []
-    for o in bpy.data.objects:
-        try:
-            hidden = o.hide_viewport or o.hide_get()
-        except RuntimeError:  # not in the view layer: the eye is undefined
-            hidden = o.hide_viewport
-        if hidden:
-            out.append(o)
-    return out
 
 
 def sanitize_prim_name(name):
@@ -678,149 +320,34 @@ def export_prim_path(obj, root_prim_path=""):
     return (root_prim_path or "").rstrip("/") + "/" + "/".join(reversed(parts))
 
 
-def pin_primvar_indices(filepath):
-    """Give every indexed primvar a DEFAULT index array, copied from its lone
-    time sample when that is the only place one was authored; return the count.
-    Dependency-free copy of ``btk.UsdUtils.pin_primvar_indices`` (pinned equal).
-
-    Blender 5.1 writes a SKINNED mesh's UVs split across time -- values at the
-    default, indices as one sample at the first frame -- and mayaUsd, reading at
-    the default, refuses the set and lands the mesh with UV coordinates and NO
-    assigned faces. Measured on a production module: 7 of 7 skinned meshes, 0 of
-    1498 unskinned."""
-    from pxr import Usd, UsdGeom
-
-    stage = Usd.Stage.Open(filepath)
-    if stage is None:
-        return 0
-    count = varying = 0
-    for prim in stage.Traverse():
-        for primvar in UsdGeom.PrimvarsAPI(prim).GetPrimvars():
-            attr = primvar.GetIndicesAttr()
-            if not attr or not attr.HasAuthoredValue() or attr.Get() is not None:
-                continue  # absent, or already readable at the default
-            samples = attr.GetTimeSamples()
-            if len(samples) != 1:
-                # Exactly one sample is the measured defect: a constant mapping
-                # written to the wrong place. Several mean the indices genuinely
-                # vary, and pinning the first would publish one frame's mapping
-                # as the answer for all of them.
-                varying += bool(samples)
-                continue
-            indices = attr.Get(samples[0])
-            if indices is None:
-                continue
-            attr.Set(indices)
-            count += 1
-    if varying:
-        print(
-            "USD export: {} primvar(s) index over TIME with no default; left as "
-            "authored".format(varying)
-        )
-    if count:
-        stage.GetRootLayer().Save()
-    return count
-
-
-def mark_skinning_methods(bpy, filepath, objects=None, root_prim_path=""):
-    """Stamp each skinned mesh's ``skinningMethod`` from its Armature modifier's
-    Preserve Volume; return the count. Dependency-free copy of
-    ``btk.UsdUtils.mark_skinning_methods`` (pinned equal).
-
-    Blender's exporter authors the attribute for nothing, so a dual-quaternion
-    skin returned to Maya deforming LINEARLY -- 4.03 mm of shape error on a
-    production module, against 0.22 mm of placement."""
-    from pxr import Sdf, Usd, UsdSkel
-
-    layer = Sdf.Layer.FindOrOpen(filepath)
-    if layer is None:
-        raise FileNotFoundError("USD layer not found: " + filepath)
-    stage = Usd.Stage.Open(layer)
-    count = 0
-    for obj in bpy.data.objects if objects is None else objects:
-        if getattr(obj, "type", "") != "MESH":
-            continue
-        armatures = [
-            m
-            for m in (getattr(obj, "modifiers", None) or [])
-            if getattr(m, "type", "") == "ARMATURE"
-        ]
-        if not armatures:
-            continue
-        prim = stage.GetPrimAtPath(export_prim_path(obj, root_prim_path))
-        if not prim or not prim.IsValid():
-            continue
-        method = (
-            "dualQuaternion"
-            if any(m.use_deform_preserve_volume for m in armatures)
-            else "classicLinear"
-        )
-        UsdSkel.BindingAPI.Apply(prim)
-        UsdSkel.BindingAPI(prim).CreateSkinningMethodAttr().Set(method)
-        count += 1
-    if count:
-        layer.Save()
-    return count
-
-
-def mark_container_skeletons(filepath):
-    """Mark each Skeleton prim that is only a container for its bones with
-    mayaUsd's ``customData Maya:generated``, so Maya makes no joint of it;
-    return the count. Dependency-free copy of
-    ``btk.UsdUtils.mark_container_skeletons`` (pinned identical by
-    ``test_scene_import.py::TestUsdContainerSkeletons``).
-
-    Unmarked, every armature arrived with an extra joint at its origin that a
-    bone's path named whenever the data is called like its root bone -- the
-    rig transfer measured it 2.4-2.6 m off. A skeleton at the root or one
-    carrying its object's transform (a static export's merged leaf armature)
-    is left alone: marked, mayaUsd lands either with no joints at all."""
-    import os
-
-    if os.path.splitext(str(filepath))[1].lower() == ".usdz":
-        return 0
-    from pxr import Sdf, Usd, UsdGeom, UsdSkel
-
-    layer = Sdf.Layer.FindOrOpen(str(filepath))
-    if layer is None:
-        raise FileNotFoundError("USD layer not found: " + str(filepath))
-    stage = Usd.Stage.Open(layer)
-    count = 0
-    for prim in stage.Traverse():
-        if not prim.IsA(UsdSkel.Skeleton) or prim.HasCustomDataKey("Maya:generated"):
-            continue
-        if prim.GetParent().IsPseudoRoot():
-            continue  # no parent node to hold the joints
-        xformable = UsdGeom.Xformable(prim)
-        if xformable.GetOrderedXformOps() or xformable.GetResetXformStack():
-            continue  # the object's own transform lives here
-        prim.SetCustomDataByKey("Maya:generated", True)
-        count += 1
-    if count:
-        layer.Save()
-    return count
-
-
-def mark_invisible(filepath, objects, root_prim_path=""):
-    """Stamp ``visibility = invisible`` on the prims *objects* exported to;
-    return the count (the layer is saved in place). Dependency-free copy of
-    ``btk.UsdUtils.mark_invisible`` (pinned equal)."""
-    from pxr import Sdf, Usd, UsdGeom
-
-    layer = Sdf.Layer.FindOrOpen(filepath)
-    if layer is None:
-        raise FileNotFoundError("USD layer not found: " + filepath)
-    stage = Usd.Stage.Open(layer)
-    count = 0
+def skinning_methods(objects):
+    """``{object's prim: its skinning method}`` for ``ptk.UsdObjects.set_skinning_methods``,
+    read from the Armature modifier's Preserve Volume. Blender's exporter states none, so
+    a dual-quaternion skin returned to Maya deforming LINEARLY -- 4.03 mm of shape error on
+    a production module, against 0.22 mm of placement. Mirror of
+    ``btk.UsdUtils.mark_skinning_methods``."""
+    methods = {}
     for obj in objects:
-        prim = stage.GetPrimAtPath(export_prim_path(obj, root_prim_path))
-        if not prim or not prim.IsValid():
+        skins = [m for m in obj.modifiers if m.type == "ARMATURE"] if obj.type == "MESH" else []
+        if skins:
+            volume = any(m.use_deform_preserve_volume for m in skins)
+            methods[export_prim_path(obj)] = "dualQuaternion" if volume else "classicLinear"
+    return methods
+
+
+def _name_data_apart(objects):
+    """Rename the data of each of *objects* that one of its children bears the name
+    of: Blender's USD writer gives both the one path and writes one of the two
+    meshes there, silently. Mirror of ``btk.UsdUtils._name_data_apart``; this
+    Blender is disposable, so nothing is renamed back."""
+    for obj in objects:
+        if obj.data is None or obj.data.library:
             continue
-        UsdGeom.Imageable(prim).CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
-        count += 1
-    if count:
-        layer.Save()
-    return count
+        beside = {sanitize_prim_name(child.name) for child in obj.children}
+        name, n = obj.data.name, 0
+        while sanitize_prim_name(obj.data.name) in beside:
+            n += 1
+            obj.data.name = "{}_data{}".format(name, n)
 
 
 def _as_perspective(objects):
@@ -839,411 +366,9 @@ def _as_perspective(objects):
     return cameras
 
 
-def collapse_static_xforms(filepath, tolerance=1e-4, distance=1e-5):
-    """Hold every prim whose LOCAL transform never changes at one static value
-    (its xform ops lose their time samples). Dependency-free copy of
-    ``btk.UsdUtils.collapse_static_xforms`` (pinned by AST identity): Blender
-    samples the whole transform of any object holding an action, so a
-    show/hide-only object ships per-frame noise that mayaUsd keys. Translation
-    is judged in metres (*distance*), through the parent's world scale and the
-    stage's metersPerUnit; the rotation/scale block by *tolerance*."""
-    import os
-
-    if os.path.splitext(str(filepath))[1].lower() == ".usdz":
-        return 0
-    from pxr import Sdf, Usd, UsdGeom
-
-    layer = Sdf.Layer.FindOrOpen(str(filepath))
-    if layer is None:
-        raise FileNotFoundError(f"USD layer not found: {filepath}")
-    stage = Usd.Stage.Open(layer)
-    metres = UsdGeom.GetStageMetersPerUnit(stage) or 1.0
-    count = 0
-    for prim in stage.Traverse():
-        xformable = UsdGeom.Xformable(prim)
-        if not xformable:
-            continue
-        ops = xformable.GetOrderedXformOps()
-        times = sorted({t for op in ops for t in op.GetAttr().GetTimeSamples()})
-        if not times:
-            continue
-        first = xformable.GetLocalTransformation(times[0])
-        parent = xformable.ComputeParentToWorldTransform(times[0])
-        scale = max(parent.GetRow3(i).GetLength() for i in range(3)) or 1.0
-        reach = distance / (metres * scale)  # *distance* in local numbers
-        if any(
-            abs(a - b) > (reach if row == 3 else tolerance)
-            for t in times[1:]
-            for row, (row_a, row_b) in enumerate(
-                zip(xformable.GetLocalTransformation(t), first)
-            )
-            for a, b in zip(row_a, row_b)
-        ):
-            continue
-        for op in ops:
-            value = op.Get(times[0])
-            attr = op.GetAttr()
-            attr.Clear()
-            if value is not None:
-                attr.Set(value)
-        count += 1
-    if count:
-        layer.Save()
-    return count
-
-
-def mark_orthographic(filepath, cameras, root_prim_path=""):
-    """Author each of *cameras* (ORTHO camera objects, exported as perspective) as
-    an orthographic Camera prim; return the count. Dependency-free copy of
-    ``btk.UsdUtils.mark_orthographic`` (pinned by AST identity): ``ortho_scale``
-    goes in as both apertures, the inverse of Blender's own USD reader, which
-    mayaUsd reads as ``orthographicWidth`` = aperture / 10."""
-    from pxr import Sdf, Usd, UsdGeom
-
-    layer = Sdf.Layer.FindOrOpen(filepath)
-    if layer is None:
-        raise FileNotFoundError(f"USD layer not found: {filepath}")
-    stage = Usd.Stage.Open(layer)
-    count = 0
-    for obj in cameras:
-        prim = stage.GetPrimAtPath(export_prim_path(obj, root_prim_path))
-        if not prim or not prim.IsValid():
-            continue
-        camera = next(
-            (
-                UsdGeom.Camera(candidate)
-                for candidate in [prim] + list(prim.GetChildren())
-                if candidate.IsA(UsdGeom.Camera)
-            ),
-            None,
-        )
-        if camera is None:
-            continue
-        width = float(obj.data.ortho_scale)
-        for attr, value in (
-            (camera.CreateProjectionAttr(), UsdGeom.Tokens.orthographic),
-            (camera.CreateHorizontalApertureAttr(), width),
-            (camera.CreateVerticalApertureAttr(), width),
-        ):
-            attr.Clear()
-            attr.Set(value)
-        count += 1
-    if count:
-        layer.Save()
-    return count
-
-
-def fold_single_mesh_xforms(filepath):
-    """Fold every Xform whose only child is a Mesh into one Mesh prim carrying the
-    Xform's ops -- the shape ``merge_parent_xform=True`` would have written.
-
-    Blender 5.1 DROPS an animated object's Mesh when ``merge_parent_xform`` and
-    ``export_animation`` are both on (probe: a keyed cube exports as a bare
-    Xform), so an animated export runs unmerged and is folded back here through
-    the ``pxr`` Blender bundles. Dependency-free copy of
-    ``btk.UsdUtils.fold_single_mesh_xforms``, drift-guarded BEHAVIORALLY by
-    ``test_scene_import.py::test_template_fold_matches_the_engine_s_behavior``.
-    """
-    from pxr import Sdf, Usd, UsdGeom
-
-    layer = Sdf.Layer.FindOrOpen(filepath)
-    stage = Usd.Stage.Open(layer)
-    targets = []
-    for prim in stage.Traverse():
-        if prim.GetTypeName() != "Xform":
-            continue
-        kids = prim.GetChildren()
-        if (
-            len(kids) == 1
-            and kids[0].GetTypeName() == "Mesh"
-            and not UsdGeom.Xformable(kids[0]).GetOrderedXformOps()
-        ):
-            targets.append((prim.GetPath(), kids[0].GetPath()))
-    for xf_path, mesh_path in targets:
-        xf_spec = layer.GetPrimAtPath(xf_path)
-        for attr in list(xf_spec.attributes):
-            if attr.name.startswith("xformOp:") or attr.name == "xformOpOrder":
-                Sdf.CopySpec(
-                    layer, attr.path, layer, mesh_path.AppendProperty(attr.name)
-                )
-        parent = xf_path.GetParentPath()
-        tmp_name = xf_path.name + "__fold"
-        # Rename BEFORE reparenting: a mesh datablock named like its object
-        # (``/mover/mover``) would otherwise collide with the Xform it is
-        # about to replace ("cannot be an ancestor of itself").
-        edit = Sdf.BatchNamespaceEdit()
-        edit.Add(Sdf.NamespaceEdit.Rename(mesh_path, tmp_name))
-        edit.Add(Sdf.NamespaceEdit.Reparent(xf_path.AppendChild(tmp_name), parent, -1))
-        edit.Add(Sdf.NamespaceEdit.Remove(xf_path))
-        edit.Add(Sdf.NamespaceEdit.Rename(parent.AppendChild(tmp_name), xf_path.name))
-        if not layer.Apply(edit):
-            raise RuntimeError("USD fold failed for {}".format(xf_path))
-    if targets:
-        layer.Save()
-    print("USD export: folded {} animated Xform+Mesh pair(s)".format(len(targets)))
-    return len(targets)
-
-
-def _action_fcurves(action, slot=None):
-    """The fcurves of *action* -- *slot*'s own when given, else every slot's -- on
-    any Blender.
-
-    Dependency-free copy of ``btk.CoreUtils._slot_fcurves`` (pinned by AST
-    identity): 4.4+ actions are layered and 5.x drops the flat ``action.fcurves``
-    entirely, so keys live in per-slot channelbags (read first: on 4.4-5.0 the flat
-    list is a FIRST-slot proxy). Pass the object's
-    ``action_slot``: one action can drive several objects through slots, and a
-    slot-blind read hands each of them every other object's curves.
-    """
-    layers = getattr(action, "layers", None)
-    if not layers:
-        legacy = getattr(action, "fcurves", None)
-        return list(legacy) if legacy is not None else []
-    out = []
-    for layer in layers:
-        for strip in layer.strips:
-            if slot is not None:
-                cb = strip.channelbag(slot)
-                if cb is not None:
-                    out.extend(cb.fcurves)
-            else:
-                out.extend(fc for cb in strip.channelbags for fc in cb.fcurves)
-    return out
-
-
-def collect_visibility(bpy):
-    """``{object name: [[frame, visibility], ...]}`` -- the manifest's ``visibility``
-    section, in MAYA's convention (``1`` = visible). Shared verbatim by the FBX and
-    USD conversion templates.
-
-    Neither Blender exporter carries a show/hide. The FBX one bakes only Lcl
-    Translation / Rotation / Scaling: measured on a production module, 54 objects
-    carried ``hide_viewport`` keys and every one arrived in Maya static -- 39 of them
-    with no animation whatsoever, which is how the loss first read. The USD one
-    writes no visibility samples for them either: the same module's USD return leg
-    delivered 83 show/hide-only objects static and not one visibility curve
-    (2026-09-21). These are the plug and failed-component toggles, i.e. the content
-    of the module.
-
-    The mirror of the send direction, which puts Maya's baked ``.visibility`` in this
-    same section for ``btk.MayaSceneImport`` to replay as ``hide_*`` keys: same
-    section, same value convention, opposite direction. ``hide_viewport`` is
-    preferred over ``hide_render`` because the send direction writes both from one
-    Maya plug and it is the one the artist sees.
-
-    What an ancestor already says is left OUT. Maya inherits visibility down the DAG
-    and Blender's ``hide_*`` does not, so the send direction BAKES an ancestor's
-    show/hide onto every descendant to make the scene look right there. Writing those
-    copies back would key in Maya what Maya derives for itself, and the next send
-    would bake one level deeper again: measured, the module's animated-object count
-    went 65 -> 85 in a single round trip, which is a fixed-point failure that
-    compounds. A track identical to the nearest keyed ancestor's is therefore
-    dropped -- 44 of this module's 54 -- leaving the ~10 an artist actually authored,
-    and the evaluated result is unchanged because Maya re-derives the rest.
-
-    Collected before the export touches the scene -- on the FBX route before
-    ``stand_in_dropped_objects``, which renames an object the exporter would drop and
-    gives its name to the Empty that ships instead: the keys then travel under the
-    name the payload really carries.
-    """
-    tracks = {}
-    for obj in bpy.context.scene.objects:
-        data = getattr(obj, "animation_data", None)
-        action = getattr(data, "action", None)
-        if action is None:
-            continue
-        slot = getattr(data, "action_slot", None)
-        curves = {fc.data_path: fc for fc in _action_fcurves(action, slot)}
-        fcurve = curves.get("hide_viewport") or curves.get("hide_render")
-        if fcurve is None:
-            continue
-        keys = sorted(
-            # Blender hides on TRUE; Maya's .visibility shows on 1.
-            (float(key.co[0]), 0.0 if key.co[1] else 1.0)
-            for key in fcurve.keyframe_points
-        )
-        if keys:
-            tracks[obj.name] = keys
-
-    def inherited(obj):
-        """The nearest ancestor's track -- what Maya applies to *obj* on its own."""
-        parent = obj.parent
-        while parent is not None:
-            if parent.name in tracks:
-                return tracks[parent.name]
-            parent = parent.parent
-        return None
-
-    visibility = {}
-    for obj in bpy.context.scene.objects:
-        keys = tracks.get(obj.name)
-        if not keys or inherited(obj) == keys:
-            continue
-        visibility[obj.name] = [[frame, value] for frame, value in keys]
-    if visibility:
-        print(
-            "visibility keys for {} object(s) written to the manifest.".format(
-                len(visibility)
-            )
-        )
-    return visibility
-
-
-def hide_is_animated(obj):
-    """True when *obj*'s show/hide is keyed. Its keys travel in the manifest's
-    ``visibility`` section (``collect_visibility``), so the static ``invisible``
-    stamp must leave it out: the stamp would pin a prim the keys switch, and a child
-    whose track the collector drops because an ancestor already says it would stay
-    hidden in Maya for good, whatever that ancestor's keys do."""
-    data = getattr(obj, "animation_data", None)
-    action = getattr(data, "action", None)
-    if action is None:
-        return False
-    return any(
-        fc.data_path in ("hide_viewport", "hide_render")
-        for fc in _action_fcurves(action, getattr(data, "action_slot", None))
-    )
-
-
-def collect_empties(bpy):
-    """``[{name, display_type}, ...]`` for the scene's Empties (node-type sidecar).
-
-    Every Empty arrives in Maya as a SHAPELESS transform off a USD layer, so the
-    point markers need their locator shapes back; the display type carries the
-    author's intent and a ``maya_node_type`` custom property (round-tripped
-    scenes) overrides it. Dependency-free copy of the FBX template's collector,
-    held AST-identical to it by ``test_scene_import.py::
-    test_template_collect_empties_is_the_fbx_template_s_copy``.
-    """
-    empties = []
-    for obj in bpy.context.scene.objects:
-        if obj.type != "EMPTY":
-            continue
-        entry = {"name": obj.name, "display_type": obj.empty_display_type}
-        node_type = obj.get("maya_node_type")
-        if node_type:
-            entry["maya_node_type"] = str(node_type)
-        empties.append(entry)
-    return empties
-
-
 # The material readers both conversion scripts share: one text, placed here at
 # render (``BlenderSceneImport.render_script``; ``templates/_material_readers.py``).
 __MATERIAL_READERS__
-
-
-def _sanitize_prim_name(name):
-    """Mirror of Blender's USD prim-name rewrite (probe-verified on 5.1): every
-    char outside ``[A-Za-z0-9_]`` becomes ``_``, and a leading digit is PREFIXED
-    with ``_`` -- unlike ``TfMakeValidIdentifier``, which would REPLACE it. The
-    sidecar must record what the exporter actually writes, so match the DCC,
-    not Tf. Keep identical to the blendertk twin.
-    """
-    if not name:
-        return "_"
-    name = re.sub(r"[^A-Za-z0-9_]", "_", name)
-    if name[0].isdigit():
-        name = "_" + name
-    return name
-
-
-def _has_active_modifier(ob):
-    """Whether *ob* carries an active modifier, which leaves it out of its
-    linked duplicates' instance set. One that reshapes it (an Array, a Mirror)
-    makes the exporter write it a mesh of its own; an Armature deforms it per
-    object, and one shared Maya shape carries one deformation under every
-    instance. A copy of blendertk's ``MayaBridge._has_active_modifier``, held
-    to it by a test."""
-    return any(mod.show_viewport or mod.show_render for mod in ob.modifiers)
-
-
-def collect_instance_groups(bpy):
-    """Blender linked duplicates -> ``[[sanitized prim names sharing one mesh], ...]``.
-
-    The mirror of the Maya-side collector. The export is flat (see
-    ``use_instancing``), so the sharing relationship travels as data and
-    ``_apply_instance_manifest`` rebuilds real Maya instances from it -- without
-    this, a .blend whose props are linked duplicates arrives as N independent
-    shapes and the scene's memory profile is wrong (the FBX route preserves it
-    for free, so USD has to match that to be a usable alternative).
-
-    Names are recorded SANITIZED -- what the exporter writes as prim names --
-    so the Maya side matches them 1:1 (``Chair.001`` exports as ``Chair_001``;
-    raw names would silently miss). Two objects whose names sanitize to the
-    SAME prim name are renamed apart unpredictably by the exporter
-    (``a_b``/``a_b_001``, probe-verified), so a collision touching a recorded
-    member fails the export loudly rather than shipping a sidecar that cannot
-    match.
-
-    Recorded, never inferred: matching by geometry would also fuse
-    coincidentally-identical meshes, making an edit to one silently change
-    another. And recorded only where the mesh is shared as it is: an object
-    with an active modifier is left out (``_has_active_modifier``), since the
-    replay gives every member the master's one shape.
-
-    Each group is SORTED. ``scene.objects`` iterates in insertion order, so the same
-    scene converted twice recorded its members in different orders -- which made the
-    sidecar unreproducible and, on the FBX route, handed the replay a different
-    "first" member each time (measured: one hop listed ``ASSET_001`` first and the
-    next ``ASSET_001_001``). The replay picks its own master regardless, but a
-    deterministic sidecar is what makes two conversions comparable at all.
-    """
-    sanitized = {}
-    for ob in bpy.context.scene.objects:
-        sanitized.setdefault(_sanitize_prim_name(ob.name), []).append(ob.name)
-
-    groups = {}
-    for ob in bpy.context.scene.objects:
-        if ob.type != "MESH" or ob.data is None:
-            continue
-        if _has_active_modifier(ob):
-            continue
-        groups.setdefault(ob.data.name, []).append(ob.name)
-    recorded = [names for names in groups.values() if len(names) > 1]
-
-    colliding = {}
-    for names in recorded:
-        for name in names:
-            key = _sanitize_prim_name(name)
-            if len(sanitized[key]) > 1:
-                colliding[key] = sanitized[key]
-    if colliding:
-        raise RuntimeError(
-            "Object names collide after USD prim sanitization -- the exporter "
-            "renames them apart unpredictably, so their linked duplicates could "
-            "not be matched on the Maya side. Rename to distinct prim-safe "
-            "names or pull via FBX: "
-            + "; ".join("{} <- {}".format(k, v) for k, v in sorted(colliding.items()))
-        )
-    return [sorted(_sanitize_prim_name(n) for n in names) for names in recorded]
-
-
-def scene_settings(bpy):
-    """The scene's time setup -- the manifest's ``scene`` section, the one part
-    of a scene neither intermediate round-trips whole (FBX carries the fps, USD
-    the sampled range). Keys mirror ``btk.scene_settings`` / ``mtk.scene_settings``:
-    ``fps``, the playback range the timeline plays (``frame_start``/``frame_end``
-    -- the preview range when enabled, else the scene range), the full animation
-    range (``anim_start``/``anim_end`` = the scene range) and ``frame_current``.
-    Dependency-free copy of ``btk.EnvUtils.scene_settings`` (the send direction's
-    in-process reader).
-    """
-    scene = bpy.context.scene
-    render = scene.render
-    anim = (scene.frame_start, scene.frame_end)
-    playback = (
-        (scene.frame_preview_start, scene.frame_preview_end)
-        if scene.use_preview_range
-        else anim
-    )
-    return {
-        "fps": render.fps / (render.fps_base or 1.0),
-        "frame_start": playback[0],
-        "frame_end": playback[1],
-        "anim_start": anim[0],
-        "anim_end": anim[1],
-        "frame_current": scene.frame_current,
-    }
 
 
 def write_manifest(
@@ -1267,8 +392,9 @@ def write_manifest(
     judged-by-artifact contract reports a failed conversion instead of shipping
     a payload that would import silently flattened. *scene_data* is
     ``scene_data_sections``' sections (``shots``, ``records``), merged in.
-    *visibility* is ``collect_visibility``'s show/hide keys, which neither
-    exporter carries; only a scene that keys one writes the section. *lights*
+    *visibility* is ``collect_visibility``'s show/hide keys and ``state_hidden``'s
+    hidden objects, which neither exporter carries; only a scene that has one
+    writes the section. *lights*
     is ``lights_section``'s statements, which the Maya side builds on the light
     prims the USD carries.
     """
@@ -1307,251 +433,23 @@ def write_manifest(
     )
 
 
-def _extend_sys_path():
-    """Make blendertk/pythontk importable here (Blender ignores PYTHONPATH)."""
-    for entry in reversed(EXTRA_SYS_PATH or []):
-        if entry and entry not in sys.path:
-            sys.path.insert(0, entry)
-
-
-def scene_data_sections(bpy, spell):
-    """The scene's portable records as manifest sections (``shots``,
-    ``records``), or ``{}``.
-
-    Neither carrier has a place for a shot, an emissive group's membership or
-    any other tool record, so they cross as data and ``mtk.BlenderSceneImport``
-    lands them 1:1. blendertk writes them (``DataNodes.transfer_sections`` over
-    ``pythontk.RecordTransfer``), names spelled by *spell* as the carrier will
-    write them -- an optional toolkit import, guarded like this script's
-    pythontk ones and the mayapy twins' mayatk pre-passes:
-    without blendertk nothing is carried, and a printed line says so.
-    """
-    _extend_sys_path()
-    try:
-        from blendertk.node_utils.data_nodes import DataNodes
-    except Exception as error:  # noqa: BLE001 -- degrade, never fail the conversion
-        print("scene data: blendertk unavailable ({}); not carried.".format(error))
-        return {}
-    try:
-        # A scene baked before the lightmap folder moved off the markers still
-        # carries it ON them (2026-09-23): lift it into the private record
-        # first -- the markers ride this conversion's carrier, and the record is
-        # what crosses (shipped absolute from this scene's own project). The
-        # scene is this conversion's throwaway copy, so the lift is never saved.
-        from blendertk.light_utils.lightmap_baker.lightmap_records import (
-            LightmapRecords,
-        )
-
-        LightmapRecords.migrate_folder_hints()
-    except Exception:  # noqa: BLE001 -- degrade: the maps are still searched for
-        print("scene data: legacy lightmap folders not lifted:")
-        traceback.print_exc()
-    try:
-        return DataNodes.transfer_sections(spell=spell) or {}
-    except Exception:  # noqa: BLE001
-        print("scene data: could not read the scene's records; not carried:")
-        traceback.print_exc()
-        return {}
-
-
-def lights_section(**route):
-    """The scene's lights as statements (the sidecar's ``lights``), or ``None``.
-
-    Each carrier writes a light in its exporter's own conversion, which Maya's
-    importer reads back off by a factor; blendertk states each light once
-    (``LightStatements.entries``), keyed to its path as the carrier writes it.
-    *route* says how: the FBX route keys the object names ``sanitize_names``
-    made and sends each light's aim and roll in Blender's world axes, since
-    Maya's importer reconciles a light's axis (``aim=True``); the USD route
-    keys the prim path ``export_usd`` writes (``path=``), and the USD keeps the
-    rotation. Read before the export, which clears the hide flags a hidden
-    light's entry states. An optional toolkit import like
-    ``scene_data_sections``': without blendertk no light is stated, and a
-    printed line says so.
-    """
-    _extend_sys_path()
-    try:
-        from blendertk.light_utils.light_statements import LightStatements
-    except Exception as error:  # noqa: BLE001 -- degrade, never fail the conversion
-        print("lights: blendertk unavailable ({}); not stated.".format(error))
-        return None
-    try:
-        entries, notices = LightStatements.entries(**route)
-    except Exception:  # noqa: BLE001
-        print("lights: could not state the scene's lights; not carried:")
-        traceback.print_exc()
-        return None
-    for notice in notices:
-        print("lights: " + notice)
-    return entries or None
-
-
-def usd_lights(bpy, entries, names, animated):
-    """The payload's lights stated in UsdLux's terms, and the sidecar's
-    *entries* keyed to the prims Blender's writer gave them; returns the entries.
-
-    Each entry was keyed before the export by its object's prim
-    (``export_prim_path``, *names* mapping each path to its object). An
-    animated export is written unmerged (see ``fold_single_mesh_xforms``),
-    its light a prim beneath its object's, so the entry moves there
-    (``btk.UsdUtils.light_prim_path``): keyed to the transform, Maya built a
-    second light on it. Then ``btk.UsdUtils.state_lights`` makes each light
-    prim the light its statement states (pythontk's ``UsdLightPass``), as
-    every ``btk.UsdUtils.export`` does, and what it reports is printed.
-    blendertk is there: the entries are its (``lights_section``).
-    """
-    if not entries:
-        return entries
-    from pxr import Usd
-
+def usd_lights(bpy, animated):
+    """State the payload's lights in UsdLux's terms, as every ``btk.UsdUtils.export``
+    does (``btk.UsdUtils.state_lights``: pythontk's ``UsdLightPass``), and print what
+    that reports. blendertk is there: the sidecar's entries are its."""
     from blendertk.env_utils.usd import UsdUtils
 
-    stage = Usd.Stage.Open(OUT_USD)
-    for entry in entries:
-        obj = bpy.data.objects.get(names.get(tuple(entry["path"]), ""))
-        path = UsdUtils.light_prim_path(obj, stage) if obj is not None else None
-        if path:
-            entry["path"] = path.strip("/").split("/")
-    del stage
     scene = bpy.context.scene
     try:
         notices = UsdUtils.state_lights(
-            OUT_USD, None, "", (scene.frame_start, scene.frame_end) if animated else None
+            OUT_PART, None, "", (scene.frame_start, scene.frame_end) if animated else None
         )
     except Exception:  # noqa: BLE001 -- the payload stands, its lights as written
         print("lights: the USD's lights stay as Blender wrote them:")
         traceback.print_exc()
-        return entries
+        return
     for notice in notices:
         print("lights: " + notice)
-    return entries
-
-
-def _transfer_rig(bpy, frames):
-    """Rig mode (schema 15.2): extract the RigGraph, plan it against the
-    CONSUMER's capability (``RIG_CAPABILITY``, sent into this template) and
-    sample the built records' targets so the consumer can verify what it builds.
-    Returns the manifest's ``rig`` section, or ``{}`` when blendertk is
-    unavailable -- printed, never silent. No source-side bake: both Blender
-    exporters sample the EVALUATED scene, so what the plan leaves to the bake
-    already arrives as keys. Kept dependency-free and IDENTICAL between the FBX
-    and USD templates (guarded)."""
-    import json
-
-    if not RIG_CAPABILITY:
-        print("rig: no consumer capability was sent; nothing to plan against.")
-        return {}
-    _extend_sys_path()
-    try:
-        from blendertk.rig_utils.rig_graph_extract import RigGraphExtractor
-        from pythontk import RigCapability, RigGraph, RigPlanner
-    except Exception as error:
-        print(
-            "rig: blendertk unavailable ({}); rig logic is not carried.".format(error)
-        )
-        return {}
-    try:
-        data = RigGraphExtractor().extract()
-        graph = RigGraph.from_dict(data)
-        plan = RigPlanner.plan(
-            graph, RigCapability.from_dict(json.loads(RIG_CAPABILITY))
-        )
-    except Exception:
-        print("rig: extraction or planning failed; rig logic is not carried.")
-        traceback.print_exc()
-        return {}
-    coverage = graph.coverage()
-    print(
-        "rig: {} record(s); {} to build, {} node(s) to bake, {} unaccounted driver(s).".format(
-            len(data["records"]),
-            len(plan.build),
-            len(plan.bake),
-            coverage["unaccounted"],
-        )
-    )
-    verify_frames = sorted(
-        {
-            f
-            for rid in plan.build
-            for f in (plan.verify.get(rid, {}).get("frames") or [])
-        }
-    )
-    if not verify_frames:
-        verify_frames = (
-            [frames[0], frames[-1]] if frames else [bpy.context.scene.frame_current]
-        )
-    targets = sorted({i for rid in plan.build for i in graph.record(rid).target_ids()})
-    path_of = {n["id"]: n.get("path") for n in data["nodes"]}
-    scene = bpy.context.scene
-    current = scene.frame_current
-    samples = {}
-    # A hidden object is not evaluated (its matrix freezes), and rig internals
-    # are routinely hidden: sample inside the reveal-and-mute-hide-keys scope.
-    sampled = [_world_object(bpy, path_of.get(i))[0] for i in targets]
-    try:
-        from blendertk.anim_utils._anim_utils import AnimUtils
-
-        with AnimUtils.evaluable_override([o for o in sampled if o is not None]):
-            for frame in verify_frames:
-                scene.frame_set(int(round(frame)))
-                for node_id in targets:
-                    point = _world_point(bpy, path_of.get(node_id))
-                    if point is not None:
-                        samples.setdefault(node_id, {})[str(frame)] = point
-    finally:
-        scene.frame_set(current)
-    return {
-        "graph": data,
-        "plan": plan.to_dict(),
-        "coverage": coverage,
-        "verify_samples": samples,
-    }
-
-
-def _world_object(bpy, path):
-    """``(object, bone name)`` for the extractor's node *path* -- an object
-    name, or ``armature:bone`` -- or ``(None, "")`` when it is gone."""
-    if not path:
-        return None, ""
-    obj = bpy.data.objects.get(path)
-    if obj is not None:
-        return obj, ""
-    name, _sep, bone = path.rpartition(":")
-    return bpy.data.objects.get(name), bone
-
-
-def _world_point(bpy, path):
-    """World position of the extractor's node *path* (an object's origin, or a
-    pose bone's head), or ``None`` when it is gone."""
-    obj, bone = _world_object(bpy, path)
-    if obj is None:
-        return None
-    matrix = obj.matrix_world
-    if bone:
-        pose_bone = obj.pose.bones.get(bone) if obj.pose else None
-        if pose_bone is None:
-            return None
-        matrix = matrix @ pose_bone.matrix
-    return [float(v) for v in matrix.translation]
-
-
-def _progress(done, total, text):
-    """A ``pythontk.ProgressRelay`` marker line, flushed so the parent's footer sees it
-    while the conversion runs. Spelled out: the marker protocol needs no import."""
-    print("::progress:: {}/{} {}".format(done, total, text), flush=True)
-
-
-def _exit(code):
-    """Leave with an honest status. ``pythontk.ProcessExit`` when importable (it skips
-    DLL detach, where a DCC's teardown can fault and file a crash report), else
-    ``os._exit`` -- which still beats Blender's exit-0-after-a-script-error default."""
-    sys.stdout.flush()
-    sys.stderr.flush()
-    try:
-        from pythontk.core_utils.process_exit import ProcessExit
-    except Exception:  # noqa: BLE001 -- the exit must never raise
-        os._exit(code)
-    ProcessExit.hard_exit(code)
 
 
 def main():
@@ -1569,18 +467,14 @@ def main():
     # Read first too: the sections describe the artist's scene. Names spelled as
     # the exporter writes the prims (the instance section's own spelling).
     scene_data = scene_data_sections(bpy, _sanitize_prim_name)
-    # Before the export too, which clears every hide flag for the writer.
+    # Before the export too, for which everything is shown (state_hidden).
     visibility = collect_visibility(bpy)
-    names = {}
-
-    def light_path(obj):
-        path = export_prim_path(obj).strip("/").split("/")
-        names[tuple(path)] = obj.name
-        return path
-
-    lights = lights_section(path=light_path)
+    # Each keyed by its object's prim, which Maya reads with the light's as one.
+    lights = lights_section(path=lambda o: export_prim_path(o).strip("/").split("/"))
     _progress(1, 5, "Collecting materials")
     materials, scene_materials = collect_texture_manifest(bpy)
+    # After every reader of what is shown, before whatever reads where things stand.
+    state_hidden(bpy, visibility)
     rig = {}
     if RIG_MODE == "rig":
         # BEFORE the export: it narrows the scene range to the sampled span.
@@ -1588,7 +482,8 @@ def main():
         rig = _transfer_rig(bpy, (scene["frame_start"], scene["frame_end"]))
     _progress(3, 5, "Writing the USD")
     animated = export_usd(bpy)
-    lights = usd_lights(bpy, lights, names, animated)
+    if lights:
+        usd_lights(bpy, animated)
     _progress(4, 5, "Writing the manifest")
     # AFTER the export: the sidecar describes the scene the USD was written
     # from. A failure in either withholds both (`_withhold`): a USD without its
@@ -1603,24 +498,8 @@ def main():
         visibility=visibility,
         lights=lights,
     )
+    os.replace(OUT_PART, OUT_USD)  # last: OUT_USD exists once the conversion is whole
     _progress(5, 5, "Converted")
-
-
-def _withhold(artifact):
-    """Remove *artifact* and its sidecar after a failed run: whatever it left
-    behind must never pass as the conversion.
-
-    Success is judged by the artifact, and an exporter can fail AFTER opening its
-    file -- Maya's USD exporter writes a layer before it refuses a scene
-    (measured: a root-level joint), so the partial payload passed, the non-zero exit was
-    tolerated as a teardown crash, and the caller reported a missing sidecar in
-    place of the exporter's own message. A payload whose sidecar failed is as
-    wrong: it imports without what the sidecar rebuilds."""
-    for path in (artifact, artifact + ".manifest.json"):
-        try:
-            os.remove(path)
-        except OSError:
-            pass
 
 
 try:

@@ -1,15 +1,15 @@
 {
  "census": {
   "AnimationCurve": 4,
-  "AnimationCurveNode": 14,
+  "AnimationCurveNode": 6,
   "AnimationLayer": 2,
   "AnimationStack": 2,
   "BindingTable": 2,
   "Geometry": 1,
   "Implementation": 2,
   "Material": 2,
-  "Model": 3,
-  "NodeAttribute": 2
+  "Model": 2,
+  "NodeAttribute": 1
  },
  "format": "fbx",
  "geometry": {
@@ -296,14 +296,6 @@
   },
   "panel": {
    "type": "Mesh"
-  },
-  "panel_mat_signal__emission": {
-   "Lcl Scaling": [
-    0.0,
-    1.0,
-    1.0
-   ],
-   "type": "Null"
   }
  },
  "note": {
@@ -374,10 +366,10 @@
  },
  "takes": {
   "ShotA": {
-   "panel_mat_signal__emission|Lcl Scaling|d|X": [
+   "data_export|Lcl Translation|d|X": [
     0.0417,
     0.8333,
-    20
+    2
    ],
    "panel_mat_signal|Maya|emission|d|emission": [
     0.0417,
@@ -386,10 +378,10 @@
    ]
   },
   "ShotB": {
-   "panel_mat_signal__emission|Lcl Scaling|d|X": [
+   "data_export|Lcl Translation|d|X": [
     0.875,
     1.6667,
-    20
+    2
    ],
    "panel_mat_signal|Maya|emission|d|emission": [
     0.875,
@@ -468,11 +460,224 @@
    "version": 2
   },
   "data_export.render_effects": {
+   "curves": [
+    {
+     "channel": "text",
+     "clip": "text",
+     "keys": [
+      [
+       0.0,
+       0.0,
+       "text"
+      ],
+      [
+       0.0417,
+       0.008,
+       "text"
+      ],
+      [
+       0.0833,
+       0.0309,
+       "text"
+      ],
+      [
+       0.125,
+       0.0669,
+       "text"
+      ],
+      [
+       0.1667,
+       0.1143,
+       "text"
+      ],
+      [
+       0.2083,
+       0.1713,
+       "text"
+      ],
+      [
+       0.25,
+       0.2362,
+       "text"
+      ],
+      [
+       0.2917,
+       0.3072,
+       "text"
+      ],
+      [
+       0.3333,
+       0.3826,
+       "text"
+      ],
+      [
+       0.375,
+       0.4606,
+       "text"
+      ],
+      [
+       0.4167,
+       0.5394,
+       "text"
+      ],
+      [
+       0.4583,
+       0.6174,
+       "text"
+      ],
+      [
+       0.5,
+       0.6928,
+       "text"
+      ],
+      [
+       0.5417,
+       0.7638,
+       "text"
+      ],
+      [
+       0.5833,
+       0.8287,
+       "text"
+      ],
+      [
+       0.625,
+       0.8857,
+       "text"
+      ],
+      [
+       0.6667,
+       0.9331,
+       "text"
+      ],
+      [
+       0.7083,
+       0.9691,
+       "text"
+      ],
+      [
+       0.75,
+       0.992,
+       "text"
+      ],
+      [
+       0.7917,
+       1.0,
+       "text"
+      ]
+     ],
+     "target": "text"
+    },
+    {
+     "channel": "text",
+     "clip": "text",
+     "keys": [
+      [
+       0.0,
+       1.0,
+       "text"
+      ],
+      [
+       0.0417,
+       0.992,
+       "text"
+      ],
+      [
+       0.0833,
+       0.9691,
+       "text"
+      ],
+      [
+       0.125,
+       0.9331,
+       "text"
+      ],
+      [
+       0.1667,
+       0.8857,
+       "text"
+      ],
+      [
+       0.2083,
+       0.8287,
+       "text"
+      ],
+      [
+       0.25,
+       0.7638,
+       "text"
+      ],
+      [
+       0.2917,
+       0.6928,
+       "text"
+      ],
+      [
+       0.3333,
+       0.6174,
+       "text"
+      ],
+      [
+       0.375,
+       0.5394,
+       "text"
+      ],
+      [
+       0.4167,
+       0.4606,
+       "text"
+      ],
+      [
+       0.4583,
+       0.3826,
+       "text"
+      ],
+      [
+       0.5,
+       0.3072,
+       "text"
+      ],
+      [
+       0.5417,
+       0.2362,
+       "text"
+      ],
+      [
+       0.5833,
+       0.1713,
+       "text"
+      ],
+      [
+       0.625,
+       0.1143,
+       "text"
+      ],
+      [
+       0.6667,
+       0.0669,
+       "text"
+      ],
+      [
+       0.7083,
+       0.0309,
+       "text"
+      ],
+      [
+       0.75,
+       0.008,
+       "text"
+      ],
+      [
+       0.7917,
+       0.0,
+       "text"
+      ]
+     ],
+     "target": "text"
+    }
+   ],
    "materials": [
     {
-     "channels": [
-      "text"
-     ],
      "emission_color": [
       0.2,
       0.6,
@@ -483,7 +688,7 @@
     }
    ],
    "tracks": [],
-   "version": 2
+   "version": 3
   },
   "data_export.rendering": {
    "environment": {
@@ -512,8 +717,6 @@
    },
    "version": 1
   },
-  "panel.currentUVSet": "text",
-  "panel_mat_signal__emission.curveProxy": 1,
-  "panel_mat_signal__emission.emissiveGroupProxy": 1
+  "panel.currentUVSet": "text"
  }
 }

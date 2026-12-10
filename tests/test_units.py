@@ -54,6 +54,20 @@ class TestUnits(MayaTkTestCase):
 
         self.assertIs(Units.RADIANS_PER, ptk.MathUtils.ANGLE_UNIT_RADIANS)
 
+    def test_maya_s_writers_units_are_its_rows_registered_on_import(self):
+        # The shared table states no host's rows: Maya's are this module's,
+        # registered as it is imported, and read as before. Added:
+        # 2026-12-09 (the rows moved out of pythontk).
+        import pythontk as ptk
+
+        for writer, rule in Units.WRITER_UNITS.items():
+            self.assertIs(ptk.ExportContext.WRITER_UNITS[("maya", writer)], rule)
+        unit = ptk.ExportContext.writer_unit
+        self.assertEqual(unit("maya", "fbx", 0.01), 0.01)
+        self.assertEqual(unit("maya", "usd", 0.01), 0.01)
+        with self.assertRaises(KeyError):
+            unit("maya", "obj", 0.01)
+
     def test_a_z_up_scenes_points_are_turned_upright_as_the_fbx_writer_turns_them(self):
         self.addCleanup(cmds.upAxis, axis="y", rotateView=True)
         self.assertEqual(Units.upright([0.4, 0.3, 1.0]), [0.4, 0.3, 1.0])

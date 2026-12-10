@@ -84,8 +84,8 @@ class _ShaderAttributeMapInternal(object):
             # A single-channel source into a compound slot -- drive each child.
             return MatUtils.connect_to_channels(src_plug, node, attr)
 
-    @staticmethod
-    def _connect_tangent_normal(file_node: str, shader: str, attr: str) -> bool:
+    @classmethod
+    def _connect_tangent_normal(cls, file_node: str, shader: str, attr: str) -> bool:
         """Feed *file_node*, a tangent-space normal map, into ``shader.attr``
         through a ``bump2d`` in tangent-space mode.
 
@@ -93,13 +93,24 @@ class _ShaderAttributeMapInternal(object):
         base normal, the coat normal), whoever builds it: the ``GameShader``
         network and a stated map (``MatManifest.wire``). The node's
         ``outAlpha`` drives ``bumpValue``, as Maya's own setup has it: in this
-        mode the bump reads the image's color through that link.
+        mode the bump reads the image's color through that link. An input
+        that takes the normal itself (:attr:`ShaderAttributeMap.
+        TANGENT_NORMAL_INPUTS`) is fed the image's color, unpacked to -1..1
+        by the file node's own gain and offset, with no bump node.
 
         Returns:
             bool: False, with nothing left behind, where the input refused it.
         """
         import maya.cmds as cmds
 
+        if (cmds.nodeType(shader), attr) in cls.TANGENT_NORMAL_INPUTS:
+            try:
+                cmds.connectAttr(f"{file_node}.outColor", f"{shader}.{attr}", force=True)
+            except RuntimeError:
+                return False
+            cmds.setAttr(f"{file_node}.colorGain", 2.0, 2.0, 2.0, type="double3")
+            cmds.setAttr(f"{file_node}.colorOffset", -1.0, -1.0, -1.0, type="double3")
+            return True
         bump = cmds.shadingNode("bump2d", asUtility=True)
         try:
             cmds.setAttr(f"{bump}.bumpInterp", 1)  # tangent-space normals
@@ -168,6 +179,7 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
         "StingrayPBS",
         "openPBRSurface",
         "surfaceShader",
+        "usdPreviewSurface",
     ]
 
     # Output plugs a file node derives from its ALPHA. Both need
@@ -369,7 +381,31 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
             normal=None,
             ambientOcclusion=None,
         ),
+        # UsdPreviewSurface (mayaUsd's node, what Maya's USD import builds): a
+        # metallic-roughness surface, wired as mayaUsd's import wires it
+        # (probed 2026-12-09): a scalar map off one component, the opacity off
+        # the alpha, the normal off the image's color (TANGENT_NORMAL_INPUTS).
+        # ``specularColor`` is no tint: it is the F0 of its specular workflow
+        # alone (black by default), so it is left undeclared.
+        "usdPreviewSurface": ShaderAttrs(
+            baseColor=("diffuseColor", "outColor"),
+            emission=("emissiveColor", "outColor"),
+            specular=None,
+            roughness=("roughness", "outColorR"),
+            metallic=("metallic", "outColorR"),
+            opacity=("opacity", "outAlpha"),
+            normal=("normal", "outColor"),
+            ambientOcclusion=("occlusion", "outColorR"),
+            coat=("clearcoat", "outColorR"),
+            coatRoughness=("clearcoatRoughness", "outColorR"),
+        ),
     }
+
+    #: ``{(shader type, attribute)}``: a normal input that takes the
+    #: tangent-space normal itself, -1..1, never a ``bump2d``'s: the image's
+    #: color through the file node's gain 2 and offset -1 (UsdUVTexture's
+    #: scale and bias, as mayaUsd's import sets them).
+    TANGENT_NORMAL_INPUTS = frozenset({("usdPreviewSurface", "normal")})
 
     #: Channels whose input is a VECTOR (a tangent-space normal), never a
     #: value: an undriven one means the surface's own normal, and its literal
@@ -633,8 +669,10 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
         ("phong", "roughness"): lambda power: math.sqrt(2.0 / (max(power, 0.0) + 2.0)),
     }
 
-    # Shaders that gate emission behind a SEPARATE scalar, measured on Maya
-    # 2025 + MtoA -- ``{node_type: (attribute, mode)}``.
+    # Shaders that scale emission by a SEPARATE scalar, measured on Maya
+    # 2025 + MtoA -- ``{node_type: attribute}``. The scalar times its
+    # :attr:`VALUE_SCALES` scale is the emission weight (OpenPBR's luminance,
+    # in nits, x 0.001).
     #
     # This is an explicit table rather than a list of candidate attribute names
     # tried against every shader, which is what it replaced. Of the three names
@@ -643,31 +681,43 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
     # (StingrayPBS attributes are graph-dependent) can expose a same-named
     # attribute with different semantics and a 0 default, which would silently
     # drop a material that had been previewing correctly.
-    #
-    # ``multiply``: a 0-1 weight folded into the colour.
-    # ``gate``: not a 0-1 scale (OpenPBR carries luminance in nits), so it
-    # decides whether the material emits at all but must never scale it.
-    EMISSION_WEIGHT_ATTRS: Dict[str, Tuple[str, str]] = {
-        "aiStandardSurface": ("emission", "multiply"),
-        "standardSurface": ("emission", "multiply"),
-        "openPBRSurface": ("emissionLuminance", "gate"),
+    EMISSION_WEIGHT_ATTRS: Dict[str, str] = {
+        "aiStandardSurface": "emission",
+        "standardSurface": "emission",
+        "openPBRSurface": "emissionLuminance",
         # Autodesk's Stingray PBS graph multiplies its emissive by this uniform
         # (default 0 -- see `open_emission_gate`). Unread, a dimmed fixture
         # shipped at full glow: moody-room ceiling panels lit WebXR at 1.0
         # where the scene asked for less (2026-10-16). A graph without the
         # uniform reads ungated, as before.
-        "StingrayPBS": ("emissive_intensity", "multiply"),
+        "StingrayPBS": "emissive_intensity",
     }
 
     @classmethod
+    def emission_weight_scale(cls, shader_type: str) -> float:
+        """What *shader_type*'s emission scalar (:attr:`EMISSION_WEIGHT_ATTRS`)
+        is multiplied by to state it as a weight: its :attr:`VALUE_SCALES`
+        entry, 1 for a scalar that is a weight already.
+
+        Parameters:
+            shader_type (str): Maya node type.
+
+        Returns:
+            float: The scale.
+        """
+        return cls.VALUE_SCALES.get(shader_type, {}).get("emission_weight", 1.0)
+
+    @classmethod
     def emission_weight(cls, shader: str, shader_type: Optional[str] = None) -> float:
-        """The shader's separate emission scalar, or 1.0 when it has none.
+        """The shader's separate emission scalar as a weight, or 1.0 when it
+        has none.
 
         On standardSurface / aiStandardSurface the weight defaults to **0**
         while ``emissionColor`` defaults to white, so reading the colour alone
-        reports a bright emissive on a material that renders black. A
-        ``multiply`` weight is returned as is (above 1 it is a strength, not a
-        clip); a ``gate`` returns 1.0 or 0.0.
+        reports a bright emissive on a material that renders black. Above 1
+        the weight is a strength, not a clip. A scalar in another unit is
+        converted by its :meth:`emission_weight_scale`: OpenPBR's luminance
+        of 200 nits is 0.2, as Arnold renders it.
 
         A shader absent from :attr:`EMISSION_WEIGHT_ATTRS` is **ungated** --
         returning 1.0 rather than hunting for a plausibly-named attribute,
@@ -687,10 +737,9 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
                 shader_type = cmds.nodeType(shader)
             except RuntimeError:
                 return 1.0
-        entry = cls.EMISSION_WEIGHT_ATTRS.get(shader_type)
-        if entry is None:
+        attr = cls.EMISSION_WEIGHT_ATTRS.get(shader_type)
+        if attr is None:
             return 1.0
-        attr, mode = entry
         plug = f"{shader}.{attr}"
         if not cmds.objExists(plug):
             return 1.0
@@ -698,9 +747,7 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
             value = float(cmds.getAttr(plug))
         except (RuntimeError, ValueError, TypeError):
             return 1.0
-        if mode == "gate":
-            return 1.0 if value > 0.0 else 0.0
-        return value
+        return value * cls.emission_weight_scale(shader_type)
 
     @classmethod
     def open_emission_gate(cls, shader: str, shader_type: Optional[str] = None) -> bool:
@@ -728,11 +775,12 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
             shader_type = shader_type or cmds.nodeType(shader)
         except RuntimeError:
             return False
-        attr, _ = cls.EMISSION_WEIGHT_ATTRS.get(shader_type, (None, None))
+        attr = cls.EMISSION_WEIGHT_ATTRS.get(shader_type)
         if not attr:
             return False
-        scale = cls.VALUE_SCALES.get(shader_type, {}).get("emission_weight", 1.0)
-        return cls._open_weight(f"{shader}.{attr}", 1.0 / scale)
+        return cls._open_weight(
+            f"{shader}.{attr}", 1.0 / cls.emission_weight_scale(shader_type)
+        )
 
     #: Shaders whose base colour is scaled by a SEPARATE weight --
     #: ``{node_type: attribute}``: the diffuse albedo is weight x colour.
@@ -751,7 +799,7 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
         """The shader's base-colour weight, or 1.0 when it has none.
 
         A DRIVEN weight (a map on it) is 1.0 too: the FBX writes a map-driven
-        scalar as 1, and unitytk's importer reads that, so the GLB carries the
+        scalar as 1, and an FBX importer reads that, so the GLB carries the
         same rather than one frame's sample of the map.
 
         Parameters:
@@ -784,23 +832,40 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
     #: surface shaders, and a StingrayPBS by its graph's uniforms. A Lambert,
     #: a Phong or a Blinn is FBX's own model, whose values the carrier holds
     #: as they are; the unlit model holds none of the family's.
-    VALUE_TYPES = ("standardSurface", "aiStandardSurface", "openPBRSurface", "StingrayPBS")
+    VALUE_TYPES = (
+        "standardSurface",
+        "aiStandardSurface",
+        "openPBRSurface",
+        "StingrayPBS",
+        "usdPreviewSurface",
+    )
 
     #: ``{shader type: {attribute: value}}`` for the values no channel's slot
-    #: and no weight table holds: the indices of refraction.
+    #: and no weight table holds: the indices of refraction. A
+    #: UsdPreviewSurface's one ``ior`` is its specular's (its coat's is 1.5).
     INDEX_ATTRS: Dict[str, Dict[str, str]] = {
-        shader_type: {"specularIOR": "specular_ior", "coatIOR": "coat_ior"}
-        for shader_type in ("standardSurface", "aiStandardSurface", "openPBRSurface")
+        **{
+            shader_type: {"specularIOR": "specular_ior", "coatIOR": "coat_ior"}
+            for shader_type in ("standardSurface", "aiStandardSurface", "openPBRSurface")
+        },
+        "usdPreviewSurface": {"ior": "specular_ior"},
     }
+
+    #: ``{shader type: attribute}``: what makes a shader's opacity a cutout.
+    #: Above 0 it is the cutoff -- a pixel whose opacity is below it is cut, any
+    #: other opaque, as glTF's MASK cuts -- and 0 leaves the opacity a blend
+    #: (UsdPreviewSurface's ``opacityThreshold``).
+    OPACITY_THRESHOLD_ATTRS: Dict[str, str] = {"usdPreviewSurface": "opacityThreshold"}
 
     #: ``{shader type: {value: scale}}``: a value the shader keeps in another
     #: unit than the family's, by what its number is multiplied by to state
     #: it. OpenPBR's emission luminance is in nits, and Arnold renders 1000 of
     #: them as a Standard Surface's emission weight of 1 (measured 2026-12-03,
     #: mtoa 5.4.5, a white emitter baked to a texture: 0.979 at luminance 1000
-    #: and at weight 1, 0.00098 at luminance 1). MaterialX's translation
-    #: between the two copies the number as it is, which Arnold does not
-    #: render alike; what the artist sees is what crosses.
+    #: and at weight 1, 0.00098 at luminance 1; linear between). MaterialX's
+    #: OpenPBR declares the luminance in nits, 1000 its soft maximum, and its
+    #: translation to Standard Surface copies the number as it is, which
+    #: Arnold does not render alike; what the artist sees is what crosses.
     VALUE_SCALES: Dict[str, Dict[str, float]] = {"openPBRSurface": {"emission_weight": 0.001}}
 
     @classmethod
@@ -816,8 +881,8 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
         holds it, which is OpenPBR's (MaterialX's own translation between
         Standard Surface and OpenPBR copies each of them across), but one a
         shader keeps in another unit, which :attr:`VALUE_SCALES` states: an
-        OpenPBR surface's emission luminance (a delivery reads that
-        luminance as a gate, :meth:`emission_weight`).
+        OpenPBR surface's emission luminance (a delivery reads it through
+        the same scale, :meth:`emission_weight`).
 
         Parameters:
             shader_type (str): Maya node type.
@@ -837,7 +902,7 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
             held[base] = "base_weight"
         emission = cls.EMISSION_WEIGHT_ATTRS.get(shader_type)
         if emission:
-            held[emission[0]] = "emission_weight"
+            held[emission] = "emission_weight"
         held.update(cls.INDEX_ATTRS.get(shader_type, {}))
         return held
 

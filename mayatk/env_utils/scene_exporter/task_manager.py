@@ -2,18 +2,21 @@
 # coding=utf-8
 """The Scene Exporter's task/check manager -- what ``perform_export`` drives.
 
-:class:`TaskManager` composes the phase mixins (scene, textures, animation,
-checks) and the panel's definitions over :class:`pythontk.TaskFactory`, which
-dispatches the ``task_*`` / ``check_*`` methods by name in the shared order
+:class:`TaskManager` adds Maya's phase mixins (scene, textures, animation,
+checks) and the panel's definitions to :class:`pythontk.SceneTasksBase`, the
+host-free half both hosts' managers share: the run's modes
+(:class:`pythontk.ExportRun`), the texture passes, the destinations' check, the
+GLB build (``create_glb``) and the report lines. Its ``TaskFactory`` dispatches
+the ``task_*`` / ``check_*`` methods by name in the shared order
 (``ptk.ExportProfile.TASK_ORDER``, checks hoisted by its
-``CHECK_DEPENDENCIES``). The class itself holds what spans a run: the
-:class:`pythontk.ExportRun` modes it is begun with, the export set, and the
-post-write API (``create_glb``, ``write_scene_data_sidecar``,
-``verify_deliverables``) the exporter calls once the file is on disk.
+``CHECK_DEPENDENCIES``). This class holds what is Maya's: the export set, the
+reads the shared half asks for, and the post-write API
+(``write_scene_data_sidecar``, ``verify_deliverables``) the exporter calls once
+the file is on disk.
 """
 
 import os
-from typing import Optional, Dict, Any
+from typing import Any, Dict, List, Optional
 
 try:
     import maya.cmds as cmds
@@ -21,7 +24,6 @@ except ImportError:
     cmds = None
 
 import pythontk as ptk
-from pythontk import TaskFactory
 
 # From this package:
 from mayatk.env_utils._env_utils import EnvUtils
@@ -36,7 +38,7 @@ from mayatk.env_utils.scene_exporter.task_definitions import _TaskDefinitionsMix
 
 @ptk.ExportProfile.scoped_tables
 class TaskManager(
-    TaskFactory,
+    ptk.SceneTasksBase,
     _SceneTasksMixin,
     _TextureTasksMixin,
     _AnimationTasksMixin,
@@ -45,35 +47,29 @@ class TaskManager(
 ):
     """The export pipeline's tasks and checks, run in the shared order.
 
+    ``ptk.SceneTasksBase`` holds what names no Maya; the phase mixins add the
+    tasks and reads that do.
+
     ``TASK_ORDER`` and ``CHECK_DEPENDENCIES`` are ``ptk.ExportProfile``'s
     tables scoped to this class by the decorator (this is the reference
-    implementation, so nothing is scoped away -- :attr:`PARITY_GAPS` pins
-    that). A run is bracketed by :meth:`begin_run` (the modes and the per-run
+    implementation, so only the working unit is scoped away --
+    :attr:`PARITY_GAPS` pins that). A run is bracketed by :meth:`begin_run` (the modes and the per-run
     reset) and the exporter's ``run_deferred_restores`` (every mutation a
     task staged for the write, unwound LIFO).
     """
 
     #: Shared-table names this manager has no method for, with the reason --
-    #: the reference implementation has none; the blendertk mirror declares
-    #: its gaps here so its tests can pin them.
-    PARITY_GAPS: Dict[str, str] = {}
+    #: the blendertk mirror declares its gaps here too, so the tests pin them.
+    PARITY_GAPS: Dict[str, str] = {
+        "set_linear_unit": (
+            "the delivery is the same size in any working unit (the FBX and USD "
+            "writers convert every length), so the Units row changed nothing "
+            "delivered and is retired (ptk.ExportProfile.RETIRED_UNITS_ROW)"
+        ),
+    }
 
-    def __init__(self, logger):
-        super().__init__(logger)
-        self._objects = None
-        self._invalidate_material_caches()
-
-    def run_tasks(self, tasks: Dict[str, Any]) -> bool:
-        """Run *tasks*, first adopting the two modes derived from them.
-
-        Read off the FULL dict here rather than in
-        ``_execute_tasks_and_checks``, which a caller may hand a subset: from
-        one without it, ``optimize_keys_level`` would come back False and
-        smart_bake would stop optimizing its own output (see
-        ``ptk.ExportRun.with_tasks``).
-        """
-        self.run = self.run.with_tasks(tasks)
-        return super().run_tasks(tasks)
+    #: The export set (:attr:`objects`).
+    _objects: Optional[List[str]] = None
 
     @property
     def objects(self):
@@ -91,85 +87,23 @@ class TaskManager(
         self._invalidate_material_caches()
         self._invalidate_keyframe_cache()
 
-    def create_glb(self, fbx_path: Optional[str] = None, announce: bool = True):
-        """Convert an exported FBX to a GLB through the shared build.
-
-        Runs after the FBX has been written; ``perform_export`` invokes this
-        explicitly rather than as part of the pre-export task pipeline.
-
-        The build is :class:`pythontk.GlbPipeline` -- the SAME chain the WebXR
-        preview publishes through -- handed this run's dials: where the maps
-        live NOW (:meth:`_lightmap_search_dirs`), the lights its probe draws
-        as highlights (:meth:`_highlight_lights`) and the GLB's half of the
-        panel's texture rows (:meth:`pythontk.ExportRun.glb_texture_params`, the
-        method the preview resolves the same rows with). Everything else the
-        GLB states -- every material, the handoff, the lighting choices -- it
-        reads off the FBX's own records, so it says what its FBX says. Neither
-        producer has a chain of its own, so the preview cannot show a channel
-        the deliverable drops. A failed conversion or texture pass fails it
-        (the deliverable must not lie).
-
-        Parameters:
-            fbx_path: FBX to convert. Defaults to ``self.export_path``.
-                ``perform_export`` passes its STAGED FBX, so the ``.glb`` lands
-                beside it in the local stage and is delivered after.
-            announce: When True, log the resulting path. ``perform_export``
-                sets this False and logs the delivered path itself.
-
-        Returns:
-            The created ``.glb`` path, or ``None`` if the build failed.
-        """
+    def _glb_options(self) -> Dict[str, Any]:
+        """What Maya hands the GLB build (``SceneTasksBase.create_glb``)."""
         from mayatk.audio_utils._audio_utils import AudioUtils
 
-        _track_files = AudioUtils.track_files
-        src = fbx_path or self.export_path
-        self._glb_lightmap_manifest = None
-        try:
-            built = ptk.GlbPipeline.build(
-                src,
-                # Where the maps are NOW: the manifest riding the FBX records
-                # the folder the bake was committed from, which goes stale the
-                # moment the project is reorganized -- and then the GLB ships
-                # unlit while the bake sits one folder away.
-                lightmap_dirs=self._lightmap_search_dirs(),
-                # The DELIVERABLE's folders: the FBX converted here is a local
-                # staged copy, and "beside the FBX" is the stage.
-                shadow_dirs=ptk.MeshConvert.fbx_media_dirs(self.export_path),
-                # The panel's texture dials resolved against the shared
-                # web-delivery policy: this GLB IS the web deliverable.
-                texture_params=self.run.glb_texture_params(logger=self.logger),
-                # GLB Key Tolerance: the deviation bound, or None for the
-                # converter's per-frame keys.
-                key_tolerance=self.run.glb_key_tolerance,
-                # The sounds the cues play, where the FBX does not embed them
-                # yet (its dependency pass runs after the GLB).
-                track_files=_track_files,
-                # The lights its probe draws as highlights, in memory (the
-                # record carries none); the build names each light it leaves
-                # out of the GLB, once.
-                lights=self._highlight_lights(),
-                progress=lambda message: self._report_progress(None, None, message),
-                logger=self.logger,
-            )
-        except (OSError, RuntimeError, ValueError) as e:
-            # The destination being HELD OPEN is the likeliest failure here
-            # (PermissionError): the build REPLACES the .glb, and Windows
-            # refuses while a viewer has a handle out -- so say which process,
-            # and keep a locked file from reading as a broken conversion.
-            reason = ptk.FileUtils.describe_lock(os.path.splitext(src)[0] + ".glb")
-            if reason:
-                self.logger.error(f"GLB build could not write its output: {reason}")
-            else:
-                self.logger.error(f"GLB build failed: {e}")
-            return None
-
-        glb_path = built["glb"]
-        self._glb_lightmap_manifest = built.get("lightmap_manifest")
-        if announce:  # SUCCESS is a toolkit level; a plain logger says INFO
-            getattr(self.logger, "success", self.logger.info)(
-                f"GLB created: {glb_path}"
-            )
-        return glb_path
+        return {
+            # Where the maps are NOW: the manifest riding the FBX records the
+            # folder the bake was committed from, which goes stale the moment
+            # the project is reorganized -- and then the GLB ships unlit while
+            # the bake sits one folder away.
+            "lightmap_dirs": self._lightmap_search_dirs(),
+            # The sounds the cues play, where the FBX does not embed them yet
+            # (its dependency pass runs after the GLB).
+            "track_files": AudioUtils.track_files,
+            # The lights its probe draws as highlights, in memory (the record
+            # carries none); the build names each light it leaves out, once.
+            "lights": self._highlight_lights(),
+        }
 
     # ------------------------------------------------------------------
     # Scene-data sidecar — delegates to SceneDataSidecar
@@ -182,24 +116,18 @@ class TaskManager(
     _get_top_level = staticmethod(SceneDataSidecar.get_top_level)
 
     def _build_full_hierarchy_set(self) -> set:
-        """Build a clean path set including all descendants of ``self.objects``."""
-        return SceneDataSidecar.build_full_path_set(self._live_objects())
+        """Build a clean path set including all descendants of ``self.objects``,
+        the data node left out of a run that leaves it out of the file."""
+        return SceneDataSidecar.build_full_path_set(self._shipped_objects())
 
-    def _sidecar_kwargs(self) -> dict:
-        """Return sidecar path-derivation kwargs based on versioning state.
-
-        When SceneExporter has set ``run.versioned`` (the Output Filename carries a
-        ``{n}`` counter), sidecar paths route through the base stem so every
-        version in a series shares one manifest.
-        """
-        return {"base_stem": bool(self.run.versioned)}
-
-    def _data_export_snapshot(self) -> dict:
-        """Decoded copy of every ``data_export`` channel, as shipped in the FBX.
+    def _data_export_snapshot(self, shipped: bool = True) -> dict:
+        """Decoded copy of every ``data_export`` channel, as shipped in the FBX
+        (*shipped* off: as the run published it, in the file or not).
 
         Empty dict when the carrier is absent, empty, or not part of the
         export set — the carrier is a hidden node, so outside the ``all``
-        mode it only ships when ``export_data_node`` folded it in, and the
+        mode it only ships when ``export_data_node`` folded it in — or the run
+        leaves it out of the file (``ExportRun.plain``): the
         record must only claim what actually shipped.  Never raises — the
         record must not break the export it records.
         """
@@ -208,7 +136,7 @@ class TaskManager(
 
             own = DataNodes.get_export_node(create=False)
             own = (cmds.ls(own, long=True) or [None])[0] if own else None
-            if own is None or own not in set(cmds.ls(list(self.objects or []), long=True) or []):
+            if own is None or (shipped and own not in self._shipped_objects()):
                 return {}  # the scene's own carrier (root level) did not ship
             return DataNodes.dump(decode=True).get(DataNodes.EXPORT) or {}
         except Exception:
@@ -314,7 +242,7 @@ class TaskManager(
 
         data = self._data_export_snapshot()
         key = ptk.SceneRecords.LIGHTMAPS.key
-        shipped = getattr(self, "_glb_lightmap_manifest", None) if glb_path else None
+        shipped = self._glb_lightmap_manifest if glb_path else None
         if shipped is not None and key in data:
             data = {**data, key: shipped}
         check_ran = self._hierarchy_check_ran
@@ -437,6 +365,10 @@ class TaskManager(
             inputs["sidecar"] = SceneDataSidecar.manifest_path_for(
                 export_path, **self._sidecar_kwargs()
             )
+        if self.run.plain:
+            # Neither the file nor the sidecar holds the records, and the
+            # takes are still held to the shots the run published.
+            inputs["sidecar"] = {ptk.SceneStoreBase.name(ptk.Scope.DELIVERABLE): self._data_export_snapshot(shipped=False)}
         if max_image_bytes:
             inputs["max_image_bytes"] = max_image_bytes
 

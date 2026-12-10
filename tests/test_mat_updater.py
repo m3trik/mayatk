@@ -262,6 +262,119 @@ class TestUnclassifiedTexturesAreLeftAlone(MayaTkTestCase, _MaterialSceneMixin):
         self.assertTrue(cmds.listConnections(f"{self.mat}.opacity"), "fade kept")
 
 
+class TestMaterialsThatShareNames(MayaTkTestCase):
+    """Two materials may read different maps under one file name, from two
+    folders, beside a map they share. The maps were converted by name alone, so
+    one material shipped wearing the other's metal and roughness, and which one
+    varied from run to run (production, 2026-12-07)."""
+
+    GRAYS = {
+        "clean": {"Metallic": 10, "Roughness": 60, "AO": 250, "Normal_OpenGL": 128},
+        "worn": {"Metallic": 200, "Roughness": 140, "AO": 30, "Normal_OpenGL": 100},
+    }
+    PLUGS = {
+        "Base_Color": "baseColor",
+        "Metallic": "metalness",
+        "Roughness": "specularRoughness",
+        "AO": "base",
+        "Normal_OpenGL": "normalCamera",
+    }
+
+    def setUp(self):
+        from PIL import Image
+
+        super().setUp()
+        self.artifacts = ptk.TempArtifacts("mtk_mat_updater_names", policy="scoped")
+        self.addCleanup(self.artifacts.cleanup)
+        self.root = self.artifacts.dir_path()
+        folders = {"clean": self.root, "worn": os.path.join(self.root, "worn")}
+        os.makedirs(folders["worn"])
+        shared = os.path.join(self.root, "rock_Base_Color.png")
+        Image.new("RGB", (16, 16), (90, 80, 70)).save(shared)
+        self.mats = {}
+        for look, grays in self.GRAYS.items():
+            files = {"Base_Color": shared}
+            for map_type, gray in grays.items():
+                files[map_type] = os.path.join(folders[look], f"rock_{map_type}.png")
+                normal = map_type == "Normal_OpenGL"
+                Image.new("RGB" if normal else "L", (16, 16), (gray, 128, 255) if normal else gray).save(files[map_type])
+            mat = cmds.shadingNode("standardSurface", asShader=True, name=f"{look}Mat")
+            for map_type, path in files.items():
+                node = cmds.shadingNode("file", asTexture=True, name=f"{look}_{map_type}")
+                cmds.setAttr(f"{node}.fileTextureName", path.replace("\\", "/"), type="string")
+                out = "outColor" if map_type in ("Base_Color", "Normal_OpenGL") else "outAlpha"
+                cmds.connectAttr(f"{node}.{out}", f"{mat}.{self.PLUGS[map_type]}", force=True)
+            self.mats[look] = mat
+
+    def _convert(self, **config):
+        """``{look: {map type: (file name, pixel)}}`` after the run."""
+        from PIL import Image
+
+        out = os.path.join(self.root, "staged")
+        config = {"preset": "glTF 2.0", "move_to_folder": out, "max_workers": 4, **config}
+        results = MatUpdater.update_materials(materials=list(self.mats.values()), config=config)
+        read = {}
+        for look, mat in self.mats.items():
+            read[look] = {}
+            for map_type, path in results[mat]["connected"].items():
+                self.assertEqual(os.path.normcase(os.path.dirname(os.path.abspath(path))), os.path.normcase(out))
+                with Image.open(path) as image:
+                    read[look][map_type] = (os.path.basename(path), image.convert("RGB").getpixel((4, 4)))
+        return read
+
+    def test_each_material_wears_its_own_maps(self):
+        read = self._convert(transfer_mode="copy")
+        self.assertEqual(read["clean"]["ORM"], ("rock_ORM.png", (250, 60, 10)))
+        self.assertEqual(read["worn"]["ORM"], ("worn_rock_ORM.png", (30, 140, 200)))
+        # A map the conversion leaves as it is takes a name of its own too, and
+        # one both read stays one file.
+        self.assertEqual(read["clean"]["Normal_OpenGL"], ("rock_Normal_OpenGL.png", (128, 128, 255)))
+        self.assertEqual(read["worn"]["Normal_OpenGL"], ("worn_rock_Normal_OpenGL.png", (100, 128, 255)))
+        self.assertEqual(read["clean"]["Base_Color"], ("rock_Base_Color.png", (90, 80, 70)))
+        self.assertEqual(read["worn"]["Base_Color"], read["clean"]["Base_Color"])
+
+    def test_a_run_over_one_leaves_the_others_maps_alone(self):
+        """A later run over one of them, into the same folder, took the plain
+        name back and wrote over the map the other reads."""
+        self._convert(transfer_mode="copy")
+        clean = self.mats.pop("clean")
+        for node in cmds.ls("worn_*", type="file"):
+            name = node.split("worn_", 1)[1]
+            if name in self.GRAYS["worn"]:
+                path = os.path.join(self.root, "worn", f"rock_{name}.png")
+                cmds.setAttr(f"{node}.fileTextureName", path.replace("\\", "/"), type="string")
+        worn = cmds.shadingNode("standardSurface", asShader=True, name="wornAgain")
+        for map_type in self.GRAYS["worn"]:
+            node = cmds.shadingNode("file", asTexture=True)
+            path = os.path.join(self.root, "worn", f"rock_{map_type}.png")
+            cmds.setAttr(f"{node}.fileTextureName", path.replace("\\", "/"), type="string")
+            out = "outColor" if map_type == "Normal_OpenGL" else "outAlpha"
+            cmds.connectAttr(f"{node}.{out}", f"{worn}.{self.PLUGS[map_type]}", force=True)
+        self.mats = {"worn": worn}
+        read = self._convert(transfer_mode="copy")
+        self.assertEqual(read["worn"]["ORM"][1], (30, 140, 200))
+        from PIL import Image
+
+        files = [cmds.getAttr(f"{n}.fileTextureName") for n in cmds.listHistory(clean) if cmds.nodeType(n) == "file"]
+        orm = next(f for f in files if "ORM" in os.path.basename(f))
+        with Image.open(orm) as image:
+            self.assertEqual(image.convert("RGB").getpixel((4, 4)), (250, 60, 10))
+
+    def test_a_moved_map_both_read_reaches_both(self):
+        """Moved for the first, it was gone for the second, which lost the map."""
+        read = self._convert(transfer_mode="move")
+        self.assertEqual(read["worn"]["Base_Color"], ("rock_Base_Color.png", (90, 80, 70)))
+        self.assertEqual(read["worn"]["Base_Color"], read["clean"]["Base_Color"])
+        self.assertEqual(read["worn"]["Normal_OpenGL"], ("worn_rock_Normal_OpenGL.png", (100, 128, 255)))
+
+    def test_a_moved_map_spelled_two_ways_reaches_both(self):
+        path, folder = os.path.join(self.root, "rock_Base_Color.png"), os.path.join(self.root, "staged")
+        os.makedirs(folder)
+        run = {"folder": folder, "copied": (), "held": {}, "landed": {}}
+        first = MatUpdater._transfer([path.replace("\\", "/")], **run)
+        self.assertEqual(MatUpdater._transfer([path.replace("/", "\\")], **run), first)
+
+
 class TestUpdateNetworkKeepsOpacity(MayaTkTestCase):
     """``update_network`` has to settle the opacity the way a build does.
 

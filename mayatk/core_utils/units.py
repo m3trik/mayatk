@@ -16,9 +16,9 @@ unless the preferences say otherwise) through ``getAttr``. A value stored as a
 plain number (a stamp, a record) holds whatever unit was current when it was
 written, so it must say which.
 
-The Scene Exporter switches the working unit (``set_linear_unit``) before it
-produces the records, so a value and a unit read apart disagree: a meter export
-once labeled every centimeter light position meters. Each conversion here
+A scene can work in any unit (the Scene Exporter once switched it itself, a
+``set_linear_unit`` task), so a value and a unit read apart disagree: a meter
+export once labeled every centimeter light position meters. Each conversion here
 names the kind of query that produced the value and runs at the moment the
 value is read. A deliverable record ships meters (``ptk.SceneRecords``).
 """
@@ -51,6 +51,16 @@ class Units(ptk.HelpMixin):
     #: A Z-up world's axes in the frame's (+Y up), as a row vector turns:
     #: ``(x, y, z) -> (x, z, -y)``, the turn Maya's FBX writer makes.
     Z_UP_TO_FRAME = ((1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0))
+    #: The meters one working unit is in the file each of Maya's writers
+    #: writes, by writer (``ptk.ExportContext.register_writer_units``,
+    #: registered as this module is imported; ``FbxUtils._writer_unit`` reads
+    #: them). Maya's writers write the scene's unit and say so in the file (the
+    #: FBX UnitScaleFactor, USD's metersPerUnit): a converted unit changes the
+    #: numbers, never the meters. Mirror of blendertk's.
+    WRITER_UNITS: dict = {
+        "fbx": lambda scene, options: scene,
+        "usd": lambda scene, options: scene,
+    }
 
     @staticmethod
     def working_as(
@@ -178,3 +188,9 @@ class _WorkingAs(contextlib.ContextDecorator):
         if saved is not None:
             cmds.currentUnit(linear=saved[0], angle=saved[1])
         return False
+
+
+# A registration that must run at import (CODE_STANDARD section 4): the shared
+# table states no host's rows, and each reader of Maya's imports this module
+# first (it reads the scene's unit here), so they are stated before any is read.
+ptk.ExportContext.register_writer_units("maya", Units.WRITER_UNITS)

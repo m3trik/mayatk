@@ -1359,6 +1359,55 @@ class TestFlattenInfluences(MayaTkTestCase):
         for joint in placed.values():
             self.assertTrue(_axes_orthogonal(cmds.getAttr(f"{joint}.matrix")))
 
+    def test_what_hangs_on_a_joint_stays_where_it_stood(self):
+        """A part on an influence (a clip on a hose, a joint no skin reads, and what is under that) keeps
+        its place at every frame when the joint's axes are relabeled: it arrived 8 cm off its hose. One that
+        does not move on its joint gets no key."""
+        tube, sc, chain, anchor, assy = self._build()
+        clip = cmds.ls(cmds.parent(cmds.polyCube(name="fi_clip")[0], chain[2], relative=True), long=True)[0]
+        cmds.setAttr(clip + ".translate", 1, 4, 0)
+        cmds.setAttr(clip + ".rotate", 10, 20, 30)
+        cmds.setAttr(clip + ".scale", 1, 2, 3)
+        tab = cmds.ls(cmds.parent(cmds.polyCube(name="fi_tab")[0], clip, relative=True), long=True)[0]
+        cmds.setAttr(tab + ".translateY", 2)
+        slider = cmds.ls(cmds.parent(cmds.polyCube(name="fi_slider")[0], chain[2], relative=True), long=True)[0]
+        cmds.setKeyframe(slider, attribute="translateX", t=1, v=0)
+        cmds.setKeyframe(slider, attribute="translateX", t=10, v=4)
+        cmds.select(chain[3])
+        spare = cmds.ls(cmds.joint(name="fi_spare", relative=True, position=(2, 1, 0)), long=True)[0]
+        hook = cmds.ls(cmds.parent(cmds.polyCube(name="fi_hook")[0], spare, relative=True), long=True)[0]
+        free = cmds.ls(cmds.parent(cmds.polyCube(name="fi_free")[0], chain[2]), long=True)[0]
+        cmds.setAttr(free + ".inheritsTransform", False)
+        parts = [clip, tab, slider, spare, hook, free]
+        before = self._worlds(parts)
+        SkinUtils.flatten_influences(frames=self.FRAMES, orient_bones=True)
+        now = cmds.ls([p.rsplit("|", 1)[-1] for p in parts], long=True)
+        after = self._worlds(now)
+        names = {cmds.ls(n, uuid=True)[0]: n.rsplit("|", 1)[-1] for n in now}
+        for frame in self.FRAMES:
+            for uuid, was in before[frame].items():
+                off = max(abs(a - b) for a, b in zip(was, after[frame][uuid]))
+                self.assertLess(off, 1e-3, f"{names[uuid]} at frame {frame}")
+        keyed = {n.rsplit("|", 1)[-1] for n in now if cmds.listConnections(n, type="animCurve")}
+        self.assertEqual(keyed, {"fi_slider"})
+
+    def test_a_skin_parented_under_its_own_joint_is_flattened_too(self):
+        for root_parent in ("ancestor", "world"):
+            with self.subTest(root_parent=root_parent):
+                cmds.file(new=True, force=True)
+                tube, sc, chain, anchor, assy = self._build()
+                tube = cmds.ls(cmds.parent(tube, chain[1]), long=True)[0]
+                before = self._worlds(SkinUtils.get_influences(sc, long_names=True))
+                result = SkinUtils.flatten_influences(frames=self.FRAMES, root_parent=root_parent)
+                influences = SkinUtils.get_influences(sc, long_names=True)
+                self.assertEqual({j.rsplit("|", 1)[0] for j in influences}, set(result))
+                after = self._worlds(influences)
+                for frame in self.FRAMES:
+                    for uuid, was in before[frame].items():
+                        self.assertLess(max(abs(a - b) for a, b in zip(was, after[frame][uuid])), 1e-3)
+                tube = cmds.ls("fi_tube", long=True)[0]
+                self.assertFalse([j for j in influences if tube.startswith(j + "|")], "it rides what its skeleton does")
+
     def test_orient_bones_is_off_by_default(self):
         """The default keeps the stronger contract -- every world matrix as it was."""
         tube, sc, chain, anchor, assy = self._build()

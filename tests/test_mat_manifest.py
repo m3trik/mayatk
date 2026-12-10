@@ -585,6 +585,25 @@ class TestWire(MayaTkTestCase):
         (bump,) = cmds.listConnections(f"{self.mat}.normalCamera", source=True, destination=False)
         self.assertEqual((cmds.nodeType(bump), cmds.getAttr(f"{bump}.bumpInterp")), ("bump2d", 1))
 
+    def test_a_usd_preview_surfaces_normal_is_the_image_unpacked(self):
+        """Its normal input takes the tangent-space normal itself: the image's
+        color through the file node's gain 2 and offset -1, as mayaUsd's
+        import builds it -- never a bump node. Added: 2026-12-09"""
+        cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+        preview = cmds.shadingNode("usdPreviewSurface", asShader=True, name="wr_preview")
+        self._round_trip([self._map("baseColor", "crate.png"), self._map("normal", "crate_n.png")], preview)
+        (file_node,) = cmds.listConnections(f"{preview}.normal", source=True, destination=False)
+        self.assertEqual(cmds.nodeType(file_node), "file")
+        self.assertEqual(cmds.getAttr(f"{file_node}.colorGain")[0], (2.0, 2.0, 2.0))
+        self.assertEqual(cmds.getAttr(f"{file_node}.colorOffset")[0], (-1.0, -1.0, -1.0))
+        self.assertEqual(cmds.ls(type="bump2d"), [])
+        # A height map is no tangent-space normal: refused, nothing built.
+        height = self._map("bump", "height.png")
+        self.assertFalse(MatManifest.builds("usdPreviewSurface", height))
+        (why,) = MatManifest.wire(preview, [height])
+        self.assertIn("never a height", why)
+        self.assertEqual(cmds.ls(type="bump2d"), [])
+
     def test_a_bump_goes_over_the_normal_map_whichever_is_listed_first(self):
         self._round_trip([self._map("bump", "height.png"), self._map("normal", "crate_n.png")])
 
@@ -596,6 +615,38 @@ class TestWire(MayaTkTestCase):
         }
         self.assertEqual(spaces["rough.png"], "Raw")
         self.assertNotEqual(spaces["crate.png"], "Raw")
+
+    def test_a_material_of_its_own_nodes_takes_none_another_material_reads(self):
+        """A hand-off into a scene that reads the same image: its material took
+        the node already there, with that one's tiling and color space (a
+        roughness read as color), and an edit to either then changed both.
+        Added: 2026-12-07"""
+        shared = {}
+        for attr, name in (("baseColor", "crate.png"), ("specularRoughness", "pack.png")):
+            node = shared[name] = cmds.shadingNode("file", asTexture=True, isColorManaged=True)
+            cmds.setAttr(f"{node}.fileTextureName", self._map("baseColor", name)["file"], type="string")
+            cmds.setAttr(f"{node}.colorSpace", "sRGB", type="string")
+        other = cmds.shadingNode("standardSurface", asShader=True, name="wr_other")
+        cmds.connectAttr(f"{shared['crate.png']}.outColor", f"{other}.baseColor")
+        cmds.connectAttr(f"{shared['pack.png']}.outColorR", f"{other}.specularRoughness")
+        maps = [
+            self._map("baseColor", "crate.png"),
+            self._map("opacity", "crate.png", output="a"),
+            self._map("roughness", "pack.png", output="g"),
+            self._map("metallic", "pack.png", output="b"),
+        ]
+        self.assertEqual(MatManifest.wire(self.mat, maps, own_nodes=True), [])
+        read, unread = self._read_back()
+        self.assertEqual({m["channel"] for m in read}, {m["channel"] for m in maps})
+        self.assertIsNone(unread)
+        own = set(cmds.ls(cmds.listHistory(self.mat), type="file"))
+        self.assertFalse(own & set(shared.values()))
+        self.assertEqual(len(own), 2, "one node for one image")
+        spaces = {os.path.basename(cmds.getAttr(f"{n}.fileTextureName")): cmds.getAttr(f"{n}.colorSpace") for n in own}
+        self.assertEqual(spaces["pack.png"], "Raw")
+        # A graph put back on its own scene takes the nodes that are there.
+        self.assertEqual(MatManifest.wire(self.mat, maps[:1]), [])
+        self.assertEqual(len(cmds.ls(type="file")), 4)
 
     def test_a_channel_the_shader_has_no_input_for_is_said_with_who_takes_it(self):
         lambert = cmds.shadingNode("lambert", asShader=True, name="wr_lambert")
@@ -673,14 +724,28 @@ class TestWire(MayaTkTestCase):
             cmds.file(new=True, force=True)
             shader = cmds.shadingNode("standardSurface", asShader=True, name="wr_built")
             self.assertEqual(len(MatManifest.wire(shader, [stated])), 1, stated)
-        # A ShaderFX input binds an image its engine prepares: nothing is built as stated there.
-        for stated in (self._map("baseColor", "crate.png"), self._map("roughness", "pack.png", output="g")):
+        # A ShaderFX input binds one whole image: anything else is its engine's to prepare.
+        whole = [
+            self._map("baseColor", "crate.tga"),
+            self._map("metallic", "metal.png", output="r"),
+            self._map("ambientOcclusion", "ao.png"),
+            self._map("normal", "crate_n.png"),
+        ]
+        for stated in whole + [self._map("opacity", "crate.tga", output="a")]:
+            self.assertTrue(MatManifest.builds("StingrayPBS", stated), stated)
+        parts = [
+            self._map("roughness", "pack.png", output="g"),
+            self._map("roughness", "gloss.png", **self.INVERTED),
+            self._map("opacity", "cutout.png"),
+            self._map("bump", "height.png"),
+        ]
+        for stated in parts:
             self.assertFalse(MatManifest.builds("StingrayPBS", stated), stated)
         self.assertFalse(MatManifest.builds("useBackground", self._map("baseColor", "crate.png")))
-        # An occlusion is the engine's where its name places it: the shader has
-        # no input for one. Where no name does, it is wired all the same.
+        # An occlusion has no input of its own there: it is multiplied into the base color.
         occlusion = self._map("ambientOcclusion", "ao.png")
-        self.assertFalse(MatManifest.builds("standardSurface", occlusion))
+        self.assertTrue(MatManifest.builds("standardSurface", occlusion))
+        self.assertFalse(MatManifest.builds("useBackground", occlusion))
         cmds.file(new=True, force=True)
         shader = cmds.shadingNode("standardSurface", asShader=True, name="wr_built")
         self.assertEqual(MatManifest.wire(shader, [occlusion]), [])

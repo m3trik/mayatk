@@ -315,12 +315,14 @@ class TestSessionHook(MayaTkTestCase):
         self.assertEqual(seen, ["shots", ("audio", "A")])
 
 
-class TestSessionHookSplitStagesTheProxies(MayaTkTestCase):
-    """A File > Export that splits takes resamples every curve
-    (``FbxUtils.apply_takes``), so the fades Unity used to rebuild from sparse
-    visibility pairs would arrive one frame long: the hook stages the
-    curve-proxy transport whenever it splits, as the bracketed writers do,
-    and removes it after the write. Added: 2026-10-04."""
+class TestSessionHookShipsTheEffectCurves(MayaTkTestCase):
+    """A File > Export ships the scene's effect curves in the
+    ``render_effects`` record, one set per take, and stages nothing in the
+    scene: authoring a channel opts the record into the any-export hook, as
+    authoring a shot or a sound does. Before the record carried its curves the
+    hook staged a curve-proxy Empty per channel when it split takes; with the
+    proxies retired, a File > Export carried no curve at all until the
+    channel opted in. Added: 2026-10-04, rewritten 2026-12-06."""
 
     def setUp(self):
         super().setUp()
@@ -340,9 +342,17 @@ class TestSessionHookSplitStagesTheProxies(MayaTkTestCase):
         RenderEffects.create(objects=[cube], mode="attribute")
         for frame, value in ((1, 0.0), (30, 1.0), (60, 0.0)):
             cmds.setKeyframe(cube, attribute="opacity", time=frame, value=value)
+        cmds.playbackOptions(minTime=1, maxTime=60)
         return cube
 
-    def test_a_split_export_ships_the_opacity_proxy(self):
+    def _file_export(self, nodes, fname):
+        out = os.path.join(tempfile.gettempdir(), fname)
+        self.addCleanup(lambda: os.path.exists(out) and os.remove(out))
+        cmds.select(list(nodes), replace=True)
+        cmds.file(out, force=True, options="v=0;", type="FBX export", exportSelected=True)
+        return ptk.FbxMedia.record(out, ptk.SceneRecords.VISIBILITY.key)
+
+    def test_a_split_export_ships_each_takes_opacity_curve(self):
         cube = self._faded_cube()
         store = ShotStore()
         ShotStore.set_active(store)
@@ -351,22 +361,48 @@ class TestSessionHookSplitStagesTheProxies(MayaTkTestCase):
         DataNodes.ensure_export()
         ShotStore.enable_auto_export()
 
-        text = _export_selected_ascii([cube, DataNodes.EXPORT], "mtk_split_proxy.fbx")
+        record = self._file_export([cube, DataNodes.EXPORT], "mtk_split_curves.fbx")
 
-        self.assertIn("FadeOut", text, "precondition: the takes were split")
-        self.assertIn("fadeHost__opacity", text, "the split shipped no curve proxy")
-        self.assertEqual(
-            cmds.ls("fadeHost__opacity"), [], "the proxy outlived the write"
-        )
+        self.assertIsNotNone(record, "the write carried no render_effects record")
+        curves = {(c["clip"], c["channel"]) for c in record["curves"] if c["target"] == "fadeHost"}
+        self.assertEqual(curves, {("FadeIn", "opacity"), ("FadeOut", "opacity")})
+        self.assertEqual(cmds.ls("*__opacity"), [], "the write staged a node")
 
-    def test_an_export_that_splits_nothing_stages_nothing(self):
-        """No declared take, no resample: a bare File > Export stays as it was."""
+    def test_a_shot_that_moves_nothing_is_a_take_an_importer_makes_a_clip_of(self):
+        """The shots only fade, and the last does nothing at all: no node is
+        keyed, and Unity 6000.3 imports no clip of such a file (measured
+        2026-12-06), so the carrier holds every take."""
         cube = self._faded_cube()
-        FbxUtils.enable_auto_takes()
+        cmds.playbackOptions(minTime=1, maxTime=90)
+        store = ShotStore()
+        ShotStore.set_active(store)
+        for name, start, end in (("FadeIn", 1, 30), ("FadeOut", 31, 60), ("Title", 61, 90)):
+            store.define_shot(name, start, end)
+        DataNodes.ensure_export()
+        ShotStore.enable_auto_export()
+        self._file_export([cube, DataNodes.EXPORT], "mtk_still_takes.fbx")
+        fbx = ptk.FbxFile.load(
+            os.path.join(tempfile.gettempdir(), "mtk_still_takes.fbx"), span_arrays=("KeyTime",)
+        )
+        self.assertEqual(fbx.take_names(), ["FadeIn", "FadeOut", "Title"])
+        windows, curves = fbx.take_windows(), fbx.take_curves()
+        for take, (start, end) in windows.items():
+            first, last, count = curves[take][(DataNodes.EXPORT, "Lcl Translation", "d|X")]
+            self.assertEqual(count, 2, take)
+            self.assertAlmostEqual(first / fbx.TICKS_PER_SECOND, start, places=6, msg=take)
+            self.assertAlmostEqual(last / fbx.TICKS_PER_SECOND, end, places=6, msg=take)
 
-        text = _export_selected_ascii([cube], "mtk_no_split.fbx")
+    def test_an_export_with_no_shots_ships_its_one_takes_curve(self):
+        cube = self._faded_cube()
+        DataNodes.ensure_export()
 
-        self.assertNotIn("__opacity", text)
+        record = self._file_export([cube, DataNodes.EXPORT], "mtk_one_take_curves.fbx")
+
+        self.assertIsNotNone(record, "the write carried no render_effects record")
+        self.assertEqual(
+            {(c["clip"], c["target"], c["channel"]) for c in record["curves"]},
+            {("", "fadeHost", "opacity")},
+        )
 
 
 class TestSessionHookShipsOneTakePerShot(MayaTkTestCase):

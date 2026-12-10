@@ -409,7 +409,7 @@ class MatManifest(ptk.HelpMixin):
     # ------------------------------------------------------------------
 
     @classmethod
-    def wire(cls, mat, maps) -> List[str]:
+    def wire(cls, mat, maps, own_nodes: bool = False) -> List[str]:
         """Build *maps* on *mat* with nodes, each as a ``ptk.MaterialReading``
         states a map (its image, the channel it drives and how it reaches it:
         the output read, an inversion), so that :meth:`reading` then states of
@@ -428,6 +428,10 @@ class MatManifest(ptk.HelpMixin):
         Parameters:
             mat: The shader node to build on.
             maps: The maps, in any order.
+            own_nodes: Read each image from a node of *mat*'s own, as color or
+                as data as its channel is: for a material that comes from
+                another scene. False takes the node this scene has for the
+                image, whatever else reads it: a graph put back.
 
         Returns:
             What could not be built, a sentence each (``channel: why``): a
@@ -451,7 +455,7 @@ class MatManifest(ptk.HelpMixin):
         # map, likewise: it goes over the one built here, which it perturbs.
         under = False
         for stated in sorted(maps, key=lambda m: (m["channel"] == "opacity", m["channel"] == "bump")):
-            why = cls._wire_map(mat, node_type, stated, under)
+            why = cls._wire_map(mat, node_type, stated, under, own_nodes)
             if why:
                 refused.append(f"{stated['channel']}: {why}")
             under = under or (not why and stated["channel"] == "normal")
@@ -510,25 +514,62 @@ class MatManifest(ptk.HelpMixin):
     @classmethod
     def builds(cls, node_type: str, stated: Mapping[str, Any]) -> bool:
         """Whether a shader of *node_type* takes *stated* (a
-        ``ptk.MaterialReading``'s map) through nodes, from its image as it
-        is: what :meth:`wire` builds there, asked before a shader exists, so
-        a receiver knows which maps need nothing prepared.
+        ``ptk.MaterialReading``'s map) from its image as it is: what
+        :meth:`wire` builds there, asked before a shader exists, so a receiver
+        knows which maps need nothing prepared.
 
-        False for a channel the type declares no input for (an occlusion
-        stays the engine's where its name places it; :meth:`wire` multiplies
-        in one no name places), a read no node here makes, and a ShaderFX
-        input: that binds an image its engine prepares for it
-        (``GameShader``), so a map there is the engine's.
+        False for a channel the type has no input for (an occlusion is
+        multiplied into a base color a node can feed), a read no node here
+        makes, and a ShaderFX input asked for anything but one whole image.
         """
         read = ptk.MaterialFamilies.read_of(stated)
         turn = (read.get("scale", 1.0), read.get("bias", 0.0))
         channel = str(stated.get("channel"))
-        logical = "normal" if channel == "bump" else channel  # a height map is the normal input's
         attrs = ShaderAttributeMap.SHADER_ATTRS.get(node_type)
-        slot = getattr(attrs, logical, None) if logical in getattr(attrs, "_fields", ()) else None
-        if turn not in cls._TURNS or not slot or cls._binds_an_image(node_type, slot[0]):
+
+        def slot_of(logical: Optional[str]):
+            return getattr(attrs, logical, None) if logical in getattr(attrs, "_fields", ()) else None
+
+        slot = slot_of("normal" if channel == "bump" else channel)  # a height map is the normal input's
+        if turn not in cls._TURNS:
             return False
+        if channel == "bump" and slot and (node_type, slot[0]) in ShaderAttributeMap.TANGENT_NORMAL_INPUTS:
+            return False  # it takes a tangent-space normal, never a height
+        if not slot:
+            under = slot_of(cls._multiplied_into(channel))
+            return bool(under) and not cls._binds_an_image(node_type, under[0])
+        if cls._binds_an_image(node_type, slot[0]):
+            # An opacity in an image of its own is the cutout graph's input alone.
+            alone = channel == "opacity" and read.get("output") != "a"
+            return not alone and cls._takes_whole(channel, read.get("output"), turn != cls._TURNS[0])
         return not (channel in ShaderAttributeMap.VECTOR_CHANNELS and (read.get("output") or turn != cls._TURNS[0]))
+
+    @staticmethod
+    def _multiplied_into(channel: str) -> Optional[str]:
+        """The channel *channel* is multiplied into where a shader has no
+        input of its own for it (an occlusion: the base color)."""
+        return next((over for over, what in ptk.MaterialWalk.MULTIPLIED.items() if what == channel), None)
+
+    @staticmethod
+    def _takes_whole(channel: str, output: Optional[str], inverted: bool) -> bool:
+        """Whether a ShaderFX input takes *channel* read so: one whole image as
+        it is, the red a scalar's sampler reads of one itself, or the color
+        map's alpha for an opacity."""
+        if inverted or channel == "bump":
+            return False
+        taken = {"opacity": "a", "metallic": "r", "roughness": "r", "ambientOcclusion": "r"}
+        return output is None or output == taken.get(channel)
+
+    @classmethod
+    def shader_for(cls, entry: Mapping[str, Any]) -> str:
+        """The shader (``GameShader``'s vocabulary) that holds *entry*, a
+        ``ptk.MaterialReading``'s, with each of its images named as it is:
+        ``stingray`` where every map is one whole image for an input it has,
+        else ``standard_surface``, which reads a packed image by component
+        through nodes."""
+        inputs = ShaderAttributeMap.SHADER_ATTRS["StingrayPBS"]
+        held = all(getattr(inputs, str(m.get("channel")), None) for m in entry.get("maps") or () if m.get("file"))
+        return "stingray" if held and ptk.MaterialReading.whole_images(entry) else "standard_surface"
 
     @staticmethod
     def _binds_an_image(node_type: str, attr: str) -> bool:
@@ -538,7 +579,9 @@ class MatManifest(ptk.HelpMixin):
         return attr.startswith("TEX_") or (node_type, attr) in ShaderAttributeMap.UNIFORM_SLOTS
 
     @classmethod
-    def _wire_map(cls, mat: str, node_type: str, stated: Dict[str, Any], under: bool) -> Optional[str]:
+    def _wire_map(
+        cls, mat: str, node_type: str, stated: Dict[str, Any], under: bool, own_nodes: bool = False
+    ) -> Optional[str]:
         """Build one map of :meth:`wire`; why not, where it cannot be built
         (nothing is left behind then). *under*: a normal map built before it
         drives the normal input, for a bump to go over."""
@@ -562,26 +605,30 @@ class MatManifest(ptk.HelpMixin):
         held = ptk.MapRegistry().get(ptk.MapRegistry.resolve_type_from_channel(channel))
         data = held is None or held.color_space != "sRGB"
         before = cls._map_nodes()
+        among = cmds.ls(cmds.listHistory(mat) or (), type="file") if own_nodes else None
+        # An alpha is the same value however the node reads the color.
+        reads = data if own_nodes and output != "a" else None
         if not slot:
             # No input for it: multiplied into the channel that takes it so
             # (an occlusion into the base color), as the engine builds one.
-            into = next((over for over, what in ptk.MaterialWalk.MULTIPLIED.items() if what == channel), None)
+            into = cls._multiplied_into(channel)
             under_it = ShaderAttributeMap.resolve_live_slot(mat, into, node_type) if into else None
             if not under_it or cls._binds_an_image(node_type, under_it[0]):
                 return f"this {node_type} has no input for it{takers}"
             # Its node is one read as data: that alone tells it from the map it is over.
-            file_node = cls._find_or_create_file_node(path, data=True, only_data=True)
+            file_node = cls._find_or_create_file_node(path, data=True, among=among, reads=True)
             source = cls._source_plug(file_node, output, inverted, "outColor")
             built = ShaderAttributeMap.multiply_into(mat, under_it[0], source)
             return None if built else cls._refused(before, f"'{mat}.{under_it[0]}' did not take it")
         attr, declared = slot
+        if channel == "bump" and (node_type, attr) in ShaderAttributeMap.TANGENT_NORMAL_INPUTS:
+            return f"this {node_type}'s normal input takes a tangent-space normal, never a height{takers}"
 
         if cls._binds_an_image(node_type, attr):
-            alpha_of_color = channel == "opacity" and output == "a" and not inverted
-            if channel == "bump" or ((output or inverted) and not alpha_of_color):
+            if not cls._takes_whole(channel, output, inverted):
                 return f"a {node_type} input takes one whole image as it is{takers}"
-            file_node = cls._find_or_create_file_node(path, data=data)
-            if alpha_of_color:
+            file_node = cls._find_or_create_file_node(path, data=data, among=among, reads=reads)
+            if channel == "opacity" and output == "a":
                 built = ShaderAttributeMap.select_color_alpha(mat, file_node)
             else:
                 built = ShaderAttributeMap.connect_channel(file_node, channel, mat, shader_type=node_type)
@@ -589,7 +636,7 @@ class MatManifest(ptk.HelpMixin):
 
         if channel in ShaderAttributeMap.VECTOR_CHANNELS and (output or inverted):
             return "a normal map is read whole, as it is"
-        file_node = cls._find_or_create_file_node(path, data=data)
+        file_node = cls._find_or_create_file_node(path, data=data, among=among, reads=reads)
         if channel in ShaderAttributeMap.VECTOR_CHANNELS:
             built = ShaderAttributeMap._connect_tangent_normal(file_node, mat, attr)
         elif channel == "bump":
@@ -704,24 +751,27 @@ class MatManifest(ptk.HelpMixin):
         return True
 
     @staticmethod
-    def _find_or_create_file_node(tex_path: str, data: bool = False, only_data: bool = False) -> str:
+    def _find_or_create_file_node(
+        tex_path: str, data: bool = False, among: Optional[List[str]] = None, reads: Optional[bool] = None
+    ) -> str:
         """Return an existing file node for *tex_path*, or create a new one.
 
-        Searches all ``file`` nodes in the scene first to avoid duplicates.
-        *data*: a new node reads the image's values as they are (``Raw``),
-        never through the color space Maya's rules give its extension (a PNG
-        is sRGB to them, so a roughness map arrived gamma-decoded); one that
-        is there keeps its own. *only_data*: one that is there and reads the
-        image as color is passed over, for a map a reading tells by its node
-        being data (an occlusion multiplied into the base color).
+        Searches *among*, or all ``file`` nodes in the scene, first to avoid
+        duplicates. *data*: a new node reads the image's values as they are
+        (``Raw``), never through the color space Maya's rules give its
+        extension (a PNG is sRGB to them, so a roughness map arrived
+        gamma-decoded); one that is there keeps its own. *reads*: only one
+        that reads the image as data (True) or as color (False) is taken, as
+        a map needs that a reading tells by its node being data (an occlusion
+        multiplied into the base color).
         """
         import os
 
         norm = os.path.normpath(tex_path)
         as_data = MatManifest.NODE_TABLE["file"]["data"]["when"]
-        for fn in cmds.ls(type="file") or []:
+        for fn in (cmds.ls(type="file") or []) if among is None else among:
             existing = cmds.getAttr(f"{fn}.fileTextureName") or ""
-            if os.path.normpath(existing) == norm and (not only_data or cmds.getAttr(f"{fn}.colorSpace") in as_data):
+            if os.path.normpath(existing) == norm and reads in (None, cmds.getAttr(f"{fn}.colorSpace") in as_data):
                 return fn
 
         # Create a new file node + place2dTexture

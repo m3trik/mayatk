@@ -234,7 +234,9 @@ class TestOpacityVisibilityDriver(MayaTkTestCase):
         )
 
     def test_sync_mirrors_opacity_to_visibility(self):
-        """sync_visibility_from_opacity copies opacity keys to visibility."""
+        """The visibility follows the opacity curve: on while it is above 0, so from the
+        frame after a rise begins. It came on at the rise's END, and the object popped
+        in whole. Fixed: 2026-12-07"""
         from mayatk.mat_utils.render_opacity.attribute_mode import OpacityAttributeMode
 
         RenderEffects.create(objects=[self.cube], mode="attribute")
@@ -250,9 +252,8 @@ class TestOpacityVisibilityDriver(MayaTkTestCase):
         # picking up the shape's visibility attribute in the query).
         vis_times = cmds.keyframe(f"{self.cube}.visibility", q=True, tc=True)
         vis_values = cmds.keyframe(f"{self.cube}.visibility", q=True, vc=True)
-        self.assertEqual(vis_times, [1.0, 15.0])
-        self.assertAlmostEqual(vis_values[0], 0.0)
-        self.assertAlmostEqual(vis_values[1], 1.0)
+        self.assertEqual(vis_times, [1.0, 2.0, 15.0])
+        self.assertEqual(vis_values, [0.0, 1.0, 1.0])
 
     def test_sync_coerces_visibility_to_boolean(self):
         """Visibility mirror should use stepped 0/1 values, not raw opacity."""
@@ -292,7 +293,7 @@ class TestOpacityVisibilityDriver(MayaTkTestCase):
         times = cmds.keyframe(plug, q=True, tc=True)
         values = cmds.keyframe(plug, q=True, vc=True)
         self.assertEqual(
-            sorted(zip(times, values)), [(1, 0.0), (10, 1.0), (20, 1.0), (30, 1.0)]
+            sorted(zip(times, values)), [(1, 0.0), (2, 1.0), (10, 1.0), (20, 1.0), (30, 1.0)]
         )
 
     def test_sync_does_not_key_shape_visibility(self):
@@ -329,7 +330,7 @@ class TestOpacityVisibilityDriver(MayaTkTestCase):
         OpacityAttributeMode.sync_visibility_from_opacity([self.cube])
 
         vis_times = cmds.keyframe(f"{self.cube}.visibility", q=True, tc=True)
-        self.assertEqual(len(vis_times), 2, "Should still be exactly 2 keys")
+        self.assertEqual(vis_times, [1.0, 2.0, 15.0])
 
     # ------------------------------------------------------------------
     # Non-destructive sync / ensure_connections
@@ -423,7 +424,7 @@ class TestOpacityVisibilityDriver(MayaTkTestCase):
 
         self.assertEqual(
             cmds.keyframe(vis_plug, q=True, tc=True),
-            [1.0, 20.0],
+            [1.0, 2.0, 20.0],
             "ensure_connections overwrote a hand-edited visibility curve",
         )
 
@@ -441,7 +442,7 @@ class TestOpacityVisibilityDriver(MayaTkTestCase):
 
         RenderEffects.ensure_connections([self.cube])
 
-        self.assertEqual(cmds.keyframe(vis_plug, q=True, tc=True), [1.0, 15.0])
+        self.assertEqual(cmds.keyframe(vis_plug, q=True, tc=True), [1.0, 2.0, 15.0])
 
     def test_remove_restores_visibility(self):
         """Removing opacity should reset visibility to True with no drivers."""
@@ -593,72 +594,6 @@ class TestOpacityVisibilityDriver(MayaTkTestCase):
         cmds.setAttr(f"{self.cube}.visibility", lock=False)
 
 
-class TestFadeWindows(MayaTkTestCase):
-    """A DENSE opacity ramp reduces to the visibility keys that bound its
-    fades — the opposite-value pairs Unity's importer rebuilds a fade from."""
-
-    def test_windows_bound_each_zero_run(self):
-        from mayatk.mat_utils.render_opacity.attribute_mode import (
-            OpacityAttributeMode,
-        )
-
-        # 1..3 full, 4..6 fading, 7..9 zero, 10..12 fading in, 13..15 full.
-        keys = (
-            [(t, 1.0) for t in (1, 2, 3)]
-            + [(4, 0.7), (5, 0.4), (6, 0.1)]
-            + [(t, 0.0) for t in (7, 8, 9)]
-            + [(10, 0.3), (11, 0.6), (12, 0.9)]
-            + [(t, 1.0) for t in (13, 14, 15)]
-        )
-        self.assertEqual(
-            OpacityAttributeMode.fade_windows(keys),
-            [(1.0, 1.0), (3.0, 1.0), (7.0, 0.0), (9.0, 0.0), (13.0, 1.0)],
-        )
-
-    def test_partial_ramp_keeps_one_visible_key(self):
-        """A ramp that never reaches zero still leaves keyed visibility, so
-        the GLB route publishes the ramp beside a track."""
-        from mayatk.mat_utils.render_opacity.attribute_mode import (
-            OpacityAttributeMode,
-        )
-
-        keys = [(1, 1.0), (2, 0.5), (3, 0.2), (4, 0.6), (5, 1.0)]
-        self.assertEqual(OpacityAttributeMode.fade_windows(keys), [(1.0, 1.0)])
-
-    def test_sync_windows_keys_visibility_sparsely(self):
-        """``sync_visibility_from_opacity(windows=True)`` on a per-frame
-        ramp writes the boundary keys, not one per frame."""
-        from mayatk.mat_utils.render_opacity.attribute_mode import (
-            OpacityAttributeMode,
-        )
-
-        loc = cmds.spaceLocator(name="fade_loc")[0]
-        OpacityAttributeMode.create([loc])
-        for t in range(1, 25):
-            # A dip to zero from frame 9 to 15, full outside 5..19.
-            if t <= 5 or t >= 19:
-                value = 1.0
-            elif 9 <= t <= 15:
-                value = 0.0
-            elif t < 9:
-                value = (9 - t) / 4.0
-            else:
-                value = (t - 15) / 4.0
-            cmds.setKeyframe(loc, attribute="opacity", t=t, v=value)
-        OpacityAttributeMode.sync_visibility_from_opacity([loc], windows=True)
-        times = cmds.keyframe(f"{loc}.visibility", q=True, timeChange=True)
-        values = cmds.keyframe(f"{loc}.visibility", q=True, valueChange=True)
-        self.assertEqual(
-            list(zip(times, values)),
-            [(1.0, 1.0), (5.0, 1.0), (9.0, 0.0), (15.0, 0.0), (19.0, 1.0)],
-        )
-        # The per-key mirror is unchanged: one visibility key per opacity key.
-        OpacityAttributeMode.sync_visibility_from_opacity([loc])
-        self.assertEqual(
-            cmds.keyframe(f"{loc}.visibility", q=True, keyframeCount=True), 24
-        )
-
-
 class TestChannelRecords(MayaTkTestCase):
     """``channel_records`` / ``apply_channel_records``: the hand-off's channel
     payload, read from and landed on real transforms."""
@@ -725,11 +660,17 @@ class TestChannelRecords(MayaTkTestCase):
         )
 
 
-class TestPrepareForExport(MayaTkTestCase):
-    """prepare_for_export stages the curve-proxy transport and writes nothing the
-    export reads back: an opacity at 0 is presence by the ``render_effects``
-    contract and the proxy carries each object's curve to every reader, so an opacity keyed by hand gets no visibility
-    mirror, and authored visibility is never touched."""
+class TestTheRecordReadsTheSceneAsAuthored(MayaTkTestCase):
+    """The export's ``render_effects`` record reads the scene and writes
+    nothing into it: an opacity at 0 is presence by the record's contract and
+    the record carries each object's curve to every reader, so an opacity
+    keyed by hand gets no visibility mirror, no node is staged, and authored
+    visibility is never touched. (Was ``prepare_for_export``, which staged a
+    curve-proxy Empty per channel until the record carried the curves.)"""
+
+    @staticmethod
+    def _publish():
+        return RenderEffects.export_record(ptk.ExportContext(animated=True))
 
     def test_hand_keyed_opacity_gets_no_visibility_mirror(self):
         cube = cmds.polyCube(name="manual_keyed_cube")[0]
@@ -738,15 +679,14 @@ class TestPrepareForExport(MayaTkTestCase):
             cmds.setKeyframe(cube, attribute="opacity", time=frame, value=value)
         vis_plug = f"{cmds.ls(str(cube), l=True)[0]}.visibility"
 
-        try:
-            self.assertEqual(RenderEffects.prepare_for_export(), [])
-            self.assertEqual(cmds.keyframe(vis_plug, q=True, keyframeCount=True), 0)
-            self.assertEqual(
-                len(cmds.ls("manual_keyed_cube__opacity")), 1, "the proxy is staged"
-            )
-        finally:
-            RenderEffects.finish_export()
-        self.assertEqual(cmds.ls("manual_keyed_cube__opacity"), [], "and removed after")
+        record = self._publish()
+
+        self.assertEqual(
+            [(c["target"], c["channel"]) for c in record.payload["curves"]],
+            [("manual_keyed_cube", "opacity")],
+        )
+        self.assertEqual(cmds.keyframe(vis_plug, q=True, keyframeCount=True), 0)
+        self.assertEqual(cmds.ls("manual_keyed_cube__*"), [], "no node is staged")
 
     def test_preserves_manual_visibility_keys(self):
         """Authored visibility, however many keys, is left exactly as authored."""
@@ -759,36 +699,30 @@ class TestPrepareForExport(MayaTkTestCase):
         for t, v in [(1, 0), (25, 1), (50, 0), (100, 1)]:
             cmds.setKeyframe(vis_plug, time=t, value=v)
 
-        try:
-            self.assertEqual(RenderEffects.prepare_for_export(), [])
-        finally:
-            RenderEffects.finish_export()
+        self._publish()
         self.assertEqual(
             sorted(set(cmds.keyframe(vis_plug, q=True, tc=True))), [1, 25, 50, 100]
         )
 
-    def test_prepare_after_key_fade_is_noop(self):
-        """key_fade's authoring mirror survives prepare_for_export untouched
-        (the canonical happy path)."""
+    def test_key_fades_mirror_survives_the_publish(self):
+        """key_fade's authoring mirror survives the publish untouched (the
+        canonical happy path)."""
         cube = cmds.polyCube(name="key_fade_cube")[0]
         RenderEffects.create(objects=[cube], mode="attribute")
         RenderEffects.key_fade(objects=[cube], start=1, end=30, direction="in")
 
         vis_before = cmds.keyframe(cube, attribute="visibility", q=True, tc=True)
-        synced = RenderEffects.prepare_for_export()
+        self._publish()
         vis_after = cmds.keyframe(cube, attribute="visibility", q=True, tc=True)
 
-        self.assertEqual(synced, [])
         self.assertEqual(vis_before, vis_after, "Visibility keys must be untouched")
 
     def test_fewer_visibility_keys_than_opacity_keys_are_left_as_authored(self):
         """A sparse visibility encoding survives the export untouched.
 
-        Fewer visibility keys than opacity keys is the encoding ShadowRig
-        writes on purpose (``windows=True``: fade boundaries over a dense
-        ramp) and the shape an optimize pass leaves. The old
-        ``vis_keys < opa_keys`` rule rebuilt both on every export -- the
-        windows flattened to one key per frame, and the rebuild deleted the
+        Fewer visibility keys than opacity keys is the shape an optimize pass
+        leaves. The old ``vis_keys < opa_keys`` rule rebuilt both on every
+        export -- flattened to one key per frame, and the rebuild deleted the
         curve node out from under a production restore (2026-09-14)."""
         from mayatk.mat_utils.render_opacity.attribute_mode import (
             OpacityAttributeMode,
@@ -799,8 +733,9 @@ class TestPrepareForExport(MayaTkTestCase):
         for t in range(1, 25):
             value = 0.0 if 9 <= t <= 15 else 1.0
             cmds.setKeyframe(loc, attribute="opacity", t=t, v=value)
-        OpacityAttributeMode.sync_visibility_from_opacity([loc], windows=True)
         plug = f"{loc}.visibility"
+        for t, value in ((1, 1.0), (9, 0.0), (16, 1.0)):
+            cmds.setKeyframe(plug, t=t, v=value, itt="stepnext", ott="step")
         authored = list(
             zip(
                 cmds.keyframe(plug, q=True, timeChange=True),
@@ -810,9 +745,8 @@ class TestPrepareForExport(MayaTkTestCase):
         self.assertLess(len(authored), 24, "the fixture must be the sparse encoding")
         uuid = cmds.ls(cmds.keyframe(plug, q=True, name=True)[0], uuid=True)[0]
 
-        synced = RenderEffects.prepare_for_export()
+        self._publish()
 
-        self.assertEqual(synced, [])
         self.assertEqual(
             list(
                 zip(
@@ -1078,7 +1012,7 @@ class TestHighlightChannel(MayaTkTestCase):
 
         vis_times = cmds.keyframe(f"{self.cube}.visibility", q=True, tc=True)
         self.assertEqual(
-            vis_times, [10.0, 20.0], "old vis keys cleared, mirror written"
+            vis_times, [10.0, 11.0, 20.0], "old vis keys cleared, mirror written"
         )
 
     def test_a_pulse_does_not_touch_visibility(self):
@@ -1142,7 +1076,7 @@ class TestEffectWriters(MayaTkTestCase):
         opacity, vis = self._curve("opacity"), self._curve("visibility")
         self.assertEqual(
             sorted(written),
-            sorted([(opacity, 0.0), (opacity, 10.0), (vis, 0.0), (vis, 10.0)]),
+            sorted([(opacity, 0.0), (opacity, 10.0), (vis, 0.0), (vis, 1.0), (vis, 10.0)]),
         )
 
     def test_a_ghost_dips_opacity_and_the_part_stays_present(self):
@@ -1517,7 +1451,7 @@ class TestWholeFrameKeys(MayaTkTestCase):
         RenderEffects.key_fade([self.cube], start=10.4, end=25.6, direction="in")
 
         self.assertEqual(self._times("opacity"), [10.0, 26.0])
-        self.assertEqual(self._times("visibility"), [10.0, 26.0])
+        self.assertEqual(self._times("visibility"), [10.0, 11.0, 26.0])
 
     def test_a_fractional_pulse_keys_whole_frames_only(self):
         RenderEffects.key_pulse([self.cube], start=10.4, end=110.6, period=self.PERIOD)

@@ -1,8 +1,9 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Scene-level export tasks: the workspace and working unit, the export-set
-filters, name hygiene and the sheared-chain flatten (with the shear scan its
-paired check shares).
+"""Scene-level export tasks: the workspace, the export-set filters, name
+hygiene and the sheared-chain flatten (with the shear scan its paired check
+shares). No working-unit task: Maya's delivery is the same size in any
+working unit (``ptk.ExportProfile.RETIRED_UNITS_ROW``).
 """
 
 import os
@@ -29,8 +30,8 @@ from mayatk.env_utils.scene_exporter._task_data import _TaskDataMixin
 
 
 class _SceneTasksMixin(_TaskDataMixin):
-    """Scene-level export tasks: the workspace and working unit, the export-set
-    filters, name hygiene and the sheared-chain flatten (with the shear scan its paired check shares)."""
+    """Scene-level export tasks: the workspace, the export-set filters, name
+    hygiene and the sheared-chain flatten (with the shear scan its paired check shares)."""
 
     def set_workspace(self, enable=True):
         """Switch to the workspace matching the scene path, and align the
@@ -103,35 +104,6 @@ class _SceneTasksMixin(_TaskDataMixin):
     def _restore_workspace(self, original):
         cmds.workspace(original, openWorkspace=True)
         self.logger.debug(f"Reverted workspace to: {original}")
-
-    def set_linear_unit(self, linear_unit):
-        """Set Maya's working linear unit for the export.
-
-        **Staged** -- the restore is deferred past the write, so the tasks,
-        checks and write all run in this unit. The delivery is the same size
-        in any: Maya's FBX writer converts every length and the records state
-        meters. The file's own unit is the FBX preset's Units; on Automatic,
-        the plug-in states the unit it last read, an earlier write's (measured
-        2026-12-05, FBX 2020.3.6).
-        """
-        original_linear_unit = cmds.currentUnit(query=True, linear=True)
-
-        if linear_unit and linear_unit != "OFF":
-            self.stage_deferred_restore(
-                "linear_unit", lambda: self._restore_linear_unit(original_linear_unit)
-            )
-            cmds.currentUnit(linear=linear_unit)
-            self.logger.debug(
-                f"Changed linear unit from {original_linear_unit} to {linear_unit}"
-            )
-        else:
-            self.logger.debug(f"Linear unit change skipped (value: {linear_unit})")
-
-        return None
-
-    def _restore_linear_unit(self, original):
-        cmds.currentUnit(linear=original)
-        self.logger.debug(f"Reverted linear unit to: {original}")
 
     def conform_shape_names(self):
         """Repair scratch/mangled names in the export set, then conform shapes.

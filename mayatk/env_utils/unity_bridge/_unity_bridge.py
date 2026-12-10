@@ -53,7 +53,7 @@ class UnityBridge(ptk.SceneExportHandoff, MayaExportMixin, ptk.HandoffBridge):
     #: The exporter the send runs, imported on use.
     SCENE_EXPORTER = "mayatk.env_utils.scene_exporter._scene_exporter:SceneExporter"
     # What the old hand-off export needed spelled out -- the ``data_export``
-    # carrier, the curve-proxy staging, one exact take per shot, animation
+    # carrier, one exact take per shot, animation
     # unless asked otherwise -- the Scene Exporter does as its own defaults, so
     # this class declares none of it.
 

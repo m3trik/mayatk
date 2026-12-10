@@ -853,7 +853,9 @@ class AudioClips(ptk.LoggingMixin):
         measured off the written file, fitted to what it holds
         (``ctx.take_window``: ``FbxUtils.drop_undeclared_takes`` runs this
         again after every write), else what Maya's writer declares by itself,
-        the playback range. A sound no clip plays is dropped with a warning.
+        the playback range. A sound no clip plays is dropped with a warning;
+        the narration a sheet's build placed stays the sheet's
+        (``ptk.ShotStore.without_narration``).
 
         Parameters:
             ctx: The export's decisions and the records produced before this
@@ -878,7 +880,9 @@ class AudioClips(ptk.LoggingMixin):
         from mayatk.env_utils.fbx_utils import FbxUtils
 
         fps = _audio_utils.get_fps()
-        sounds = cls._timeline_sounds(carrier, fps)
+        sounds = ptk.ShotStore.without_narration(
+            cls._timeline_sounds(carrier, fps), ctx, _audio_utils.normalize_track_id
+        )
         if not sounds:
             return None
         takes = FbxUtils.declared_takes()
@@ -961,7 +965,7 @@ class AudioClips(ptk.LoggingMixin):
         ``data_internal``; only this baked projection ships, as the
         ``ptk.SceneRecords.AUDIO`` record on ``data_export``.  The value rides
         out as a string user-prop on the ``data_export`` GameObject in the
-        imported FBX.  Downstream importers (unitytk's Animation Audio)
+        imported FBX.  Downstream importers
         write each cue into its own clip as animation events.
         Scenes written when the manifest was still proxy-mirrored are healed
         in place by the store's write (``DataNodes._drop_retired_proxy``), on
@@ -984,7 +988,13 @@ class AudioClips(ptk.LoggingMixin):
         # plain string channel on data_export — not as authored state
         # mirrored from data_internal.
         record = cls.export_record(ptk.ExportContext(mode=ptk.ExportContext.AUTHORING))
-        FbxUtils.publish_authored({ptk.SceneRecords.AUDIO: record})
+        # What the commit stored: a record it refused (a number JSON cannot
+        # carry) is said there, left as stored, and published as nothing.
+        text = FbxUtils.publish_authored({ptk.SceneRecords.AUDIO: record}).published(
+            ptk.SceneRecords.AUDIO
+        )
+        if text is None and record is not None:
+            return ""
         n_entries = len(record.payload["cues"]) if record is not None else 0
         cls.logger.info(
             "prepare_for_export: stamped %s.%s with %d entr%s.",
@@ -993,7 +1003,7 @@ class AudioClips(ptk.LoggingMixin):
             n_entries,
             "y" if n_entries == 1 else "ies",
         )
-        return record.text if record is not None else ""
+        return text or ""
 
     #: Explicit user opt-out (``disable_auto_export``) — session-global; wins
     #: over the automatic registration that creating a track performs.

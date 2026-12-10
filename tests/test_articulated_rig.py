@@ -1429,8 +1429,8 @@ class TestRecord(ArticulatedRigCase):
                 self.assertTrue(slides, "the magnifier's slide")
 
     def test_the_glb_frames_each_joint_as_the_record_states_it(self):
-        """The real hop under every file unit: the Scene Exporter at Units cm,
-        m and mm, and a preset converting the file to meters (the FBX
+        """The real hop under every file unit: the Scene Exporter in a scene
+        working in cm, m and mm, and a preset converting the file to meters (the FBX
         plug-in's own conversion, ``FBXExportConvertUnitString``), through
         FBX2glTF -- every joint's glTF local is the record's rest translate,
         the record the GLB carries. Maya writes each local in centimeters
@@ -1463,6 +1463,7 @@ class TestRecord(ArticulatedRigCase):
             mel.eval("FBXExportConvertUnitString m")
 
         asset = cmds.ls("ASSET", long=True)[0]
+        working = cmds.currentUnit(query=True, linear=True)
         for name, unit, preset_file in (
             ("cm", "cm", None),
             ("m", "m", None),
@@ -1472,22 +1473,26 @@ class TestRecord(ArticulatedRigCase):
             with self.subTest(export=name):
                 exporter = SceneExporter(log_level="WARNING")
                 exporter.confirm = lambda question: False
-                with patch.object(
-                    SceneExporter, "load_fbx_export_preset", side_effect=metres_preset
-                ):
-                    self.assertTrue(
-                        exporter.perform_export(
-                            export_dir=out,
-                            objects=[asset],
-                            output_name=name,
-                            preset_file=preset_file,
-                            tasks={
-                                "output_format": "fbx_glb",
-                                "export_data_node": True,
-                                "set_linear_unit": unit,
-                            },
+                # The scene's own working unit: the export runs in it.
+                cmds.currentUnit(linear=unit)
+                try:
+                    with patch.object(
+                        SceneExporter, "load_fbx_export_preset", side_effect=metres_preset
+                    ):
+                        self.assertTrue(
+                            exporter.perform_export(
+                                export_dir=out,
+                                objects=[asset],
+                                output_name=name,
+                                preset_file=preset_file,
+                                tasks={
+                                    "output_format": "fbx_glb",
+                                    "export_data_node": True,
+                                },
+                            )
                         )
-                    )
+                finally:
+                    cmds.currentUnit(linear=working)
                 with ptk.MeshConvert.open_glb(os.path.join(out, f"{name}.glb")) as edit:
                     nodes = {n.get("name"): n for n in edit.gltf["nodes"]}
                     carried = edit.gltf["extras"][ptk.SceneRecords.ARTICULATION.key]

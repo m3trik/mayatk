@@ -1069,59 +1069,226 @@ class Attributes(ptk.HelpMixin):
         plug_precise: bool = True,
         depth: Optional[int] = None,
     ) -> List[str]:
-        """Return the animCurves feeding *plug*, walking source connections.
+        """Return the animCurves feeding *plug*, walking its dependencies upstream.
 
         The one upstream-curve walk in the package -- ``BakeSessionStore``'s
         stash pass, SmartBake's constant-channel test and the matrix auto-range
-        all route through it.
+        all route through it. A node is crossed by Maya's own attribute-affects
+        relationships (``MFnDependencyNode.getAffectingAttributes``), never by
+        every connection it holds: an animation layer lists each member's
+        attributes as inputs it computes nothing from, so a walk over them
+        returned the curves of every other node keyed on the layer. A compound
+        connection (``translate -> translate``) gives each child its own source;
+        a DAG parent's motion is no connection and is not followed.
 
         Parameters:
-            plug: Plug (or node) to trace back from.
+            plug: Plug to trace back from, read through its own input and what
+                its node computes it from (``curveInfo.arcLength``: the curve),
+                in either mode; a node is read through each connected input.
             passthrough_types: Only these node types are traversed; anything
                 else terminates that branch. ``None`` traverses every type --
                 required for matrix networks, whose ``multMatrix`` /
                 ``decomposeMatrix`` nodes appear in no passthrough set.
-            plug_precise: Follow plug-to-plug connections. ``False`` follows
-                node-to-node, which conflates every attribute on a shared node:
-                a control whose keyless display switch sits beside a keyed
-                transform then reads as animated.
+            plug_precise: Cross a node by what feeds the one output reached: a
+                layered key gives its attribute's base and layer curves (and a
+                keyed layer weight), nothing of the attributes beside it.
+                ``False`` crosses it by every input it computes from or relays,
+                which conflates the attributes on a shared node: a control whose
+                keyless display switch sits beside a keyed transform then reads
+                as animated.
             depth: Recursion bound; ``None`` is unbounded.
 
         Returns:
             animCurve node names in discovery order, without duplicates.
         """
+        affecting: Dict[Tuple[str, str], List[str]] = {}  # (type, attr) -> closure
+        selection = om.MSelectionList()
+        selection.add(plug)
+        if "." in plug:  # the one attribute asked for, in either mode
+            starts = cls._feeding(selection.getPlug(0), affecting)
+        else:
+            connected = om.MFnDependencyNode(
+                selection.getDependNode(0)
+            ).getConnections()
+            starts = [
+                s
+                for d in connected
+                if d.isDestination
+                for s in d.connectedTo(True, False)
+            ]
+
         found: List[str] = []
-        visited: Set[str] = set()
-
-        def sources(target: str) -> List[str]:
-            kwargs = {"source": True, "destination": False}
-            if plug_precise:
-                kwargs["plugs"] = True  # a plug already names the real node
-            else:
-                # Without this, listConnections reports a shape's TRANSFORM,
-                # and the walk dies there: a transform has no incoming
-                # connections, so a deformer chain reached through a shape
-                # (curveInfo -> nurbsCurveShape -> skinCluster -> joints) went
-                # entirely unseen.
-                kwargs["shapes"] = True
-            return cmds.listConnections(target, **kwargs) or []
-
-        frontier = [(src, 0) for src in sources(plug)]
+        visited: Set[Any] = set()
+        frontier = [(src, 0) for src in starts]
         while frontier:
-            current, level = frontier.pop()
-            if current in visited or (depth is not None and level > depth):
+            src, level = frontier.pop()
+            obj = src.node()
+            fn = om.MFnDependencyNode(obj)
+            node_key = (
+                om.MFnDagNode(obj).fullPathName()
+                if obj.hasFn(om.MFn.kDagNode)
+                else fn.name()
+            )
+            key = (
+                (node_key, src.partialName(useFullAttributePath=True))
+                if plug_precise
+                else node_key
+            )
+            if key in visited or (depth is not None and level > depth):
                 continue
-            visited.add(current)
+            visited.add(key)
 
-            node = current.split(".")[0] if plug_precise else current
-            node_type = cmds.nodeType(node)
-            if node_type.startswith("animCurve"):
-                if node not in found:
-                    found.append(node)
+            if obj.hasFn(om.MFn.kAnimCurve):
+                if fn.name() not in found:
+                    found.append(fn.name())
                 continue
-            if passthrough_types is None or node_type in passthrough_types:
-                frontier.extend((src, level + 1) for src in sources(current))
+            if passthrough_types is not None and fn.typeName not in passthrough_types:
+                continue
+            if plug_precise:
+                inputs = cls._feeding(src, affecting)
+            else:
+                inputs = [
+                    s
+                    for d in fn.getConnections()
+                    if d.isDestination and (d.isSource or cls._computes_from(fn, d))
+                    for s in d.connectedTo(True, False)
+                ]
+            frontier.extend((s, level + 1) for s in inputs)
         return found
+
+    @classmethod
+    def _feeding(
+        cls, plug: "om.MPlug", cache: Dict[Tuple[str, str], List[str]]
+    ) -> List["om.MPlug"]:
+        """The source plugs *plug*'s value comes from: its own input (a plug
+        that relays one), and the inputs of each attribute its node computes
+        it from."""
+        obj = plug.node()
+        fn = om.MFnDependencyNode(obj)
+        sources = cls._plug_sources(plug)
+        for name in cls._affecting_closure(fn, plug.attribute(), cache):
+            if not fn.hasAttribute(name):  # cached off a node of the same type
+                continue
+            for dst in cls._attribute_plugs(obj, fn.attribute(name)):
+                sources.extend(cls._plug_sources(dst))
+        return sources
+
+    @staticmethod
+    def _plug_sources(plug: "om.MPlug") -> List["om.MPlug"]:
+        """The source plugs feeding *plug*: its own connection; else a connected
+        compound or array above it, taken down to the matching part of its
+        source (``translate -> translate`` feeds ``translateX`` from the
+        source's ``translateX`` alone); else its connected parts below it."""
+        direct = plug.connectedTo(True, False)
+        if direct:
+            return list(direct)
+        path, part = [], plug
+        while part.isChild or part.isElement:
+            if part.isChild:
+                whole = part.parent()
+                step = next(
+                    (True, i)
+                    for i in range(whole.numChildren())
+                    if whole.child(i).attribute() == part.attribute()
+                )
+            else:
+                whole, step = part.array(), (False, part.logicalIndex())
+            path.append(step)
+            above = whole.connectedTo(True, False)
+            if above:
+                source = above[0]
+                try:
+                    for is_child, index in reversed(path):
+                        source = (
+                            source.child(index)
+                            if is_child
+                            else source.elementByLogicalIndex(index)
+                        )
+                except RuntimeError:  # shapes that do not match: the whole source
+                    source = above[0]
+                return [source]
+            part = whole
+        if plug.isArray:
+            parts = [
+                plug.connectionByPhysicalIndex(i)
+                for i in range(plug.numConnectedElements())
+            ]
+        elif plug.isCompound:
+            parts = [plug.child(i) for i in range(plug.numChildren())]
+        else:
+            parts = []
+        return [source for p in parts for source in Attributes._plug_sources(p)]
+
+    #: A transform's world matrices follow its ``matrix``, which Maya's
+    #: attribute-affects never states (it names ``offsetParentMatrix`` alone).
+    _UNSTATED_AFFECTS: Dict[str, Tuple[str, ...]] = {
+        "worldMatrix": ("matrix",),
+        "worldInverseMatrix": ("matrix",),
+    }
+
+    @classmethod
+    def _affecting_closure(
+        cls,
+        fn: "om.MFnDependencyNode",
+        attr: "om.MObject",
+        cache: Dict[Tuple[str, str], List[str]],
+    ) -> List[str]:
+        """Names of the attributes on *fn*'s node that affect *attr*, directly or
+        through one another (a skinCluster's ``matrix`` reaches its output
+        geometry), plus :attr:`_UNSTATED_AFFECTS`; *attr* itself excluded,
+        cached per node type."""
+        name = om.MFnAttribute(attr).name
+        key = (fn.typeName, name)
+        if key not in cache:
+            unstated = [
+                n for n in cls._UNSTATED_AFFECTS.get(name, ()) if fn.hasAttribute(n)
+            ]
+            seen, stack = {name, *unstated}, [attr, *map(fn.attribute, unstated)]
+            while stack:
+                try:
+                    more = fn.getAffectingAttributes(stack.pop())
+                except RuntimeError:  # an attribute Maya states no affects for
+                    more = []
+                for other in more:
+                    other_name = om.MFnAttribute(other).name
+                    if other_name not in seen:
+                        seen.add(other_name)
+                        stack.append(other)
+            cache[key] = sorted(seen - {name})
+        return cache[key]
+
+    @staticmethod
+    def _attribute_plugs(obj: "om.MObject", attr: "om.MObject") -> List["om.MPlug"]:
+        """*attr*'s plugs on *obj*: one per connected element of each array it
+        sits in (``input[0].inputGeometry``), else its one plug."""
+        chain = [attr]
+        while not om.MFnAttribute(chain[0]).parent.isNull():
+            chain.insert(0, om.MFnAttribute(chain[0]).parent)
+        plugs = [om.MPlug(obj, chain[0])]
+        for i, part in enumerate(chain):
+            if i:
+                plugs = [p.child(part) for p in plugs]
+            if om.MFnAttribute(part).array:
+                plugs = [
+                    p.connectionByPhysicalIndex(k)
+                    for p in plugs
+                    for k in range(p.numConnectedElements())
+                ]
+        return plugs
+
+    @staticmethod
+    def _computes_from(fn: "om.MFnDependencyNode", plug: "om.MPlug") -> bool:
+        """Whether *fn*'s node computes anything from *plug*'s attribute (or a
+        compound holding it): an animation layer's member list feeds nothing."""
+        attr = plug.attribute()
+        while not attr.isNull():
+            try:
+                if len(fn.getAffectedAttributes(attr)):
+                    return True
+            except RuntimeError:
+                pass
+            attr = om.MFnAttribute(attr).parent
+        return False
 
     #: A ``pairBlend`` weight this close to 0 or 1 selects one input outright.
     _PAIR_BLEND_TOLERANCE = 1e-6

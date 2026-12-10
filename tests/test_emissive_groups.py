@@ -251,12 +251,39 @@ class _ExportCase(_GroupsCase):
         self.addCleanup(self.artifacts.cleanup)
         self.out = self.artifacts.dir_path()
 
+    def _shots(self, *ranges):
+        """Declare the scene's shots, ``(name, start, end)`` each: the takes a
+        write splits and the record's clips."""
+        from mayatk.anim_utils.shots._shots import ShotStore
+
+        store = ShotStore()
+        ShotStore.set_active(store)
+        self.addCleanup(ShotStore.clear_active)
+        for name, start, end in ranges:
+            store.define_shot(name, start, end)
+
+    def _write(self, fbx, nodes, ctx=None):
+        """One bracketed write of *nodes* and the carrier to *fbx*, split into
+        the declared shots' takes, as the WebXR preview and the hand-offs
+        write it: the bracket publishes the records and stages nothing."""
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        self.addCleanup(mel.eval, "FBXResetExport")
+        with FbxUtils.export_prepared(ctx or FbxUtils.export_context()):
+            self.assertEqual(cmds.ls("*__emission", "*__tint_*"), [], "nothing staged")
+            FbxUtils.apply_takes_from_node()
+            try:
+                cmds.select(list(nodes) + [DataNodes.EXPORT], replace=True)
+                mel.eval("FBXExportInAscii -v false")
+                mel.eval(f'FBXExport -f "{fbx.replace(chr(92), "/")}" -s')
+            finally:
+                FbxUtils.reset_takes()
+        return fbx
+
     def _read(self, fbx):
-        file = ptk.FbxFile.load(fbx, decode_arrays=ptk.FbxFile.CURVE_ARRAYS)
-        (raw,) = [v for _o, key, v in file.user_property_items() if key == ptk.SceneRecords.VISIBILITY.key]
-        record = json.loads(bytes(raw).decode("utf-8"))
-        curves = ptk.MeshConvert.render_effect_curves(file)
-        targets = {target for by_take in curves.values() for target, _channel in by_take}
+        record = ptk.FbxMedia.record(fbx, ptk.SceneRecords.VISIBILITY.key)
+        curves = ptk.MeshConvert.record_curves(record)
+        targets = {target for by_clip in curves.values() for target, _channel in by_clip}
         glb = fbx[:-4] + ".glb"
         if not os.path.isfile(glb):
             ptk.MeshConvert.fbx_to_glb(fbx, dst=glb, overwrite=True, prompt=False, lightmaps=False)
@@ -275,19 +302,19 @@ class _ExportCase(_GroupsCase):
 
 
 class TestKeyClipboard(_GroupsCase):
-    def test_staging_an_export_leaves_the_users_key_clipboard(self):
+    def test_publishing_an_export_leaves_the_users_key_clipboard(self):
         """Reviewed 2026-11-24: every export's proxy staging went through
-        copyKey / pasteKey, replacing whatever the user had copied."""
+        copyKey / pasteKey, replacing whatever the user had copied. The
+        record's publish reads the keys and copies none."""
+        from mayatk.mat_utils.render_opacity.render_effects import RenderEffects
+
         EmissiveGroups.add_group("signal", [f"{self.hull}.f[0]"])
         EmissiveGroups.key_weight("signal", 0.0, frame=1)
         EmissiveGroups.key_weight("signal", 1.0, frame=24)
         mine = cmds.spaceLocator(name="mine")[0]
         cmds.setKeyframe(mine, attribute="translateX", time=5, value=7.0)
         cmds.copyKey(mine, attribute="translateX")
-        try:
-            EmissiveGroups.stage_export_proxies()
-        finally:
-            EmissiveGroups.remove_export_proxies()
+        self.assertTrue(RenderEffects.export_record(ptk.ExportContext(animated=True)))
         target = cmds.spaceLocator(name="target")[0]
         cmds.pasteKey(target, attribute="translateX")
         self.assertEqual(
@@ -297,53 +324,56 @@ class TestKeyClipboard(_GroupsCase):
 
 class TestRealExport(_ExportCase):
     """A group keyed over two shots, exported for real (the WebXR preview's
-    write: the export bracket, its stagers and producers), read back with
-    ``ptk.FbxFile`` and in the GLB the conversion builds. Added: 2026-11-07"""
+    write: the export bracket and its producers), read back from the file's
+    record and in the GLB the conversion builds. Added: 2026-11-07"""
 
     def _export(self):
-        from mayatk.env_utils.fbx_utils import FbxUtils
-
         EmissiveGroups.add_group("signal", [f"{self.hull}.f[0:1]", f"{self.panel}.f[0]"])
         for frame, value in ((1, 0.0), (24, 1.0), (25, 1.0), (48, 0.0)):
             EmissiveGroups.key_weight("signal", value, frame=frame)
-        fbx = os.path.join(self.out, "groups.fbx")
-        self.addCleanup(mel.eval, "FBXResetExport")
-        # The bracket every writer opens with the render_effects stager (the
-        # WebXR preview's and the hand-offs'): it publishes the records and
-        # stages the copies' proxies, and the write ships them with the carrier.
-        with FbxUtils.export_prepared(FbxUtils.export_context(), stagers=("render_effects",)):
-            self.assertEqual(
-                sorted(n.split("|")[-1] for n in cmds.ls("*.emissiveGroupProxy", objectsOnly=True, long=True)),
-                ["hullMat_signal__emission", "panelMat_signal__emission"],
-            )
-            FbxUtils.apply_takes([("ShotA", 1, 24), ("ShotB", 25, 48)])
-            try:
-                cmds.select([self.hull, self.panel, DataNodes.EXPORT], replace=True)
-                mel.eval("FBXExportInAscii -v false")
-                mel.eval(f'FBXExport -f "{fbx.replace(chr(92), "/")}" -s')
-            finally:
-                FbxUtils.reset_takes()
-        return fbx
+        self._shots(("ShotA", 1, 24), ("ShotB", 25, 48))
+        return self._write(os.path.join(self.out, "groups.fbx"), [self.hull, self.panel])
 
-    def test_each_animated_copy_rides_the_record_and_its_proxy_per_take(self):
+    def test_a_glow_keyed_past_the_motion_ships_whole(self):
+        """A scene with no shots ships one take as long as its keys, and a
+        weight is keyed in its material, which the file holds no curve of: the
+        take covers the glow as well, and the record states it whole."""
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        EmissiveGroups.add_group("signal", [f"{self.hull}.f[0:1]"])
+        for frame, value in ((1, 0.0), (48, 1.0)):
+            EmissiveGroups.key_weight("signal", value, frame=frame)
+        cmds.setKeyframe(self.hull, attribute="translateX", time=10, value=0)
+        cmds.setKeyframe(self.hull, attribute="translateX", time=20, value=5)
+        fbx = os.path.join(self.out, "glow_past_motion.fbx")
+        self.addCleanup(mel.eval, "FBXResetExport")
+        with FbxUtils.export_prepared(FbxUtils.export_context()):
+            FbxUtils.export(fbx, objects=[self.hull, DataNodes.EXPORT], selection_only=True)
+        fps = mel.eval("currentTimeUnitToFPS")
+        ((start, end),) = ptk.FbxFile.load(fbx).take_windows().values()
+        self.assertEqual((round(start * fps, 3), round(end * fps, 3)), (1.0, 48.0))
+        curves = ptk.MeshConvert.record_curves(ptk.FbxMedia.record(fbx, ptk.SceneRecords.VISIBILITY.key))
+        keys = curves[""][("hullMat_signal", "emission")]
+        self.assertEqual((keys[0][0], round(keys[0][1], 4)), (0.0, 0.0))
+        self.assertEqual((round(keys[-1][0] * fps, 2), round(keys[-1][1], 4)), (47.0, 1.0))
+
+    def test_each_animated_copy_rides_the_record_per_take(self):
         fbx = self._export()
-        self.assertFalse(cmds.ls("*.emissiveGroupProxy", objectsOnly=True), "the proxies leave with the write")
-        file = ptk.FbxFile.load(fbx, decode_arrays=ptk.FbxFile.CURVE_ARRAYS)
-        (raw,) = [v for _o, key, v in file.user_property_items() if key == ptk.SceneRecords.VISIBILITY.key]
-        record = json.loads(bytes(raw).decode("utf-8"))
+        record = ptk.FbxMedia.record(fbx, ptk.SceneRecords.VISIBILITY.key)
         self.assertEqual(
             record["materials"],
             [
-                {"material": "hullMat_signal", "channels": ["emission"], "emission_color": [1.0, 1.0, 1.0], "emission_strength": 2.0},
-                {"material": "panelMat_signal", "channels": ["emission"], "emission_color": [0.2, 0.6, 1.0], "emission_strength": 1.0},
+                {"material": "hullMat_signal", "emission_color": [1.0, 1.0, 1.0], "emission_strength": 2.0},
+                {"material": "panelMat_signal", "emission_color": [0.2, 0.6, 1.0], "emission_strength": 1.0},
             ],
         )
+        file = ptk.FbxFile.load(fbx)
         self.assertNotIn("emissive_groups", [k for _o, k, _v in file.user_property_items()])
-        curves = ptk.MeshConvert.render_effect_curves(file)
+        curves = ptk.MeshConvert.record_curves(record)
         for take in ("ShotA", "ShotB"):
             self.assertLessEqual({("hullMat_signal", "emission"), ("panelMat_signal", "emission")}, set(curves[take]), take)
         peak = max(v for _t, v, _i in curves["ShotA"][("hullMat_signal", "emission")])
-        self.assertAlmostEqual(peak, 1.0, places=4, msg="the proxy carries the weight, 0..1")
+        self.assertAlmostEqual(peak, 1.0, places=4, msg="the record carries the weight, 0..1")
         verdict = ptk.ExportVerifier(fbx=fbx, sidecar=None).run(["check_fbx_render_effects", "check_fbx_records"])
         self.assertTrue(verdict.ok, verdict.summary())
 
@@ -375,11 +405,11 @@ class TestRealExport(_ExportCase):
 
 class TestScopedPush(_ExportCase):
     """A two-prop scene with a group on each: a push of one prop carries the
-    copies its faces wear and no other -- the record's entries and the
-    proxies alike -- through both shapes a writer takes: a bracket opened
-    with the write's context (the hand-offs, the WebXR preview), and the
-    Scene Exporter, which stages before it publishes its scoped records.
-    Read back with ``ptk.FbxFile`` and the GLB. Added: 2026-11-07"""
+    copies its faces wear and no other -- the record's entries and curves
+    alike -- through both shapes a writer takes: a bracket opened with the
+    write's context (the hand-offs, the WebXR preview), and the Scene
+    Exporter, which stages before it publishes its scoped records. Read back
+    from the file's record and the GLB. Added: 2026-11-07"""
 
     def _two_props(self):
         EmissiveGroups.add_group("a", [f"{self.hull}.f[0:1]"])
@@ -392,7 +422,7 @@ class TestScopedPush(_ExportCase):
         record, targets, names, played, verdict = self._read(fbx)
         self.assertEqual([e["material"] for e in record["materials"]], ["panelMat_b"])
         self.assertIn("panelMat_b", targets)
-        self.assertNotIn("hullMat_a", targets, "the unshipped copy's proxy stayed out")
+        self.assertNotIn("hullMat_a", targets, "the unshipped copy's curve stayed out")
         self.assertNotIn("hullMat_a", names)
         self.assertEqual(played, {"panelMat_b"})
         self.assertTrue(verdict.ok, verdict.summary())
@@ -401,23 +431,10 @@ class TestScopedPush(_ExportCase):
         from mayatk.env_utils.fbx_utils import FbxUtils
 
         self._two_props()
-        fbx = os.path.join(self.out, "bracket.fbx")
-        self.addCleanup(mel.eval, "FBXResetExport")
+        self._shots(("ShotA", 1, 24), ("ShotB", 25, 48))
         panel = cmds.ls(self.panel, long=True)[0]
         ctx = FbxUtils.export_context(mode=ptk.ExportContext.HANDOFF, scope=(panel,))
-        with FbxUtils.export_prepared(ctx, stagers=("render_effects",)):
-            self.assertEqual(
-                [n.split("|")[-1] for n in cmds.ls("*.emissiveGroupProxy", objectsOnly=True, long=True)],
-                ["panelMat_b__emission"],
-            )
-            FbxUtils.apply_takes([("ShotA", 1, 24), ("ShotB", 25, 48)])
-            try:
-                cmds.select([panel, DataNodes.EXPORT], replace=True)
-                mel.eval("FBXExportInAscii -v false")
-                mel.eval(f'FBXExport -f "{fbx.replace(chr(92), "/")}" -s')
-            finally:
-                FbxUtils.reset_takes()
-        self.assertOnlyThePanelsCopy(fbx)
+        self.assertOnlyThePanelsCopy(self._write(os.path.join(self.out, "bracket.fbx"), [panel], ctx))
 
     def test_the_scene_exporter_which_stages_before_it_publishes(self):
         from mayatk.anim_utils.shots._shots import ShotStore
@@ -481,7 +498,8 @@ class TestColourEmission(_GroupsCase):
     def test_a_push_with_animation_off_states_the_weight(self):
         """The curves a write with no take states for its build
         (``RenderEffects.effect_curves``) carry a colour copy's weight, 0..1,
-        as its proxy does -- never the colour's channel values."""
+        as an animated write's record does -- never the colour's channel
+        values."""
         from mayatk.mat_utils.render_opacity.render_effects import RenderEffects
 
         self._base()
@@ -524,35 +542,24 @@ class TestColourEmission(_GroupsCase):
 
 class TestColourExport(_ExportCase):
     """A Lambert copy delivered: its entry states the base's incandescence at
-    strength 1, its proxy the weight, its GLB channel the colour times it."""
+    strength 1, its curve the weight, its GLB channel the colour times it."""
 
     def test_a_lambert_copy_rides_the_record_and_the_glb(self):
-        from mayatk.env_utils.fbx_utils import FbxUtils
-
         lamb = cmds.shadingNode("lambert", asShader=True, name="lambBase")
         cmds.setAttr(f"{lamb}.incandescence", 0.2, 0.4, 0.8, type="double3")
         MatUtils.assign_mat([self.panel], lamb)
         EmissiveGroups.add_group("led", [f"{self.panel}.f[0]"])
         for frame, value in ((1, 0.0), (24, 1.0), (25, 1.0), (48, 0.0)):
             EmissiveGroups.key_weight("led", value, frame=frame)
-        fbx = os.path.join(self.out, "lambert.fbx")
-        self.addCleanup(mel.eval, "FBXResetExport")
-        with FbxUtils.export_prepared(FbxUtils.export_context(), stagers=("render_effects",)):
-            FbxUtils.apply_takes([("ShotA", 1, 24), ("ShotB", 25, 48)])
-            try:
-                cmds.select([self.panel, DataNodes.EXPORT], replace=True)
-                mel.eval("FBXExportInAscii -v false")
-                mel.eval(f'FBXExport -f "{fbx.replace(chr(92), "/")}" -s')
-            finally:
-                FbxUtils.reset_takes()
+        self._shots(("ShotA", 1, 24), ("ShotB", 25, 48))
+        fbx = self._write(os.path.join(self.out, "lambert.fbx"), [self.panel])
         record, targets, names, played, verdict = self._read(fbx)
         (entry,) = record["materials"]
         self.assertEqual(entry["material"], "lambBase_led")
         self.assertEqual(entry["emission_strength"], 1.0)
         for have, want in zip(entry["emission_color"], (0.2, 0.4, 0.8)):
             self.assertAlmostEqual(have, want, places=4)
-        file = ptk.FbxFile.load(fbx, decode_arrays=ptk.FbxFile.CURVE_ARRAYS)
-        curve = ptk.MeshConvert.render_effect_curves(file)["ShotA"][("lambBase_led", "emission")]
+        curve = ptk.MeshConvert.record_curves(record)["ShotA"][("lambBase_led", "emission")]
         self.assertAlmostEqual(max(v for _t, v, _i in curve), 1.0, places=4, msg="the weight, 0..1")
         self.assertEqual(played, {"lambBase_led"})
         self.assertIn("lambBase_led", names)
@@ -577,10 +584,11 @@ class TestPublishedStrength(_GroupsCase):
         from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
 
         ran = []
-        for node_type, (attr, mode) in sorted(ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.items()):
+        for node_type, attr in sorted(ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.items()):
             if not self._available(node_type):
                 continue
-            with self.subTest(shader=node_type, mode=mode):
+            scale = ShaderAttributeMap.emission_weight_scale(node_type)
+            with self.subTest(shader=node_type, scale=scale):
                 obj = cmds.polyCube(name=f"obj_{node_type}")[0]
                 if node_type == "StingrayPBS":  # its attributes are its graph's
                     base = MatUtils.create_stingray_shader(f"base_{node_type}")
@@ -600,8 +608,10 @@ class TestPublishedStrength(_GroupsCase):
                 delivered = [c * entry["emission_strength"] for c in entry["emission_color"]]
                 for have, want in zip(delivered, stated["emissiveFactor"]):
                     self.assertAlmostEqual(have, want, places=4, msg=f"{node_type}: weight 1 is the base's glow")
-                if mode == "gate":
-                    self.assertEqual(entry["emission_strength"], 1.0)
+                self.assertAlmostEqual(
+                    entry["emission_strength"], self.SCALARS[node_type] * scale, places=6
+                )
+                if scale != 1.0:  # a scalar in another unit: openPBR's nits
                     peak = max(v for _f, v in EmissiveGroups.HOST.emission_keys(copy))
                     self.assertAlmostEqual(peak, self.SCALARS[node_type], places=3, msg="the copy keys its nits")
                     curves = EmissiveGroups.weight_curves(
@@ -610,8 +620,31 @@ class TestPublishedStrength(_GroupsCase):
                     (curve,) = [c for c in curves if c["target"] == copy]
                     self.assertAlmostEqual(max(k[1] for k in curve["keys"]), 1.0, places=5, msg="its curve the weight")
                 ran.append(node_type)
-        self.assertIn("openPBRSurface", ran, "the gate family must be exercised")
+        self.assertIn("openPBRSurface", ran, "the scaled family must be exercised")
         self.assertIn("standardSurface", ran)
+
+    def test_a_dimmed_luminance_ships_as_the_weight_it_renders_at(self):
+        """An openPBR base at 200 nits renders at a fifth of 1000 (Arnold reads
+        1000 nits as a weight of 1, ``ShaderAttributeMap.VALUE_SCALES``), so its
+        copy states strength 0.2 and the record its base at 0.2. Bug: both read
+        the luminance as a gate and shipped it at 1, full glow. Fixed: 2026-12-09"""
+        from mayatk.env_utils.material_records import MaterialRecords
+
+        if not self._available("openPBRSurface"):
+            self.skipTest("openPBRSurface is not available")
+        obj = cmds.polyCube(name="obj_dim")[0]
+        base = cmds.shadingNode("openPBRSurface", asShader=True, name="base_dim")
+        cmds.setAttr(f"{base}.emissionColor", 1.0, 0.5, 0.25, type="double3")
+        cmds.setAttr(f"{base}.emissionLuminance", 200.0)
+        MatUtils.assign_mat([obj], base)
+        (copy,) = EmissiveGroups.add_group("g_dim", [f"{obj}.f[0]"])
+        EmissiveGroups.key_weight("g_dim", 0.0, frame=1)
+        EmissiveGroups.key_weight("g_dim", 1.0, frame=24)
+        (entry,) = [e for e in EmissiveGroups.render_effect_materials() if e["material"] == copy]
+        self.assertAlmostEqual(entry["emission_strength"], 0.2, places=6)
+        (stated,) = [e for e in MaterialRecords.entries([obj]) if e["name"] == base]
+        for have, want in zip(stated["emissiveFactor"], (0.2, 0.1, 0.05)):
+            self.assertAlmostEqual(have, want, places=4)
 
 
 class TestStates(_GroupsCase):
@@ -770,39 +803,30 @@ class TestStates(_GroupsCase):
 
 class TestStatesExport(_ExportCase):
     """A group keyed through its states, exported for real: the record names
-    the tint channels, the states and the tint the delivered material shows;
-    each tint channel rides its proxy as the tint; the GLB plays weight x
+    the states and the tint the delivered material shows; its curves carry
+    the weight and each tint channel as the tint; the GLB plays weight x
     tint on the copy's one emissiveFactor. Added: 2026-11-24"""
 
     def test_a_states_group_ships_its_tint_and_plays_in_the_glb(self):
-        from mayatk.env_utils.fbx_utils import FbxUtils
-
         EmissiveGroups.add_group("led", [f"{self.panel}.f[0]"])
         EmissiveGroups.set_states("led")
         for frame, state in ((1, "off"), (12, "green"), (30, "amber")):
             EmissiveGroups.key_state("led", state, frame=frame)
         cmds.currentTime(1)
-        fbx = os.path.join(self.out, "states.fbx")
-        self.addCleanup(mel.eval, "FBXResetExport")
-        with FbxUtils.export_prepared(FbxUtils.export_context(), stagers=("render_effects",)):
-            staged = sorted(n.split("|")[-1] for n in cmds.ls("*.emissiveGroupProxy", objectsOnly=True, long=True))
-            FbxUtils.apply_takes([("ShotA", 1, 48)])
-            try:
-                cmds.select([self.panel, DataNodes.EXPORT], replace=True)
-                mel.eval("FBXExportInAscii -v false")
-                mel.eval(f'FBXExport -f "{fbx.replace(chr(92), "/")}" -s')
-            finally:
-                FbxUtils.reset_takes()
-        self.assertEqual(staged, [f"panelMat_led__{c}" for c in ("emission", "tint_b", "tint_g", "tint_r")])
+        self._shots(("ShotA", 1, 48))
+        fbx = self._write(os.path.join(self.out, "states.fbx"), [self.panel])
         record, targets, names, played, verdict = self._read(fbx)
         (entry,) = record["materials"]
-        self.assertEqual(entry["channels"], ["emission", "tint_r", "tint_g", "tint_b"])
+        self.assertNotIn("channels", entry, "the curves name the channels")
+        curves = ptk.MeshConvert.record_curves(record)["ShotA"]
+        self.assertEqual(
+            sorted(channel for target, channel in curves if target == "panelMat_led"),
+            ["emission", "tint_b", "tint_g", "tint_r"],
+        )
         self.assertEqual([s["name"] for s in entry["states"]], ["off", "green", "blue", "amber", "red"])
         self.assertEqual([round(c, 4) for c in entry["emission_color"]], [0.2, 0.6, 1.0])
         self.assertEqual(entry["tint"], [1.0, 1.0, 1.0], "off shows white at frame 1")
         self.assertTrue(verdict.ok, verdict.summary())
-        file = ptk.FbxFile.load(fbx, decode_arrays=ptk.FbxFile.CURVE_ARRAYS)
-        curves = ptk.MeshConvert.render_effect_curves(file)["ShotA"]
         green = sorted({round(v, 3) for _t, v, _i in curves[("panelMat_led", "tint_g")]})
         self.assertEqual(green, [0.5, 1.0], "the tint, not the colour")
         self.assertEqual(played, {"panelMat_led"})
@@ -826,15 +850,14 @@ class TestStatesExport(_ExportCase):
 class TestNamespacedExport(_ExportCase):
     """A group's copy under a namespace, exported for real: the FBX and the
     GLB carry the material as ``ns:panelMat_signal`` (measured 2026-11-07),
-    the record names it so, its proxy and curve go by the transport's name
-    (``panelMat_signal``), and every reader joins the two. Bug: the GLB pass
-    found no curve for ``ns:panelMat_signal`` -- the weight animation was
-    dropped without a word -- and the verifier failed a pair that was there.
-    Fixed: 2026-11-07 (``SceneRecords.TRANSPORT.target_name``)."""
+    and the record names it so, its curve too, which every reader joins to
+    the material. Bug: the GLB pass found no curve for ``ns:panelMat_signal``
+    -- the weight animation was dropped without a word -- and the verifier
+    failed a pair that was there. Fixed: 2026-11-07; since 2026-12-06 the
+    curve names the material as the file does (a namespace's twin copies
+    stay two)."""
 
     def test_a_namespaced_copy_plays_in_the_glb(self):
-        from mayatk.env_utils.fbx_utils import FbxUtils
-
         EmissiveGroups.add_group("signal", [f"{self.panel}.f[0]"])
         for frame, value in ((1, 0.0), (24, 1.0)):
             EmissiveGroups.key_weight("signal", value, frame=frame)
@@ -846,15 +869,10 @@ class TestNamespacedExport(_ExportCase):
         cmds.playbackOptions(minTime=1, maxTime=24)
         cmds.file(src, i=True, namespace="ns")
         self.assertEqual(sorted(EmissiveGroups.HOST.copies()), ["ns:panelMat_signal"])
-        fbx = os.path.join(self.out, "namespaced.fbx")
-        self.addCleanup(mel.eval, "FBXResetExport")
-        with FbxUtils.export_prepared(FbxUtils.export_context(), stagers=("render_effects",)):
-            cmds.select(["ns:panel", DataNodes.EXPORT], replace=True)
-            mel.eval("FBXExportInAscii -v false")
-            mel.eval(f'FBXExport -f "{fbx.replace(chr(92), "/")}" -s')
+        fbx = self._write(os.path.join(self.out, "namespaced.fbx"), ["ns:panel"])
         record, targets, names, played, verdict = self._read(fbx)
         self.assertEqual([e["material"] for e in record["materials"]], ["ns:panelMat_signal"])
-        self.assertEqual(targets, {"panelMat_signal"}, "the curve, by the transport's name")
+        self.assertEqual(targets, {"ns:panelMat_signal"}, "the curve, named as the file names it")
         self.assertIn("ns:panelMat_signal", names, "the GLB names it as the FBX does")
         self.assertEqual(played, {"ns:panelMat_signal"}, "its weight plays")
         self.assertTrue(verdict.ok, verdict.summary())

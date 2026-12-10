@@ -14,7 +14,7 @@ With both off this is a plain additive import into the current scene; both on cl
 
 Post-import repair is blendertk's, not this script's: the payload goes to
 ``blendertk.MayaSceneImport.import_payload``, the ONE consumer every Maya payload passes
-through (this send, ``_save_scene.py``, and blendertk's own pull), so it replays the sidecar
+through (this send, ``_save_scene.py``, and blendertk's own pull), so it replays the manifest
 identically wherever a Maya scene enters Blender. What that covers here:
 
 - **Native material rebuild.** The FBX itself is not lossy: Maya writes StingrayPBS texture
@@ -22,14 +22,17 @@ identically wherever a Maya scene enters Blender. What that covers here:
   ``FbxImplementation``/``FbxBindingTable``. Blender's importer reads those bindings and
   discards them by design (``WARNING: material link b'Maya|TEX_color_map' ignored``), wiring
   only the native Lambert/Phong slots -- so nothing survives into Python and a real
-  production selection lands unshaded. ``BlenderBridge`` writes a ``.manifest.json`` sidecar
+  production selection lands unshaded. ``BlenderBridge`` writes a manifest
   with each material's ORIGINAL image files, and the consumer rebuilds them natively.
 - **Groups arrive invisible, locators visible.** Both travel as identical FBX nulls; the
   manifest's ``transforms`` says which was which. Each Empty is tagged ``maya_node_type``
   (so a send BACK restores the right node type) and a group is shrunk to Blender's
   minimum display size, since a Maya group draws nothing.
-- **Lights** rebuilt from the sidecar (FBX light objects abort Blender 5.1's importer), and a
+- **Lights** rebuilt from the manifest (FBX light objects abort Blender 5.1's importer), and a
   USD payload's animation keyed into owned data (it streams from a swept temp file otherwise).
+
+The textures stay the sending scene's own files, and the payload is removed once the scene
+has it (:func:`release_payload`).
 
 Without blendertk on the target Blender the bare importer runs, with a console line saying so.
 """
@@ -38,7 +41,7 @@ Without blendertk on the target Blender the bare importer runs, with a console l
 BRIDGE_MODES = ("send_to",)
 
 # Export settings applied Maya-side before launch (read by BlenderBridge; echoed here so the panel
-# exposes them): scope=__SCOPE__ carrier=__CARRIER__ materials=__INCLUDE_MATERIALS__ embed_textures=__EMBED_TEXTURES__ triangulate=__TRIANGULATE__ lights=__INCLUDE_LIGHTS__ scene_data=__INCLUDE_SCENE_DATA__
+# exposes them): scope=__SCOPE__ carrier=__CARRIER__ materials=__INCLUDE_MATERIALS__ triangulate=__TRIANGULATE__ lights=__INCLUDE_LIGHTS__ scene_data=__INCLUDE_SCENE_DATA__
 #
 # ``lights`` is echoed for the same reason as the rest: it changes what the FBX carries,
 # so it needs a visible row. On, this recipe brings the scene's Maya lights across (a
@@ -51,9 +54,11 @@ import sys
 import bpy
 
 # The payload: FBX or USD, routed on the extension below. ``FBX_PATH`` is the
-# historical name of the same path; the sidecar manifest hangs off it either way.
+# historical name of the same path; the manifest rides inside either way.
 FBX_PATH = r"__PAYLOAD_PATH__"
 USD_EXTENSIONS = (".usd", ".usda", ".usdc", ".usdz")
+# The scene this was sent from.
+SOURCE_SCENE = r"__SOURCE_SCENE__"
 # Roots for blendertk + pythontk, resolved in the parent Maya. Blender ignores
 # PYTHONPATH, so without these the manifest replay below can never import.
 EXTRA_SYS_PATH = __EXTRA_SYS_PATH__
@@ -68,6 +73,19 @@ def _extend_sys_path():
     for entry in reversed(EXTRA_SYS_PATH or []):
         if entry and entry not in sys.path:
             sys.path.insert(0, entry)
+
+
+def scene_import():
+    """blendertk's importer. Raises ImportError where it, or the pythontk it runs on, is
+    absent or older than the sender's: an older one finds no document inside the
+    payload, and would land the geometry alone without a word."""
+    _extend_sys_path()
+    import pythontk
+    from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
+
+    if not (hasattr(pythontk.HandoffManifest, "HOLDERS") and hasattr(MayaSceneImport, "release_payload")):
+        raise ImportError("the blendertk or pythontk here is older than the sender's: update both")
+    return MayaSceneImport
 
 
 # The send's own FBX import settings, over the consumer's defaults: the Maya->Blender send
@@ -85,6 +103,13 @@ SEND_FBX_OPTIONS = {
 }
 
 
+def stream_home():
+    """Where a USD this scene streams points from (a deformer no key can own) goes, the
+    payload being scratch: in the open file's project; without one the points are read
+    where they are, and the payload stays with them."""
+    return scene_import().import_stream_home(SOURCE_SCENE, FBX_PATH)
+
+
 def import_payload():
     """Import the payload (FBX or USD) and apply its manifest; return the new objects.
 
@@ -93,12 +118,12 @@ def import_payload():
     own pull (the scene import and the Reference Manager's .blend bake) -- so each manifest
     section (group / locator identity, textures, lights, a USD payload's owned animation
     and stripped materials scope) replays the same way wherever a Maya scene enters
-    Blender. Without blendertk on this Blender the bare importer runs and the payload
-    carries only what its format does (a console line says so).
+    Blender; where the points of a deforming object go is each mode's own
+    (:func:`stream_home`). Without blendertk on this Blender the bare importer runs and
+    the payload carries only what its format does (a console line says so).
     """
-    _extend_sys_path()
     try:
-        from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
+        engine = scene_import()
     except Exception as error:
         print("blendertk unavailable ({}); importing the payload bare.".format(error))
         before = set(bpy.data.objects)
@@ -109,24 +134,36 @@ def import_payload():
         else:
             bpy.ops.import_scene.fbx(filepath=FBX_PATH, **SEND_FBX_OPTIONS)
         return [o for o in bpy.data.objects if o not in before]
-    return MayaSceneImport(log_level="WARNING").import_payload(
+    return engine(log_level="WARNING").import_payload(
         FBX_PATH,
         fbx_options=SEND_FBX_OPTIONS,
         usd_options={"apply_unit_conversion_scale": bool(APPLY_UNIT_SCALE)},
         reduce_keys=False,
+        stream_home=stream_home(),
     )
+
+
+def release_payload():
+    """Remove the payload now that the scene has it (``MayaSceneImport.release_payload``,
+    which keeps one the scene still streams points from). Without blendertk it is left to
+    the sender's age sweep."""
+    try:
+        scene_import().release_payload(FBX_PATH)
+    except Exception as error:  # noqa: BLE001 -- scratch, never worth the import
+        print("The payload stays for the age sweep ({}).".format(error))
 
 
 def main():
     if CLEAR_SCENE:
-        bpy.ops.object.select_all(action="SELECT")
-        bpy.ops.object.delete()
+        # Through the data: the delete operator leaves every object it cannot select.
+        bpy.data.batch_remove(list(bpy.context.scene.objects))
 
     # The manifest replays regardless of FRAME_VIEW: the material rebuild is not a
     # viewport nicety. On the USD carrier most materials already arrived natively
     # (UsdPreviewSurface -> Principled); the replay still rebuilds the ones USD cannot
     # carry (StingrayPBS) from the manifest's original files.
     new = import_payload()
+    release_payload()
 
     if not FRAME_VIEW:
         return

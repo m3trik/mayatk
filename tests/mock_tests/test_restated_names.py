@@ -88,8 +88,8 @@ class TestBlenderTemplates(unittest.TestCase):
         """Each sidecar a template writes (the dict holding its
         ``__MANIFEST_VERSION__``, plus each key stored into it after) names
         only ``HandoffManifest``'s document keys and sections, in the instance
-        spelling of the Blender side; each section a template reads off a
-        sidecar it loads is one of the sections. Added: 2026-12-04"""
+        spelling of the Blender side; each section a template reads off the
+        manifest its payload carries is one of the sections. Added: 2026-12-04"""
         manifest = ptk.HandoffManifest
         allowed = {manifest.VERSION_KEY, manifest.FORMAT_KEY, *manifest.SECTIONS}
         writers = 0
@@ -128,7 +128,7 @@ class TestBlenderTemplates(unittest.TestCase):
                         self.assertEqual(spelled, [manifest.FORMAT_NAMES])
         self.assertGreaterEqual(writers, 2, "the FBX and USD templates' sidecar writers")
         read = self._sections_read()
-        self.assertTrue(read, "no template reads a section off a sidecar any more")
+        self.assertTrue(read, "no template reads a section off its payload's manifest any more")
         from mayatk.env_utils.blender_bridge._blender_bridge import BlenderBridge
 
         # The bake's own section is the bridge's, private to it.
@@ -136,19 +136,14 @@ class TestBlenderTemplates(unittest.TestCase):
         self.assertIn(BlenderBridge.LIGHTMAP_SECTION, read)
 
     def _sections_read(self):
-        """Each ``.get("<key>")`` on a ``json.load`` result in the templates."""
+        """Each ``.get("<key>")`` on a ``payload_manifest()`` in the templates."""
         read = set()
         for tree in self.trees.values():
             for call, key in _calls(tree, "get"):
                 loaded = call.func.value
                 if isinstance(loaded, ast.BoolOp):
                     loaded = loaded.values[0]
-                if (
-                    isinstance(loaded, ast.Call)
-                    and isinstance(loaded.func, ast.Attribute)
-                    and loaded.func.attr == "load"
-                    and getattr(loaded.func.value, "id", None) == "json"
-                ):
+                if isinstance(loaded, ast.Call) and getattr(loaded.func, "id", None) == "payload_manifest":
                     read.add(key)
         return read
 
@@ -175,7 +170,7 @@ class TestBlenderTemplates(unittest.TestCase):
                 with self.subTest(template=name):
                     self.assertTrue(read and stored)
                     self.assertEqual(set(read + stored), {ptk.HandoffManifest.NODE_TYPE_KEY})
-        self.assertGreaterEqual(collectors, 2, "the FBX and USD templates' collectors")
+        self.assertEqual(collectors, 1, "the collector the FBX and the USD template share")
 
 
 class TestClassConstants(unittest.TestCase):
