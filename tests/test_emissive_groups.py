@@ -584,10 +584,11 @@ class TestPublishedStrength(_GroupsCase):
         from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
 
         ran = []
-        for node_type, (attr, mode) in sorted(ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.items()):
+        for node_type, attr in sorted(ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.items()):
             if not self._available(node_type):
                 continue
-            with self.subTest(shader=node_type, mode=mode):
+            scale = ShaderAttributeMap.emission_weight_scale(node_type)
+            with self.subTest(shader=node_type, scale=scale):
                 obj = cmds.polyCube(name=f"obj_{node_type}")[0]
                 if node_type == "StingrayPBS":  # its attributes are its graph's
                     base = MatUtils.create_stingray_shader(f"base_{node_type}")
@@ -607,8 +608,10 @@ class TestPublishedStrength(_GroupsCase):
                 delivered = [c * entry["emission_strength"] for c in entry["emission_color"]]
                 for have, want in zip(delivered, stated["emissiveFactor"]):
                     self.assertAlmostEqual(have, want, places=4, msg=f"{node_type}: weight 1 is the base's glow")
-                if mode == "gate":
-                    self.assertEqual(entry["emission_strength"], 1.0)
+                self.assertAlmostEqual(
+                    entry["emission_strength"], self.SCALARS[node_type] * scale, places=6
+                )
+                if scale != 1.0:  # a scalar in another unit: openPBR's nits
                     peak = max(v for _f, v in EmissiveGroups.HOST.emission_keys(copy))
                     self.assertAlmostEqual(peak, self.SCALARS[node_type], places=3, msg="the copy keys its nits")
                     curves = EmissiveGroups.weight_curves(
@@ -617,8 +620,31 @@ class TestPublishedStrength(_GroupsCase):
                     (curve,) = [c for c in curves if c["target"] == copy]
                     self.assertAlmostEqual(max(k[1] for k in curve["keys"]), 1.0, places=5, msg="its curve the weight")
                 ran.append(node_type)
-        self.assertIn("openPBRSurface", ran, "the gate family must be exercised")
+        self.assertIn("openPBRSurface", ran, "the scaled family must be exercised")
         self.assertIn("standardSurface", ran)
+
+    def test_a_dimmed_luminance_ships_as_the_weight_it_renders_at(self):
+        """An openPBR base at 200 nits renders at a fifth of 1000 (Arnold reads
+        1000 nits as a weight of 1, ``ShaderAttributeMap.VALUE_SCALES``), so its
+        copy states strength 0.2 and the record its base at 0.2. Bug: both read
+        the luminance as a gate and shipped it at 1, full glow. Fixed: 2026-12-09"""
+        from mayatk.env_utils.material_records import MaterialRecords
+
+        if not self._available("openPBRSurface"):
+            self.skipTest("openPBRSurface is not available")
+        obj = cmds.polyCube(name="obj_dim")[0]
+        base = cmds.shadingNode("openPBRSurface", asShader=True, name="base_dim")
+        cmds.setAttr(f"{base}.emissionColor", 1.0, 0.5, 0.25, type="double3")
+        cmds.setAttr(f"{base}.emissionLuminance", 200.0)
+        MatUtils.assign_mat([obj], base)
+        (copy,) = EmissiveGroups.add_group("g_dim", [f"{obj}.f[0]"])
+        EmissiveGroups.key_weight("g_dim", 0.0, frame=1)
+        EmissiveGroups.key_weight("g_dim", 1.0, frame=24)
+        (entry,) = [e for e in EmissiveGroups.render_effect_materials() if e["material"] == copy]
+        self.assertAlmostEqual(entry["emission_strength"], 0.2, places=6)
+        (stated,) = [e for e in MaterialRecords.entries([obj]) if e["name"] == base]
+        for have, want in zip(stated["emissiveFactor"], (0.2, 0.1, 0.05)):
+            self.assertAlmostEqual(have, want, places=4)
 
 
 class TestStates(_GroupsCase):

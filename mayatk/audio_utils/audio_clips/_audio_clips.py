@@ -965,7 +965,7 @@ class AudioClips(ptk.LoggingMixin):
         ``data_internal``; only this baked projection ships, as the
         ``ptk.SceneRecords.AUDIO`` record on ``data_export``.  The value rides
         out as a string user-prop on the ``data_export`` GameObject in the
-        imported FBX.  Downstream importers (unitytk's Animation Audio)
+        imported FBX.  Downstream importers
         write each cue into its own clip as animation events.
         Scenes written when the manifest was still proxy-mirrored are healed
         in place by the store's write (``DataNodes._drop_retired_proxy``), on
@@ -988,7 +988,13 @@ class AudioClips(ptk.LoggingMixin):
         # plain string channel on data_export — not as authored state
         # mirrored from data_internal.
         record = cls.export_record(ptk.ExportContext(mode=ptk.ExportContext.AUTHORING))
-        FbxUtils.publish_authored({ptk.SceneRecords.AUDIO: record})
+        # What the commit stored: a record it refused (a number JSON cannot
+        # carry) is said there, left as stored, and published as nothing.
+        text = FbxUtils.publish_authored({ptk.SceneRecords.AUDIO: record}).published(
+            ptk.SceneRecords.AUDIO
+        )
+        if text is None and record is not None:
+            return ""
         n_entries = len(record.payload["cues"]) if record is not None else 0
         cls.logger.info(
             "prepare_for_export: stamped %s.%s with %d entr%s.",
@@ -997,7 +1003,7 @@ class AudioClips(ptk.LoggingMixin):
             n_entries,
             "y" if n_entries == 1 else "ies",
         )
-        return record.text if record is not None else ""
+        return text or ""
 
     #: Explicit user opt-out (``disable_auto_export``) — session-global; wins
     #: over the automatic registration that creating a track performs.

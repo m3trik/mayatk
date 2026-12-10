@@ -7,7 +7,7 @@ Every material an export ships, read from the scene as staged for the write
 planes' fades -- into the host-free model that states it
 (``ptk.MaterialFamilies``): the record the FBX carries
 (``ptk.SceneRecords.MATERIALS``, literal glTF 2.0), which the GLB built from
-that FBX copies as its own materials and unitytk shades from. A transient
+that FBX copies as its own materials and a Unity import shades from. A transient
 record: the export's restore clears it, so the scene never holds a statement
 of maps it has since put back. Its one write is glTF's own cost: each
 material's metal and roughness maps packed into one image, a delivery file
@@ -58,6 +58,9 @@ class MaterialRecords(ptk.HelpMixin):
         "standardSurface": ("pbr", "_surface_values"),
         "aiStandardSurface": ("pbr", "_surface_values"),
         "openPBRSurface": ("pbr", "_surface_values"),
+        # What Maya's USD import builds; Maya's FBX writer writes it as a bare
+        # lambert, so the record is the only statement of its maps.
+        "usdPreviewSurface": ("pbr", "_surface_values"),
         "lambert": ("legacy", "_legacy_values"),
         "phong": ("legacy", "_legacy_values"),
         "phongE": ("legacy", "_legacy_values"),
@@ -73,10 +76,11 @@ class MaterialRecords(ptk.HelpMixin):
     #: Shaders whose transparency is a plain ``opacity`` color rather than a
     #: graph: a driven or non-opaque channel IS alpha blend, and the FBX
     #: cannot say so (measured 2026-09-02: a standardSurface whose opacity
-    #: came from a texture's alpha reached the GLB OPAQUE). openPBR's is the
-    #: scalar ``geometryOpacity`` (``ShaderAttributeMap`` names each one).
+    #: came from a texture's alpha reached the GLB OPAQUE). openPBR's and
+    #: UsdPreviewSurface's are scalars, ``geometryOpacity`` and ``opacity``
+    #: (``ShaderAttributeMap`` names each one).
     SURFACE_OPACITY_SHADERS = frozenset(
-        {"standardSurface", "aiStandardSurface", "openPBRSurface"}
+        {"standardSurface", "aiStandardSurface", "openPBRSurface", "usdPreviewSurface"}
     )
 
     #: What else shades a material unlit whatever it wears, as ``(module,
@@ -282,12 +286,14 @@ class MaterialRecords(ptk.HelpMixin):
 
     @classmethod
     def _surface_values(cls, mat: str, node_type: str) -> Dict[str, Any]:
-        """A Standard Surface, aiStandardSurface or openPBR, in the ``pbr``
-        vocabulary: each value read off the attribute that HOLDS it
-        (``ShaderAttributeMap.constant_attr`` -- never a sampler's literal),
-        the base and emission weights as the shader applies them, and the
-        opacity's scalar part (a shadow plane's fade through its
-        ``multiplyDivide``) with whether anything drives it."""
+        """A Standard Surface, aiStandardSurface, openPBR or UsdPreviewSurface,
+        in the ``pbr`` vocabulary: each value read off the attribute that
+        HOLDS it (``ShaderAttributeMap.constant_attr`` -- never a sampler's
+        literal), the base and emission weights as the shader applies them
+        (1 where it has none), the opacity's scalar part (a shadow plane's
+        fade through its ``multiplyDivide``) with whether anything drives it,
+        and a cutout's cutoff (``ShaderAttributeMap.OPACITY_THRESHOLD_ATTRS``)
+        as the alpha mode and cutoff."""
         from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
 
         def held(logical: str) -> Any:
@@ -296,7 +302,13 @@ class MaterialRecords(ptk.HelpMixin):
 
         factor = cls._opacity_factor(mat, node_type)
         transmission = ShaderAttributeMap.get_attr(node_type, "transmission")
+        threshold = ShaderAttributeMap.OPACITY_THRESHOLD_ATTRS.get(node_type)
+        cutoff = ptk.MaterialFamilies.as_float(
+            cls._value(mat, threshold) if threshold else None, 0.0
+        )
+        cutout = {"alpha_mode": "MASK", "alpha_cutoff": cutoff} if cutoff > 0.0 else {}
         return {
+            **cutout,
             "base_color": held("baseColor"),
             "base_weight": ShaderAttributeMap.base_weight(mat, node_type),
             "metallic": held("metallic"),

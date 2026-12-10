@@ -1,16 +1,14 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Import a Blender scene (.blend) or a glTF container (.glb/.gltf) into Maya via a
-headless-Blender round-trip (FBX intermediate by default; USD per call via ``via="usd"``).
+"""Import a Blender scene (.blend) or a glTF container (.glb/.gltf) into Maya. A .blend
+takes a headless-Blender round-trip (FBX intermediate by default; USD per call via
+``via="usd"``); a glTF never touches Blender.
 
-glTF rides the same pipeline because Maya ships no glTF importer at all. Headless
-Blender is the preferred converter: it differs from a .blend only in how the
-conversion opens it (import into an emptied factory scene, and its packed images
-unpacked to a source-keyed texture dir so both intermediates can point at real files),
-and a KTX2 file -- which Blender's importer refuses -- reaches it as a copy with those
-images decoded. Without a Blender, or when the Blender at hand fails on the file,
-``pythontk.MeshConvert.gltf_to_fbx`` writes the SAME payload (FBX + manifest) in
-pure Python. Everything downstream -- cache, manifest, instancing -- is shared.
+Maya ships no glTF importer at all, and a Maya operation never relies on a Blender
+install, so a glTF converts through ``pythontk.MeshConvert.gltf_to_fbx`` alone: in
+pure Python, whatever is installed, to the SAME payload (FBX + manifest, its packed
+images unpacked to a source-keyed texture dir) a .blend's FBX route writes.
+Everything downstream -- cache, manifest, instancing -- is shared.
 
 FBX is the default because its instancing is carried by the format itself on both
 sides -- no manifest replay stands between a linked duplicate and a real Maya
@@ -106,19 +104,19 @@ _TEMPLATES = {"fbx": _IMPORT_TEMPLATE, "usd": _IMPORT_TEMPLATE_USD}
 # Blender scene format bpy.ops.wm.open_mainfile accepts; FBX would be imported directly.
 SUPPORTED_EXTENSIONS = (".blend",)
 
-# glTF containers the conversion opens by IMPORT (into an emptied factory scene)
-# rather than by open_mainfile -- Maya ships no glTF importer of its own, so a .glb
-# comes in through the headless-Blender pull, else through pythontk's built-in
-# converter (see import_scene). Kept OUT of
+# glTF containers. Maya ships no glTF importer of its own, and a Maya operation
+# never relies on a Blender install, so import_scene converts one through
+# pythontk's built-in converter alone (_gltf_conversion). Kept OUT of
 # SUPPORTED_EXTENSIONS on purpose: that tuple answers "which files are Blender
 # *scenes*" for get_importable_scenes (the Reference Manager's browse), and a glTF
 # is a delivery container, not a scene. A glTF's images are PACKED in the container,
-# so the conversion unpacks them to a source-keyed texture dir first (both routes
-# reference textures on disk -- see _texture_dir); a .blend's are unpacked there
+# so the conversion unpacks them to a source-keyed texture dir first (the payload
+# references textures on disk -- see _texture_dir); a .blend's are unpacked there
 # too where one is stored in the file with no file of its own on disk.
 GLTF_EXTENSIONS = (".glb", ".gltf")
 
-# Everything convert() will open, whatever it is called with.
+# Everything import_scene converts: a Blender scene in Blender, a glTF by the
+# built-in converter (convert(), the headless-Blender half, opens a scene alone).
 CONVERTIBLE_EXTENSIONS = SUPPORTED_EXTENSIONS + GLTF_EXTENSIONS
 
 # Stale-sweep threshold shared by the conversion cache and the glTF texture dir the
@@ -163,27 +161,6 @@ _BLENDER_FBX_RENDER_STAT_ATTRS = (
 # node reaching no shader, which may be an artist's unassigned texture.
 _IMPORT_UTILITY_NODE_TYPES = ("setRange",)
 
-#: A transform's local matrix as Maya reports an untouched one -- what makes a
-#: nested level provably free to remove (see ``_collapse_usd_wrappers``).
-_IDENTITY_MATRIX = (
-    1.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    1.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    1.0,
-    0.0,
-    0.0,
-    0.0,
-    0.0,
-    1.0,
-)
-
 #: How far from identity, per matrix element and per key value, a nested level may
 #: sit and still count as inert. The carriers round-trip through float32, so a level
 #: that moves nothing still comes back carrying noise: measured on a production
@@ -204,19 +181,6 @@ _STILL = {"animCurveTL": 1e-3, "animCurveTA": 1e-4, "animCurveTU": 1e-4}
 # ``"extremes"`` keeps each smooth curve's shape-defining keys, its tangents refit
 # (within ``BlenderSceneImport.KEY_REDUCTION_MAX_ERROR``).
 REDUCE_KEYS_DEFAULT = "extremes"
-#: The plugs whose inputs place (or show) what a transform holds -- anything but
-#: an animCurve driving one means the level is not inert (see
-#: ``collapse_nested_levels``). A prefix match: ``rotate`` covers the pivots,
-#: the axis and the order too.
-_PLACEMENT_PLUGS = (
-    "translate",
-    "rotate",
-    "scale",
-    "shear",
-    "visibility",
-    "offsetParentMatrix",
-    "inheritsTransform",
-)
 
 # Node types that belong to a shading network the manifest REPLACED, and so go with
 # it once nothing is left wired to them (see ``_purge_orphans``). A superset: inside a
@@ -285,13 +249,14 @@ class _BlenderSceneImportInternal(object):
 
     @staticmethod
     def _texture_dir(src: str) -> str:
-        """Where a source's PACKED images are unpacked to, for both routes: all
-        of a glTF's, and a .blend's that have no file of their own on disk.
+        """Where a source's PACKED images are unpacked to: all of a glTF's (by
+        the built-in converter), and a .blend's that have no file of their own on
+        disk (by either route's template).
 
         Keyed on the SOURCE's identity (path + mtime + size) rather than on the
         conversion's cache slot, for two reasons: the unpacked set is identical
         whichever intermediate is being written, so an fbx and a usd pull of the
-        same .glb share one copy; and a cache HIT skips production entirely, so a
+        same .blend share one copy; and a cache HIT skips production entirely, so a
         dir living inside the conversion's scratch would be swept out from under
         the payload that references it (the exact trap that made the USD template
         choose ``export_textures_mode="KEEP"``). Detached policy on the cache's
@@ -630,6 +595,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         else:
             context["OUT_FBX"] = str(out_path).replace("\\", "/")
             context["EMBED_TEXTURES"] = repr(bool(embed_textures))
+        # Where the export is written before it is renamed to its artifact, last:
+        # a Blender that dies part way leaves no artifact (ScriptRunner.part_path).
+        context["OUT_PART"] = ptk.ScriptRunner.part_path(str(out_path)).replace("\\", "/")
         return ptk.ScriptTemplate.render_template(self._template(via), context)
 
     def convert(
@@ -652,70 +620,57 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         minutes, and a fixed budget kills one that is still working (measured on the
         mirror pull); a caller with a UI stops the run through *on_output* instead.
 
-        *texture_dir*: destination for the source's unpacked images (a glTF's, and
-        a .blend's that are stored in it with no file on disk); defaults to the
-        source-keyed dir :meth:`_texture_dir` allocates.
+        *src_path* is a Blender scene (:data:`SUPPORTED_EXTENSIONS`); a glTF is
+        refused, since it comes into Maya through pythontk's converter alone.
+        *texture_dir*: destination for the .blend's images stored in it with no
+        file on disk; defaults to the source-keyed dir :meth:`_texture_dir` allocates.
         """
         src = os.path.abspath(os.path.expanduser(os.path.expandvars(str(src_path))))
         if not os.path.isfile(src):
             raise FileNotFoundError(f"Blender scene not found: {src}")
-        if not src.lower().endswith(CONVERTIBLE_EXTENSIONS):
+        if self._is_gltf(src):
             raise ValueError(
-                f"Unsupported scene format: {src} (expected {CONVERTIBLE_EXTENSIONS})"
+                f"{src}: a glTF comes into Maya through pythontk's converter "
+                "(ptk.MeshConvert.gltf_to_fbx, which import_scene runs), never "
+                "through Blender"
+            )
+        if not src.lower().endswith(SUPPORTED_EXTENSIONS):
+            raise ValueError(
+                f"Unsupported scene format: {src} (expected {SUPPORTED_EXTENSIONS})"
             )
         if texture_dir is None:
             texture_dir = self._texture_dir(src)
         blender_exe = self.require_blender()
         self.logger.info(f"Converting {os.path.basename(src)} via {blender_exe} ...")
-        scratch = ptk.TempArtifacts("blender_to_mtk_src", policy="scoped")
+        # The conversion Blender is launched FROM Maya, so it inherits Maya's
+        # environment -- an OCIO var pointing inside Maya's own install would
+        # override Blender's color management with a Maya-authored config. Same
+        # hand-off hazard the send path already handles; reuse the spec's helper
+        # (a studio config outside Maya's tree passes through untouched).
         try:
-            opened = src
-            if self._is_gltf(src) and src.lower().endswith(".glb"):
-                # Blender's glTF importer refuses a file whose textures need
-                # KHR_texture_basisu -- every KTX2 deliverable -- so it opens a copy
-                # with those images decoded (None: the file reads as it is). An
-                # assist, never a gate: a file this cannot parse or decode goes to
-                # Blender as it is, and Blender says what is wrong with it.
-                try:
-                    opened = (
-                        ptk.MeshConvert.decode_glb_textures(
-                            src, scratch.path(extension=".glb"), overwrite=True
-                        )
-                        or src
-                    )
-                except (ValueError, OSError, RuntimeError) as e:
-                    self.logger.warning(f"KTX2 textures not decoded for Blender: {e}")
-            # The conversion Blender is launched FROM Maya, so it inherits Maya's
-            # environment -- an OCIO var pointing inside Maya's own install would
-            # override Blender's color management with a Maya-authored config. Same
-            # hand-off hazard the send path already handles; reuse the spec's helper
-            # (a studio config outside Maya's tree passes through untouched).
-            try:
-                result = self._run_script(
-                    blender_exe,
-                    self.render_script(
-                        opened,
-                        out_path,
-                        via=via,
-                        texture_dir=texture_dir or "",
-                        **{
-                            k: v
-                            for k, v in script_opts.items()
-                            if k not in self._KEY_ONLY_OPTS
-                        },
-                    ),
-                    artifact=out_path,
-                    timeout=timeout,
-                    env=_SPEC.launch_env(),  # None when there is nothing to strip
-                    on_output=on_output,
-                )
-            except RuntimeError as e:
-                failure = self._conversion_failure(src, e)
-                if failure is e:
-                    raise
-                raise failure from e
-        finally:
-            scratch.cleanup()
+            result = self._run_script(
+                blender_exe,
+                self.render_script(
+                    src,
+                    out_path,
+                    via=via,
+                    texture_dir=texture_dir or "",
+                    **{
+                        k: v
+                        for k, v in script_opts.items()
+                        if k not in self._KEY_ONLY_OPTS
+                    },
+                ),
+                artifact=out_path,
+                timeout=timeout,
+                env=_SPEC.launch_env(),  # None when there is nothing to strip
+                on_output=on_output,
+            )
+        except RuntimeError as e:
+            failure = self._conversion_failure(src, e)
+            if failure is e:
+                raise
+            raise failure from e
         # Blender writes the manifest beside the payload: it runs without pythontk.
         ptk.HandoffManifest.fold(out_path)
         self.logger.info(
@@ -808,23 +763,24 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             use_cache=use_cache and os.path.isfile(src),
         )
 
-    def _gltf_fallback(self, src: str, use_cache: bool, script_opts: Dict[str, Any]):
-        """``(result, via, converter label)`` of :meth:`_cached_gltf_fallback`:
+    def _gltf_conversion(self, src: str, use_cache: bool, script_opts: Dict[str, Any]):
+        """``(result, via, converter label)`` of :meth:`_cached_gltf_conversion`:
         the payload is FBX whatever route was asked for."""
         return (
-            self._cached_gltf_fallback(
+            self._cached_gltf_conversion(
                 src, use_cache=use_cache, script_opts=script_opts
             ),
             "fbx",
             "pythontk",
         )
 
-    def _cached_gltf_fallback(
+    def _cached_gltf_conversion(
         self, src: str, *, use_cache: bool, script_opts: Dict[str, Any]
     ) -> "ptk.CachedArtifact.Result":
-        """The Blender-free conversion of glTF *src*: ``ptk.MeshConvert.gltf_to_fbx``.
+        """The conversion of glTF *src*, its one way into Maya (no Blender):
+        ``ptk.MeshConvert.gltf_to_fbx``.
 
-        The same payload the Blender route writes -- an FBX, its texture-manifest
+        The same payload a .blend's FBX route writes -- an FBX, its texture-manifest
         manifest, images in the same source-keyed :meth:`_texture_dir` -- in the
         same store, under its own key: the converter's module joins the identity
         the way a template does, so a converter fix invalidates what it wrote.
@@ -881,22 +837,16 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 (``via``/``cleanup``/``use_cache``/``timeout``/``fbx_options``/
                 ``rig_mode`` are inert for USD sources).
 
-                A glTF takes the SAME round-trip as a .blend and honours the same
-                ``via`` — Maya ships no glTF importer, so headless Blender is the
-                preferred way in. Two things differ, both handled Blender-side: the
-                container is opened by *import* into an emptied factory scene
-                rather than by ``open_mainfile``, and its images (packed in the
-                container by definition) are unpacked to a source-keyed texture
-                dir so both intermediates can reference them on disk. A glTF's
-                metallic/roughness therefore survives the FBX route through the
-                texture manifest exactly as a .blend's does. A KTX2 glTF reaches
-                Blender as a copy with its images decoded (Blender's importer
-                refuses ``KHR_texture_basisu``). With no Blender installed, or when
-                Blender fails on the file, ``ptk.MeshConvert.gltf_to_fbx`` writes
-                the same FBX + manifest payload in pure Python (``via`` is then
-                FBX; see that method for what crosses).
-            via: Conversion intermediate for ``.blend`` and glTF sources. ``"fbx"``
-                (default) = the classic material model + texture-manifest
+                A glTF never touches Blender: Maya ships no glTF importer, and a
+                Maya operation never relies on a Blender install, so
+                ``ptk.MeshConvert.gltf_to_fbx`` converts it in pure Python to the
+                same FBX + manifest payload a .blend's FBX route writes (its
+                packed images unpacked to a source-keyed texture dir, its
+                metallic/roughness carried by the texture manifest; see that
+                method for what crosses), whether or not Blender is installed.
+            via: Conversion intermediate for a ``.blend`` source; inert for a
+                glTF, whose payload is always the built-in converter's FBX.
+                ``"fbx"`` (default) = the classic material model + texture-manifest
                 manifest rebuilt through the ``GameShader`` engine; instancing
                 is carried by the FBX format itself, so linked duplicates
                 arrive as real Maya instances with no replay in the path.
@@ -980,6 +930,12 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             scene_settings == "auto" and not EnvUtils.scene_has_content()
         )
         src = os.path.abspath(os.path.expanduser(os.path.expandvars(str(src_path))))
+        takes = CONVERTIBLE_EXTENSIONS + USD_EXTENSIONS
+        if os.path.splitext(src)[1].lower() not in takes:
+            # Refused here, naming all it takes: convert() names only the Blender scenes.
+            raise ValueError(
+                f"Unsupported scene format: {src} (import_scene takes {', '.join(takes)})"
+            )
         if os.path.splitext(src)[1].lower() in USD_EXTENSIONS:
             # USD fast path: native import, no headless-Blender round-trip at all.
             from mayatk.env_utils.usd import UsdUtils
@@ -1004,41 +960,23 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         reduce_keys = AnimUtils.normalize_optimize_level(reduce_keys)
         self._rig_mode_opts(script_opts, rig_mode)
         relay = ptk.ProgressRelay(progress, stages=2)
-        converter = "Blender"
-        if self._is_gltf(src) and not self.blender_path:
-            # Blender is preferred for a glTF, never required.
+        if self._is_gltf(src):
+            # A Maya operation never relies on a Blender install: a glTF converts
+            # through the built-in converter alone, whatever is installed.
             if not os.path.isfile(src):
                 raise FileNotFoundError(f"glTF not found: {src}")
-            self.logger.info(
-                "No Blender found; converting with pythontk's built-in glTF -> FBX."
-            )
-            got, via, converter = self._gltf_fallback(src, use_cache, script_opts)
+            self.logger.info("Converting the glTF with pythontk's glTF -> FBX.")
+            got, via, converter = self._gltf_conversion(src, use_cache, script_opts)
         else:
-            try:
-                got = self._cached_conversion(
-                    src,
-                    via=via,
-                    use_cache=use_cache,
-                    timeout=timeout,
-                    script_opts=script_opts,
-                    on_output=relay.reader(0, "Blender"),
-                )
-            except ptk.OperationCancelled:
-                raise
-            except Exception as e:  # noqa: BLE001 -- any Blender failure on a glTF
-                if not (self._is_gltf(src) and os.path.isfile(src)):
-                    raise
-                self.logger.warning(
-                    f"{e} -- converting with pythontk's built-in glTF -> FBX instead."
-                )
-                try:
-                    got, via, converter = self._gltf_fallback(
-                        src, use_cache, script_opts
-                    )
-                except Exception as fallback:  # noqa: BLE001 -- report both
-                    raise RuntimeError(
-                        f"{e}; the built-in converter failed too: {fallback}"
-                    ) from fallback
+            got = self._cached_conversion(
+                src,
+                via=via,
+                use_cache=use_cache,
+                timeout=timeout,
+                script_opts=script_opts,
+                on_output=relay.reader(0, "Blender"),
+            )
+            converter = "Blender"
         out_path, tmp = got.path, got.scratch
         relay.report(
             0,
@@ -1348,20 +1286,6 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 except Exception:
                     cmds.namespace(removeNamespace=ns, deleteNamespaceContent=True)
                     raise
-                # Before the materials, and before anything matches by name: the round
-                # trip nests an inert transform around an object every pass, without
-                # bound (see the method).
-                imported_handles = CoreUtils.node_handles(imported)
-                merged_handles = CoreUtils.node_handles(merged)
-                self._best_effort(
-                    "Collapsing nested transform levels",
-                    lambda: self._collapse_usd_wrappers(imported),
-                )
-                # The collapse deletes levels and lifts what they held: captured
-                # before it, the list this returns (and every "Imported N object(s)"
-                # count built on it) named deleted nodes and stale paths.
-                imported = self._transforms(CoreUtils.resolve_handles(imported_handles))
-                merged = CoreUtils.resolve_handles(merged_handles)
                 # Materials: the native usdPreviewSurface networks are the baseline;
                 # the manifest (the FBX route's) rebuilds the textured ones as the
                 # requested SHADER_TYPE -- Blender's exporter writes only
@@ -1740,7 +1664,13 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         at its first value, its curve deleted; return how many.
 
         A translation is judged in world space, through its parent's scale. A
-        curve that drives anything but transform channels is left alone."""
+        curve that drives anything but transform channels is left alone.
+
+        Not ``AnimUtils.get_static_curves``: it keeps a curve held off its
+        channel's default (deleting that curve reverts the channel), where this
+        sets the held value on the plug; and it takes one tolerance for every
+        curve, where this one's floor is per curve type and a translation's is
+        scaled by the parent's."""
         import maya.api.OpenMaya as om
         import maya.api.OpenMayaAnim as oma
         import maya.cmds as cmds
@@ -2337,6 +2267,10 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 # ANSI code page cannot hold -- mayapy opens files through it.
                 "SRC_FILE": ptk.ScriptTemplate.child_path(src_path),
                 "OUT_MA": ptk.ScriptTemplate.child_path(out_path),
+                # The save's part, renamed to OUT_MA last (ScriptRunner.part_path).
+                "OUT_PART": ptk.ScriptTemplate.child_path(
+                    ptk.ScriptRunner.part_path(str(out_path))
+                ),
                 "BAKE_INFO": repr(dict(info or {})),
                 "MEDIA_HOME": (
                     ptk.ScriptTemplate.child_path(media_home) if media_home else ""
@@ -3356,70 +3290,51 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             switch_off(node)
         return refused
 
-    def _collapse_usd_wrappers(self, imported: List[str]) -> int:
-        """The import's pass of :meth:`collapse_nested_levels`, joints KEPT: a
-        Blender armature object lands as its transform holding its root joint, and
-        the return leg's rig ids (``<armature>/<bone>``) resolve through that
-        transform (``TestUsdContainerSkeletons``)."""
-        return self.collapse_nested_levels(imported, joints=False)
-
     @classmethod
-    def collapse_nested_levels(cls, nodes: List[str], joints: bool = False) -> int:
-        """Remove the redundant level a round trip nests around a node; return how
-        many levels went.
+    @ptk.Deprecation.parameter(
+        "joints",
+        drop=True,
+        remove_in="0.41.0",
+        since="2026-12-07",
+        reason="It folds around joints alone: an import reads an object and its shape as one.",
+    )
+    def collapse_nested_levels(cls, nodes: List[str]) -> int:
+        """Remove the transform a round trip leaves around a skeleton's root joint,
+        from those among *nodes*; return how many went.
 
-        A Maya transform and its shape cross to Blender as one object and come
-        back as a transform INSIDE a transform: the pair reaches Maya as
-        ``LIGHT_A_areaLight/LIGHT_A_areaLight/areaLightShape`` where the scene
-        authored ``LIGHT_A_areaLight/areaLightShape``. Left alone it is not a
-        cosmetic extra level, it is UNBOUNDED -- measured on a production module,
-        the same four lights nested one level deeper on every round trip
-        (``LIGHT_A_areaLight`` -> ``..._001`` -> ``...``), and the scene's object
-        count rose with it on every pass.
-
-        Skeletons accrete one step removed, and on the OTHER leg. A Blender armature
-        OBJECT lands in Maya as a transform holding its same-named root joint --
-        deliberately: the return leg's rig ids (``<armature>/<bone>``) resolve
-        through that transform, so an import keeps it (*joints* False). It is the
-        next PULL that nests: Blender's importer turns the pair into an Empty holding
-        an armature renamed ``.001``, and the next return lands one level deeper --
+        A Blender armature OBJECT lands in Maya as a transform holding its same-named
+        root joint -- deliberately: the return leg's rig ids (``<armature>/<bone>``)
+        resolve through that transform, so an import keeps it. It is the next PULL
+        that nests: Blender's importer turns the pair into an Empty holding an
+        armature renamed ``.001``, and the next return lands one level deeper --
         measured +7 levels per round trip on the production module. The pull
-        therefore folds the pair on its scratch scene (*joints* True, blendertk's
+        therefore folds the pair on its scratch scene (blendertk's
         ``_import_scene_usd``) before anything reads it, so every pull sees the shape
         the first one saw.
 
         What qualifies is narrow, and every clause is load-bearing:
 
-        * the parent carries NO shape of its own and has exactly ONE child,
-        * that child is a ``transform`` -- or, with *joints*, ONLY a ``joint``, which
-          only ever loses its WRAPPER: dissolving the joint instead would lift its
-          chain under a transform and take the skeleton's root with it. The pull
-          folds nothing else: transform pairs are the import's, folded before a
-          scene can reach a pull, so there a same-named pair is authored structure
-          (Maya allows the repeat),
-        * the two share the SAME short name. A carrier splits ONE object into two
-          levels of one name, and Blender's object names are unique, so a pair
-          whose names differ at all is two authored objects -- an Empty ``Crate``
-          holding the mesh ``Crate.001`` lands as ``Crate|Crate_001`` (measured
-          through the real route), and matching modulo a ``_NNN`` deleted the mesh
-          object. The same rule keeps out the group the FBX export flatten
-          deliberately builds (``<mesh>_skeleton_GRP`` holding ``<mesh>_skeleton``),
-          and
-        * the one removed is INERT: its local matrix within ``_INERT_TOLERANCE`` of
-          identity, every key held at its channel's default within the same
-          tolerance (the carriers' float noise), no user attributes, not hidden. A
-          removed WRAPPER may carry a show/hide track: its single child inherits it
-          anyway, so the track moves onto the child -- or goes, when the child
-          already carries the same one (the visibility replay keys every node of a
-          name) -- and a child with a different track, or a hidden or otherwise
-          driven one, keeps its wrapper.
+        * the transform has exactly ONE child, a ``joint``, of the SAME short name:
+          Blender's object names are unique, so a pair whose names differ at all is
+          two authored objects. The same rule keeps out the group the FBX export
+          flatten deliberately builds (``<mesh>_skeleton_GRP`` holding
+          ``<mesh>_skeleton``),
+        * it is INERT: its local matrix within ``_INERT_TOLERANCE`` of identity,
+          every key held at its channel's default within the same tolerance (the
+          carriers' float noise), no user attributes, not hidden. It may carry a
+          show/hide track: its single child inherits it anyway, so the track moves
+          onto the joint -- or goes, when the joint already carries the same one
+          (the visibility replay keys every node of a name) -- and a joint with a
+          different track, or a hidden or otherwise driven one, keeps its wrapper.
 
-        So this cannot move, reveal or hide anything. Idempotent: a scene with
-        nothing nested is untouched, so it is safe to run on every import.
+        Only the transform ever goes: dissolving the joint instead would lift its
+        chain under a transform and take the skeleton's root with it. So this cannot
+        move, reveal or hide anything, and a scene with nothing nested is untouched.
         """
         import maya.cmds as cmds
 
         from mayatk.anim_utils._anim_utils import AnimUtils
+        from mayatk.xform_utils.matrices import Matrices
 
         def visibility_curve(node: str) -> Optional[str]:
             curves = cmds.listConnections(
@@ -3432,56 +3347,17 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             values = cmds.keyframe(curve, query=True, valueChange=True) or []
             return [(round(t, 6), round(v, 6)) for t, v in zip(times, values)]
 
-        def identity(values) -> bool:
-            return len(values or []) == 16 and all(
-                abs(a - b) <= _INERT_TOLERANCE for a, b in zip(values, _IDENTITY_MATRIX)
-            )
-
-        def placed_elsewhere(node: str) -> bool:
-            """Whether something past its local TRS keys places what it holds.
-
-            ``xform -m -os`` reads the local TRS alone, so a level zeroed through
-            its offset parent matrix (the OPM idiom), one that ignores its parent
-            (``inheritsTransform`` off -- ``pin_world_matrix``), or one driven by
-            an expression or a constraint passed as inert, and removing it MOVED
-            its children.
-            """
-            if not cmds.getAttr(f"{node}.inheritsTransform"):
-                return True
-            if cmds.attributeQuery("offsetParentMatrix", node=node, exists=True):
-                if not identity(cmds.getAttr(f"{node}.offsetParentMatrix")):
-                    return True
-            links = (
-                cmds.listConnections(
-                    node,
-                    source=True,
-                    destination=False,
-                    connections=True,
-                    plugs=True,
-                    skipConversionNodes=True,
-                )
-                or []
-            )
-            for plug, source in zip(links[::2], links[1::2]):
-                attr = plug.split(".", 1)[-1]
-                if attr.startswith(_PLACEMENT_PLUGS) and not cmds.objectType(
-                    source.split(".", 1)[0], isAType="animCurve"
-                ):
-                    return True
-            return False
-
-        def inert(node: str, spare_visibility: bool = False) -> bool:
-            matrix = cmds.xform(node, query=True, matrix=True, objectSpace=True) or []
-            if not identity(matrix) or placed_elsewhere(node):
+        def inert(node: str) -> bool:
+            if not Matrices.places_nothing(node, _INERT_TOLERANCE):
                 return False
             # Keys held at the channel's default are the carriers' float noise; any
-            # other curve moves the node -- except, when asked, a show/hide track,
-            # which the caller hands down instead (:func:`hand_down_visibility`).
+            # other curve moves the node -- except a show/hide track, which is
+            # handed down instead (:func:`hand_down_visibility`).
             curves = set(AnimUtils.objects_to_curves([node]))
             moving = curves - set(
                 AnimUtils.get_static_curves([node], value_tolerance=_INERT_TOLERANCE)
             )
-            spared = visibility_curve(node) if spare_visibility else None
+            spared = visibility_curve(node)
             if moving - {spared}:
                 return False
             # A hidden level hides its subtree: removing it would UNHIDE what it
@@ -3522,7 +3398,6 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             if orphans:
                 cmds.delete(orphans)
 
-        child_types = ("joint",) if joints else ("transform",)
         removed = 0
         # Deepest first: collapsing an inner level leaves the outer pair intact and
         # still addressable, where the reverse invalidates the paths below it.
@@ -3532,35 +3407,18 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         ):
             if not cmds.objExists(node) or cmds.nodeType(node) != "transform":
                 continue
-            # One query, not two: a transform carrying a shape either has more than
-            # one child or its single child IS that shape, so both are refused below
-            # without asking separately.
             children = cmds.listRelatives(node, children=True, fullPath=True) or []
-            if len(children) != 1:
+            if len(children) != 1 or cmds.nodeType(children[0]) != "joint":
                 continue
             child = children[0]
-            child_type = cmds.nodeType(child)
-            if child_type not in child_types:
-                continue
             if node.rsplit("|", 1)[-1] != child.rsplit("|", 1)[-1]:
                 continue
             try:
-                if child_type == "transform" and inert(child):
-                    # The child adds nothing: lift ITS children into the parent.
-                    for grandchild in (
-                        cmds.listRelatives(child, children=True, fullPath=True) or []
-                    ):
-                        shape = bool(cmds.ls(grandchild, shapes=True))
-                        cmds.parent(grandchild, node, relative=True, shape=shape)
-                    delete_level(child)
-                elif inert(node, spare_visibility=True) and hand_down_visibility(
-                    node, child
-                ):
-                    # The parent adds nothing: lift the child out of it. RELATIVE,
-                    # like the branch above: the parent being identity makes the
-                    # child's own local values already world-correct under the
-                    # grandparent, and a non-relative reparent would RECOMPUTE and
-                    # write them -- which fights a keyed channel for no gain.
+                if inert(node) and hand_down_visibility(node, child):
+                    # RELATIVE: the parent being identity makes the child's own
+                    # local values already world-correct under the grandparent, and
+                    # a non-relative reparent would RECOMPUTE and write them --
+                    # which fights a keyed channel for no gain.
                     #
                     # The wrapper still HOLDS the child's name at this moment, so
                     # Maya uniquifies the child on the way out ("X" -> "X1"). It
@@ -3585,8 +3443,8 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
                 cls.logger.debug(f"Wrapper collapse skipped for {node}: {error}")
         if removed:
             cls.logger.info(
-                f"Collapsed {removed} redundant transform level(s) the USD round "
-                "trip nested around an object."
+                f"Collapsed {removed} redundant transform level(s) a round trip "
+                "left around a skeleton."
             )
         return removed
 
@@ -3863,20 +3721,16 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             )
         return rebuilt
 
-    #: usdPreviewSurface plug -> standardSurface plug, for the flat values.
-    _PREVIEW_SURFACE_PLUGS = (
-        ("diffuseColor", "baseColor"),
-        ("emissiveColor", "emissionColor"),
-        ("metallic", "metalness"),
-        ("roughness", "specularRoughness"),
-        ("ior", "specularIOR"),
-    )
-
     def _convert_usd_preview_shaders(self, new_nodes: List[str]) -> int:
         """Replace each imported ``usdPreviewSurface`` with a ``standardSurface``
         carrying its flat values, named after the MATERIAL (its shading group's
         name -- mayaUsd names the shader after the Blender BSDF node,
         ``Principled_BSDF1``). Return the conversion count.
+
+        Its values cross by the one table both shaders are rows of
+        (``ShaderAttributeMap.value_attrs``: read as a reading states them,
+        set as a hand-off sets them); a UsdPreviewSurface has no emission
+        weight, so its emission crosses as it shows (a weight of 1).
 
         Only shaders with no incoming texture connections qualify -- a textured
         one is the manifest replay's job, and one the replay skipped keeps its
@@ -3884,6 +3738,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         the translation phong; standardSurface is the better floor on both.
         """
         import maya.cmds as cmds
+
+        from mayatk.mat_utils.mat_manifest import MatManifest
+        from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
 
         converted = 0
         for sg in cmds.ls(new_nodes, exactType="shadingEngine") or []:
@@ -3907,21 +3764,9 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
             if not cmds.objExists(f"{name}SG"):
                 sg = cmds.rename(sg, f"{name}SG")
             new = cmds.shadingNode("standardSurface", asShader=True, name=name)
-            for src_plug, dst_plug in self._PREVIEW_SURFACE_PLUGS:
-                try:
-                    value = cmds.getAttr(f"{old}.{src_plug}")
-                except Exception:
-                    continue
-                if isinstance(value, list):  # color: [(r, g, b)]
-                    r, g, b = value[0]
-                    cmds.setAttr(f"{new}.{dst_plug}", r, g, b, type="double3")
-                else:
-                    cmds.setAttr(f"{new}.{dst_plug}", float(value))
-            try:
-                if any(cmds.getAttr(f"{old}.emissiveColor")[0]):
-                    cmds.setAttr(f"{new}.emission", 1.0)
-            except Exception:
-                pass
+            props = dict(MatManifest.reading(old)["props"])
+            props.setdefault("emission_weight", ShaderAttributeMap.emission_weight(old))
+            MatManifest.set_values(new, props)
             cmds.connectAttr(f"{new}.outColor", f"{sg}.surfaceShader", force=True)
             cmds.delete(old)
             converted += 1
@@ -4263,12 +4108,14 @@ class BlenderSceneImport(ptk.LoggingMixin, _BlenderSceneImportInternal):
         try:
             folder = scratch.dir_path()
             taken: set = set()
-            copies: Dict[str, str] = {}
+            handed: List[str] = []  # as spelled: the engine names what it writes after them
+            copies: Dict[str, str] = {}  # normcased, for the lookup alone
             for file in files:
                 copy = ptk.FileUtils.unique_path(folder, *os.path.splitext(os.path.basename(file)), taken=taken)
                 shutil.copy2(file, copy)
+                handed.append(copy)
                 copies[os.path.normcase(os.path.abspath(copy))] = file
-            node = engine.create_network(list(copies), name=name, **kwargs)
+            node = engine.create_network(handed, name=name, **kwargs)
             made = [n for n in cmds.ls(type="file") or () if n not in before]
             for file_node in made:
                 plug = f"{file_node}.fileTextureName"

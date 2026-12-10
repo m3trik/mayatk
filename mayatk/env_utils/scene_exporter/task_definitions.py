@@ -15,9 +15,6 @@ from typing import Dict, Any
 
 import pythontk as ptk
 
-# From this package:
-from mayatk.env_utils._env_utils import EnvUtils
-
 
 class _TaskDefinitionsMixin:
     """The panel's rows: ``task_definitions`` / ``check_definitions``."""
@@ -26,12 +23,6 @@ class _TaskDefinitionsMixin:
     # (one label edit lands in both). Every combo persists by INDEX, so a
     # sentinel keeps its slot and a new choice APPENDS.
     _frame_rate_options: Dict[str, Any] = ptk.ExportProfile.frame_rate_options()
-    _scene_unit_options: Dict[str, Any] = {
-        k: v
-        for k, v in ptk.insert_into_dict(
-            EnvUtils.SCENE_UNIT_VALUES, "OFF", None
-        ).items()
-    }
     _texture_output_options: Dict[str, Any] = ptk.ExportProfile.TEXTURE_OUTPUT_OPTIONS
     _animation_output_options: Dict[str, Any] = (
         ptk.ExportProfile.ANIMATION_OUTPUT_OPTIONS
@@ -132,27 +123,10 @@ class _TaskDefinitionsMixin:
                 ),
                 "setChecked": True,
             },
-            "set_linear_unit": {
-                "widget_type": "ComboBox",
-                "panel": "settings",
-                "set_row_label": "Units",
-                "setToolTip": TooltipFormat.fmt(
-                    title="Linear Unit",
-                    body="Working linear unit Maya runs the export's tasks, checks "
-                    "and write in, then switched back.",
-                    notes=[
-                        "The delivery is the same size in any unit: the FBX "
-                        "writer converts every length, and the records state "
-                        "meters.",
-                        "The FBX's own unit is the FBX preset's Units: a unit "
-                        "chosen with Automatic off; Automatic states the unit "
-                        "the plug-in last read, an earlier write's (measured, "
-                        "FBX 2020.3.6).",
-                        "<b>OFF</b> keeps the scene's unit.",
-                    ],
-                ),
-                "add": self._scene_unit_options,
-            },
+            # No Units row: the delivered FBX, USD and GLB are the same
+            # whatever the working unit (measured 2026-12-05), so the export
+            # runs in the scene's own (``ptk.ExportProfile.RETIRED_UNITS_ROW``).
+            # The FBX's own unit is the FBX preset's Units.
             "set_workspace": {
                 "widget_type": "QCheckBox",
                 "panel": "settings",
@@ -564,13 +538,12 @@ class _TaskDefinitionsMixin:
                         "container, which still supplies bit depth and budget.",
                         "Each destination clamps what it cannot carry: a "
                         "scene file node and an FBX cannot read KTX2, so the "
-                        "scene keeps its own container there, and a GLB falls "
-                        "back to the web default (WebP) for anything glTF "
-                        "cannot embed (PNG/JPEG/WebP/KTX2 are the ones it "
-                        "can).",
+                        "scene keeps its own container there, and a GLB's "
+                        "images keep theirs for anything glTF cannot embed "
+                        "(PNG/JPEG/WebP/KTX2 are the ones it can).",
                         "Applied by <b>Optimize Textures</b> for scene maps; "
-                        "a GLB deliverable is re-encoded whether or not that "
-                        "pass runs.",
+                        "a GLB's images take a type named here whether or not "
+                        "that pass runs.",
                     ],
                 ),
                 # Registry-derived: the item list comes from pythontk's
@@ -1304,8 +1277,3 @@ class _TaskDefinitionsMixin:
                 "setChecked": False,
             },
         }
-
-    @property
-    def definitions(self) -> Dict[str, Dict[str, Any]]:
-        """Return all definitions combined for backward compatibility."""
-        return {**self.task_definitions, **self.check_definitions}

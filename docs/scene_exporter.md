@@ -79,7 +79,6 @@ Preset, Bake Range and Verify The Written File hide for USD.
 |:---|:---|:---|:---|
 | Output | FBX Preset | None | Maya's FBX export preset for the write, its tooltip listing what it decides; the option box opens the preset folder or edits the preset. None resets the FBX plug-in to its factory options, then pins what a deliverable needs (embedded media; a GLB's tangents) |
 | | Format | FBX | FBX, GLB, FBX + GLB, or USD |
-| | Units | OFF | The working unit the export runs in, switched back after the write; OFF keeps the scene's own. The delivery is the same size in any unit; the FBX's own unit is the preset's Units |
 | | Auto Set Workspace | on | Points the project and the working directory at the scene's own for the write, so the FBX plug-in finds its textures; both go back after |
 | Scope | Scope | All Scene Objects | All Scene Objects, All Visible Objects (animated visibility counts as visible), or Selected Objects Only |
 | | LODs | As Authored | As Authored, Most Detailed Only (LOD0 alone), or Generate Missing (a LOD group for each mesh that can take one) |
@@ -228,15 +227,21 @@ preview.
   names each line. The format is pythontk's
   [The data a deliverable carries](https://github.com/m3trik/pythontk/blob/main/pythontk/core_utils/engines/scene_export/DELIVERABLE_FORMAT.md),
   and [Scene data nodes](data_nodes.md) says where each record comes from.
+- **Each material's own maps.** A delivered file knows a map by its file name,
+  so where two folders hold different maps of one name, the second ships as a
+  copy named after its folder (`worn_rock_Normal.png`), or numbered where no
+  folder tells them apart; the log names each, and your files and paths stay as
+  they are. Tiled (UDIM) sets keep their names.
 - **The files the records name**: the FBX embeds the sounds its audio cues
   play, each on an audio layer of its take where the cue plays, and the maps its lightmap and shadow records name, under the names the
   records give them. A sound whose file is not found is named in the log and
   left out.
 - **GLB** is converted from the same FBX, so it carries the same takes, one
-  animation each, and the same cameras; it carries no light (the FBX keeps
-  them), each one left out named in the log. **USD** is written by Maya's USD exporter: the FBX preset,
+  animation each, the same cameras and the same lights, in glTF's own units (lux and candela); a light with a surface (an area light), which glTF cannot state, is named in the log. An export that wants no lights exports none (the FBX preset's Lights). In the FBX each light is then set from its statement (`FbxUtils.state_lights`), since Maya's FBX writer states a light's intensity alone: its exposure and color temperature reach the file, and a light whose intensity or color is keyed keeps the writer's numbers and is named in the log. **USD** is written by Maya's USD exporter: the FBX preset,
   the take split and the rig-helper pass do not apply to it, and the log says
-  so.
+  so. A rigid prop's joints are written as the hierarchy they are, its parts
+  under them, as the FBX has them; a skinned mesh keeps its skeleton, with
+  what hangs on a joint beside it.
 
 ## How the scene is protected
 
@@ -268,7 +273,7 @@ part of one: they belong to each export.
   same name overwrites.
 - Pick a preset from the list to load it. **Refresh** reloads the active one,
   dropping your edits, and an asterisk marks a preset you have changed since.
-- **⋯**: Rename, Open Folder, Delete.
+- **The menu button**: Rename, Open Folder, Delete.
 
 Presets are kept per user and per application (`mayatk/scene_exporter` under
 the user config folder, `%LOCALAPPDATA%\uitk` by default); Maya ships none.
@@ -282,6 +287,7 @@ one by hand, or have one written for you, see
 |:---|:---|:---|
 | FBX Preset | Maya's FBX export presets | JSON option presets; ships `default` and `game_asset` |
 | Rows only Maya has | Auto Set Workspace, Flatten Sheared Chains, Fix Mangled Names, Fix Orig Shapes (none has a Blender counterpart), Check For Default Materials (not yet in Blender), Verify The Written File | |
+| Units | No row: the delivery is the same size in any working unit, and the FBX's own unit is the FBX preset's | The unit the export runs in: the FBX scales by it, the USD states it |
 | Hierarchy vs Previous | Available | Shown, not yet available |
 | HDR Environment under All Visible Objects | Hidden (the visible set never holds the skydome) | Shown (it also drops a visible dome mesh) |
 | Presets folder | `mayatk/scene_exporter` | `blendertk/scene_exporter` |

@@ -128,6 +128,26 @@ class TestFindMaterial(unittest.TestCase):
         m.name = "Unrelated"
         self.assertIsNone(helpers.find_material("MAT_Body", [m]))
 
+    def test_two_equal_candidates_are_never_guessed(self):
+        """The first of two candidates was wired, silently (BACKLOG
+        2026-12-04): a tie at either rung is none, and the log names both."""
+        from unittest import mock
+
+        def named(*names):
+            mats = []
+            for name in names:
+                mat = _FakeMaterial()
+                mat.name = name
+                mats.append(mat)
+            return mats
+
+        for mats in (named("Steel_ncl1_1", "Steel_ncl1_2"), named("Steel", "Steel")):
+            with mock.patch.object(helpers, "log") as log:
+                self.assertIsNone(helpers.find_material("Steel", mats))
+            logged = " ".join(str(c.args[0]) for c in log.call_args_list)
+            self.assertIn(mats[1].name, logged)
+            self.assertTrue(logged.strip().startswith("SKIP"), "a warning in the panel log")
+
 
 class TestLoadManifest(unittest.TestCase):
     def test_missing_path_returns_empty(self):

@@ -149,6 +149,9 @@ import bpy
 # every mode comparison in this file would silently fail.
 FBX_PATH = r"__FBX_PATH__"
 OUT_FILE = r"__OUT_FILE__"
+# What the manifest is written to before it is renamed to OUT_FILE, its last step: a
+# Blender that dies part way through leaves no OUT_FILE, so the run fails.
+OUT_PART = r"__OUT_PART__"
 # Roots for blendertk + pythontk, resolved in the parent Maya. Blender ignores PYTHONPATH,
 # so without these nothing below can import.
 EXTRA_SYS_PATH = __EXTRA_SYS_PATH__
@@ -755,8 +758,9 @@ def write_return_manifest(packed, lighting, probe=None, cells=None):
         # file simply stays beside the maps.
         payload["probe"] = probe
     os.makedirs(os.path.dirname(OUT_FILE) or ".", exist_ok=True)
-    with open(OUT_FILE, "w", encoding="utf-8") as fh:
+    with open(OUT_PART, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2)
+    os.replace(OUT_PART, OUT_FILE)  # last: OUT_FILE exists once it is whole
     print(
         "Return manifest: %s (%d object(s), %d unique mesh(es))"
         % (OUT_FILE, len(objects), len(meshes))

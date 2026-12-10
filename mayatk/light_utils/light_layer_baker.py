@@ -217,10 +217,10 @@ class LightLayerBaker(ptk.LoggingMixin):
                     continue
                 plug = ArnoldBridge.authored_plug(f"{node}.{attr}")
                 owner, _, real = plug.partition(".")
-                entry = ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.get(
+                weight_attr = ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.get(
                     cmds.nodeType(owner)
                 )
-                if entry and entry[0] == real:
+                if weight_attr and weight_attr == real:
                     found[plug] = (owner, real, float(value))
         if len(found) != 1:
             return None

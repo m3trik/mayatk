@@ -7,7 +7,7 @@ under a name, so a project setup is one click away.
 
 Templates are managed from the **Preset** combo, the left one of the two under
 the Output Filename — **Refresh** (reload the active template) and **Save** icons,
-plus a **⋯** menu (Rename / Open Folder / Delete for your own templates). The FBX
+plus a **menu button** (Rename / Open Folder / Delete for your own templates). The FBX
 plug-in preset is a row of the **Settings** combo beside it (and a key inside the
 template).
 

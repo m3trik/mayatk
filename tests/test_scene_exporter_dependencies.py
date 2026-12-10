@@ -121,6 +121,78 @@ class TestSelfContainedFbx(_DeliveryCase):
         embedded = {row["name"]: row["bytes"] for row in ptk.FbxMedia.embedded(fbx)}
         self.assertEqual(embedded.get(os.path.basename(png)), os.path.getsize(png))
 
+    def test_two_maps_of_one_name_ship_under_two(self):
+        """A delivered file knows a map by its file name -- an FBX's media, a
+        USD's textures folder, the materials record -- so two folders' maps of
+        one name were one map in it, and a material wore the other's. Each has
+        a name of its own for the write, and the scene keeps its paths.
+        Added: 2026-12-07"""
+        import io
+        import zipfile
+
+        from PIL import Image
+
+        colors, nodes, cubes = {"Oak": (200, 60, 20), "Pine": (20, 90, 160)}, {}, []
+        for look, color in colors.items():
+            png = f"{self.images}/{look.lower()}/Wood_Base_color.png"
+            os.makedirs(os.path.dirname(png))
+            Image.new("RGB", (16, 16), color).save(png)
+            cube = cmds.polyCube(name=look)[0]
+            mat = cmds.shadingNode("lambert", asShader=True, name=f"{look}_mat")
+            sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True)
+            cmds.connectAttr(f"{mat}.outColor", f"{sg}.surfaceShader", force=True)
+            cmds.sets(cube, edit=True, forceElement=sg)
+            node = cmds.shadingNode("file", asTexture=True, name=f"{look}_file")
+            cmds.setAttr(f"{node}.fileTextureName", png, type="string")
+            cmds.connectAttr(f"{node}.outColor", f"{mat}.color", force=True)
+            cubes.append(cube)
+            nodes[node] = cmds.getAttr(f"{node}.fileTextureName")
+
+        def pixel(data):
+            with Image.open(io.BytesIO(data)) as image:
+                return image.convert("RGB").getpixel((4, 4))
+
+        wanted = {
+            "Oak_mat": ("Wood_Base_color.png", colors["Oak"]),
+            "Pine_mat": ("pine_Wood_Base_color.png", colors["Pine"]),
+        }
+        both = {"output_format": "fbx_glb", "texture_file_type": "png"}
+        for tasks in (both, {"optimize_textures": True}, {"output_format": "usd"}):
+            with self.subTest(**tasks):
+                name = "_".join(["wood", *map(str, tasks.values())])
+                ok, path = self._export(cubes, name, **tasks)
+                self.assertTrue(ok)
+                inside = os.path.join(self.out, f"{name}_media")
+                glb = os.path.join(self.out, f"{name}.glb")
+                if os.path.isfile(glb):
+                    worn = {}
+                    with ptk.MeshConvert.open_glb(glb) as edit:
+                        for material in edit.materials:
+                            image = edit.images[edit.base_color_image(material)]
+                            worn[material["name"]] = pixel(edit.image_bytes(image))
+                    self.assertEqual(worn, {m: c for m, (_f, c) in wanted.items()})
+                if tasks.get("output_format") == "usd":
+                    path = os.path.join(self.out, f"{name}.usdz")
+                    record = ptk.UsdDelivery.records(path)["materials"]
+                    with zipfile.ZipFile(path) as package:
+                        files = {os.path.basename(n): package.read(n) for n in package.namelist()}
+                else:
+                    record = ptk.FbxMedia.record(path, "materials")
+                    os.makedirs(inside)
+                    files = {}
+                    for file in ptk.FbxMedia.extract(path, inside, names=[f for f, _c in wanted.values()]):
+                        with open(os.path.join(inside, os.path.basename(file)), "rb") as fh:
+                            files[os.path.basename(file)] = fh.read()
+                    slots = {m["name"]: sorted(m["textures"].values()) for m in ptk.FbxFile.load(path).materials()}
+                    self.assertEqual(slots, {m: [f] for m, (f, _c) in wanted.items()})
+                read = {}
+                for material in record["materials"]:
+                    texture = material["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+                    uri = record["images"][record["textures"][texture]["source"]]["uri"]
+                    read[material["name"]] = (uri, pixel(files[uri]))
+                self.assertEqual(read, wanted)
+                self.assertEqual({n: cmds.getAttr(f"{n}.fileTextureName") for n in nodes}, nodes)
+
     def test_a_shot_that_only_fades_is_a_clip_with_the_data_node_off_too(self):
         """The node holds still over a take that moves nothing, so an importer
         makes a clip of it; off, the hold went with the node, and the gate

@@ -28,7 +28,7 @@ import re
 import math
 import logging
 import contextlib
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 try:
     import maya.cmds as cmds
@@ -39,6 +39,7 @@ import pythontk as ptk
 
 from mayatk.core_utils.plugins._plugins import Plugins
 from mayatk.core_utils.units import Units
+from mayatk.env_utils._usd_joint_trees import UsdJointTrees
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,8 @@ class UsdUtils(ptk.HelpMixin):
         "legacyMaterialScope": True,
         # Maya's primary set travels by NAME -- see INTERCHANGE_EXPORT_OPTIONS.
         "preserveUVSetNames": True,
+        # A value that never changes is a default -- see INTERCHANGE_EXPORT_OPTIONS.
+        "staticSingleSample": True,
     }
 
     #: The hand-off set every USD carrier composes from -- the Maya->Blender pull
@@ -141,6 +144,12 @@ class UsdUtils(ptk.HelpMixin):
         # is what every receiver keys on (Blender activates it, Maya gets it
         # back verbatim), the FBX route's spelling.
         "preserveUVSetNames": True,
+        # The sparse writer gives an attribute it samples whose value never
+        # changes ONE time sample and no default, and Maya's own import then
+        # assigns that mesh no UV set ("Unable to retrieve and assign data for
+        # UV set <map1>", measured 2026-12-09); stated as a default, every
+        # reader reads it.
+        "staticSingleSample": True,
     }
 
     #: The interchange set for a deliverable beside its scene: textures
@@ -231,7 +240,9 @@ class UsdUtils(ptk.HelpMixin):
         (``metersPerUnit`` 0.01, a meter scene's too: every value, skeleton
         and camera included, stays in one unit). Each light is then written
         as its ``LightStatement`` states it, in UsdLux's terms
-        (:meth:`_state_lights`).
+        (:meth:`_state_lights`). What hangs on a joint, which mayaUsd leaves
+        out, is written with it (:class:`UsdJointTrees`), and a mesh the
+        layer lacks all the same is named in a warning.
 
         Parameters:
             file_path: Destination path (``.usd`` appended when no USD
@@ -369,50 +380,46 @@ class UsdUtils(ptk.HelpMixin):
     ) -> str:
         """:meth:`export`'s write of *file_path* (a ``.usdz`` through a text
         layer), the scene already selected as it ships."""
-        # The lights the write carries, read before it: MtoA's chaser selects
+        # What the write carries, read before it: MtoA's chaser selects
         # its own options node on a session's first Arnold write.
         shipped = cmds.ls(selection=True, dag=True, long=True) if selection_only else None
-        if single_root and cls._skinned_roots(shipped, opts):
+        trees = UsdJointTrees(shipped, opts)
+        stem = os.path.splitext(os.path.basename(file_path))[0]
+        if single_root and cls._skinned_roots(shipped, opts, trees.rigid):
             # The one case the flag is worth its cost (``single_root``).
-            stem = os.path.splitext(os.path.basename(file_path))[0]
             opts = dict(opts, rootPrim=cls.sanitize_prim_name(stem), rootPrimType="xform")
-        if ext == ".usdz":
+        packaged = ext == ".usdz"
+        with ptk.TempArtifacts.scoped("mtk_usdz_export") as store:
             # Native mayaUSDExport has no self-contained usdz path; compose
             # the shared packager over a temp TEXT layer (its asset refs are
             # rewritten in-package). Geometry/material fidelity is identical —
             # only the container differs.
-            store = ptk.TempArtifacts("mtk_usdz_export", policy="scoped")
-            tmp_layer = store.path(extension=".usda")
-            try:
-                cls._maya_usd_export(tmp_layer, selection_only, opts, prune_static)
-                cls._drop_locator_shapes(tmp_layer, shipped, opts)
-                if material_names == "shader":
-                    cls.name_materials_after_shaders(tmp_layer)
-                cls._state_lights(tmp_layer, shipped, opts, file_path)
-                if single_root:  # named after the package, not the scratch layer
-                    cls.single_root(
-                        tmp_layer, os.path.splitext(os.path.basename(file_path))[0]
-                    )
-                result = ptk.UsdzPackager.from_layer(tmp_layer, file_path)
-            finally:
-                store.cleanup()
-            logger.info(f"Exported USDZ: {result}")
-            return result
-
-        cls._maya_usd_export(file_path, selection_only, opts, prune_static)
-        cls._drop_locator_shapes(file_path, shipped, opts)
-        if material_names == "shader":
-            cls.name_materials_after_shaders(file_path)
-        cls._state_lights(file_path, shipped, opts)
-        if single_root:
-            cls.single_root(file_path)
-        logger.info(f"Exported USD: {file_path}")
+            layer = store.path(extension=".usda") if packaged else file_path
+            with trees.as_transforms():
+                cls._maya_usd_export(layer, selection_only, opts, prune_static)
+            trees.add_riders(
+                layer,
+                lambda side: cls._maya_usd_export(side, True, opts, prune_static),
+                lambda node: cls._written_path(node, opts),
+            )
+            cls._name_missing(layer, trees, opts, file_path)
+            cls._drop_helpers(layer, shipped, opts, trees)
+            if material_names == "shader":
+                cls.name_materials_after_shaders(layer)
+            cls._state_lights(layer, shipped, opts, file_path, trees)
+            cls._state_objects(layer, shipped, opts, trees)
+            if single_root:  # named after the file, not the scratch layer
+                cls.single_root(layer, stem)
+            if packaged:
+                file_path = ptk.UsdzPackager.from_layer(layer, file_path)
+        logger.info(f"Exported {'USDZ' if packaged else 'USD'}: {file_path}")
         return file_path
 
     @staticmethod
-    def _skinned_roots(nodes: Optional[List[str]], opts: Dict[str, Any]) -> List[str]:
+    def _skinned_roots(nodes: Optional[List[str]], opts: Dict[str, Any], rigid: Iterable[str] = ()) -> List[str]:
         """The roots of the scene among those *nodes* stand under (None: all)
-        that are a joint or a skinned mesh, with *opts* writing skeletons:
+        that are a joint (but those of *rigid*, written as transforms) or a
+        skinned mesh, with *opts* writing skeletons:
         mayaUsd makes a prim above a skin its ``SkelRoot`` and refuses the
         whole export where there is none ("is a root prim, so it has no
         ancestors"), which a ``rootPrim`` of the type ``xform`` gives it
@@ -429,37 +436,86 @@ class UsdUtils(ptk.HelpMixin):
             history = cmds.listHistory(shapes, pruneDagObjects=True) if shapes else None
             return bool(history and cmds.ls(history, type="skinCluster"))
 
-        return [root for root in roots if cmds.nodeType(root) == "joint" or skinned(root)]
+        return [
+            root for root in roots if (cmds.nodeType(root) == "joint" and root not in rigid) or skinned(root)
+        ]
 
     @classmethod
-    def _drop_locator_shapes(cls, layer_path: str, nodes: Optional[List[str]], opts: Dict[str, Any]) -> None:
-        """Take the prim mayaUsd writes for a locator's shape out of the layer
-        at *layer_path*, for the locators of *nodes* (None: the scene).
+    def _drop_helpers(
+        cls, layer_path: str, nodes: Optional[List[str]], opts: Dict[str, Any], trees: UsdJointTrees
+    ) -> None:
+        """Take what mayaUsd writes of *nodes* (None: the scene) that is no
+        object of the scene out of the layer at *layer_path*: an empty prim,
+        under a pivot or a hinge, in each importer, where the scene's FBX has
+        none.
 
-        USD has no locator, so a shape that is not merged into its transform
-        (the transform has another child) is an ``Xform`` holding nothing: an
-        empty object under every pivot in each importer, where the scene's FBX
-        has none. Not mayaUsd's ``filterTypes``: it takes a type with those it
-        is the base of, and Arnold's lights are locators (measured on 0.30).
+        * A locator's shape. USD has no locator, so one that is not merged into
+          its transform (the transform has another child) is an ``Xform``
+          holding nothing. Not mayaUsd's ``filterTypes``: it takes a type with
+          those it is the base of, and Arnold's lights are locators (measured
+          on 0.30).
+        * A constraint or an IK effector, a transform under what it drives.
         """
         from pxr import Sdf
 
-        found = cmds.ls(*([nodes] if nodes is not None else []), type="locator", long=True) or []
-        shapes = [s for s in found if cmds.nodeType(s) == "locator"]
-        layer = Sdf.Layer.FindOrOpen(str(layer_path)) if shapes else None
+        given = [nodes] if nodes is not None else []
+        shapes = [s for s in cmds.ls(*given, type="locator", long=True) or [] if cmds.nodeType(s) == "locator"]
+        empty: List[str] = []
+        for transform in dict.fromkeys(s.rsplit("|", 1)[0] for s in shapes):
+            children = cmds.listRelatives(transform, children=True, fullPath=True) or []
+            if len(children) != 1 or not opts.get("mergeTransformAndShape", True):  # else the prim is the transform's own
+                empty.append(cls.light_prim_path(transform, opts, trees))
+        rig = [
+            cls.export_prim_path(node, opts, trees)
+            for node in cmds.ls(*given, type=UsdJointTrees.APPARATUS, long=True) or []
+        ]
+        layer = Sdf.Layer.FindOrOpen(str(layer_path)) if empty or rig else None
         if layer is None:
             return
         dropped = False
-        for transform in dict.fromkeys(s.rsplit("|", 1)[0] for s in shapes):
-            children = cmds.listRelatives(transform, children=True, fullPath=True) or []
-            if len(children) == 1 and opts.get("mergeTransformAndShape", True):
-                continue  # merged: the prim is the transform's own
-            spec = layer.GetPrimAtPath(cls.light_prim_path(transform, opts))
-            if spec and not spec.properties and not spec.nameChildren:
+        for path in empty + rig:
+            spec = layer.GetPrimAtPath(path)
+            if spec and not spec.nameChildren and (path in rig or not spec.properties):
                 del spec.nameParent.nameChildren[spec.name]
                 dropped = True
         if dropped:
             layer.Save()
+
+    @classmethod
+    def _state_objects(
+        cls, layer_path: str, nodes: Optional[List[str]], opts: Dict[str, Any], trees: UsdJointTrees
+    ) -> None:
+        """Keep each transform of *nodes* (None: the scene) and its shape one
+        object in the layer at *layer_path* (``ptk.UsdObjects``). mayaUsd writes
+        the shape as a prim of its own where the transform has another child:
+        made one again where that child was no part of the scene
+        (:meth:`_drop_helpers`), else the shape's prim says whose it is, which
+        :meth:`import_scene` and blendertk's read."""
+        given = [nodes] if nodes is not None else []
+        shapes = cmds.ls(*given, shapes=True, noIntermediate=True, long=True, allPaths=True) or []
+        written = [cls.export_prim_path(shape, opts, trees) for shape in shapes]
+        if opts.get("mergeTransformAndShape", True):
+            ptk.UsdObjects.fold(layer_path, written)
+        ptk.UsdObjects.mark(layer_path, written)
+
+    #: ``mayaUSDExport`` flags that leave something of the scene out, or write
+    #: it elsewhere than its DAG path says: what a layer lacks is then no news.
+    _PARTIAL_FLAGS = ("exportRoots", "filterTypes", "excludeExportTypes", "renderableOnly", "exportInstances")
+
+    @classmethod
+    def _name_missing(cls, layer_path: str, trees: UsdJointTrees, opts: Dict[str, Any], named: str) -> List[str]:
+        """Name in a warning each mesh the write of *trees* carried that the
+        layer at *layer_path*, shipped as *named*, has no prim for, and return
+        them: mayaUsd says nothing of what it leaves out."""
+        from pxr import Sdf
+
+        layer = None if any(opts.get(flag) for flag in cls._PARTIAL_FLAGS) else Sdf.Layer.FindOrOpen(str(layer_path))
+        if layer is None:
+            return []
+        lost = trees.missing(lambda node: bool(layer.GetPrimAtPath(cls._written_path(node, opts))))
+        if lost:
+            logger.warning(f"{named} lacks {len(lost)} mesh(es) of the scene: " + ptk.StrUtils.listed(lost))
+        return lost
 
     @classmethod
     def _state_lights(
@@ -467,21 +523,21 @@ class UsdUtils(ptk.HelpMixin):
         layer_path: str,
         nodes: Optional[List[str]],
         opts: Dict[str, Any],
-        named: Optional[str] = None,
+        named: str,
+        trees: UsdJointTrees,
     ) -> None:
         """:meth:`state_lights` on the layer :meth:`export` just wrote, for
         the lights the write carried (*nodes*: the selection as it shipped and
         the nodes under it; None, the whole scene), what it reports logged
-        once for the file (*named*: the file it ships as, a package's scratch
-        layer's). A pass that fails is logged and leaves the lights as mayaUsd
-        wrote them: the export stands.
+        once for the file (*named*: the file it ships as). A pass that fails
+        is logged and leaves the lights as mayaUsd wrote them: the export
+        stands.
         """
         excluded = opts.get("excludeExportTypes") or ()
         if "Lights" in ([excluded] if isinstance(excluded, str) else excluded):
             return
-        named = named or layer_path
         try:
-            notices = cls.state_lights(layer_path, nodes, opts) if nodes != [] else []
+            notices = cls.state_lights(layer_path, nodes, opts, trees) if nodes != [] else []
         except Exception as error:  # the export stands; its lights as mayaUsd wrote them
             logger.error(f"The lights of {named} were left as mayaUsd wrote them: {error}")
             return
@@ -494,6 +550,7 @@ class UsdUtils(ptk.HelpMixin):
         file_path: str,
         nodes: Optional[List[str]] = None,
         options: Optional[Dict[str, Any]] = None,
+        trees: Optional[UsdJointTrees] = None,
     ) -> List[str]:
         """Make each light of the USD layer at *file_path*, as mayaUsd wrote
         it, the light its ``LightStatement`` states (``ptk.UsdLightPass``),
@@ -526,6 +583,8 @@ class UsdUtils(ptk.HelpMixin):
             options: The ``mayaUSDExport`` options the layer was written with
                 (:attr:`_DEFAULT_EXPORT_OPTIONS` beneath them): where each prim
                 is, and the frames sampled.
+            trees: The write's joint trees, for a light that hangs on one
+                (:meth:`export_prim_path`).
 
         Returns:
             list: A sentence per light not stated, or stated with something to say.
@@ -545,7 +604,7 @@ class UsdUtils(ptk.HelpMixin):
         )
         entries = [
             ptk.LightTransfer.entry(
-                cls.light_prim_path(transform, opts).strip("/").split("/"),
+                cls.light_prim_path(transform, opts, trees).strip("/").split("/"),
                 statement,
                 samples=samples.get(transform),
             )
@@ -609,9 +668,7 @@ class UsdUtils(ptk.HelpMixin):
         animated = [
             t
             for t, statement in pairs
-            for s in (cmds.listRelatives(t, shapes=True, fullPath=True) or [])[:1]
-            if cmds.keyframe(s, query=True, name=True)
-            or cmds.listConnections(s, source=True, destination=False, type="expression")
+            if LightStatements._animated(t)
             or (statement["type"] in cls._SCALED_SIZES and scale_moves(t))
         ]
         if not animated:
@@ -631,30 +688,58 @@ class UsdUtils(ptk.HelpMixin):
         return {t: ptk.UsdLightPass.samples_of(by) for t, by in at.items() if by}
 
     @classmethod
-    def light_prim_path(
-        cls, transform: str, options: Optional[Dict[str, Any]] = None
+    def _written_path(cls, dag: str, opts: Dict[str, Any]) -> str:
+        """The prim mayaUsd writes the DAG path *dag* at: ``stripNamespaces``
+        drops each name's namespace; ``rootPrim`` (``parentScope``, its older
+        name) puts it under that prim."""
+        if opts.get("stripNamespaces"):
+            dag = "|".join(s.rsplit(":", 1)[-1] for s in dag.split("|"))
+        root = opts.get("rootPrim") or opts.get("parentScope")
+        return ("/" + cls.sanitize_prim_name(root.strip("/")) if root else "") + cls._prim_path(dag)
+
+    @classmethod
+    def joint_trees(
+        cls, nodes: Optional[List[str]] = None, options: Optional[Dict[str, Any]] = None
+    ) -> UsdJointTrees:
+        """The joint trees of a write of *nodes* (DAG paths, what is under them
+        listed too; None: the scene) with export *options*: what
+        :meth:`export_prim_path` is asked with, for more than one node."""
+        return UsdJointTrees(nodes, dict(cls._DEFAULT_EXPORT_OPTIONS, **(options or {})))
+
+    @classmethod
+    def export_prim_path(
+        cls, node: str, options: Optional[Dict[str, Any]] = None, trees: Optional[UsdJointTrees] = None
     ) -> str:
-        """The prim path mayaUsd (0.30) writes for the light under *transform*
-        (a full DAG path) with export *options* (over
-        :attr:`_DEFAULT_EXPORT_OPTIONS`): the transform's own, the shape
+        """The prim path :meth:`export` writes *node* (a full DAG path) at with
+        export *options* (over :attr:`_DEFAULT_EXPORT_OPTIONS`): its own, but
+        for what hangs on a skin's joint, which stands beside the skeleton
+        (:class:`UsdJointTrees`). *trees*: the write's (:meth:`joint_trees`),
+        by default those of a write of the whole scene. Mirror of blendertk's."""
+        opts = dict(cls._DEFAULT_EXPORT_OPTIONS, **(options or {}))
+        return cls._written_path((trees or cls.joint_trees(None, opts)).path(node), opts)
+
+    @classmethod
+    def light_prim_path(
+        cls, transform: str, options: Optional[Dict[str, Any]] = None, trees: Optional[UsdJointTrees] = None
+    ) -> str:
+        """The prim path of the light under *transform* (a full DAG path), as
+        mayaUsd (0.30) writes it with export *options* (over
+        :attr:`_DEFAULT_EXPORT_OPTIONS`): the transform's own
+        (:meth:`export_prim_path`, *trees* too), the shape
         merged into it, unless the transform has another child (then the
         shape is a prim of its own beneath it; an ``aiAreaLight``'s a typeless
         one, which the light pass types: measured on 0.30), or
-        ``mergeTransformAndShape`` is off. ``stripNamespaces`` drops each
-        name's namespace; ``rootPrim`` (``parentScope``, its older name) puts
-        it under that prim. What a
-        light is keyed by wherever a layer mayaUsd writes is read: the light
-        pass (:meth:`state_lights`) and a bridge's sidecar."""
+        ``mergeTransformAndShape`` is off. What the light pass
+        (:meth:`state_lights`) finds each light by; a reader finds it at its
+        object's own prim (:meth:`import_scene`), so a bridge's sidecar names
+        that."""
         opts = dict(cls._DEFAULT_EXPORT_OPTIONS, **(options or {}))
         children = cmds.listRelatives(transform, children=True, fullPath=True) or []
         dag = transform
         if len(children) != 1 or not opts.get("mergeTransformAndShape", True):
             shapes = cmds.listRelatives(transform, shapes=True, fullPath=True, noIntermediate=True) or []
             dag = shapes[0] if shapes else transform
-        if opts.get("stripNamespaces"):
-            dag = "|".join(s.rsplit(":", 1)[-1] for s in dag.split("|"))
-        root = opts.get("rootPrim") or opts.get("parentScope")
-        return ("/" + cls.sanitize_prim_name(root.strip("/")) if root else "") + cls._prim_path(dag)
+        return cls.export_prim_path(dag, opts, trees)
 
     @classmethod
     def name_materials_after_shaders(
@@ -763,13 +848,11 @@ class UsdUtils(ptk.HelpMixin):
         return len(moves)
 
     #: ``mayaUSDExport`` flags that put prims somewhere other than their DAG path,
-    #: sample other than every whole frame, hide what moves from the one-frame
-    #: pass, or run caller code once per pass. The sampled export
-    #: (:meth:`_sampled_export`) finds prims BY DAG path, resamples whole frames
-    #: and reads motion off the one-frame pass's samples (``staticSingleSample``
-    #: writes each lone sample as a default: an expression-driven subtree then
-    #: read as static and shipped frozen), and it runs two passes (a callback
-    #: would run twice), so any of these sends an export through one plain pass.
+    #: sample other than every whole frame, or run caller code once per pass. The
+    #: sampled export (:meth:`_sampled_export`) finds prims BY DAG path, resamples
+    #: whole frames, and runs two passes (a callback would run twice), so any of
+    #: these sends an export through one plain pass. ``staticSingleSample`` is
+    #: not one: it is held back from both passes and applied to the merge.
     _UNSPLIT_FLAGS = (
         "exportRoots",
         "rootPrim",
@@ -780,7 +863,6 @@ class UsdUtils(ptk.HelpMixin):
         "exportInstances",
         "frameStride",
         "frameSample",
-        "staticSingleSample",
         "melPerFrameCallback",
         "melPostCallback",
         "pythonPerFrameCallback",
@@ -859,7 +941,7 @@ class UsdUtils(ptk.HelpMixin):
         opts: Dict[str, Any],
         prune_static: bool = False,
     ) -> bool:
-        """Write *file_path* as one sampled ``mayaUSDExport`` pass would, in three
+        """Write *file_path* as one sampled ``mayaUSDExport`` pass would, in these
         steps; ``False`` (nothing proven, *file_path* to be overwritten) whenever
         the result cannot be shown to be that pass's.
 
@@ -871,6 +953,11 @@ class UsdUtils(ptk.HelpMixin):
            and the prims whose visibility mayaUsd samples resampled here
            (:meth:`_animated_visibility`) -- :meth:`_merge_samples`, which also
            holds every check.
+        4. With ``staticSingleSample`` asked, each lone sample of the merge
+           written as its default (``ptk.UsdLayers.hold_lone_samples``): the
+           flag is held back from both passes, since in the one-frame pass every
+           sample is lone and it would hide what moves (an expression-driven
+           subtree then read as static and shipped frozen).
 
         Measured on a production module (4742 frames, 5775 prims): 776-944 s in
         one pass, 638 s with visibility apart, 198 s with *prune_static* too
@@ -931,7 +1018,8 @@ class UsdUtils(ptk.HelpMixin):
         out of the sampled pass (the caller puts them back)."""
         from pxr import Sdf
 
-        cls._mayausd(reference, selection_only, opts, frameRange=(frames[0],) * 2)
+        lone = {"staticSingleSample": False} if "staticSingleSample" in opts else {}
+        cls._mayausd(reference, selection_only, opts, frameRange=(frames[0],) * 2, **lone)
         ref = Sdf.Layer.FindOrOpen(reference)
         scope = cls._export_scope() if selection_only else None
         writers: Dict[str, List[str]] = {}
@@ -947,7 +1035,7 @@ class UsdUtils(ptk.HelpMixin):
                     cmds.setAttr(f"{node}.intermediateObject", True)
                 except RuntimeError:
                     flipped.pop(node, None)  # locked or connected: it stays in
-        cls._mayausd(file_path, selection_only, opts, exportVisibility=False)
+        cls._mayausd(file_path, selection_only, opts, exportVisibility=False, **lone)
         for node, value in list(flipped.items()) if flipped else []:
             cmds.setAttr(f"{node}.intermediateObject", value)
             del flipped[node]
@@ -961,6 +1049,8 @@ class UsdUtils(ptk.HelpMixin):
         sampled.TransferContent(merged)
         sampled.startTimeCode, sampled.endTimeCode = times
         sampled.Save()
+        if opts.get("staticSingleSample"):
+            ptk.UsdLayers.hold_lone_samples(file_path)
         logger.info(
             f"USD: sampled {len(frames)} frame(s) in a split export"
             + (f", {len(writers)} visibility track(s) resampled" if writers else "")
@@ -1102,7 +1192,9 @@ class UsdUtils(ptk.HelpMixin):
         the prim is a shape merged into it, and it is sampled when either plug is
         animated by ``UsdMayaUtil::isPlugAnimated`` -- ``MAnimUtil`` on the plug
         or on the node driving it (so an expression drives nothing, and a flat
-        curve still does). A joint writes none (the skeleton writer). Merged or
+        curve still does). A skeleton's joints write none, and what hangs on them
+        is not in this write (:class:`UsdJointTrees`); a joint written as a
+        transform writes its own. Merged or
         not is read off *layer*: an unmerged shape keeps a prim of its own.
 
         Proven on mayaUsd 0.30.0 only, and a missed prim whose first value equals
@@ -1124,10 +1216,12 @@ class UsdUtils(ptk.HelpMixin):
         if scope is not None:
             nodes = [n for n in nodes if n in scope]
         shapes = set(cmds.ls(nodes, shapes=True, long=True) or [])
-        joints = set(cmds.ls(nodes, type="joint", long=True) or [])
+        joints = cmds.ls(nodes, type="joint", long=True) or []
+        specs = {j: layer.GetPrimAtPath(cls._prim_path(j)) for j in joints}
+        skeletons = tuple(j + "|" for j, spec in specs.items() if spec and spec.typeName == "Skeleton")
         writers: Dict[str, set] = {}
         for node in nodes:
-            if node in joints:
+            if skeletons and (node + "|").startswith(skeletons):
                 continue
             selection = om.MSelectionList()
             selection.add(node)
@@ -1826,6 +1920,89 @@ class UsdUtils(ptk.HelpMixin):
             logger.info(f"Skinning method restored on {applied} skinCluster(s).")
         return applied
 
+    @staticmethod
+    def _hide_shapes(nodes: List[str], usd_path: str) -> List[str]:
+        """Hide the shape alone of each object among the imported *nodes* whose
+        data the stage at *usd_path* hides and whose children it does not, keyed
+        where the stage samples it: the import read the two as one prim
+        (``ptk.UsdObjects.joined``), whose visibility is the object's. Returns
+        the shapes. Matched by path, as :meth:`apply_skinning_methods`."""
+        from pxr import Usd, UsdGeom
+
+        pairs = ptk.UsdObjects.pairs(usd_path, hidden=True)
+        stage = Usd.Stage.Open(str(usd_path))
+        to_frames = ptk.VidUtils.get_frame_rate(cmds.currentUnit(query=True, time=True)) / stage.GetTimeCodesPerSecond()
+        own = {}
+        for path, data in pairs.items():
+            attr = UsdGeom.Imageable(stage.GetPrimAtPath(data)).GetVisibilityAttr()
+            times = attr.GetTimeSamples()
+            states = [(t, attr.Get(t) != UsdGeom.Tokens.invisible) for t in times]
+            if not times and attr.Get() == UsdGeom.Tokens.invisible:
+                states = [(None, False)]
+            if any(not shown for _time, shown in states):
+                own[tuple(p for p in path.split("/") if p)] = states
+        hidden = []
+        for shape in (cmds.ls(nodes, shapes=True, long=True, noIntermediate=True) or []) if own else []:
+            parts = [p.rpartition(":")[2] for p in shape.split("|") if p]
+            states = own.get(tuple(parts[:-1]))
+            if not states:
+                continue
+            for time, shown in states:
+                if time is None:
+                    cmds.setAttr(f"{shape}.visibility", shown)
+                else:
+                    cmds.setKeyframe(shape, attribute="visibility", time=time * to_frames, value=shown, outTangentType="step")
+            hidden.append(shape)
+        return hidden
+
+    @staticmethod
+    def _fold_skel_roots(nodes: List[str], usd_path: str) -> List[str]:
+        """Make one transform of each object among the imported *nodes* that the
+        stage at *usd_path* states as a ``SkelRoot`` over its data
+        (``ptk.UsdObjects.skel_pairs``: Blender writes an object with shape keys so),
+        which the import read as a group over its mesh: the data's shapes go under
+        the object's transform, renamed after it, and the data's transform goes, where
+        it places nothing (``Matrices.places_nothing``) and holds, keys, hides and
+        carries nothing else. Its blend shape plays on: the deformer is the shape's.
+        Returns *nodes* as they then are. Matched by path, as :meth:`_hide_shapes`."""
+        from mayatk.core_utils._core_utils import CoreUtils
+        from mayatk.xform_utils.matrices import Matrices
+
+        data = {tuple(p for p in path.split("/") if p) for path in ptk.UsdObjects.skel_pairs(usd_path).values()}
+        if not data or not nodes:
+            return nodes
+        handles = CoreUtils.node_handles(nodes)
+        folded = 0
+        for node in cmds.ls(nodes, type="transform", long=True) or []:
+            if tuple(p.rpartition(":")[2] for p in node.split("|") if p) not in data:
+                continue
+            above = cmds.listRelatives(node, parent=True, fullPath=True)
+            shapes = cmds.listRelatives(node, shapes=True, fullPath=True) or []
+            if (
+                not above
+                or not shapes
+                or len(cmds.listRelatives(node, children=True, fullPath=True) or []) != len(shapes)
+                or not Matrices.places_nothing(node)
+                or cmds.listConnections(node, source=True, destination=False, type="animCurve")
+                or not cmds.getAttr(f"{node}.visibility")
+                or cmds.listAttr(node, userDefined=True)
+            ):
+                continue
+            own, held = above[0].rpartition("|")[2], node.rpartition("|")[2]
+            moving = CoreUtils.node_handles(shapes)
+            for shape in shapes:
+                cmds.parent(shape, above[0], shape=True, relative=True)
+            for moved in CoreUtils.resolve_handles(moving):
+                name = moved.rpartition("|")[2]
+                if name.startswith(held):  # its object's name now: Cube_001Shape -> shapedShape
+                    cmds.rename(moved, own + name[len(held):])
+            cmds.delete(node)
+            folded += 1
+        if not folded:
+            return nodes
+        logger.debug(f"Folded {folded} skeleton root(s) and the mesh in each into one transform.")
+        return CoreUtils.resolve_handles(handles)
+
     @classmethod
     def stage_conform(cls, usd_path: str) -> Optional[Tuple[float, float]]:
         """``(scale, rotate_x)`` that brings *usd_path*'s stage into this scene's
@@ -2055,7 +2232,10 @@ class UsdUtils(ptk.HelpMixin):
         USD interpolates between its samples (:meth:`_linear_key_defaults`);
         the session's default tangents are put back. A package's (``.usdz``)
         textures are written out for the file nodes that name them
-        (:meth:`_package_texture_options`). Then what a reader says of the
+        (:meth:`_package_texture_options`). A mesh with blend shapes keeps
+        them and gets no joint (``ptk.UsdJoints.blend_shapes_alone``), and an
+        object written as a ``SkelRoot`` over it comes in as one transform
+        (:meth:`_fold_skel_roots`). Then what a reader says of the
         file (``ptk.UsdDelivery.report``), as :meth:`FbxUtils.import_scene`
         says it: each record its note names and it lacks, or records with no
         note, a warning; a plain stage at DEBUG.
@@ -2131,7 +2311,12 @@ class UsdUtils(ptk.HelpMixin):
         expanded = ptk.UsdLayers.expand_lod_variants(usd_path)
         if expanded:
             usd_path = expanded.replace("\\", "/")
-        source, skin_methods = cls.dq_safe_source(usd_path)
+        # A mesh's blend shapes come with no skeleton USD carries them on; the
+        # SkelRoot stays, as mayaUsd reads blend shapes under one alone.
+        shaped = (ptk.UsdJoints.blend_shapes_alone(usd_path) or usd_path).replace("\\", "/")
+        # An object with children is two prims there, its data under it: read as one.
+        joined = ptk.UsdObjects.joined(shaped, hidden=True)
+        source, skin_methods = cls.dq_safe_source((joined or shaped).replace("\\", "/"))
 
         from mayatk.core_utils._core_utils import CoreUtils
 
@@ -2185,6 +2370,11 @@ class UsdUtils(ptk.HelpMixin):
                     "skins bind classicLinear."
                 )
             cls.apply_skinning_methods(new_nodes, skin_methods)
+            if joined:
+                cls._hide_shapes(new_nodes, shaped)
+            # An object written as a SkelRoot over its mesh (blend shapes) stays two
+            # prims for the read, mayaUsd applying them under one alone: one here.
+            new_nodes = cls._fold_skel_roots(new_nodes, shaped)
             to_conform = cls.stage_conform(usd_path) if conform and new_nodes else None
             if to_conform:
                 # Taken before the group re-parents the roots: the DAG paths the

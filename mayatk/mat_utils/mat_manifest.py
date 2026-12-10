@@ -533,6 +533,8 @@ class MatManifest(ptk.HelpMixin):
         slot = slot_of("normal" if channel == "bump" else channel)  # a height map is the normal input's
         if turn not in cls._TURNS:
             return False
+        if channel == "bump" and slot and (node_type, slot[0]) in ShaderAttributeMap.TANGENT_NORMAL_INPUTS:
+            return False  # it takes a tangent-space normal, never a height
         if not slot:
             under = slot_of(cls._multiplied_into(channel))
             return bool(under) and not cls._binds_an_image(node_type, under[0])
@@ -619,6 +621,8 @@ class MatManifest(ptk.HelpMixin):
             built = ShaderAttributeMap.multiply_into(mat, under_it[0], source)
             return None if built else cls._refused(before, f"'{mat}.{under_it[0]}' did not take it")
         attr, declared = slot
+        if channel == "bump" and (node_type, attr) in ShaderAttributeMap.TANGENT_NORMAL_INPUTS:
+            return f"this {node_type}'s normal input takes a tangent-space normal, never a height{takers}"
 
         if cls._binds_an_image(node_type, attr):
             if not cls._takes_whole(channel, output, inverted):

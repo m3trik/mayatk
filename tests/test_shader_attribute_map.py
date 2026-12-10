@@ -291,15 +291,21 @@ class TestReadConstant(MayaTkTestCase):
         ):
             self.assertAlmostEqual(got, want, places=5)
 
-    def test_a_luminance_gate_opens_the_colour_without_scaling_it(self):
-        """openPBR's luminance is in nits, not a 0-1 scale: it gates."""
+    def test_a_luminance_scales_the_color_as_the_weight_it_renders_at(self):
+        """openPBR's luminance is in nits, and Arnold renders 1000 of them as a
+        Standard Surface's emission weight of 1 (``VALUE_SCALES``). Bug: it
+        was read as a gate, on at any luminance, so a fixture dimmed to 200
+        nits shipped at full glow. Fixed: 2026-12-09"""
         opbr = self._shader("openPBRSurface")
-        cmds.setAttr(f"{opbr}.emissionLuminance", 1000.0)
+        cmds.setAttr(f"{opbr}.emissionLuminance", 200.0)
         cmds.setAttr(f"{opbr}.emissionColor", 1.0, 0.5, 0.0, type="double3")
+        self.assertAlmostEqual(ShaderAttributeMap.emission_weight(opbr), 0.2, places=6)
         for got, want in zip(
-            ShaderAttributeMap.read_constant(opbr, "emission"), (1.0, 0.5, 0.0)
+            ShaderAttributeMap.read_constant(opbr, "emission"), (0.2, 0.1, 0.0)
         ):
             self.assertAlmostEqual(got, want, places=5)
+        cmds.setAttr(f"{opbr}.emissionLuminance", 2000.0)
+        self.assertAlmostEqual(ShaderAttributeMap.emission_weight(opbr), 2.0, places=6)
 
     def test_emission_weight_reads_only_the_types_own_scalar(self):
         """An explicit table, never a guessed attribute name: a type it does not

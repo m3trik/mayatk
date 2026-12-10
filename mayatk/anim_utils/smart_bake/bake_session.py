@@ -147,10 +147,10 @@ class _BakeSessionStoreInternal(object):
         Maya inserts a unitConversion whenever a unitless output meets a
         unit-typed (linear/angular) input, and sizes it from the working unit
         **at connect time** — which a restore has no reason to share with the
-        moment the connection was authored. The scene exporter's
-        ``set_linear_unit`` task makes that gap routine: it is staged, so its
-        revert fires at the END of the run and every restore in between lands
-        under the export's unit. Reconnecting a rig's
+        moment the connection was authored: a rig authored in centimeters in
+        a scene now worked in meters (the scene exporter's retired
+        ``set_linear_unit`` task once made that gap routine, its revert
+        staged to the END of the run). Reconnecting a rig's
         ``multiplyDivide.outputX -> transform.translateY`` link under meters
         then yields cf=100 where the scene had a direct connection, scaling
         that channel by 100 permanently once the scene is saved.

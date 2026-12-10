@@ -5,17 +5,16 @@ Workflow / integration tests for mayatk.mat_utils.mat_updater
 
 Covers gaps not exercised by test_material_updater.py:
 - aiStandardSurface and multi-material flows
-- texture_cache reuse across materials
+- one set for materials that read the same files
 - IGNORED_ENV_SETS filtering
-- common-root subset merge across processed sets
+- a material's maps are one set, whatever their base names
 - run_factory=False (skip factory) path
 - empty / unsupported materials early return
-- prepare_maps error paths (batch and per-material)
+- prepare_maps error paths
 - transfer_mode = copy / move / none
-- globally_moved_files dedup across materials sharing textures
+- a texture two materials share is moved once
 - MAYA_LOCATION system-file filter
-- move_file failure -> files_to_keep fallback
-- copy_file shutil fallback
+- move_file failure -> the file stays where it is
 - EnvUtils.get_env_info raising
 - disconnect_associated_attributes (standardSurface, StingrayPBS, dry-run, indirect driver)
 - update_network filter_redundant_maps + connection-error swallow
@@ -58,6 +57,11 @@ def _make_png(path: str, size: int = 4) -> str:
 
 def _short(node) -> str:
     return str(node).split("|")[-1].split(":")[-1]
+
+
+def _made(*files):
+    """A stand-in ``prepare_maps``: every set it is handed comes back as *files*."""
+    return lambda sets, **_config: {key: list(files) for key in sets}
 
 
 # ---------------------------------------------------------------------------
@@ -140,7 +144,7 @@ class TestPrepareMapsErrorPaths(MayaTkTestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     @patch("pythontk.MapFactory.prepare_maps", side_effect=RuntimeError("boom"))
-    def test_batch_and_per_material_error_swallowed(self, _mock):
+    def test_an_error_is_swallowed(self, _mock):
         # Should not raise; results should still be a dict (empty body is fine)
         results = MatUpdater.update_materials(materials=[self.mat], verbose=False)
         self.assertIsInstance(results, dict)
@@ -171,7 +175,7 @@ class TestEnvInfoRaises(MayaTkTestCase):
         side_effect=RuntimeError("no project"),
     )
     def test_env_info_raise_does_not_crash(self, _env, mock_prepare):
-        mock_prepare.return_value = [self.tex]
+        mock_prepare.side_effect = _made(self.tex)
         # Relative path triggers the env_info lookup, which raises
         results = MatUpdater.update_materials(
             materials=[self.mat],
@@ -182,12 +186,12 @@ class TestEnvInfoRaises(MayaTkTestCase):
 
 
 # ---------------------------------------------------------------------------
-# Texture cache & multi-set logic
+# A material's set
 # ---------------------------------------------------------------------------
 
 
-class TestTextureCacheReuse(MayaTkTestCase):
-    """Two materials with the same textures should share the cache after first call."""
+class TestOneSetForTheSameFiles(MayaTkTestCase):
+    """Two materials with the same textures are one set, converted once."""
 
     def setUp(self):
         super().setUp()
@@ -208,31 +212,19 @@ class TestTextureCacheReuse(MayaTkTestCase):
         super().tearDown()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    @patch("pythontk.MapFactory.group_textures_by_set")
     @patch("pythontk.MapFactory.prepare_maps")
-    def test_cache_reused_when_set_unknown(self, mock_prepare, mock_group):
-        """If batch lookup misses (no matching set), per-material call caches.
-
-        Second material with same files should hit cache, not re-call prepare_maps.
-        """
-        # Batch call returns dict keyed by NAME_A; local-set lookup returns NAME_B
-        # so batch_success stays False and the per-material reprocess path runs.
-        # On the second material with the same files, the cache must short-circuit.
-        mock_group.return_value = {"local_name_b": [self.tex]}
-        mock_prepare.side_effect = [
-            {"batch_name_a": [self.tex]},  # batch call (keys won't match local set)
-            [self.tex],  # first per-material reprocess
-            # if cache fails, a 3rd call would happen and StopIteration would raise
-        ]
-        MatUpdater.update_materials(
+    def test_the_factory_is_handed_the_files_once(self, mock_prepare):
+        mock_prepare.side_effect = _made(self.tex)
+        results = MatUpdater.update_materials(
             materials=[self.mat_a, self.mat_b], config={"convert": True}, verbose=False
         )
-        # 1 batch + 1 per-material reprocess for first material; second hits cache
-        self.assertEqual(mock_prepare.call_count, 2)
+        self.assertEqual(mock_prepare.call_count, 1)
+        self.assertEqual(len(mock_prepare.call_args.args[0]), 1)
+        self.assertEqual(set(results), {_short(self.mat_a), _short(self.mat_b)})
 
 
 class TestIgnoredEnvSets(MayaTkTestCase):
-    """Environment cube/LUT sets should be filtered out before set-count logic."""
+    """The environment cubes and LUTs a shader brings are not part of its set."""
 
     def setUp(self):
         super().setUp()
@@ -257,29 +249,19 @@ class TestIgnoredEnvSets(MayaTkTestCase):
         super().tearDown()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    @patch("pythontk.MapFactory.group_textures_by_set")
     @patch("pythontk.MapFactory.prepare_maps")
-    def test_env_set_filtered_from_local_sets(self, mock_prepare, mock_group):
-        """ibl_brdf_lut should be filtered, leaving 1 set so batch lookup succeeds."""
-        # Batch processing returns processed set keyed by base name "asset"
-        mock_prepare.return_value = {"asset": [self.color]}
-        # Group returns 2 sets: "asset" and "ibl_brdf_lut"
-        mock_group.return_value = {
-            "asset": [self.color],
-            "ibl_brdf_lut": [self.ibl],
-        }
-
+    def test_an_environment_map_is_not_converted(self, mock_prepare):
+        mock_prepare.side_effect = _made(self.color)
         results = MatUpdater.update_materials(
             materials=[self.mat], config={"convert": True}, verbose=False
         )
-        # Should only call prepare_maps once (batch); env-set filtered means
-        # local_sets has length 1, batch_success=True, no per-material reprocess.
-        self.assertEqual(mock_prepare.call_count, 1)
+        ((files,),) = [mock_prepare.call_args.args[0].values()]
+        self.assertEqual([os.path.basename(f) for f in files], ["asset_BaseColor.png"])
         self.assertIn(_short(self.mat), results)
 
 
-class TestSubsetRootMerge(MayaTkTestCase):
-    """When all set names share a common root, merge into root set."""
+class TestAMaterialIsOneSet(MayaTkTestCase):
+    """A material's maps are one set, whatever base names they go by."""
 
     def setUp(self):
         super().setUp()
@@ -304,21 +286,17 @@ class TestSubsetRootMerge(MayaTkTestCase):
         super().tearDown()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    @patch("pythontk.MapFactory.group_textures_by_set")
     @patch("pythontk.MapFactory.prepare_maps")
-    def test_common_root_merge(self, mock_prepare, mock_group):
-        # processed_sets keyed by root only
-        mock_prepare.return_value = {"asset": [self.f1, self.f2]}
-        # group returns two non-env sets where the longer starts with the shorter
-        mock_group.return_value = {
-            "asset": [self.f1],
-            "asset_curvature": [self.f2],
-        }
+    def test_two_base_names_are_handed_over_together(self, mock_prepare):
+        mock_prepare.side_effect = _made(self.f1, self.f2)
         results = MatUpdater.update_materials(
             materials=[self.mat], config={"convert": True}, verbose=False
         )
-        # Should batch successfully via subset merge -> only 1 prepare_maps call
-        self.assertEqual(mock_prepare.call_count, 1)
+        ((files,),) = [mock_prepare.call_args.args[0].values()]
+        self.assertEqual(
+            [os.path.basename(f) for f in files],
+            [os.path.basename(f) for f in (self.f1, self.f2)],
+        )
         self.assertIn(_short(self.mat), results)
 
 
@@ -358,8 +336,8 @@ class TestTransferModes(MayaTkTestCase):
     ):
         """transfer_mode='copy': source -> copy_file; generated -> move_file."""
         # Returned files include the source AND a new generated file
-        mock_prepare.return_value = [self.src, self.gen]
-        mock_move.return_value = [os.path.join(self.out_dir, "color_GENERATED.png")]
+        mock_prepare.side_effect = _made(self.src, self.gen)
+        mock_move.return_value = os.path.join(self.out_dir, "color_GENERATED.png")
         mock_copy.return_value = os.path.join(self.out_dir, "color.png")
 
         MatUpdater.update_materials(
@@ -374,19 +352,13 @@ class TestTransferModes(MayaTkTestCase):
         self.assertIn(self.src, copy_args)
 
         # Generated file should have been MOVED
-        self.assertTrue(mock_move.called)
-        moved_files = mock_move.call_args.args[0]
-        self.assertIn(self.gen, moved_files)
-        self.assertNotIn(self.src, moved_files)
+        self.assertEqual([c.args[0] for c in mock_move.call_args_list], [self.gen])
 
     @patch("pythontk.MapFactory.prepare_maps")
     @patch("pythontk.FileUtils.move_file")
     def test_move_mode_moves_everything(self, mock_move, mock_prepare):
-        mock_prepare.return_value = [self.src, self.gen]
-        mock_move.return_value = [
-            os.path.join(self.out_dir, "color.png"),
-            os.path.join(self.out_dir, "color_GENERATED.png"),
-        ]
+        mock_prepare.side_effect = _made(self.src, self.gen)
+        mock_move.side_effect = lambda path, folder, new_name: os.path.join(folder, new_name)
 
         MatUpdater.update_materials(
             materials=[self.mat],
@@ -394,9 +366,9 @@ class TestTransferModes(MayaTkTestCase):
             verbose=False,
         )
 
-        moved_files = mock_move.call_args.args[0]
-        self.assertIn(self.src, moved_files)
-        self.assertIn(self.gen, moved_files)
+        self.assertEqual(
+            [c.args[0] for c in mock_move.call_args_list], [self.src, self.gen]
+        )
 
 
 class TestGloballyMovedDedup(MayaTkTestCase):
@@ -429,8 +401,8 @@ class TestGloballyMovedDedup(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps")
     @patch("pythontk.FileUtils.move_file")
     def test_shared_texture_moved_once(self, mock_move, mock_prepare):
-        mock_prepare.return_value = [self.shared]
-        mock_move.return_value = [os.path.join(self.out_dir, "shared_BaseColor.png")]
+        mock_prepare.side_effect = _made(self.shared)
+        mock_move.return_value = os.path.join(self.out_dir, "shared_BaseColor.png")
 
         MatUpdater.update_materials(
             materials=[self.mat_a, self.mat_b],
@@ -438,19 +410,7 @@ class TestGloballyMovedDedup(MayaTkTestCase):
             verbose=False,
         )
 
-        # Aggregate every file that move_file was asked to move
-        all_moved = []
-        for c in mock_move.call_args_list:
-            arg = c.args[0]
-            if isinstance(arg, list):
-                all_moved.extend(arg)
-            else:
-                all_moved.append(arg)
-        self.assertEqual(
-            all_moved.count(self.shared),
-            1,
-            f"Shared texture should be moved exactly once, got {all_moved}",
-        )
+        self.assertEqual([c.args[0] for c in mock_move.call_args_list], [self.shared])
 
 
 class TestMayaLocationFilter(MayaTkTestCase):
@@ -485,8 +445,8 @@ class TestMayaLocationFilter(MayaTkTestCase):
             self.skipTest("MAYA_LOCATION is not set")
         sys_tex = os.path.join(maya_loc, "presets", "fake_sys_tex.png")
         # Don't actually create it under Maya — just hand the path to prepare_maps.
-        mock_prepare.return_value = [self.user_tex, sys_tex]
-        mock_move.return_value = [os.path.join(self.out_dir, "user.png")]
+        mock_prepare.side_effect = _made(self.user_tex, sys_tex)
+        mock_move.return_value = os.path.join(self.out_dir, "user.png")
 
         MatUpdater.update_materials(
             materials=[self.mat],
@@ -495,9 +455,7 @@ class TestMayaLocationFilter(MayaTkTestCase):
         )
 
         # The system file should never be passed to move_file
-        if mock_move.called:
-            moved = mock_move.call_args.args[0]
-            self.assertNotIn(sys_tex, moved)
+        self.assertNotIn(sys_tex, [c.args[0] for c in mock_move.call_args_list])
 
 
 class TestMoveFailureFallback(MayaTkTestCase):
@@ -525,7 +483,7 @@ class TestMoveFailureFallback(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps")
     @patch("pythontk.FileUtils.move_file", side_effect=OSError("permission denied"))
     def test_move_failure_does_not_raise(self, _mock_move, mock_prepare):
-        mock_prepare.return_value = [self.tex]
+        mock_prepare.side_effect = _made(self.tex)
         results = MatUpdater.update_materials(
             materials=[self.mat],
             config={"move_to_folder": self.out_dir, "transfer_mode": "move"},
@@ -802,7 +760,7 @@ class TestAiStandardSurface(MayaTkTestCase):
         the old paths. Arnold shaders are ``ArnoldBridge``'s alone (generated
         bridges, which is why it excludes them from its own material queries).
         """
-        mock_prepare.return_value = [self.tex]
+        mock_prepare.side_effect = _made(self.tex)
         results = MatUpdater.update_materials(materials=None, verbose=False)
         self.assertNotIn(_short(self.mat), results)
         self.assertNotIn("aiStandardSurface", MatUpdater.CONNECTORS)

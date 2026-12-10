@@ -809,6 +809,11 @@ class SceneExporter(ptk.SceneExporterBase):
                     # the GLB is converted from this file, one animation per
                     # take, a GLB-only run's intermediate included.
                     self.task_manager.ship_declared_takes(fbx_write_path)
+                    # Each light as its statement, before the GLB reads the
+                    # file: the FBX, its GLB and a USD state one light
+                    # (mirror of blendertk). The write's own nodes, so a light
+                    # left out of it is never joined by its name.
+                    FbxUtils.state_lights(fbx_write_path, shipped, logger=self.logger)
                 export_succeeded = True
 
                 # GLB conversion. For GLB-only, convert the temp FBX then move the
@@ -1044,72 +1049,6 @@ class SceneExporter(ptk.SceneExporterBase):
             folder=os.path.basename(os.path.dirname(scene_path)),
         )
 
-    def resolve_export_path(
-        self,
-        pattern: Optional[str] = None,
-        export_dir: Optional[str] = None,
-        output_format: str = "fbx",
-        *,
-        report: bool = True,
-    ) -> Dict[str, Any]:
-        """Resolve the Output Filename field into the file(s) an export writes.
-
-        ONE call behind the write (:meth:`perform_export`,
-        :meth:`generate_export_path`) and the panel's "writes" preview, so the
-        two cannot disagree: this scene's tokens (:meth:`name_context`) through
-        ``ptk.ExportProfile.resolve_output_path``, the rule both DCC panels
-        share (wildcard, ``{n}`` counter, the files the format ships).
-
-        Parameters:
-            pattern: The Output Filename text.
-            export_dir: The folder written to; the counter scans it.
-            output_format: An :attr:`OUTPUT_EXTENSIONS` key.
-            report: Log what the pattern hit. The tooltip passes False: it
-                resolves on every hover and shows the diagnostics itself.
-
-        Returns:
-            ``ExportProfile.resolve_output_path``'s dict (``path``, ``paths``,
-            ``n``, ``expanded``, ...) plus ``"context"``, the token values it
-            resolved against.
-        """
-        context = self.name_context()
-        resolved = ptk.ExportProfile.resolve_output_path(
-            pattern,
-            context,
-            export_dir or "",
-            output_format=output_format,
-        )
-        if report:
-            for level, message in ptk.ExportProfile.naming_report(
-                resolved, self.NAME_TOKENS
-            ):
-                getattr(self.logger, level)(message)
-        return dict(resolved, context=context)
-
-    def generate_export_path(
-        self,
-        *,
-        extension: str = ".fbx",
-        output_format: Optional[str] = None,
-    ) -> str:
-        """The full export path, from the fields :meth:`perform_export` stamps.
-
-        A view of :meth:`resolve_export_path`, which the panel's preview calls
-        too.
-
-        Parameters:
-            extension: ``.usdz`` (or ``.usd``) selects the USD format when
-                *output_format* is not given; anything else FBX.
-            output_format: An :attr:`OUTPUT_EXTENSIONS` key.
-        """
-        if output_format is None:
-            output_format = "usd" if extension.lower() in (".usdz", ".usd") else "fbx"
-        return self.resolve_export_path(
-            self.output_name,
-            self.export_dir,
-            output_format=output_format,
-        )["path"]
-
     #: ``mayaUSDExport`` flags for the USD output format: the shared interchange
     #: set for a deliverable (``UsdUtils.DELIVERABLE_EXPORT_OPTIONS``; a
     #: MaterialX network is an ``usd_options`` override), textures referenced
@@ -1306,11 +1245,14 @@ class SceneExporter(ptk.SceneExporterBase):
         (``WebXrPreview._fbx_options``): the viewer opens its views through
         the start camera (the deliverer's ``user_pos``) and the highlight pass
         aims its eye from it; elsewhere they are ordinary content. Lights:
-        the delivered FBX keeps the native lights its writer writes (Unity's
-        importer builds them), and the GLB build strips each from the GLB,
-        naming it, its node kept (``ptk.GlbPipeline``) -- a GLB's
-        ``KHR_lights_punctual`` would land on top of the light already in its
-        lightmaps. Triangulation keeps its factory value everywhere -- the
+        a file carries the lights it is exported with -- the delivered FBX
+        keeps the lights its writer writes, each set from its statement by
+        ``MeshConvert.FBX_LIGHT_CONVENTION`` right after the write
+        (``FbxUtils.state_lights``: the writer knows no Arnold exposure or
+        color temperature), and the GLB build states each as
+        ``KHR_lights_punctual`` (``MeshConvert.state_glb_lights``); leaving
+        lights out is the export's choice, never a converter's.
+        Triangulation keeps its factory value everywhere -- the
         converter triangulates on the way to glTF anyway, and Maya refuses it
         alongside smoothing groups.
 

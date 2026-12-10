@@ -559,7 +559,7 @@ class TestSceneExporter(MayaTkTestCase):
             export_dir=self.temp_dir,
             objects=[self.cube],
             output_name="Progress",
-            tasks={"set_linear_unit": "cm"},
+            tasks={"set_workspace": True},
             progress_callback=lambda c, t, m: events.append((c, t, m)),
         )
         self.assertTrue(result)
@@ -567,13 +567,13 @@ class TestSceneExporter(MayaTkTestCase):
         currents = [c for c, _, _ in events]
         self.assertEqual(currents, sorted(currents), f"current went back: {events}")
         # The named task, the take split every FBX run arms (one take per
-        # shot, a no-op here), the LOD read every export arms, the write and
-        # the sidecar.
-        self.assertEqual({t for _, t, _ in events}, {5}, "three tasks + write + sidecar")
+        # shot, a no-op here), the LOD read and the maps' own names every
+        # export arms, the write and the sidecar.
+        self.assertEqual({t for _, t, _ in events}, {6}, "four tasks + write + sidecar")
         self.assertEqual(events[0][0], 0)
-        self.assertEqual(events[-1][:2], (5, 5), "the last tick snaps to total")
+        self.assertEqual(events[-1][:2], (6, 6), "the last tick snaps to total")
         messages = [m for _, _, m in events if m]
-        self.assertTrue(any("set_linear_unit" in m for m in messages), messages)
+        self.assertTrue(any("set_workspace" in m for m in messages), messages)
         self.assertTrue(any(m.startswith("Writing FBX") for m in messages), messages)
         self.assertTrue(
             any(m.startswith("Writing scene sidecar") for m in messages), messages
@@ -586,22 +586,39 @@ class TestSceneExporter(MayaTkTestCase):
         """
         self._require_fbx()
         log_output = self._capture_log(logging.WARNING)
-        before = cmds.currentUnit(q=True, linear=True)
-        other = "m" if before != "m" else "cm"
-        result = self.exporter.perform_export(
-            export_dir=self.temp_dir,
-            objects=[self.cube],
-            output_name="Cancelled",
-            tasks={"set_linear_unit": other},
-            progress_callback=lambda c, t, m: not (m or "").startswith("Writing"),
-        )
+        # Auto Set Workspace stages the working directory (the workspace
+        # root's) for the write; a cancel must hand back this one. Left
+        # before tearDown, which removes the folder (Windows keeps a cwd).
+        original = os.getcwd()
+        os.chdir(self.temp_dir)
+        before = os.getcwd()
+        at_write = []
+
+        def progress(_current, _total, message):
+            if (message or "").startswith("Writing"):
+                at_write.append(os.getcwd())
+                return False
+            return True
+
+        try:
+            result = self.exporter.perform_export(
+                export_dir=self.temp_dir,
+                objects=[self.cube],
+                output_name="Cancelled",
+                tasks={"set_workspace": True},
+                progress_callback=progress,
+            )
+            after = os.getcwd()
+        finally:
+            os.chdir(original)
         self.assertFalse(result)
         self.assertFalse(os.path.exists(os.path.join(self.temp_dir, "Cancelled.fbx")))
         self.assertTrue(any("canceled" in m.lower() for m in log_output), log_output)  # pythontk 232165d
-        self.assertEqual(
-            cmds.currentUnit(q=True, linear=True),
-            before,
-            "the staged working unit must be restored on a cancel",
+        if not at_write or ptk.FileUtils.is_same_file(at_write[0], before):
+            self.skipTest("the workspace root is no folder here: nothing was staged")
+        self.assertTrue(
+            ptk.FileUtils.is_same_file(after, before),
+            "the staged working directory must be restored on a cancel",
         )
         self.assertFalse(
             any("remain in the scene" in m or "Kept in" in m for m in log_output),
@@ -633,7 +650,7 @@ class TestSceneExporter(MayaTkTestCase):
         """perform_export with two same-named locators, which
         check_duplicate_names fails directly after conform_shape_names -- the
         one task it reads. With *bad_shape_name* the sphere's shape is renamed
-        first, so the conform has a real repair to make; set_linear_unit is a
+        first, so the conform has a real repair to make; set_workspace is a
         staged edit either way. Returns (result, WARNING messages).
         """
         self._require_fbx()
@@ -659,7 +676,7 @@ class TestSceneExporter(MayaTkTestCase):
             objects=objects,
             output_name="Blocked",
             tasks={
-                "set_linear_unit": "m",
+                "set_workspace": True,
                 "conform_shape_names": True,
                 "check_duplicate_names": "locators",
             },
@@ -684,8 +701,8 @@ class TestSceneExporter(MayaTkTestCase):
         self.assertEqual(shape, "ExportSphereShape", "the repair itself is kept")
 
     def test_a_blocked_export_that_kept_nothing_claims_nothing(self):
-        """A conform that found nothing to repair, and a staged unit change
-        that was restored: nothing stays, so nothing is named.
+        """A conform that found nothing to repair, and a staged workspace
+        switch that was restored: nothing stays, so nothing is named.
         Added: 2026-09-15
         """
         result, log_output = self._export_blocked_by_duplicate_locators(False)
@@ -801,6 +818,8 @@ class TestSceneExporter(MayaTkTestCase):
             real(*args, **kwargs)
             raise RuntimeError("injected after the flatten")
 
+        # A scene working in meters: the layer write inserts the cf=100 node.
+        cmds.currentUnit(linear="m")
         try:
             with patch.object(SmartBake, "_apply_flatten", raising_flatten):
                 with self.assertRaisesRegex(RuntimeError, "injected"):
@@ -808,12 +827,10 @@ class TestSceneExporter(MayaTkTestCase):
                         export_dir=self.temp_dir,
                         objects=objects,
                         output_name="BakeRaised",
-                        tasks={"set_linear_unit": "m", "smart_bake": True},
+                        tasks={"smart_bake": True},
                     )
         finally:
-            if cmds.currentUnit(q=True, linear=True) != "cm":
-                cmds.currentUnit(linear="cm")
-                self.fail("the staged working-unit restore did not run")
+            cmds.currentUnit(linear="cm")
         self._assert_bake_undone(grp, authored)
         self.assertEqual(
             cmds.listConnections("opm_GRP.offsetParentMatrix", plugs=True),
@@ -822,7 +839,7 @@ class TestSceneExporter(MayaTkTestCase):
 
     def test_the_bake_fallback_repins_the_recorded_conversions(self):
         """When ``SmartBake.restore`` fails, the fallback deletes the override
-        layer -- under the export's meters, where Maya rebuilds the driver link
+        layer -- under a scene's meters, where Maya rebuilds the driver link
         at cf=100. It re-pins the factors the session recorded, as the restore
         itself does.
         Added: 2026-09-27
@@ -833,15 +850,19 @@ class TestSceneExporter(MayaTkTestCase):
         objects, grp = self._auto_bend_rig()
         cmds.currentTime(10)
         authored = cmds.getAttr(f"{grp}.translateY")
-        with patch.object(
-            SmartBake, "restore", side_effect=RuntimeError("restore broke")
-        ):
-            self.exporter.perform_export(
-                export_dir=self.temp_dir,
-                objects=objects,
-                output_name="FallbackRepins",
-                tasks={"set_linear_unit": "m", "smart_bake": True},
-            )
+        cmds.currentUnit(linear="m")
+        try:
+            with patch.object(
+                SmartBake, "restore", side_effect=RuntimeError("restore broke")
+            ):
+                self.exporter.perform_export(
+                    export_dir=self.temp_dir,
+                    objects=objects,
+                    output_name="FallbackRepins",
+                    tasks={"smart_bake": True},
+                )
+        finally:
+            cmds.currentUnit(linear="cm")
         self._assert_bake_undone(grp, authored)
 
     def test_key_edits_are_recorded_as_kept_only_in_write_back_mode(self):
@@ -870,7 +891,7 @@ class TestSceneExporter(MayaTkTestCase):
     def test_run_tasks(self):
         """Test running tasks via the exporter."""
         tasks = {
-            "set_linear_unit": "cm",
+            "exclude_hdr": True,
             "check_framerate": "30fps",
         }
         self.exporter.task_manager.objects = [cmds.ls(str(self.cube), l=True)[0]]
@@ -1075,7 +1096,7 @@ class TestSceneExporter(MayaTkTestCase):
         self.exporter.logger.setLevel(logging.INFO)
 
         self.exporter.task_manager.objects = [cmds.ls(str(self.cube), l=True)[0]]
-        tasks = {"set_linear_unit": "cm"}
+        tasks = {"exclude_hdr": True}
         self.exporter.task_manager.run_tasks(tasks)
 
         timing_msgs = [m for m in log_output if "Completed" in m and "in" in m]
@@ -1298,7 +1319,7 @@ class TestSceneExporter(MayaTkTestCase):
 
         calls = []
         tm.optimize_keys = lambda *a, **k: calls.append(True)
-        tm.run_tasks({"set_linear_unit": "cm"})
+        tm.run_tasks({"exclude_hdr": True})
         self.assertFalse(calls, "optimize_keys task should not run when absent")
 
     # ------------------------------------------------------------------
@@ -2527,6 +2548,32 @@ class TestSceneExporter(MayaTkTestCase):
             f"the skipped <f>-with-no-frame node must be logged: {cm.output}",
         )
 
+    def test_naming_maps_apart_says_nothing_of_what_the_optimizer_skips(self):
+        """The pass that names two materials' same-named maps apart runs on every
+        export and reads the maps through the optimizer's door: its notes (a
+        ``<f>`` node with no frame on disk, a tiled set) were logged with
+        Optimize Textures off. They are the optimizer's alone.
+
+        Added: 2026-12-07
+        """
+        sourceimages = self._set_project(self.temp_dir)
+        missing_node = self._assign_texture(
+            self.sphere, os.path.join(sourceimages, "missing_seq.<f>.exr")
+        )
+        tm = self.exporter.task_manager
+        tm.objects = cmds.ls([str(self.sphere)], long=True)
+
+        with patch(
+            "mayatk.env_utils.scene_exporter._task_data.MatUtils.resolve_path",
+            side_effect=lambda path, search=True: os.path.expandvars(path),
+        ):
+            with self.assertLogs(tm.logger, level="INFO") as cm:
+                tm.logger.info("a line, so the capture holds one")
+                tm.name_textures_apart()
+        self.assertFalse(
+            [m for m in cm.output if missing_node in m or "skipped" in m], cm.output
+        )
+
     def test_export_texture_sources_resolves_every_tile_and_frame_token(self):
         """Integration with NOTHING mocked: ``<UDIM>``, ``<uvtile>`` and
         ``<f>`` file nodes all survive the ``if not resolved: continue`` gate
@@ -2607,7 +2654,7 @@ class TestSceneExporter(MayaTkTestCase):
             ("uv_pair", "pair.u1_v1.png"),
             ("frame_alt", "anim.0020.exr"),
         ):
-            self.assertEqual(by_name[name]["nodes"], [nodes[label]])
+            self.assertEqual(by_name[name]["users"], [nodes[label]])
             self.assertTrue(by_name[name]["tiled"])
         self.assertTrue(
             all("gone" not in n for n in by_name),
@@ -2846,6 +2893,7 @@ class TestSceneExporter(MayaTkTestCase):
             any("Excluded" in line and "temp_grp" in line for line in logged.output),
             logged.output,
         )
+        tm.NOTE_PANELS = {ptk.SceneRecords.SHOTS.key: ("Open Shots", "shots")}  # as the panel declares it
         self.assertEqual(tm._note_link(ptk.SceneRecords.SHOTS.key), "Open Shots")
 
     def test_resolve_invalid_texture_paths_leaves_a_rule_relative_path_alone(self):
@@ -3501,46 +3549,6 @@ class TestSceneExporter(MayaTkTestCase):
         self.assertEqual(
             cmds.getAttr(f"{file_node}.fileTextureName"), "sourceimages/wood/bark.png"
         )
-
-    # ------------------------------------------------------------------
-    # Export-transient state — must SURVIVE the write, not revert before it
-    # ------------------------------------------------------------------
-
-    def test_set_linear_unit_survives_run_tasks(self):
-        """The working unit must still be applied when the FBX is written.
-
-        Maya's FBX plugin stamps the file's unit from the working unit at
-        write time; the task stages its restore through
-        ``TaskFactory.stage_deferred_restore``, which the exporter unwinds
-        after the write. (The ``set_``/``revert_`` pair that fired when
-        ``run_tasks`` returned — *before* the write — was retired 2026-09-13.)
-        Fixed: 2026-07-28
-        """
-        tm = self.exporter.task_manager
-        original = cmds.currentUnit(query=True, linear=True)
-        target = "m" if original != "m" else "cm"
-        try:
-            self.assertTrue(tm.run_tasks({"set_linear_unit": target}))
-            self.assertEqual(
-                cmds.currentUnit(query=True, linear=True),
-                target,
-                "unit was reverted before the export write (task is inert)",
-            )
-            self.assertIn("linear_unit", tm._deferred_restores)
-
-            tm.run_deferred_restores()
-            self.assertEqual(cmds.currentUnit(query=True, linear=True), original)
-            self.assertFalse(tm._deferred_restores)
-        finally:
-            cmds.currentUnit(linear=original)
-
-    def test_set_linear_unit_off_stages_nothing(self):
-        """An OFF / empty selection must not stage a restore at all."""
-        tm = self.exporter.task_manager
-        original = cmds.currentUnit(query=True, linear=True)
-        tm.run_tasks({"set_linear_unit": "OFF"})
-        self.assertEqual(cmds.currentUnit(query=True, linear=True), original)
-        self.assertFalse(tm._deferred_restores)
 
     # ------------------------------------------------------------------
     # Framerate check — quiet on pass
@@ -6245,11 +6253,11 @@ class TestTaskStateHygiene(MayaTkTestCase):
         # level, exactly as it did when this was a checkbox.
         self.tm.run_tasks({"optimize_keys": True})
         self.assertIs(self.tm.run.optimize_keys_level, True)
-        self.tm.run_tasks({"set_linear_unit": "cm"})
+        self.tm.run_tasks({"exclude_hdr": True})
         self.assertFalse(self.tm.run.optimize_keys_level)
         # An override's resume dispatches a SUBSET directly: the level stands.
-        self.tm.run_tasks({"optimize_keys": "extremes", "set_linear_unit": "cm"})
-        self.tm._execute_tasks_and_checks({"set_linear_unit": "cm"}, {})
+        self.tm.run_tasks({"optimize_keys": "extremes", "exclude_hdr": True})
+        self.tm._execute_tasks_and_checks({"exclude_hdr": True}, {})
         self.assertEqual(self.tm.run.optimize_keys_level, "extremes")
 
     def test_resolve_invalid_texture_paths_keeps_valid_relative_paths(self):
@@ -6639,7 +6647,7 @@ class TestExportSetStalePaths(MayaTkTestCase):
         self.exporter.logger.setLevel(logging.INFO)
         budget = "Over delivery budget: 4096x4096 exceeds the profile's advisory max_size of 2048"
         sources = {
-            f"k{i}": {"path": f"/maps/ITA_{i:02d}.png", "nodes": [], "tiled": False}
+            f"k{i}": {"path": f"/maps/ITA_{i:02d}.png", "users": [], "tiled": False}
             for i in range(12)
         }
         verdict = {"needed": False, "reasons": [], "warnings": [budget]}
@@ -8188,13 +8196,13 @@ class TestTexturePathPipeline(MayaTkTestCase):
             self.tm.create_glb(fbx_path="ignored.fbx")
         self.assertEqual(seen.get("lightmap_dirs"), [maps])
 
-    def test_an_fbx_glb_run_keeps_its_fbxs_lights_and_its_glb_names_each_it_leaves_out(self):
-        """The delivered FBX keeps the native lights its writer writes
-        (Unity's importer builds them); its GLB carries none, each light of
-        the export set named once by the build, and its node kept (a shadow
-        cast from a light follows that node); a light outside the set is not
-        the file's. Changed: 2026-12-05 (the FBX was written without its
-        lights, and the exporter named them itself)"""
+    def test_an_fbx_glb_run_carries_its_lights_in_both_files(self):
+        """The delivered FBX keeps its lights, each set from its statement, and
+        its GLB carries each as its statement's punctual light, on a child of
+        the light's node, which stays (a shadow cast from a light follows that
+        node); nothing is named as left out, and a light outside the export
+        set is not the file's. Changed: 2026-12-08 (the GLB carried none, each
+        named once)"""
         if not ptk.MeshConvert.resolve_binary(required=False, auto_install=False):
             self.skipTest("FBX2glTF is not installed")
         group = cmds.group(self.cube, name="lit_module")
@@ -8217,14 +8225,88 @@ class TestTexturePathPipeline(MayaTkTestCase):
         self.assertIn(b"Light", kinds, "the FBX keeps its native light")
         with ptk.MeshConvert.open_glb(os.path.join(out, "lit.glb")) as edit:
             gltf = edit.gltf
-        self.assertNotIn("KHR_lights_punctual", gltf.get("extensionsUsed") or [])
-        for node in gltf.get("nodes") or []:
-            self.assertNotIn("KHR_lights_punctual", node.get("extensions") or {})
-        self.assertIn("lit_key", [n.get("name") for n in gltf["nodes"]])
-        named = [line for line in caught.output if "carries no light" in line]
-        self.assertEqual(len(named), 1, caught.output)
-        self.assertIn("lit_key", named[0])
-        self.assertNotIn("elsewhere", named[0])
+        from mayatk.light_utils.light_statements import LightStatements
+
+        names = [n.get("name") for n in gltf["nodes"]]
+        self.assertIn("lit_key", names)
+        held = [n for n in gltf["nodes"] if "KHR_lights_punctual" in (n.get("extensions") or {})]
+        self.assertEqual([n["name"] for n in held], ["lit_key_light"])
+        self.assertNotIn("elsewhere", names)
+        light = gltf["extensions"]["KHR_lights_punctual"]["lights"][0]
+        want = ptk.LightStatement.punctual(LightStatements.read(cmds.ls("lit_key", long=True))[0][0][1])
+        self.assertEqual(light["type"], want["type"])
+        self.assertAlmostEqual(light["intensity"] / want["intensity"], 1.0, places=4)
+        self.assertFalse([line for line in caught.output if "GLB: no light for" in line], caught.output)
+
+    def test_a_delivered_fbx_states_each_light_as_its_statement(self):
+        """Each light of the delivered FBX is set from its statement
+        (``FbxUtils.state_lights``), so the FBX, its GLB and the USD of the
+        same scene state one light. Maya's writer knows neither Arnold's
+        exposure nor its color temperature: it wrote ``Intensity`` 1000 for
+        each of these, no ``Color`` and no ``DecayType`` (measured
+        2026-12-08). Added: 2026-12-08"""
+        if not _arnold_available():
+            self.skipTest("mtoa does not load: Arnold's light attributes are absent")
+        from mayatk.light_utils.light_statements import LightStatements
+
+        group = cmds.group(self.cube, name="lit_module")
+        lights = {}
+        for kind, name, attrs in (
+            ("pointLight", "exposed_key", {"aiExposure": 2.0}),
+            ("pointLight", "warm_fill", {"aiUseColorTemperature": 1, "aiColorTemperature": 3200.0}),
+            ("directionalLight", "exposed_sun", {"aiExposure": 1.0}),
+        ):
+            node = cmds.parent(cmds.rename(cmds.shadingNode(kind, asLight=True), name), group)[0]
+            shape = cmds.listRelatives(node, shapes=True, fullPath=True)[0]
+            cmds.setAttr(f"{shape}.intensity", 10.0)
+            for attr, value in attrs.items():
+                cmds.setAttr(f"{shape}.{attr}", value)
+            lights[name] = cmds.ls(node, long=True)[0]
+        pairs, _notices = LightStatements.read(list(lights.values()))
+        statements = {node.rsplit("|", 1)[-1]: statement for node, statement in pairs}
+        self.assertEqual(sorted(statements), sorted(lights))
+        glb = bool(ptk.MeshConvert.resolve_binary(required=False, auto_install=False))
+        out = os.path.join(self.temp_dir, "out")
+        os.makedirs(out)
+        self.assertTrue(
+            self.exporter.perform_export(
+                export_dir=out,
+                objects=cmds.ls(group, long=True),
+                output_name="lit",
+                tasks={"output_format": "fbx_glb" if glb else "fbx", "smart_bake": False},
+            )
+        )
+        fbx = ptk.FbxFile.load(os.path.join(out, "lit.fbx"), raw_payloads=False)
+        rows = {light["name"]: light["rows"] for light in fbx.lights()}
+        for name, statement in statements.items():
+            want = ptk.MeshConvert.fbx_light_values(
+                ptk.LightStatement.punctual(statement), fbx.meters_per_unit()
+            )
+            with self.subTest(name):
+                self.assertEqual(rows[name].get("LightType", 0), want["LightType"])
+                self.assertAlmostEqual(rows[name]["Intensity"] / want["Intensity"], 1.0, places=6)
+                self.assertEqual(rows[name].get("DecayType"), want["DecayType"])
+                for got, wanted in zip(rows[name].get("Color", (1.0, 1.0, 1.0)), want["Color"]):
+                    self.assertAlmostEqual(got, wanted, places=6)
+        if not glb:
+            return
+        with ptk.MeshConvert.open_glb(os.path.join(out, "lit.glb")) as edit:
+            gltf = edit.gltf
+        punctual = gltf["extensions"]["KHR_lights_punctual"]["lights"]
+        nodes = gltf["nodes"]
+        held = {
+            nodes[i]["name"]: punctual[child["extensions"]["KHR_lights_punctual"]["light"]]
+            for i, node in enumerate(nodes)
+            for child in (nodes[c] for c in node.get("children") or [])
+            if "KHR_lights_punctual" in (child.get("extensions") or {})
+        }
+        for name, statement in statements.items():
+            want = ptk.LightStatement.punctual(statement)
+            with self.subTest(f"{name} (GLB)"):
+                self.assertEqual(held[name]["type"], want["type"])
+                self.assertAlmostEqual(held[name]["intensity"] / want["intensity"], 1.0, places=5)
+                for got, wanted in zip(held[name].get("color", (1.0, 1.0, 1.0)), want["color"]):
+                    self.assertAlmostEqual(got, wanted, places=5)
 
     def test_an_fbx_glb_run_keeps_the_camera_the_viewer_starts_from_in_both_files(self):
         """The viewer opens its views through the start camera (the
@@ -8364,11 +8446,9 @@ class TestTexturePathPipeline(MayaTkTestCase):
         ):
             self.assertIsNone(self.tm.create_glb(fbx_path="ignored.fbx"))
 
-        # Original + no optimize STILL runs the pass, in the shared policy's
-        # container: this panel's GLB is the web deliverable, and the
-        # byte-stable default it used to have shipped 280.13 MB of PNG where
-        # the preview showed 8.71 MB of the same production assembly. OFF
-        # keeps every pixel (2026-09-21): it resizes nothing.
+        # Original + no optimize still hands the pass its rows, and they say
+        # what they mean: OFF keeps every pixel (2026-09-21) and Original each
+        # image's own container (2026-12-08), a file any importer reads.
         self.tm.run = self.tm.run.replace(texture_file_type=None)
         delivered.clear()
         with (
@@ -8378,7 +8458,9 @@ class TestTexturePathPipeline(MayaTkTestCase):
             ),
         ):
             self.assertEqual(self.tm.create_glb(fbx_path="ignored.fbx"), fake_glb)
-        policy = ptk.MeshConvert.web_delivery_texture_params(max_size=0)
+        policy = ptk.MeshConvert.web_delivery_texture_params(
+            image_format=ptk.MeshConvert.ORIGINAL_IMAGE_FORMAT, max_size=0
+        )
         self.assertEqual({key: delivered.get(key) for key in policy}, policy)
 
     # -- SDK (unitless) curve exclusion ----------------------------------
@@ -10013,7 +10095,7 @@ class TestGeneralTextureFileType(MayaTkTestCase):
 
     # -- the GLB half ----------------------------------------------------
 
-    def test_untouched_dials_ship_the_web_container_at_full_resolution(self):
+    def test_untouched_dials_ship_each_image_as_it_is(self):
         """CONTRACT CHANGE (2026-08-29): this used to run no pass at all.
 
         Measured through every leg on one production assembly in one session:
@@ -10025,14 +10107,22 @@ class TestGeneralTextureFileType(MayaTkTestCase):
         CONTRACT CHANGE (2026-09-21): and not its ceiling. Optimize Textures at
         OFF resizes nothing -- the preview now runs these same rows, so the
         parity the 2048 ceiling once bought no longer needs it.
+
+        CONTRACT CHANGE (2026-12-08): and not its container either. Original
+        names none, so each image keeps the one it has (PNG or JPEG from a
+        scene): a stock glTF importer without WebP read no texture of the
+        untouched export. The size the first measurement found is now each
+        panel's visible row -- a preview starts at WebP, an export at Original.
         """
         result, seen = self._run_create_glb(file_type=None, optimize=False)
         self.assertEqual(result, self.fake_glb)
-        expected = ptk.MeshConvert.web_delivery_texture_params(max_size=0)
+        expected = ptk.MeshConvert.web_delivery_texture_params(
+            image_format=ptk.MeshConvert.ORIGINAL_IMAGE_FORMAT, max_size=0
+        )
         self.assertEqual(
             {key: seen.get(key) for key in expected},
             expected,
-            "the default must BE the shared policy's container, every pixel kept",
+            "the default keeps every image's container and every pixel",
         )
 
     def test_file_type_alone_overrides_only_the_container(self):
@@ -10051,8 +10141,8 @@ class TestGeneralTextureFileType(MayaTkTestCase):
         self.assertEqual(seen.get("max_size"), 1024)
         self.assertEqual(
             seen.get("image_format"),
-            ptk.MeshConvert.WEB_DELIVERY_FORMAT,
-            "naming a ceiling must not silently drop the container",
+            ptk.MeshConvert.ORIGINAL_IMAGE_FORMAT,
+            "naming a ceiling names no container",
         )
 
     def test_glb_honors_the_general_max_texture_size_dial(self):
@@ -10109,14 +10199,13 @@ class TestGeneralTextureFileType(MayaTkTestCase):
         _result, seen = self._run_create_glb(file_type="jpeg", optimize=False)
         self.assertEqual(seen.get("image_format"), "JPEG")
 
-    def test_a_container_gltf_cannot_embed_falls_back_to_the_policy(self):
+    def test_a_container_gltf_cannot_embed_leaves_each_image_its_own(self):
         """TGA is a fine scene container and an invalid glTF one — the GLB
-        clamps rather than writing an unloadable payload, and clamps to the
-        web-delivery container rather than to raw PNG: the fallback for a
-        deliverable nobody can stream is not a bigger deliverable."""
+        clamps rather than writing an unloadable payload: its images stay as
+        Original leaves them (2026-12-08; the web container before)."""
         with self.assertLogs(self.tm.logger, level="INFO") as cm:
             _result, seen = self._run_create_glb(file_type="tga", optimize=False)
-        self.assertEqual(seen.get("image_format"), ptk.MeshConvert.WEB_DELIVERY_FORMAT)
+        self.assertEqual(seen.get("image_format"), ptk.MeshConvert.ORIGINAL_IMAGE_FORMAT)
         self.assertTrue(
             any("TGA" in message for message in cm.output),
             f"the clamp must be said out loud: {cm.output}",
@@ -10132,8 +10221,10 @@ class TestGeneralTextureFileType(MayaTkTestCase):
 
     def test_a_pass_that_changed_nothing_says_so(self):
         """An empty summary means the pass ran and replaced nothing.  Reported,
-        so "asked for and got nothing" differs from "never ran"."""
-        self.tm.run = self.tm.run.replace(texture_file_type=None)
+        so "asked for and got nothing" differs from "never ran".  A container
+        is named: Original asks for no re-encode, and its own line says so
+        (pythontk's ``test_the_log_says_what_original_did``)."""
+        self.tm.run = self.tm.run.replace(texture_file_type="webp")
         self.tm.run = self.tm.run.replace(optimize_textures=True)
         self.tm.run = self.tm.run.replace(texture_max_size=2048)
         with (
@@ -10224,9 +10315,11 @@ class TestGeneralTextureFileType(MayaTkTestCase):
         )
         self.assertEqual(
             self.tm.run.glb_texture_params(),
-            ptk.MeshConvert.web_delivery_texture_params(max_size=0),
-            "and so falls back to the untouched rows (the policy's container, "
-            "every pixel kept), not to the prior ceiling",
+            ptk.MeshConvert.web_delivery_texture_params(
+                image_format=ptk.MeshConvert.ORIGINAL_IMAGE_FORMAT, max_size=0
+            ),
+            "and so falls back to the untouched rows (each image's own "
+            "container, every pixel kept), not to the prior ceiling",
         )
 
     def test_the_glb_optimisation_dials_reach_the_pipeline(self):
@@ -10779,23 +10872,53 @@ class TestCheckScheduling(QuickTestCase):
         # which a stdlib Logger does not have.
         return TaskManager(MagicMock())
 
-    def test_the_tables_are_the_shared_ones_and_nothing_is_scoped_away(self):
+    def test_the_tables_are_the_shared_ones_but_the_working_unit(self):
         """``TASK_ORDER`` / ``CHECK_DEPENDENCIES`` are ``ptk.ExportProfile``'s,
         scoped to this class by its decorator. This is the reference
-        implementation: every shared name has a method, so the scoped tables
-        ARE the shared ones and ``PARITY_GAPS`` is empty (blendertk declares
-        its gaps there; a mayatk task added without a method would show up
-        here as an undeclared gap). Added: 2026-09-13
+        implementation: every shared name has a method but the working unit
+        (``PARITY_GAPS``: Maya's delivery is the same size in any, so the
+        Units row is retired here, 2026-12-09; a mayatk task added without a
+        method would show up here as an undeclared gap). Added: 2026-09-13
         """
         from mayatk.env_utils.scene_exporter.task_manager import TaskManager
 
-        self.assertEqual(TaskManager.TASK_ORDER, ptk.ExportProfile.TASK_ORDER)
+        unit = ptk.ExportProfile.RETIRED_UNITS_ROW
         self.assertEqual(
-            TaskManager.CHECK_DEPENDENCIES, ptk.ExportProfile.CHECK_DEPENDENCIES
+            TaskManager.TASK_ORDER,
+            [t for t in ptk.ExportProfile.TASK_ORDER if t != unit],
+        )
+        self.assertEqual(
+            TaskManager.CHECK_DEPENDENCIES,
+            {
+                check: tuple(t for t in tasks if t != unit)
+                for check, tasks in ptk.ExportProfile.CHECK_DEPENDENCIES.items()
+            },
         )
         gaps = ptk.ExportProfile.unimplemented(TaskManager)
-        self.assertEqual(gaps, {"tasks": [], "checks": []})
-        self.assertEqual(TaskManager.PARITY_GAPS, {})
+        self.assertEqual(gaps, {"tasks": [unit], "checks": []})
+        self.assertEqual(list(TaskManager.PARITY_GAPS), [unit])
+
+    def test_the_units_row_is_retired_and_a_preset_holding_it_is_told_once(self):
+        """The delivered FBX, USD and GLB are the same whatever Maya's working
+        unit (measured 2026-12-05), and a named setting that changes nothing
+        is not shown: the row and its task are gone. A preset saved with it
+        still loads -- no row reads its key -- and says so once.
+        Changed: 2026-12-09"""
+        from mayatk.env_utils.scene_exporter.task_manager import TaskManager
+
+        tm = self._manager()
+        unit = ptk.ExportProfile.RETIRED_UNITS_ROW
+        self.assertNotIn(unit, tm.task_definitions)
+        self.assertFalse(callable(getattr(TaskManager, unit, None)))
+        notes = ptk.ExportProfile.retired_row_notes(
+            {unit: 3}, tm.task_definitions, tm.check_definitions
+        )
+        self.assertEqual([level for level, _ in notes], ["info"])
+        self.assertIn("Units", notes[0][1])
+        config = ptk.ExportProfile.run_config(
+            {unit: 3}, tm.task_definitions, tm.check_definitions
+        )
+        self.assertNotIn(unit, config["tasks"])
 
     def test_every_check_declares_what_it_reads(self):
         from mayatk.env_utils.scene_exporter.task_manager import TaskManager
@@ -12874,37 +12997,6 @@ class TestCheckOutputWritable(unittest.TestCase):
                 )["tasks"]
                 self.assertIs(tasks["check_output_writable"], True)
 
-    def test_an_older_pythontk_skips_the_check_instead_of_aborting(self):
-        """mayatk and pythontk update independently.
-
-        Measured in mayapy against the INSTALLED pythontk: without this the
-        check raises AttributeError, which aborts the very export it exists to
-        protect. Skipping loses the gate, not the deliverable.
-        """
-
-        self._write(self.fbx)
-        self._hold(self.fbx) if os.name == "nt" else None
-
-        with patch.object(
-            ptk.FileUtils, "describe_unwritable", None, create=True
-        ), patch.object(ptk.FileUtils, "describe_lock", None, create=True):
-            del_target = ptk.FileUtils.describe_lock
-            self.assertIsNone(del_target)
-            status, msgs = self.tm.check_output_writable()
-
-        self.assertTrue(status, "a missing primitive must not fail the export")
-        self.assertEqual(msgs, [])
-
-    @unittest.skipUnless(os.name == "nt", "file locking is a Windows behavior")
-    def test_a_pythontk_without_the_folder_probe_still_names_a_held_file(self):
-        """One that predates ``describe_unwritable`` keeps the lock half."""
-        self._write(self.fbx)
-        self._hold(self.fbx)
-        with patch.object(ptk.FileUtils, "describe_unwritable", None, create=True):
-            status, msgs = self.tm.check_output_writable()
-        self.assertFalse(status)
-        self.assertTrue(any("in use by" in m for m in msgs), msgs)
-
     def _deny_writes(self, folder):
         """Deny this user the right to create files in *folder* -- a real ACL
         denial (a folder's read-only attribute does not stop a write on
@@ -13041,7 +13133,7 @@ class TestRegistryDerivedCombosPersistByValue(unittest.TestCase):
         fail and send someone to add the opt-in.
         """
         defs = self._defs()
-        for key in ("export_visible_objects", "set_linear_unit", "optimize_keys"):
+        for key in ("export_visible_objects", "lods", "optimize_keys"):
             with self.subTest(row=key):
                 self.assertIsNone(defs[key].get("restore_by"))
 

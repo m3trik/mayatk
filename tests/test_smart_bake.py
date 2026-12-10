@@ -4120,9 +4120,10 @@ class TestRestoreUnderChangedWorkingUnit(unittest.TestCase):
     """A bake/restore cycle must not rescale the graph it puts back.
 
     Maya sizes an implicitly inserted ``unitConversion`` from the working unit
-    in force at ``connectAttr`` time. The scene exporter's ``set_linear_unit``
-    task is staged and defers its revert to the END of the run, so every
-    restore in between lands under the EXPORT's unit rather than the scene's.
+    in force at ``connectAttr`` time, so a restore can land under another
+    unit than the one the graph was built in (the scene exporter's
+    ``set_linear_unit`` task once staged its revert to the END of the run;
+    a scene authored in centimeters and worked in meters does the same).
     Putting a rig's ``multiplyDivide.outputX -> transform.translateY`` link
     back under meters therefore inserts a cf=100 node where the scene had a
     direct connection, multiplying that channel by 100 for good.

@@ -2,16 +2,72 @@
 [![PyPI](https://img.shields.io/pypi/v/mayatk.svg)](https://pypi.org/project/mayatk/)
 [![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![Maya](https://img.shields.io/badge/Maya-2025+-orange.svg)](https://www.autodesk.com/products/maya/)
-[![Tests](https://img.shields.io/badge/Tests-9680%20passed-brightgreen.svg)](../tests/)
+[![Tests](https://img.shields.io/badge/Tests-9780%20passed-brightgreen.svg)](../tests/)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2C%20Linux-lightgrey.svg)
 
 # mayatk
 
-<!-- short_description_start -->
-*Maya 2025+ tech-art toolkit built on `maya.cmds` + `maya.api.OpenMaya` (no PyMEL) — modeling, animation, materials, rigging, and scene-pipeline automation, plus one-click bridges into Marmoset, Substance Painter, RizomUV, Blender, and Unity.*
-<!-- short_description_end -->
+**A Python toolkit for building production tools in Maya.**
 
-mayatk is the Maya layer of the `pythontk → uitk → {mayatk, blendertk} → tentacle` ecosystem: a library of composable helpers and each tool's Maya API half (Shot Sequencer, Channels, Scene Exporter, …). It holds no UI: the tool panels are [tentacle](https://github.com/m3trik/tentacle)'s, one per tool for Maya and Blender, calling this API, so a script gets everything a panel does.
+It gives a tool the behaviors `maya.cmds` lacks: OpenMaya edits that undo as one ordinary step, history deleted without unbinding a skin, values converted by the unit they were read in, previews that roll back on cancel, freezes and bakes that come off again, data a scene keeps and its exports carry, and a Maya of its own to drive from outside. On them it covers a production scene from the first polygon to the delivered file: modeling from radial arrays to deformation and traced images; UVs auto-unwrapped, packed and combined into atlases that restore exactly, and textures transferred between UV layouts without a bake; PBR materials built from map sets for each engine; lightmaps, light rigs and HDR worlds; procedural rigs and skinning; audio, cameras, color IDs and exploded views; diagnostics and QA, from a game-readiness audit against budgets to mesh and scene repairs; and export, with round trips to Blender, Unity, Marmoset, Substance, RizomUV and the browser.
+
+Its [shot animation workflow](https://github.com/m3trik/mayatk/blob/main/docs/shot_sequencer.md) runs from plan to engine. Shots come from a procedure's [build sheet](https://github.com/m3trik/mayatk/blob/main/docs/shot_manifest.md) or from the animation itself, and one timeline edits them as shots, rippling each object's keys with its shot and holding the gaps, the scene's audio alongside. Keys are scaled, staggered, stashed for later and smart-baked onto a layer that comes off again, and each shot exports as a take Unity imports as a [named clip](https://github.com/m3trik/mayatk/blob/main/docs/shot_export_unity.md).
+
+Its [lightmaps](https://github.com/m3trik/mayatk/blob/main/docs/lightmap_baker.md) bake Arnold bounce onto a second UV set with the material untouched, leave moving parts out, re-bake only what an edit changed, and bind themselves in Unity and the WebXR preview. Its [rigs](https://github.com/m3trik/mayatk/blob/main/docs/articulated_rig.md) read a prop's hinges, swivels and slides from how its parts touch, and its skinning weights a chain along a curve so a twist doesn't pinch. Its [exporter](https://github.com/m3trik/mayatk/blob/main/docs/scene_exporter.md) stops a bad delivery before a file is written and carries the scene's records in the FBX and the GLB, and its Blender round trip writes a native `.blend` with no Blender window and brings a Blender scene back with its rig and scene settings.
+
+Each linked guide covers both hosts. Every [tentacle](https://github.com/m3trik/tentacle) tool is built from these parts, so a script can do whatever a panel does, and a tool of your own starts from the same place.
+
+[blendertk](https://github.com/m3trik/blendertk) mirrors its API by name and behavior for Blender, and a [gate](https://github.com/m3trik/tentacle/blob/main/docs/PARITY_SURFACE.md) checks that every call the shared panels make resolves in both. Plain `maya.cmds` and OpenMaya, no PyMEL; Maya 2025 and later.
+
+## What's in it
+
+| Package | What it holds |
+|---|---|
+| `anim_utils` | Keys and curves, the shots system ([Shot Sequencer](https://github.com/m3trik/mayatk/blob/main/docs/shot_sequencer.md), [Shot Manifest](https://github.com/m3trik/mayatk/blob/main/docs/shot_manifest.md), [shots in Unity](https://github.com/m3trik/mayatk/blob/main/docs/shot_export_unity.md)), Smart Bake, Key Stash, blendshape animation, playblast |
+| `audio_utils` | Audio clips mixed for the Time Slider's one slot, ffmpeg conversion, timeline-keyed events |
+| `cam_utils` | Cameras, clip planes, view snapshots, visibility per camera |
+| `core_utils` | Undo steps (OpenMaya edits included), working units, components, `AutoInstancer`, the MASH bridge, the scene audit, live preview |
+| `display_utils` | Visibility and isolation, color ID, exploded view, viewport overlays |
+| `edit_utils` | `Selection`, naming, primitives, snap, bevel, bridge, mirror, duplicate (linear, radial, grid), curtain rig, rack builder, LODs |
+| `env_utils` | [Scene Exporter](https://github.com/m3trik/mayatk/blob/main/docs/scene_exporter.md), FBX and USD, `MayaConnection`, scene files, workspace, namespace sandbox, references, hierarchy sync, the Blender and Unity bridges, [WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/webxr_preview.md) |
+| `light_utils` | [Lightmap Baker](https://github.com/m3trik/mayatk/blob/main/docs/lightmap_baker.md), [light rigs](https://github.com/m3trik/mayatk/blob/main/docs/light_rig.md), light layer baker, HDR manager, lights from geometry |
+| `mat_utils` | `GameShader`, shader converter, Arnold preview, render effects (per-object opacity and highlight), shader templates, [emissive groups](https://github.com/m3trik/mayatk/blob/main/docs/emissive_groups.md), the Marmoset and Substance bridges |
+| `node_utils` | Nodes, attributes, deformer-safe history, the Channels engine, [scene data nodes](https://github.com/m3trik/mayatk/blob/main/docs/data_nodes.md) |
+| `nurbs_utils` | NURBS surfaces, `ImageTracer`, curve to tube |
+| `render_utils` | Renderer switching and render settings |
+| `rig_utils` | Controls, skinning, IK, tube, wheel, telescope and shadow rigs, the [Articulated Rig](https://github.com/m3trik/mayatk/blob/main/docs/articulated_rig.md) |
+| `ui_utils` | `MayaUiHandler`, the marking-menu host, channel box, native menus, hotkey collision check, node icons |
+| `uv_utils` | UV tools, [Texture Combine](https://github.com/m3trik/mayatk/blob/main/docs/texture_combine.md) (atlas combine, UV and texture transfer), the RizomUV bridge |
+| `xform_utils` | Transforms, reversible freeze, pivots, matrices, pivot watcher |
+
+## Install
+
+<!-- embed:docs/USER_GUIDE.md#quick-start -->
+```bash
+pip install mayatk
+```
+
+Maya 2025 or later (Python 3.11+).
+<!-- /embed -->
+
+## For scripts and agents
+
+Every class is at the package root (`mtk.SmartBake`), as are the `*_utils` classes' methods. Over MCP, an agent gets the same API: `api_search` finds a public function by its words, `api_describe` reads it, `maya_python_exec` runs code in a Maya the tooling launched (never one someone has open), and `maya_scene_view` shows the result.
+
+```bash
+pip install "pythontk[mcp]" mayatk
+claude mcp add ops -- python -m pythontk ops mcp
+claude mcp add ops-apply -- python -m pythontk ops mcp --apply
+```
+
+Other clients and the command line: the [agent setup](https://github.com/m3trik/m3trik/blob/main/docs/AGENT_INSTRUCTIONS.md#elsewhere).
+
+## Links
+
+- **[User guide](https://github.com/m3trik/mayatk/blob/main/docs/USER_GUIDE.md)**: the quick start, and scripting the tools without a guide of their own (Smart Bake, the scene audit, driving Maya from outside, the uitk editors).
+- **[Every feature](https://github.com/m3trik/mayatk/blob/main/docs/reference/features.md)**: the whole list for both hosts, by package, with where each feature runs.
+- **[blendertk's structure map](https://github.com/m3trik/blendertk/blob/main/docs/STRUCTURE.md)**: each part of this package beside its Blender twin, and what is absent on either side.
+- **[Contributing](https://github.com/m3trik/mayatk/blob/main/AGENTS.md)**, the **[changelog](https://github.com/m3trik/mayatk/blob/main/CHANGELOG.md)** and the **[issues](https://github.com/m3trik/mayatk/issues)**.
 
 <!-- diagram:ecosystem/mayatk -->
 <!-- Generated by m3trik/scripts/generate_readme_diagrams.py from the workspace's declarations: change those and re-run it, never this block. -->
@@ -20,150 +76,6 @@ mayatk is the Maya layer of the `pythontk → uitk → {mayatk, blendertk} → t
 </p>
 <!-- /diagram:ecosystem/mayatk -->
 
-## Installation
-
-```bash
-pip install mayatk
-```
-
-**Requirements:** Maya 2025+ (Python 3.11+).
-
----
-
-## Packages
-
-| Package | What it covers |
-|---|---|
-| `anim_utils` | Animation curves, shots, blendshape animation, playblast, smart bake |
-| `audio_utils` | Audio clips, ffmpeg-backed conversion, timeline-keyed events |
-| `cam_utils` | Camera utilities and default-camera handling |
-| `core_utils` | `CoreUtils`, `Components`, `AutoInstancer`, MASH bridge, diagnostics, preview |
-| `display_utils` | Visibility & isolation, color ID, exploded view |
-| `edit_utils` | `Selection`, naming, primitives, snap, bevel, bridge, mirror, duplicate (linear/radial/grid), mesh graph |
-| `env_utils` | `MayaConnection`, `MayaSceneFiles`, workspace, namespace sandbox, references, hierarchy sync, FBX/USD, scene exporter, Blender + Unity bridges, WebXR preview |
-| `light_utils` | [Lightmap baker](lightmap_baker.md), [Light rigs](light_rig.md), HDR manager, lights-from-geometry |
-| `mat_utils` | `GameShader`, `RenderEffects` (per-object `opacity` / `highlight` channels), `ImageToPlane`, `MatUpdater`, shader templates, emissive groups, Marmoset + Substance bridges |
-| `node_utils` | `NodeUtils`, `Attributes`, the Channels engine, [shared scene data nodes](data_nodes.md) |
-| `nurbs_utils` | NURBS surfaces, `ImageTracer`, curve-to-tube |
-| `render_utils` | Renderer switching and render-settings helpers |
-| `rig_utils` | `Controls`, skinning, tube / wheel / telescope / shadow / [articulated](articulated_rig.md) rigs |
-| `ui_utils` | `MayaUiHandler`, `MayaMarkingMenuHost`, channel box, native menus, hotkey collision check, node icons |
-| `uv_utils` | UV utilities, [Texture Combine](texture_combine.md) (material atlas combine + UV / texture transfer), Rizom bridge |
-| `xform_utils` | Transforms, matrices, pivot watcher |
-
-Classes — and, for the wildcard-scanned `*_utils` roots, their public methods — are exposed at the package root. Both bare and class-qualified forms work:
-
-```python
-import mayatk as mtk
-
-@mtk.undoable                           # bare form — wildcard-exposed
-def operation():
-    mtk.freeze_transforms("pCube1")
-
-# Class-qualified form — explicit, no risk of collision
-mtk.NodeUtils.is_group("group1")
-mtk.XformUtils.freeze_transforms("pCube1")
-mtk.EnvUtils.SCENE_UNIT_VALUES
-
-sel = mtk.Selection()
-```
-
-For the full public surface, search it: `python -m pythontk ops run api.search "query=<words>"`.
-
----
-
-## Tour
-
-### Drive Maya from outside
-
-`MayaConnection` launches and remote-controls Maya from any Python process:
-
-```python
-from mayatk import MayaConnection
-
-conn = MayaConnection.get_instance()
-conn.connect()                      # launches a fresh Maya on a free port
-conn.execute("import maya.cmds as cmds; cmds.polySphere()")   # runs in that Maya, not yours
-```
-
-By default every `connect()` gets a **new** instance — an artist's open session is never touched.
-
-### Smart bake
-
-Analyzes what is actually driven — constraints, set-driven keys, expressions, IK — and bakes only those channels, onto an override layer, with a persisted manifest that makes the bake reversible even after save/reopen:
-
-```python
-result = mtk.SmartBake(optimize_keys=True).execute()
-mtk.SmartBake.restore()             # undo the bake — drivers resume
-```
-
-### Scene audit
-
-```python
-mtk.SceneAnalyzer.run_audit(adaptive=True)                  # print the report
-html = mtk.SceneAnalyzer.format_audit_html(scope="all")    # {section: html}
-# → scene overview, rendered vs unique triangles (every instance counted),
-#   draw calls, per-material texture cost (GPU estimate), a ranked Fix First
-#   list, top contributors, missing textures, leftover UV snapshots
-```
-
-The report behind tentacle's Get Scene Info; blendertk's `SceneAnalyzer` produces the same report from a Blender scene.
-
-### DCC bridges
-
-One-click hand-offs that export the selection and drive the target app with a templated script: **Marmoset Toolbag** (including a bundled JSON-RPC plugin for live Toolbag scene ops), **Substance 3D Painter**, **RizomUV**, **Blender**, and **Unity**.
-
-`WebXrPreview` aims the same hand-off at a browser instead of an application: `mtk.WebXrPreview().push()` converts the selection to glTF and publishes it to a loopback server, so a tab left open — including one open in a PC-tethered headset — swaps to the new version on its next poll. Baked lightmaps and the scene's records ride along automatically. See **[Live WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/webxr_preview.md)**.
-
-### More highlights
-
-- `Preview` — uitk's `PreviewController` bound to a Maya scene session: tools show live results, roll back on cancel, replay on commit.
-- `NamespaceSandbox` — import files into disposable namespaces for analysis or object swapping, with guaranteed cleanup.
-- `HierarchySync` — diff a working scene against a reference and repair it: create stubs, quarantine extras, fix fuzzy renames and reparents.
-- `TubeRig` / `WheelRig` / `ShadowRig` — rig builders: FK / spline-IK / anchor chains from a mesh centerline, expression-driven wheel rotation, fake contact shadows.
-- `ArticulatedRig` — rigid parts on hinge / swivel / ball / slide joints, proposed from the geometry; the skeleton ships with an `articulation` record so a hand can grab it in Unity and the WebXR preview, solved as the Maya Grab Tool solves it.
-
----
-
-## Bundled UITK Editors
-
-`MayaUiHandler` opens a [uitk](https://github.com/m3trik/uitk) editor (`ui_browser`,
-`style_editor`, `shortcut_editor`, `global_shortcuts`, `preset_editor`) from a
-shelf button or script:
-
-```python
-import mayatk as mtk
-mtk.MayaUiHandler.instance().editors.show("ui_browser")
-```
-
----
-
-## Guides
-
-- **[Shot Sequencer](shot_sequencer.md)** — the per-shot animation timeline.
-- **[Shot Manifest](shot_manifest.md)** — a build sheet turned into shots and kept in step with the scene.
-- **[Scene data nodes](data_nodes.md)** — the carriers every tool keeps scene-wide metadata on, and what an FBX, GLB or USD export carries.
-- **[Shot data in the FBX → Unity](shot_export_unity.md)** — Shots exported as named Unity AnimationClips, with their metadata.
-- **[Scene Exporter](scene_exporter.md)** — batch-export scene objects to FBX, GLB or USD through configurable task pipelines and saved presets.
-- **[Texture Combine](texture_combine.md)** — several materials into one atlas and one material, in place.
-- **[Lightmap Baker](lightmap_baker.md)** — Arnold lighting baked into engine lightmaps.
-- **[Articulated Rig](articulated_rig.md)** — a prop of rigid parts (a lamp, a magnifier arm) rigged from its geometry.
-- **[Emissive groups](emissive_groups.md)** — regions whose glow plays on its own, as materials.
-- **[Live WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/webxr_preview.md)** (pythontk) — what `WebXrPreview` builds and what survives the trip.
-
-Format spec: **[Scene-exporter template rules](../mayatk/env_utils/scene_exporter/TEMPLATE_RULES.md)** — export-template rule syntax.
-
----
-
-## Links
-
-- **Blender parity:** [blendertk](https://github.com/m3trik/blendertk) mirrors this package's public API (`btk.X` ↔ `mtk.X`); the subpackage/class correspondence map — including what is deliberately absent on each side — is [blendertk/docs/STRUCTURE.md](https://github.com/m3trik/blendertk/blob/main/docs/STRUCTURE.md).
-- **Test suite:** [`tests/README.md`](../tests/README.md)
-- **Changelog:** [`CHANGELOG.md`](../CHANGELOG.md)
-- **Contributor / AI-agent guide:** [`AGENTS.md`](../AGENTS.md)
-- **PyPI:** https://pypi.org/project/mayatk/
-- **Issues:** https://github.com/m3trik/mayatk/issues
-
 ## License
 
-MIT with the [Commons Clause](https://commonsclause.com/) — see [LICENSE](https://github.com/m3trik/mayatk/blob/main/LICENSE). Free to use, modify and share, including in paid production work; what it forbids is selling mayatk, or a product or service whose value comes mainly from it. The Blender-side scripts under `env_utils/blender_bridge/templates/` are plain MIT, since code that runs inside Blender must be GPL-compatible.
+MIT with the [Commons Clause](https://commonsclause.com/): see [LICENSE](https://github.com/m3trik/mayatk/blob/main/LICENSE). Free to use, modify and share, including in paid production work; what it forbids is selling mayatk, or a product or service whose value comes mainly from it. The Blender-side scripts under `env_utils/blender_bridge/templates/` are plain MIT, since code that runs inside Blender must be GPL-compatible.

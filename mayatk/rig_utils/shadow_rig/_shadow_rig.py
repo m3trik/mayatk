@@ -85,7 +85,7 @@ class ShadowRig(ptk.LoggingMixin):
        (produced fresh at export time: ``FbxUtils.PRODUCERS``). For
        File > Export, the Game Exporter and the bridges, bake first with
        ShadowRig.bake() (or the panel's Bake to Keyframes button).
-    3. In Unity: with the unitytk package installed, the
+    3. In Unity: with an importer of the record installed, the
        import is automatic (unlit-transparent material bound to the
        silhouette, shadow casting/receiving + probes off). The silhouette
        PNG is an ordinary material texture, so Embed Textures ships it.
@@ -2552,7 +2552,7 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         off its ``opacity`` and a version 2 bake's fade keys are stripped
         first, each said once in the report (:meth:`retire_preview_fade`,
         :meth:`retire_v2_fade`).  The payload joins
-        Unity-side by GameObject name (unitytk's ``ShadowPlaneImporter``):
+        Unity-side by GameObject name:
 
         ``{"version": 4, "planes": [...]}``, every length in meters, +Y up
 
@@ -2648,8 +2648,10 @@ float $riseFade = clamp(0.0, 1.0, 1.0 - max(0.0, $Cy - $Gy) / max(0.001, $fadeH)
         record = cls.export_record(ctx)
         for note in ctx.notes:  # an authoring publish's report is the log
             cls.logger.warning(note)
-        FbxUtils.publish_authored({ptk.SceneRecords.SHADOWS: record})
-        return record.text if record is not None else None
+        # What the commit stored; one it refused is said there, left as stored.
+        return FbxUtils.publish_authored({ptk.SceneRecords.SHADOWS: record}).published(
+            ptk.SceneRecords.SHADOWS
+        )
 
     @staticmethod
     def unit_scale():

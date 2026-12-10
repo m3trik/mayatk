@@ -4,7 +4,7 @@ from pythontk.core_utils.module_resolver import bootstrap_package
 
 
 __package__ = "mayatk"
-__version__ = "0.38.1"
+__version__ = "0.39.0"
 
 """Dynamic Attribute Resolver for Module-based Packages
 
@@ -925,6 +925,11 @@ MOVED_NAMES = {
     ),
     "MayaEmissiveGroups.remove_emission_proxies": (
         "pythontk.EmissiveGroupsModel.render_effect_materials (no proxy is staged)",
+        "0.39.0",
+    ),
+    # The Units row is retired: an export keeps the scene's own working unit.
+    "TaskManager.set_linear_unit": (
+        "removed: an export keeps the scene's working unit (pythontk.ExportProfile.RETIRED_UNITS_ROW)",
         "0.39.0",
     ),
 }

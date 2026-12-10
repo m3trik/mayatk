@@ -17,34 +17,34 @@ importer wires into native shading. ``export_textures`` stays off so the artifac
 references the ORIGINAL files -- texture edits flow through on cache hits, and there
 is no textures/ folder to lose in the cache promotion. An image stored in the .blend
 with no on-disk file is written out to TEX_DIR first (``open_source``, as on the FBX
-route), so the artifact references that file.
-
-A glTF source (.glb/.gltf) is opened by IMPORT into an emptied factory scene instead
-(``open_source``). Its images are packed by definition, so they are written out to
-TEX_DIR -- a persistent, SOURCE-keyed dir the Maya side owns, not the conversion
-scratch -- before the export. KEEP then references those files, which is exactly why
-the unpack cannot write beside the USD: that folder is what the cache promotion loses.
+route), so the artifact references that file. TEX_DIR is a persistent, SOURCE-keyed
+dir the Maya side owns, not the conversion scratch: KEEP references what is written
+there, and a folder beside the USD is what the cache promotion loses.
 
 Underscore-prefixed: hidden from the bridge panel's template list (this is not a
 user-pickable send recipe; it belongs to the pull engine).
 """
 
 # Dependency-free Blender Python at module scope: no mayatk/blendertk/pythontk imports
-# (only Blender's own bundled modules are guaranteed in the child process). blendertk
-# is imported OPTIONALLY, inside ``scene_data_sections``, and its absence is never fatal.
+# (EXTRA_SYS_PATH is applied inside main). pythontk is the parent Maya's own, so the
+# passes over the written layer are its (``ptk.UsdLayers``, ``UsdObjects``, ``UsdJoints``),
+# the ones ``btk.UsdUtils.export`` runs. blendertk is imported OPTIONALLY, inside
+# ``scene_data_sections``, and its absence is never fatal.
 import math
 import os
 import re
-import sys
+import sys  # noqa: F401 - the readers' text placed below uses it
 import traceback
 
 SRC_PATH = r"__SRC_PATH__"
 OUT_USD = r"__OUT_USD__"
+# What the export and its passes write before it is renamed to OUT_USD, the
+# conversion's last step: a Blender that dies part way leaves no OUT_USD.
+OUT_PART = r"__OUT_PART__"
 INCLUDE_ANIMATION = __INCLUDE_ANIMATION__
 TEX_DIR = r"__TEX_DIR__"
-# Roots for blendertk + pythontk, resolved in the parent Maya. Blender ignores
-# PYTHONPATH, so the one OPTIONAL toolkit pass below (``scene_data_sections``) could
-# not import otherwise; the core conversion never needs them.
+# Roots for blendertk + pythontk, resolved in the parent Maya: Blender ignores
+# PYTHONPATH.
 EXTRA_SYS_PATH = __EXTRA_SYS_PATH__
 # Rig transfer (schema section 15): the mode, and the CONSUMER's capability
 # manifest (JSON; empty unless the mode is "rig") this side plans against.
@@ -165,22 +165,6 @@ def _unit_options(scene_meters, stage_meters):
     return {"convert_scene_units": "CUSTOM", "meters_per_unit": ratio}
 
 
-def _state_stage_unit(filepath, meters):
-    """State *meters* as the ``metersPerUnit`` of the layer at *filepath*.
-    Dependency-free copy of ``btk.UsdUtils._state_stage_unit`` (pinned by AST
-    identity)."""
-    from pxr import Usd, UsdGeom
-
-    meters = float(f"{meters:.7g}")
-    stage = Usd.Stage.Open(str(filepath), Usd.Stage.LoadNone)
-    if stage.HasAuthoredMetadata(UsdGeom.Tokens.metersPerUnit) and (
-        UsdGeom.GetStageMetersPerUnit(stage) == meters
-    ):
-        return
-    UsdGeom.SetStageMetersPerUnit(stage, meters)
-    stage.GetRootLayer().Save()
-
-
 def export_usd(bpy):
     """Whole-scene USD export with per-kwarg tolerance across Blender versions.
 
@@ -193,7 +177,7 @@ def export_usd(bpy):
     was animated.
     """
     kwargs = {
-        "filepath": OUT_USD,
+        "filepath": OUT_PART,  # renamed to OUT_USD last (main)
         "selected_objects_only": False,
         "visible_objects_only": False,  # pre-5.x only; dropped elsewhere
         "export_materials": True,
@@ -239,8 +223,8 @@ def export_usd(bpy):
         "export_global_forward_selection": "NEGATIVE_Z",
         "export_global_up_selection": "Y",
     }
-    # Blender 5.1 drops an animated object's Mesh when merged + animated (see
-    # fold_single_mesh_xforms): export unmerged, then fold back.
+    # Blender 5.1 drops an animated object's Mesh when merged + animated (a keyed
+    # cube is a bare Xform; probed): export unmerged, then fold.
     fold = bool(kwargs["export_animation"])
     if fold:
         kwargs["merge_parent_xform"] = False
@@ -254,31 +238,52 @@ def export_usd(bpy):
     # authored camera never reached Maya. Written as perspective, re-authored
     # orthographic below.
     ortho = _as_perspective(bpy.data.objects)
+    _name_data_apart(bpy.data.objects)
+    _extend_sys_path()
+    from pythontk.file_utils.usd.joints import UsdJoints
+    from pythontk.file_utils.usd.layers import UsdLayers
+    from pythontk.file_utils.usd.objects import UsdObjects
+
     while True:
         try:
             bpy.ops.wm.usd_export(**kwargs)
             if "convert_scene_units" in kwargs:  # first: the passes below read it
-                _state_stage_unit(OUT_USD, MAYA_UNIT)
+                UsdLayers.state_unit(OUT_PART, MAYA_UNIT)
             if fold:
-                fold_single_mesh_xforms(OUT_USD)
-            # After the fold, which RENAMES prims; both address them by path.
-            pinned = pin_primvar_indices(OUT_USD)
+                print("USD export: folded {} pair(s)".format(UsdObjects.fold(OUT_PART)))
+            # After the fold, which RENAMES prims; these address them by path. An
+            # object with children keeps its data in a prim of its own, which says
+            # whose it is, so Maya reads the two as the one object they are.
+            UsdObjects.mark(
+                OUT_PART,
+                [
+                    export_prim_path(o) + "/" + sanitize_prim_name(o.data.name)
+                    for o in bpy.data.objects
+                    if o.data is not None and o.type != "ARMATURE"
+                ],
+            )
+            pinned = UsdLayers.pin_primvar_indices(OUT_PART)
             if pinned:
                 print("USD export: pinned {} primvar index array(s)".format(pinned))
             if fold:  # an animated export: every object holding an action is sampled
-                held = collapse_static_xforms(OUT_USD)
+                held = UsdLayers.collapse_static_xforms(OUT_PART)
                 if held:
                     print("USD export: held {} static transform(s)".format(held))
-            marked = mark_skinning_methods(bpy, OUT_USD)
+            marked = UsdObjects.set_skinning_methods(OUT_PART, skinning_methods(bpy.data.objects))
             if marked:
                 print("USD export: stamped {} skinning method(s)".format(marked))
-            containers = mark_container_skeletons(OUT_USD)
+            # mayaUsd makes a joint of every Skeleton prim not so marked
+            # (``btk.UsdUtils.CONTAINER_KEY``, where the measurement is).
+            containers = UsdJoints.mark_containers(OUT_PART, "Maya:generated")
             if containers:
                 print("USD export: marked {} container skeleton(s)".format(containers))
             if ortho:
+                # ``ortho_scale`` as both apertures, the inverse of Blender's own reader;
+                # mayaUsd reads ``orthographicWidth`` as the aperture / 10.
+                apertures = {export_prim_path(o): o.data.ortho_scale for o in ortho}
                 print(
                     "USD export: {} orthographic camera(s) re-authored".format(
-                        mark_orthographic(OUT_USD, ortho)
+                        UsdObjects.set_orthographic(OUT_PART, apertures)
                     )
                 )
             return fold
@@ -315,127 +320,34 @@ def export_prim_path(obj, root_prim_path=""):
     return (root_prim_path or "").rstrip("/") + "/" + "/".join(reversed(parts))
 
 
-def pin_primvar_indices(filepath):
-    """Give every indexed primvar a DEFAULT index array, copied from its lone
-    time sample when that is the only place one was authored; return the count.
-    Dependency-free copy of ``btk.UsdUtils.pin_primvar_indices`` (pinned equal).
-
-    Blender 5.1 writes a SKINNED mesh's UVs split across time -- values at the
-    default, indices as one sample at the first frame -- and mayaUsd, reading at
-    the default, refuses the set and lands the mesh with UV coordinates and NO
-    assigned faces. Measured on a production module: 7 of 7 skinned meshes, 0 of
-    1498 unskinned."""
-    from pxr import Usd, UsdGeom
-
-    stage = Usd.Stage.Open(filepath)
-    if stage is None:
-        return 0
-    count = varying = 0
-    for prim in stage.Traverse():
-        for primvar in UsdGeom.PrimvarsAPI(prim).GetPrimvars():
-            attr = primvar.GetIndicesAttr()
-            if not attr or not attr.HasAuthoredValue() or attr.Get() is not None:
-                continue  # absent, or already readable at the default
-            samples = attr.GetTimeSamples()
-            if len(samples) != 1:
-                # Exactly one sample is the measured defect: a constant mapping
-                # written to the wrong place. Several mean the indices genuinely
-                # vary, and pinning the first would publish one frame's mapping
-                # as the answer for all of them.
-                varying += bool(samples)
-                continue
-            indices = attr.Get(samples[0])
-            if indices is None:
-                continue
-            attr.Set(indices)
-            count += 1
-    if varying:
-        print(
-            "USD export: {} primvar(s) index over TIME with no default; left as "
-            "authored".format(varying)
-        )
-    if count:
-        stage.GetRootLayer().Save()
-    return count
+def skinning_methods(objects):
+    """``{object's prim: its skinning method}`` for ``ptk.UsdObjects.set_skinning_methods``,
+    read from the Armature modifier's Preserve Volume. Blender's exporter states none, so
+    a dual-quaternion skin returned to Maya deforming LINEARLY -- 4.03 mm of shape error on
+    a production module, against 0.22 mm of placement. Mirror of
+    ``btk.UsdUtils.mark_skinning_methods``."""
+    methods = {}
+    for obj in objects:
+        skins = [m for m in obj.modifiers if m.type == "ARMATURE"] if obj.type == "MESH" else []
+        if skins:
+            volume = any(m.use_deform_preserve_volume for m in skins)
+            methods[export_prim_path(obj)] = "dualQuaternion" if volume else "classicLinear"
+    return methods
 
 
-def mark_skinning_methods(bpy, filepath, objects=None, root_prim_path=""):
-    """Stamp each skinned mesh's ``skinningMethod`` from its Armature modifier's
-    Preserve Volume; return the count. Dependency-free copy of
-    ``btk.UsdUtils.mark_skinning_methods`` (pinned equal).
-
-    Blender's exporter authors the attribute for nothing, so a dual-quaternion
-    skin returned to Maya deforming LINEARLY -- 4.03 mm of shape error on a
-    production module, against 0.22 mm of placement."""
-    from pxr import Sdf, Usd, UsdSkel
-
-    layer = Sdf.Layer.FindOrOpen(filepath)
-    if layer is None:
-        raise FileNotFoundError("USD layer not found: " + filepath)
-    stage = Usd.Stage.Open(layer)
-    count = 0
-    for obj in bpy.data.objects if objects is None else objects:
-        if getattr(obj, "type", "") != "MESH":
+def _name_data_apart(objects):
+    """Rename the data of each of *objects* that one of its children bears the name
+    of: Blender's USD writer gives both the one path and writes one of the two
+    meshes there, silently. Mirror of ``btk.UsdUtils._name_data_apart``; this
+    Blender is disposable, so nothing is renamed back."""
+    for obj in objects:
+        if obj.data is None or obj.data.library:
             continue
-        armatures = [
-            m
-            for m in (getattr(obj, "modifiers", None) or [])
-            if getattr(m, "type", "") == "ARMATURE"
-        ]
-        if not armatures:
-            continue
-        prim = stage.GetPrimAtPath(export_prim_path(obj, root_prim_path))
-        if not prim or not prim.IsValid():
-            continue
-        method = (
-            "dualQuaternion"
-            if any(m.use_deform_preserve_volume for m in armatures)
-            else "classicLinear"
-        )
-        UsdSkel.BindingAPI.Apply(prim)
-        UsdSkel.BindingAPI(prim).CreateSkinningMethodAttr().Set(method)
-        count += 1
-    if count:
-        layer.Save()
-    return count
-
-
-def mark_container_skeletons(filepath):
-    """Mark each Skeleton prim that is only a container for its bones with
-    mayaUsd's ``customData Maya:generated``, so Maya makes no joint of it;
-    return the count. Dependency-free copy of
-    ``btk.UsdUtils.mark_container_skeletons`` (pinned identical by
-    ``test_scene_import.py::TestUsdContainerSkeletons``).
-
-    Unmarked, every armature arrived with an extra joint at its origin that a
-    bone's path named whenever the data is called like its root bone -- the
-    rig transfer measured it 2.4-2.6 m off. A skeleton at the root or one
-    carrying its object's transform (a static export's merged leaf armature)
-    is left alone: marked, mayaUsd lands either with no joints at all."""
-    import os
-
-    if os.path.splitext(str(filepath))[1].lower() == ".usdz":
-        return 0
-    from pxr import Sdf, Usd, UsdGeom, UsdSkel
-
-    layer = Sdf.Layer.FindOrOpen(str(filepath))
-    if layer is None:
-        raise FileNotFoundError("USD layer not found: " + str(filepath))
-    stage = Usd.Stage.Open(layer)
-    count = 0
-    for prim in stage.Traverse():
-        if not prim.IsA(UsdSkel.Skeleton) or prim.HasCustomDataKey("Maya:generated"):
-            continue
-        if prim.GetParent().IsPseudoRoot():
-            continue  # no parent node to hold the joints
-        xformable = UsdGeom.Xformable(prim)
-        if xformable.GetOrderedXformOps() or xformable.GetResetXformStack():
-            continue  # the object's own transform lives here
-        prim.SetCustomDataByKey("Maya:generated", True)
-        count += 1
-    if count:
-        layer.Save()
-    return count
+        beside = {sanitize_prim_name(child.name) for child in obj.children}
+        name, n = obj.data.name, 0
+        while sanitize_prim_name(obj.data.name) in beside:
+            n += 1
+            obj.data.name = "{}_data{}".format(name, n)
 
 
 def _as_perspective(objects):
@@ -452,151 +364,6 @@ def _as_perspective(objects):
     for data in {o.data for o in cameras}:
         data.type = "PERSP"
     return cameras
-
-
-def collapse_static_xforms(filepath, tolerance=1e-4, distance=1e-5):
-    """Hold every prim whose LOCAL transform never changes at one static value
-    (its xform ops lose their time samples). Dependency-free copy of
-    ``btk.UsdUtils.collapse_static_xforms`` (pinned by AST identity): Blender
-    samples the whole transform of any object holding an action, so a
-    show/hide-only object ships per-frame noise that mayaUsd keys. Translation
-    is judged in metres (*distance*), through the parent's world scale and the
-    stage's metersPerUnit; the rotation/scale block by *tolerance*."""
-    import os
-
-    if os.path.splitext(str(filepath))[1].lower() == ".usdz":
-        return 0
-    from pxr import Sdf, Usd, UsdGeom
-
-    layer = Sdf.Layer.FindOrOpen(str(filepath))
-    if layer is None:
-        raise FileNotFoundError(f"USD layer not found: {filepath}")
-    stage = Usd.Stage.Open(layer)
-    metres = UsdGeom.GetStageMetersPerUnit(stage) or 1.0
-    count = 0
-    for prim in stage.Traverse():
-        xformable = UsdGeom.Xformable(prim)
-        if not xformable:
-            continue
-        ops = xformable.GetOrderedXformOps()
-        times = sorted({t for op in ops for t in op.GetAttr().GetTimeSamples()})
-        if not times:
-            continue
-        first = xformable.GetLocalTransformation(times[0])
-        parent = xformable.ComputeParentToWorldTransform(times[0])
-        scale = max(parent.GetRow3(i).GetLength() for i in range(3)) or 1.0
-        reach = distance / (metres * scale)  # *distance* in local numbers
-        if any(
-            abs(a - b) > (reach if row == 3 else tolerance)
-            for t in times[1:]
-            for row, (row_a, row_b) in enumerate(
-                zip(xformable.GetLocalTransformation(t), first)
-            )
-            for a, b in zip(row_a, row_b)
-        ):
-            continue
-        for op in ops:
-            value = op.Get(times[0])
-            attr = op.GetAttr()
-            attr.Clear()
-            if value is not None:
-                attr.Set(value)
-        count += 1
-    if count:
-        layer.Save()
-    return count
-
-
-def mark_orthographic(filepath, cameras, root_prim_path=""):
-    """Author each of *cameras* (ORTHO camera objects, exported as perspective) as
-    an orthographic Camera prim; return the count. Dependency-free copy of
-    ``btk.UsdUtils.mark_orthographic`` (pinned by AST identity): ``ortho_scale``
-    goes in as both apertures, the inverse of Blender's own USD reader, which
-    mayaUsd reads as ``orthographicWidth`` = aperture / 10."""
-    from pxr import Sdf, Usd, UsdGeom
-
-    layer = Sdf.Layer.FindOrOpen(filepath)
-    if layer is None:
-        raise FileNotFoundError(f"USD layer not found: {filepath}")
-    stage = Usd.Stage.Open(layer)
-    count = 0
-    for obj in cameras:
-        prim = stage.GetPrimAtPath(export_prim_path(obj, root_prim_path))
-        if not prim or not prim.IsValid():
-            continue
-        camera = next(
-            (
-                UsdGeom.Camera(candidate)
-                for candidate in [prim] + list(prim.GetChildren())
-                if candidate.IsA(UsdGeom.Camera)
-            ),
-            None,
-        )
-        if camera is None:
-            continue
-        width = float(obj.data.ortho_scale)
-        for attr, value in (
-            (camera.CreateProjectionAttr(), UsdGeom.Tokens.orthographic),
-            (camera.CreateHorizontalApertureAttr(), width),
-            (camera.CreateVerticalApertureAttr(), width),
-        ):
-            attr.Clear()
-            attr.Set(value)
-        count += 1
-    if count:
-        layer.Save()
-    return count
-
-
-def fold_single_mesh_xforms(filepath):
-    """Fold every Xform whose only child is a Mesh into one Mesh prim carrying the
-    Xform's ops -- the shape ``merge_parent_xform=True`` would have written.
-
-    Blender 5.1 DROPS an animated object's Mesh when ``merge_parent_xform`` and
-    ``export_animation`` are both on (probe: a keyed cube exports as a bare
-    Xform), so an animated export runs unmerged and is folded back here through
-    the ``pxr`` Blender bundles. Dependency-free copy of
-    ``btk.UsdUtils.fold_single_mesh_xforms``, drift-guarded BEHAVIORALLY by
-    ``test_scene_import.py::test_template_fold_matches_the_engine_s_behavior``.
-    """
-    from pxr import Sdf, Usd, UsdGeom
-
-    layer = Sdf.Layer.FindOrOpen(filepath)
-    stage = Usd.Stage.Open(layer)
-    targets = []
-    for prim in stage.Traverse():
-        if prim.GetTypeName() != "Xform":
-            continue
-        kids = prim.GetChildren()
-        if (
-            len(kids) == 1
-            and kids[0].GetTypeName() == "Mesh"
-            and not UsdGeom.Xformable(kids[0]).GetOrderedXformOps()
-        ):
-            targets.append((prim.GetPath(), kids[0].GetPath()))
-    for xf_path, mesh_path in targets:
-        xf_spec = layer.GetPrimAtPath(xf_path)
-        for attr in list(xf_spec.attributes):
-            if attr.name.startswith("xformOp:") or attr.name == "xformOpOrder":
-                Sdf.CopySpec(
-                    layer, attr.path, layer, mesh_path.AppendProperty(attr.name)
-                )
-        parent = xf_path.GetParentPath()
-        tmp_name = xf_path.name + "__fold"
-        # Rename BEFORE reparenting: a mesh datablock named like its object
-        # (``/mover/mover``) would otherwise collide with the Xform it is
-        # about to replace ("cannot be an ancestor of itself").
-        edit = Sdf.BatchNamespaceEdit()
-        edit.Add(Sdf.NamespaceEdit.Rename(mesh_path, tmp_name))
-        edit.Add(Sdf.NamespaceEdit.Reparent(xf_path.AppendChild(tmp_name), parent, -1))
-        edit.Add(Sdf.NamespaceEdit.Remove(xf_path))
-        edit.Add(Sdf.NamespaceEdit.Rename(parent.AppendChild(tmp_name), xf_path.name))
-        if not layer.Apply(edit):
-            raise RuntimeError("USD fold failed for {}".format(xf_path))
-    if targets:
-        layer.Save()
-    print("USD export: folded {} animated Xform+Mesh pair(s)".format(len(targets)))
-    return len(targets)
 
 
 # The material readers both conversion scripts share: one text, placed here at
@@ -666,45 +433,23 @@ def write_manifest(
     )
 
 
-def usd_lights(bpy, entries, names, animated):
-    """The payload's lights stated in UsdLux's terms, and the sidecar's
-    *entries* keyed to the prims Blender's writer gave them; returns the entries.
-
-    Each entry was keyed before the export by its object's prim
-    (``export_prim_path``, *names* mapping each path to its object). An
-    animated export is written unmerged (see ``fold_single_mesh_xforms``),
-    its light a prim beneath its object's, so the entry moves there
-    (``btk.UsdUtils.light_prim_path``): keyed to the transform, Maya built a
-    second light on it. Then ``btk.UsdUtils.state_lights`` makes each light
-    prim the light its statement states (pythontk's ``UsdLightPass``), as
-    every ``btk.UsdUtils.export`` does, and what it reports is printed.
-    blendertk is there: the entries are its (``lights_section``).
-    """
-    if not entries:
-        return entries
-    from pxr import Usd
-
+def usd_lights(bpy, animated):
+    """State the payload's lights in UsdLux's terms, as every ``btk.UsdUtils.export``
+    does (``btk.UsdUtils.state_lights``: pythontk's ``UsdLightPass``), and print what
+    that reports. blendertk is there: the sidecar's entries are its."""
     from blendertk.env_utils.usd import UsdUtils
 
-    stage = Usd.Stage.Open(OUT_USD)
-    for entry in entries:
-        obj = bpy.data.objects.get(names.get(tuple(entry["path"]), ""))
-        path = UsdUtils.light_prim_path(obj, stage) if obj is not None else None
-        if path:
-            entry["path"] = path.strip("/").split("/")
-    del stage
     scene = bpy.context.scene
     try:
         notices = UsdUtils.state_lights(
-            OUT_USD, None, "", (scene.frame_start, scene.frame_end) if animated else None
+            OUT_PART, None, "", (scene.frame_start, scene.frame_end) if animated else None
         )
     except Exception:  # noqa: BLE001 -- the payload stands, its lights as written
         print("lights: the USD's lights stay as Blender wrote them:")
         traceback.print_exc()
-        return entries
+        return
     for notice in notices:
         print("lights: " + notice)
-    return entries
 
 
 def main():
@@ -724,14 +469,8 @@ def main():
     scene_data = scene_data_sections(bpy, _sanitize_prim_name)
     # Before the export too, for which everything is shown (state_hidden).
     visibility = collect_visibility(bpy)
-    names = {}
-
-    def light_path(obj):
-        path = export_prim_path(obj).strip("/").split("/")
-        names[tuple(path)] = obj.name
-        return path
-
-    lights = lights_section(path=light_path)
+    # Each keyed by its object's prim, which Maya reads with the light's as one.
+    lights = lights_section(path=lambda o: export_prim_path(o).strip("/").split("/"))
     _progress(1, 5, "Collecting materials")
     materials, scene_materials = collect_texture_manifest(bpy)
     # After every reader of what is shown, before whatever reads where things stand.
@@ -743,7 +482,8 @@ def main():
         rig = _transfer_rig(bpy, (scene["frame_start"], scene["frame_end"]))
     _progress(3, 5, "Writing the USD")
     animated = export_usd(bpy)
-    lights = usd_lights(bpy, lights, names, animated)
+    if lights:
+        usd_lights(bpy, animated)
     _progress(4, 5, "Writing the manifest")
     # AFTER the export: the sidecar describes the scene the USD was written
     # from. A failure in either withholds both (`_withhold`): a USD without its
@@ -758,6 +498,7 @@ def main():
         visibility=visibility,
         lights=lights,
     )
+    os.replace(OUT_PART, OUT_USD)  # last: OUT_USD exists once the conversion is whole
     _progress(5, 5, "Converted")
 
 

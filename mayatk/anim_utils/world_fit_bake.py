@@ -117,7 +117,8 @@ class WorldFitBake:
         node's world matrix may use it (``SkinUtils.flatten_influences`` moves each
         skinCluster's ``bindPreMatrix`` by ``R^-1``); an AXIS-ALIGNED rotation
         keeps the result TRS-exact, since it permutes a diagonal scale where an
-        arbitrary one would shear it.
+        arbitrary one would shear it. A target in it is read in its turned frame:
+        what hangs on a node being turned is fitted to it.
 
         *residuals*, when given, receives ``{(node, target): worst shear}`` --
         the shear each fitted local still carries, which its TRS keys cannot:
@@ -155,7 +156,12 @@ class WorldFitBake:
             for frame in frames:
                 ptk.CancelScope.check()  # Esc on a panel's armed scope
                 cmds.currentTime(frame)
-                inverses = {t: dag_paths[t].inclusiveMatrixInverse() for t in targets}
+                inverses = {
+                    t: (turns[t] * dag_paths[t].inclusiveMatrix()).inverse()
+                    if t in turns
+                    else dag_paths[t].inclusiveMatrixInverse()
+                    for t in targets
+                }
                 for path, _, target, _ in plan:
                     world = dag_paths[path].inclusiveMatrix()
                     turn = turns.get(path)

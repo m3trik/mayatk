@@ -99,6 +99,6 @@ The dropdown is the library: picking a rig only shows it.
 | **Apply** | Puts the picked rig in the scene |
 | **Swap Back** | Returns to the rig that Apply replaced |
 | **＋** | Saves the scene's rig (name, description, group) |
-| **☰** | Rename, duplicate, edit description, lock or unlock, compare with the scene, delete. A double-click renames |
+| **The menu button** | Rename, duplicate, edit description, lock or unlock, compare with the scene, delete. A double-click renames |
 
 The footer names the rig in the scene and flags it when it has been edited since.

@@ -569,6 +569,70 @@ class FbxUtils(ptk.HelpMixin):
             return None
 
     @staticmethod
+    def state_lights(
+        file_path: str,
+        objects: Optional[Iterable[str]] = None,
+        logger: Optional[logging.Logger] = None,
+    ) -> Dict[str, List[str]]:
+        """Set each light of the FBX just written from its statement, so the
+        file, the GLB converted from it and the USD of the same scene state
+        one light (``ptk.MeshConvert.state_fbx_lights``; the FBX twin of
+        ``UsdUtils.state_lights``, mirror of blendertk's).
+
+        Maya's FBX writer states a plain light's intensity as the stock
+        readers read it, but it knows neither Arnold's exposure nor its color
+        temperature: a point of intensity 10 at exposure 2 and one at 3200 K
+        both wrote ``Intensity`` 1000, where their statements give 4000, and
+        1368 in an orange ``Color``; it wrote no ``Color`` for white and no
+        ``DecayType`` (measured 2026-12-08, Maya 2025). Each light is read by
+        ``LightStatements.read`` and its FBX light set from the statement,
+        joined by its DAG path, which the writer spells as the scene does,
+        namespaces and a selection's ancestors included, each instance its
+        own light (else by its name). The writer keeps a light's aim (a spot
+        or a sun gets a ``PostRotation``), so no placement is passed. Run
+        right after the write, before the GLB conversion or a reader opens
+        the file; the scene is not touched.
+
+        The writer keys a light's intensity and color: a light the file
+        animates keeps the writer's numbers (``"animated"``). One keyed only
+        in what the writer does not key (an Arnold control) is stated at the
+        scene's frame, and named. A light the file holds that the read states
+        nothing of keeps the writer's numbers, and is named once with the
+        read's reason.
+
+        Parameters:
+            file_path: The FBX just written.
+            objects: The write's DAG nodes, what is under them included;
+                ``None`` every light of the scene, for a write of the whole
+                scene (a light the file lacks would be joined by its name to
+                one it holds under another parent). One the file does not
+                hold is passed over.
+            logger: Where a light left as written or animated is named; this
+                module's otherwise.
+
+        Returns:
+            ``ptk.MeshConvert.state_fbx_lights``' report: the lights
+            ``"stated"``, and those left as written (``"unstated"``,
+            ``"ambiguous"``, ``"animated"``), each by its DAG path.
+        """
+        from mayatk.light_utils.light_statements import LightStatements
+
+        log = logger or logging.getLogger(__name__)
+        entries, refused = LightStatements._file_entries(objects)
+        report = ptk.MeshConvert.state_fbx_lights(file_path, entries, logger=log)
+        LightStatements._name_animated("FBX", report["stated"], log)
+        if refused and ptk.FbxFile.is_fbx(file_path):
+            held = {light["name"] for light in ptk.FbxFile.load(file_path, raw_payloads=False).lights()}
+            for name, said in refused.items():
+                if name in held:
+                    log.info(
+                        "FBX: %s left as written, in Maya's numbers (%s)",
+                        name,
+                        " ".join(said) or "no statement",
+                    )
+        return report
+
+    @staticmethod
     def finish_deliverable(
         file_path: str,
         glb: Optional[str] = None,
@@ -890,8 +954,11 @@ class FbxUtils(ptk.HelpMixin):
             if taken:
                 copy = os.path.join(scratch.dir_path(), os.path.basename(file_path))
                 try:
-                    ptk.FbxMedia.rename_materials(path, taken, copy)
-                    path = ptk.AppLauncher.ansi_safe_path(copy)
+                    # At none renamed the copy is not written: the file stays as read.
+                    if ptk.FbxMedia.rename_materials(path, taken, copy):
+                        path = ptk.AppLauncher.ansi_safe_path(copy)
+                    else:
+                        log.warning(f"Maya's own {', '.join(taken)} may take this file's look: none was renamed")
                 except (OSError, ValueError) as error:
                     log.warning(f"Maya's own {', '.join(taken)} may take this file's look: {error}")
             mel.eval(f"FBXImportSetTake -ti {index}")
@@ -1666,24 +1733,6 @@ class FbxUtils(ptk.HelpMixin):
             mel.eval(f"FBXExportBakeComplexEnd -v {plan.range[1]}")
         resample = "true" if plan.resample_all else "false"
         mel.eval(f"{FbxUtils.RESAMPLE_ALL} -v {resample}")
-
-    @staticmethod
-    @ptk.Deprecation.symbol(
-        "the write's own FbxUtils.write_plan(...).range, else FbxUtils.bake_range()",
-        remove_in="0.32.0",
-        since="2026-11-08",
-        reason="No producer reads the planned range.",
-    )
-    def planned_bake_range() -> Optional[Tuple[float, float]]:
-        """Retired: the range the write in progress bakes over -- the open
-        bracket's plan's (:meth:`begin_export` *plan*), else the settings'
-        (:meth:`bake_range`). No producer reads it (the audio cues read
-        :meth:`_take_window`); a writer holds its own :meth:`write_plan`.
-        """
-        plan = FbxUtils._bracket_state().get("write_plan")
-        if plan is None:
-            return FbxUtils.bake_range()
-        return tuple(plan.range) if plan.bakes and plan.range else None
 
     @staticmethod
     def _take_window(ctx: ptk.ExportContext) -> Optional[Tuple[float, float]]:
@@ -2778,18 +2827,11 @@ class FbxUtils(ptk.HelpMixin):
     # -- the bracket -------------------------------------------------------
 
     @classmethod
-    @ptk.Deprecation.parameter(
-        "plan",
-        remove_in="0.32.0",
-        since="2026-11-08",
-        reason="It fed only planned_bake_range, which no producer reads.",
-    )
     def begin_export(
         cls,
         ctx: Optional[ptk.ExportContext] = None,
         only: Optional[Iterable[Any]] = None,
         stagers: Optional[Iterable[str]] = None,
-        plan: Optional["FbxUtils.WritePlan"] = None,
     ) -> Optional[ptk.ExportSnapshot]:
         """Open an export bracket (outermost only): stage the scene, then --
         when a *ctx* or *only* is given -- publish.
@@ -2808,27 +2850,11 @@ class FbxUtils(ptk.HelpMixin):
         which is what ``only`` meant before the bracket took a context.  Stager
         names belong in *stagers*, not here.
 
-        *plan* is retired (2026-11-08, removed in 0.32.0): it fed only the
-        retired :meth:`planned_bake_range`.
-
         Returns:
             The snapshot published here, or ``None``.
         """
-        return cls._open_bracket(ctx, only, stagers, plan)
-
-    @classmethod
-    def _open_bracket(
-        cls,
-        ctx: Optional[ptk.ExportContext],
-        only: Optional[Iterable[Any]],
-        stagers: Optional[Iterable[str]],
-        plan: Optional["FbxUtils.WritePlan"],
-    ) -> Optional[ptk.ExportSnapshot]:
-        """:meth:`begin_export`'s body, which :meth:`export_prepared` opens
-        too (so a retired *plan* warns once)."""
         if cls._bracket_depth_add(1) != 1:
             return None
-        cls._bracket_state()["write_plan"] = plan
         try:
             if isinstance(ctx, (list, tuple, set, frozenset)):
                 ctx, only = None, ctx  # the pre-2026-09-18 positional ``only``
@@ -2844,7 +2870,6 @@ class FbxUtils(ptk.HelpMixin):
             # bracket fails to OPEN: finish what was staged and leave the
             # depth as it was found.
             cls._bracket_depth_add(-1)
-            cls._bracket_state().pop("write_plan", None)
             table = cls._bracket_state().pop("stager_table", None)
             if table is not None:
                 cls._run_stagers("finish", table)
@@ -2861,7 +2886,6 @@ class FbxUtils(ptk.HelpMixin):
         if cls._export_depth <= 0:
             return
         if cls._bracket_depth_add(-1) == 0:
-            cls._bracket_state().pop("write_plan", None)
             snapshots = cls._bracket_state().pop("snapshots", None) or []
             if snapshots:
                 from mayatk.core_utils._core_utils import CoreUtils
@@ -2880,27 +2904,20 @@ class FbxUtils(ptk.HelpMixin):
             cls._run_stagers("finish", table if table is not None else cls.stagers())
 
     @classmethod
-    @ptk.Deprecation.parameter(
-        "plan",
-        remove_in="0.32.0",
-        since="2026-11-08",
-        reason="It fed only planned_bake_range, which no producer reads.",
-    )
     @contextlib.contextmanager
     def export_prepared(
         cls,
         ctx: Optional[ptk.ExportContext] = None,
         only: Optional[Iterable[Any]] = None,
         stagers: Optional[Iterable[str]] = None,
-        plan: Optional["FbxUtils.WritePlan"] = None,
     ):
         """Stage the scene (and publish, given a *ctx* or *only* -- see
-        :meth:`begin_export`; *plan* is retired as there) for an export;
-        finish on exit -- AFTER everything inside the block, so an FBX write
-        followed by a GLB conversion both see the staged scene.  Nested use is
-        fine; the outermost bracket owns the lifecycle.  Yields the snapshot
+        :meth:`begin_export`) for an export; finish on exit -- AFTER
+        everything inside the block, so an FBX write followed by a GLB
+        conversion both see the staged scene.  Nested use is fine; the
+        outermost bracket owns the lifecycle.  Yields the snapshot
         :meth:`begin_export` published, or ``None``."""
-        snapshot = cls._open_bracket(ctx, only, stagers, plan)
+        snapshot = cls.begin_export(ctx, only, stagers)
         try:
             yield snapshot
         finally:

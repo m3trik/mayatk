@@ -1053,11 +1053,12 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         the route's exporter writes it, so two lights sharing a leaf name under
         different parents stay apart: on FBX the transform's
         (:meth:`_carrier_path` through *spell*, default the carrier's
-        :meth:`_manifest_spelling`), on USD the light prim mayaUsd writes
-        (``UsdUtils.light_prim_path``), which is the shape's own beneath the
-        transform's where the transform holds another child (measured on
-        0.30: ``/hub/hubShape``). A light in *placed* (``{light transform:
-        null}``, :meth:`_light_proxies`) is keyed by the null it rides.
+        :meth:`_manifest_spelling`), on USD the transform's prim
+        (``UsdUtils.export_prim_path``), which each importer reads with the
+        shape's as one (``ptk.UsdObjects``), but where another shape shares the
+        transform: there the light's own (``UsdUtils.light_prim_path``). A light
+        in *placed* (``{light transform: null}``, :meth:`_light_proxies`) is
+        keyed by the null it rides.
 
         *aim* adds the light's aim (its -Z, world row 2 negated) and its roll
         (its local X, world row 0, normalized), in the scene's world axes, and
@@ -1090,6 +1091,10 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         for notice in notices:
             self.logger.warning(notice)
         lit = set(LightUtils.all_lights())
+        if usd:
+            from mayatk.env_utils.usd import UsdUtils
+
+            trees = UsdUtils.joint_trees(transforms, UsdUtils.INTERCHANGE_EXPORT_OPTIONS)
         up = cmds.upAxis(query=True, axis=True).upper()  # the axes the rows are in
         entries: List[Dict[str, Any]] = []
         for transform, statement in pairs:
@@ -1117,11 +1122,10 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                     "axis_up": up,
                 }
             if usd and transform not in placed:
-                from mayatk.env_utils.usd import UsdUtils
-
-                path = UsdUtils.light_prim_path(
-                    transform, UsdUtils.INTERCHANGE_EXPORT_OPTIONS
-                ).strip("/").split("/")
+                shapes = cmds.listRelatives(transform, shapes=True, noIntermediate=True, fullPath=True) or []
+                shared = any(s not in lit and cmds.nodeType(s) != "locator" for s in shapes)
+                prim_path = UsdUtils.light_prim_path if shared else UsdUtils.export_prim_path
+                path = prim_path(transform, UsdUtils.INTERCHANGE_EXPORT_OPTIONS, trees).strip("/").split("/")
             else:
                 path = self._carrier_path(placed.get(transform, transform), spell)
             entries.append(

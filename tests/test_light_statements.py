@@ -396,5 +396,102 @@ class TestBuild(_LightCase):
                         self.assertEqual(again[key], value, key)
 
 
+class TestAnimated(_LightCase):
+    """``_animated``: whether a light's statement may move over time, what the
+    USD pass samples at each frame and the FBX pass names. Added: 2026-12-09"""
+
+    def test_it_is_what_changes_the_light_over_time(self):
+        """REGRESSION (2026-12-09): a key on an animation layer reaches the
+        light through a blend node and one on a utility node's input through
+        that node, so neither was seen (read off the light's own inputs); a
+        driven key whose driver holds still was taken for one that moves."""
+
+        def key(plug, values, layer=None):
+            node, attr = plug.rsplit(".", 1)
+            if layer:
+                cmds.animLayer(layer, edit=True, attribute=plug)
+            for frame, value in zip((1, 10), values):
+                extra = {"animLayer": layer} if layer else {}
+                cmds.setKeyframe(node, attribute=attr, time=frame, value=value, **extra)
+
+        def drive(plug, driver):
+            for value in (0.0, 10.0):
+                cmds.setDrivenKeyframe(plug, currentDriver=driver, driverValue=value, value=value)
+
+        layer = cmds.animLayer("lift")
+        cases = []
+        for name, attr, expected in (
+            ("keyed", "intensity", True),
+            ("layered", "intensity", True),
+            ("layered_color", "colorG", True),
+            ("layered_exposure", "aiExposure", True),
+            ("through_a_utility", "intensity", True),
+            ("driven_by_a_keyed_driver", "intensity", True),
+            ("expression_of_time", "intensity", True),
+            ("driven_by_a_still_driver", "intensity", False),
+            ("moving", "intensity", False),
+            ("still", "intensity", False),
+        ):
+            node = self.light("pointLight", name=name)
+            plug = f"{cmds.listRelatives(node, shapes=True, fullPath=True)[0]}.{attr}"
+            cases.append((node, plug, expected))
+            if name == "keyed":
+                key(plug, (0.0, 10.0))
+            elif name.startswith("layered"):
+                key(plug, (0.0, 1.0), layer)
+            elif name == "through_a_utility":
+                util = cmds.createNode("multiplyDivide", name="gain")
+                key(f"{util}.input1X", (0.0, 10.0))
+                cmds.connectAttr(f"{util}.outputX", plug)
+            elif name.startswith("driven"):
+                driver = cmds.spaceLocator(name=f"{name}_driver")[0]
+                drive(plug, f"{driver}.translateX")
+                if "keyed" in name:
+                    key(f"{driver}.translateX", (0.0, 10.0))
+                else:
+                    cmds.setAttr(f"{driver}.translateX", 3.0)
+            elif name == "expression_of_time":
+                cmds.expression(string=f"{plug} = frame;")
+            elif name == "moving":
+                key(f"{node}.translateX", (0.0, 5.0))
+        for node, plug, expected in cases:
+            cmds.currentTime(1)
+            first = cmds.getAttr(plug)
+            cmds.currentTime(10)
+            with self.subTest(node):
+                self.assertEqual(cmds.getAttr(plug) != first, expected, "the case moves as named")
+                self.assertEqual(self.LS._animated(node), expected)
+
+    def test_a_layer_that_cannot_move_the_value_moves_nothing(self):
+        """REGRESSION (2026-12-09): every time curve in a light's history
+        counted, so one keyed only on a muted layer, or on a layer whose
+        weight is 0 and unkeyed, was logged animated while it held still. A
+        layer counts while it can move the value: not muted, its weight not
+        0 or keyed."""
+        cases = []
+        for name, expected in (("muted", False), ("weightless", False), ("weight_keyed", True), ("layered", True)):
+            node = self.light("pointLight", name=name)
+            plug = f"{cmds.listRelatives(node, shapes=True, fullPath=True)[0]}.intensity"
+            layer = cmds.animLayer(f"{name}_layer")
+            cmds.animLayer(layer, edit=True, attribute=plug)
+            for frame, value in ((1, 0.0), (10, 5.0)):
+                cmds.setKeyframe(plug, time=frame, value=value, animLayer=layer)
+            if name == "muted":
+                cmds.animLayer(layer, edit=True, mute=True)
+            elif name.startswith("weight"):
+                cmds.animLayer(layer, edit=True, weight=0.0)
+            if name == "weight_keyed":
+                for frame, value in ((1, 0.0), (10, 1.0)):
+                    cmds.setKeyframe(layer, attribute="weight", time=frame, value=value)
+            cases.append((node, plug, expected))
+        for node, plug, expected in cases:
+            cmds.currentTime(1)
+            first = cmds.getAttr(plug)
+            cmds.currentTime(10)
+            with self.subTest(node):
+                self.assertEqual(cmds.getAttr(plug) != first, expected, "the case moves as named")
+                self.assertEqual(self.LS._animated(node), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

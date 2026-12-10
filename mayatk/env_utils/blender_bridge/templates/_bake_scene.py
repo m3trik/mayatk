@@ -45,6 +45,9 @@ import traceback
 
 SRC_FILE = r"__SRC_FILE__"
 OUT_MA = r"__OUT_MA__"
+# What the save writes before it is renamed to OUT_MA, the bake's last step: a
+# mayapy that dies part way through its save leaves no OUT_MA, so the run fails.
+OUT_PART = r"__OUT_PART__"
 EXTRA_SYS_PATH = __EXTRA_SYS_PATH__
 # Written into the bake as fileInfo records (the source it holds and that source
 # version's content key): the parent reads them back from the .ma header without
@@ -262,8 +265,9 @@ def main():
     _progress(3, 4, "Saving the .ma")
     for key, value in (BAKE_INFO or {}).items():
         cmds.fileInfo(key, value)
-    cmds.file(rename=OUT_MA)
+    cmds.file(rename=OUT_PART)
     cmds.file(save=True, type="mayaAscii", force=True)
+    os.replace(OUT_PART, OUT_MA)  # last: OUT_MA exists once the save finished
     print("Baked {} node(s) into {}".format(len(imported), OUT_MA))
     _progress(4, 4, "Baked")
 

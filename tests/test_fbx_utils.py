@@ -607,6 +607,245 @@ class TestFbxUtilsExport(MayaTkTestCase):
         )
 
 
+class TestAWrittenFbxStatesItsLights(MayaTkTestCase):
+    """Maya's FBX writer states a plain light's type, intensity and cone by
+    the reading the stock FBX importers share (``ptk.MeshConvert.
+    FBX_LIGHT_CONVENTION``), and the GLB converted from it states the
+    statements' lights. What it does not know (Arnold's exposure and color
+    temperature) a delivery's pass sets: :class:`TestStateLights`.
+
+    Measured (2026-12-08): a point, a spot and a sun, each ``Intensity`` 100
+    times the statement's candela over the file unit squared, or its lux.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.tempdir = tempfile.mkdtemp(prefix="mtk_fbx_lights_")
+        self.addCleanup(shutil.rmtree, self.tempdir, ignore_errors=True)
+
+    def _lit(self):
+        """A point light under a group, a spot and a sun, written to an FBX:
+        ``(fbx, {name: statement})``."""
+        from mayatk.light_utils.light_statements import LightStatements
+
+        made = [
+            cmds.pointLight(name="LAMP", intensity=2.0),
+            cmds.spotLight(name="SPOT", coneAngle=40.0, intensity=3.0),
+            cmds.directionalLight(name="SUN", intensity=1.5),
+        ]
+        nodes = [cmds.listRelatives(shape, parent=True, fullPath=True)[0] for shape in made]
+        nodes[0] = cmds.parent(nodes[0], cmds.group(empty=True, name="rig"))[0]
+        nodes = cmds.ls(nodes, long=True)
+        cmds.setAttr(f"{nodes[1]}.rotateX", -60.0)
+        pairs, _notices = LightStatements.read(nodes)
+        fbx = FbxUtils.export(
+            os.path.join(self.tempdir, "lit.fbx"), objects=nodes, selection_only=True
+        )
+        return fbx, {transform.rsplit("|", 1)[-1]: statement for transform, statement in pairs}
+
+    def test_each_light_of_the_fbx_is_its_statement(self):
+        fbx, statements = self._lit()
+        self.assertEqual(sorted(statements), ["LAMP", "SPOT", "SUN"])
+        read = ptk.FbxFile.load(fbx, raw_payloads=False)
+        rows = {light["name"]: light for light in read.lights()}
+        for name, statement in statements.items():
+            want = ptk.MeshConvert.fbx_light_values(
+                ptk.LightStatement.punctual(statement), read.meters_per_unit()
+            )
+            with self.subTest(name):
+                self.assertEqual(rows[name]["type"], want["LightType"])
+                self.assertAlmostEqual(
+                    rows[name]["rows"]["Intensity"] / want["Intensity"], 1.0, places=6
+                )
+                if "OuterAngle" in want:
+                    self.assertAlmostEqual(rows[name]["rows"]["OuterAngle"], want["OuterAngle"], places=3)
+
+    def test_the_glb_converted_from_it_states_the_same_lights(self):
+        """The FBX's lights, read by the stock converter and stated as glTF
+        means them, are the statements' punctual lights, each shining where
+        the Maya light does."""
+        if not ptk.MeshConvert.resolve_binary(required=False, auto_install=False):
+            self.skipTest("FBX2glTF is not installed")
+        fbx, statements = self._lit()
+        aims = {}
+        for name in statements:
+            node = cmds.ls(name, long=True)[0]
+            matrix = cmds.xform(node, query=True, matrix=True, worldSpace=True)
+            aims[name] = [-matrix[8], -matrix[9], -matrix[10]]
+        glb = ptk.MeshConvert.fbx_to_glb(fbx, lightmaps=False)
+        with ptk.MeshConvert.open_glb(glb) as edit:
+            gltf = edit.gltf
+        lights = gltf["extensions"]["KHR_lights_punctual"]["lights"]
+        nodes = gltf["nodes"]
+        above = {child: i for i, node in enumerate(nodes) for child in node.get("children") or []}
+
+        def shines(index):
+            """A node's -Z in the world, through the rotations above it."""
+            aim = [0.0, 0.0, -1.0]
+            while index is not None:
+                x, y, z, w = nodes[index].get("rotation") or [0.0, 0.0, 0.0, 1.0]
+                ax, ay, az = aim
+                tx, ty, tz = 2 * (y * az - z * ay), 2 * (z * ax - x * az), 2 * (x * ay - y * ax)
+                aim = [ax + w * tx + y * tz - z * ty, ay + w * ty + z * tx - x * tz, az + w * tz + x * ty - y * tx]
+                index = above.get(index)
+            return aim
+
+        held = {
+            nodes[above[i]]["name"]: (lights[node["extensions"]["KHR_lights_punctual"]["light"]], shines(i))
+            for i, node in enumerate(nodes)
+            if "KHR_lights_punctual" in (node.get("extensions") or {})
+        }
+        self.assertEqual(sorted(held), ["LAMP", "SPOT", "SUN"])
+        for name, statement in statements.items():
+            want = ptk.LightStatement.punctual(statement)
+            got, aim = held[name]
+            with self.subTest(name):
+                self.assertEqual(got["type"], want["type"])
+                self.assertAlmostEqual(got["intensity"] / want["intensity"], 1.0, places=4)
+                if "spot" in want:
+                    self.assertAlmostEqual(
+                        got["spot"]["outerConeAngle"], want["spot"]["outerConeAngle"], places=4
+                    )
+                if want["type"] != "point":
+                    for a, b in zip(aim, aims[name]):
+                        self.assertAlmostEqual(a, b, places=4)
+
+
+class TestStateLights(MayaTkTestCase):
+    """``FbxUtils.state_lights``: each light of a written FBX set from its
+    statement (``ptk.MeshConvert.state_fbx_lights``), mirror of blendertk's.
+
+    Maya's writer knows neither Arnold's exposure nor its color temperature:
+    it wrote ``Intensity`` 1000 for each light of intensity 10, no ``Color``
+    and no ``DecayType``, and keyed a light's intensity and color but no
+    Arnold control (measured 2026-12-08). Added: 2026-12-08
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        try:
+            cmds.loadPlugin("mtoa", quiet=True)
+        except RuntimeError:
+            raise unittest.SkipTest("mtoa does not load: Arnold's light attributes are absent")
+
+    def setUp(self):
+        super().setUp()
+        store = ptk.TempArtifacts("fbx_state_lights", policy="scoped")
+        self.addCleanup(store.cleanup)
+        self.out = store.dir_path()
+        FbxUtils.reset_export()
+        self.addCleanup(FbxUtils.reset_export)
+
+    @staticmethod
+    def _light(kind, name, parent=None, **attrs):
+        node = cmds.rename(cmds.shadingNode(kind, asLight=True), name)
+        if parent:
+            node = cmds.parent(node, parent)[0]
+        node = cmds.ls(node, long=True)[0]
+        shape = cmds.listRelatives(node, shapes=True, fullPath=True)[0]
+        cmds.setAttr(f"{shape}.intensity", 10.0)
+        for attr, value in attrs.items():
+            cmds.setAttr(f"{shape}.{attr}", value)
+        return node
+
+    @staticmethod
+    def _rows(fbx):
+        """``({light name: its rows}, the file's unit in meters)``."""
+        read = ptk.FbxFile.load(fbx, raw_payloads=False)
+        return {light["name"]: light["rows"] for light in read.lights()}, read.meters_per_unit()
+
+    def assertStated(self, rows, statement, unit):
+        want = ptk.MeshConvert.fbx_light_values(ptk.LightStatement.punctual(statement), unit)
+        self.assertEqual(rows.get("LightType", 0), want["LightType"])
+        self.assertAlmostEqual(rows["Intensity"], want["Intensity"], delta=1e-6 * want["Intensity"])
+        self.assertEqual(rows.get("DecayType"), want["DecayType"])
+        for got, wanted in zip(rows.get("Color", (1.0, 1.0, 1.0)), want["Color"]):
+            self.assertAlmostEqual(got, wanted, places=6)
+
+    def test_each_light_is_its_statement_joined_by_its_path(self):
+        """Exposure and color temperature, under a group and a namespace
+        (the writer spells the DAG path, each name with its namespace), each
+        instance of one light (the writer gives each its own), a hidden light
+        and one at intensity 0; a light outside the write that shares a leaf
+        name with one in it is not joined to it."""
+        from mayatk.light_utils.light_statements import LightStatements
+
+        rig = cmds.group(empty=True, name="rig")
+        key = self._light("pointLight", "key", parent=rig, aiExposure=2.0)
+        cmds.namespace(add="lgt")
+        cmds.namespace(set="lgt")
+        try:
+            spot_rig = cmds.ls(cmds.group(empty=True, name="rig"), long=True)[0]
+            spot = self._light("spotLight", "spot", parent=spot_rig, aiExposure=1.0)
+        finally:
+            cmds.namespace(set=":")
+        warm = self._light("pointLight", "warm", aiUseColorTemperature=1, aiColorTemperature=3200.0)
+        warm_copy = cmds.ls(cmds.instance(warm, name="warm_copy")[0], long=True)[0]
+        sun = self._light("directionalLight", "sun", aiExposure=1.0)
+        hidden = self._light("pointLight", "hidden", aiExposure=1.0)
+        cmds.setAttr(f"{hidden}.visibility", 0)
+        dark = self._light("pointLight", "dark", intensity=0.0)
+        self._light("pointLight", "key", parent=cmds.group(empty=True, name="other"), aiExposure=5.0)
+        roots = [rig, spot_rig, warm, warm_copy, sun, hidden, dark]
+        fbx = FbxUtils.export(os.path.join(self.out, "lit.fbx"), objects=roots, selection_only=True)
+
+        report = FbxUtils.state_lights(fbx, roots)
+
+        rows, unit = self._rows(fbx)
+        statements = dict(LightStatements.read([key, spot, warm, sun, hidden, dark])[0])
+        for name, node in (
+            ("key", key), ("lgt:spot", spot), ("warm", warm), ("warm_copy", warm),
+            ("sun", sun), ("hidden", hidden), ("dark", dark),
+        ):
+            with self.subTest(name):
+                self.assertStated(rows[name], statements[node], unit)
+        self.assertEqual(
+            sorted(report["stated"]),
+            sorted(["|rig|key", "|lgt:rig|lgt:spot", "|warm", "|warm_copy", "|sun", "|hidden", "|dark"]),
+        )
+
+    def test_what_it_cannot_state_is_left_as_written_and_named(self):
+        """A light with a surface (no punctual form), a light whose intensity
+        is keyed (the writer keys it: its curve plays in the writer's
+        numbers) and one the read states nothing of (an ambient light, which
+        the writer writes as a point) are left as written. A light keyed only
+        in what the writer does not key (Arnold's exposure) is stated at the
+        scene's frame and named once."""
+        from mayatk.light_utils.light_statements import LightStatements
+
+        ambient = self._light("ambientLight", "ambient")
+        plate = self._light("areaLight", "plate")
+        pulse = self._light("pointLight", "pulse")
+        flare = self._light("pointLight", "flare")
+        for node, attr, values in ((pulse, "intensity", (0.0, 10.0)), (flare, "aiExposure", (0.0, 4.0))):
+            shape = cmds.listRelatives(node, shapes=True, fullPath=True)[0]
+            for frame, value in zip((1, 10), values):
+                cmds.setKeyframe(shape, attribute=attr, time=frame, value=value)
+        cmds.playbackOptions(minTime=1, maxTime=10)
+        cmds.currentTime(5)
+        roots = [ambient, plate, pulse, flare]
+        fbx = FbxUtils.export(os.path.join(self.out, "kept.fbx"), objects=roots, selection_only=True)
+        written, _unit = self._rows(fbx)
+        log = logging.getLogger("test_state_lights")
+
+        with self.assertLogs(log, level="INFO") as caught:
+            report = FbxUtils.state_lights(fbx, roots, logger=log)
+
+        rows, unit = self._rows(fbx)
+        self.assertEqual(
+            {key: sorted(paths) for key, paths in report.items()},
+            {"stated": ["|flare"], "unstated": ["|plate"], "ambiguous": [], "animated": ["|pulse"]},
+        )
+        for name in ("ambient", "plate", "pulse"):
+            self.assertEqual(rows[name], written[name], name)
+        self.assertStated(rows["flare"], LightStatements.read([flare])[0][0][1], unit)
+        named = [line for line in caught.output if "flare" in line]
+        self.assertEqual(len(named), 1, caught.output)
+        self.assertIn("frame 5", named[0])
+        self.assertTrue([line for line in caught.output if "ambient left as written" in line], caught.output)
+
+
 class TestDropRigApparatus(MayaTkTestCase):
     """``FbxUtils.drop_rig_apparatus`` -- the census named in the scene, dropped
     from the written file, the scene untouched."""
@@ -709,6 +948,12 @@ class TestDropRigApparatus(MayaTkTestCase):
 class TestFbxUtilsSetOptions(MayaTkTestCase):
     """set_fbx_options should accept bool/int/float/str types via the ``-v`` flag."""
 
+    def setUp(self):
+        super().setUp()
+        # The options are sticky: left set, every later write in the session was
+        # ASCII, which pythontk's reader passes over, its quaternions Euler.
+        self.addCleanup(FbxUtils.reset_export)
+
     def test_set_bool_options_do_not_raise(self):
         FbxUtils.load_plugin()
         FbxUtils.set_fbx_options(
@@ -743,6 +988,7 @@ class TestFbxUtilsExportWithOptions(MayaTkTestCase):
     def setUp(self):
         super().setUp()
         FbxUtils.load_plugin()
+        self.addCleanup(FbxUtils.reset_export)  # the options it writes with are sticky
         self.tempdir = tempfile.mkdtemp(prefix="fbx_opts_test_")
 
     def tearDown(self):
@@ -859,6 +1105,25 @@ class TestFbxUtilsImport(MayaTkTestCase):
     def test_import_without_namespace_at_root(self):
         FbxUtils.import_scene(self.fbx_path)
         self.assertTrue(cmds.ls("IMP_ROOT"))
+
+    def test_a_rename_that_renames_nothing_still_imports_the_file(self):
+        """A material named as one of Maya's own is imported from a renamed copy
+        (``_default_named_materials``). A rename that renames nothing writes no
+        copy, and the import loaded the copy it never wrote. Added: 2026-12-09"""
+        cube = cmds.polyCube(name="default_look_cube")[0]  # wears Maya's default
+        out = os.path.join(self.tempdir, "default_look.fbx")
+        # Binary, whatever an earlier write left sticky: pythontk reads binary only.
+        FbxUtils.export(out, objects=[cube], selection_only=True, options={"FBXExportInAscii": False})
+        self.assertTrue(ptk.FbxFile.is_fbx(out), "the fixture must be binary")
+        cmds.file(new=True, force=True)
+        name = "mayatk.env_utils.fbx_utils"
+        with patch.object(ptk.FbxMedia, "rename_materials", return_value=0) as rename, self.assertLogs(
+            name, "WARNING"
+        ) as logs:
+            FbxUtils.import_scene(out)
+        rename.assert_called_once()
+        self.assertTrue(cmds.objExists(cube))
+        self.assertTrue([line for line in logs.output if "may take this file's look" in line], logs.output)
 
     def test_the_import_says_what_a_reader_says_of_the_file(self):
         """A reader reports, it never guesses (``ptk.FbxMedia.report``): a
@@ -1963,34 +2228,26 @@ class TestWritePlan(MayaTkTestCase):
             FbxUtils.write_plan(takes=(11, 40), resample_all=False).resample_all
         )
 
-    def test_the_planned_range_and_the_brackets_plan_are_retired(self):
-        """``planned_bake_range`` and the bracket's ``plan=`` had no reader
-        but this test (no producer reads the planned range; the audio cues
-        read ``FbxUtils._take_window``): each warns, and works as before
-        through its window (remove_in 0.32.0). A bracket opened without a
-        plan -- every caller's -- warns nothing. Retired: 2026-11-08"""
+    def test_the_planned_range_and_the_brackets_plan_are_gone(self):
+        """``planned_bake_range`` and the bracket's ``plan=`` went when their
+        window closed (retired 2026-11-08, due in 0.32.0): the name is gone,
+        each bracket refuses the keyword before it opens, and a bracket opened
+        without it -- every caller's -- warns nothing. Removed: 2026-12-08"""
         import warnings
 
-        with self.assertWarns(DeprecationWarning):
-            with FbxUtils.export_prepared(
-                plan=FbxUtils.write_plan(bakes=True, span=(4, 44))
-            ):
-                with self.assertWarns(DeprecationWarning):
-                    self.assertEqual(FbxUtils.planned_bake_range(), (4, 44))
-        with self.assertWarns(DeprecationWarning):
-            FbxUtils.begin_export(plan=FbxUtils.write_plan(bakes=False))
-        try:
-            with self.assertWarns(DeprecationWarning):
-                self.assertIsNone(FbxUtils.planned_bake_range())
-        finally:
-            FbxUtils.end_export()
-        mel.eval("FBXExportBakeComplexAnimation -v true")
-        with self.assertWarns(DeprecationWarning):
-            self.assertEqual(FbxUtils.planned_bake_range(), FbxUtils.bake_range())
+        self.assertFalse(hasattr(FbxUtils, "planned_bake_range"))
+        retired = FbxUtils.write_plan(bakes=False)
+        with self.assertRaises(TypeError):
+            FbxUtils.begin_export(plan=retired)
+        with self.assertRaises(TypeError):
+            with FbxUtils.export_prepared(plan=retired):
+                pass
+        self.assertEqual(FbxUtils._export_depth, 0, "a refused bracket opened")
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
             with FbxUtils.export_prepared():
-                pass
+                self.assertEqual(FbxUtils._export_depth, 1)
+        self.assertEqual(FbxUtils._export_depth, 0)
 
 
 class TestOffsetsFolded(MayaTkTestCase):
@@ -2516,6 +2773,53 @@ class TestFinishDeliverable(QuickTestCase):
         with patch.object(ptk.MeshConvert, "finish_fbx_deliverable", return_value={}) as finish:
             FbxUtils.finish_deliverable("room.fbx", lights=lights)
         self.assertEqual(finish.call_args.kwargs.get("lights"), lights)
+
+
+class TestAnAuthoringPublishNeverRaises(MayaTkTestCase):
+    """A tool's authoring publish of a record JSON cannot carry: the commit
+    names it once and keeps the stored text, and the publish returns what
+    the commit stored. Each read its record's ``text`` again, which raised
+    out of the bake or export that published it. Added: 2026-12-09"""
+
+    def test_a_record_json_cannot_carry_publishes_nothing_left_as_stored(self):
+        import json
+
+        from mayatk.audio_utils.audio_clips._audio_clips import AudioClips
+        from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
+        from mayatk.mat_utils.render_opacity.render_effects import RenderEffects
+        from mayatk.node_utils.data_nodes import DataNodes
+        from mayatk.rig_utils.articulated_rig._articulated_rig import ArticulatedRig
+        from mayatk.rig_utils.shadow_rig._shadow_rig import ShadowRig
+
+        S = ptk.SceneRecords
+        cases = (
+            (AudioClips, "export_record", S.AUDIO, "prepare_for_export", ""),
+            (LightmapRecords, "_record", S.LIGHTMAPS, "refresh_export_metadata", None),
+            (RenderEffects, "export_record", S.VISIBILITY, "refresh_export_metadata", None),
+            (ArticulatedRig, "export_record", S.ARTICULATION, "refresh_export_metadata", None),
+            (ShadowRig, "export_record", S.SHADOWS, "refresh_export_metadata", None),
+        )
+        for tool, producer, spec, publish, nothing in cases:
+            with self.subTest(tool=tool.__name__):
+                stored = json.dumps({"version": spec.version})
+                spec.write_text(DataNodes, stored)
+                nan = ptk.Record(spec, {"version": spec.version, "value": float("nan")})
+                try:
+                    with (
+                        patch.object(tool, producer, classmethod(lambda cls, *a, _r=nan, **k: _r)),
+                        self.assertLogs(
+                            "pythontk.core_utils.engines.scene_export.export_snapshot", "WARNING"
+                        ) as logs,
+                    ):
+                        got = getattr(tool, publish)()
+                finally:
+                    FbxUtils.disable_export_producer(spec)
+                self.assertEqual(got, nothing)
+                self.assertEqual(spec.read_text(DataNodes), stored)
+                said = [line for line in logs.output if spec.key in line]
+                self.assertEqual(len(said), 1, logs.output)
+                self.assertIn("not finite", said[0])
+                spec.write_text(DataNodes, None)
 
 
 

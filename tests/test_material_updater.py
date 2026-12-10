@@ -11,12 +11,17 @@ Tests for MaterialUpdater class functionality including:
 
 import os
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 import maya.cmds as cmds
 import pythontk as ptk
 
 from base_test import MayaTkTestCase
 from mayatk.mat_utils.mat_updater import MatUpdater
+
+
+def _made(*files):
+    """A stand-in ``prepare_maps``: every set it is handed comes back as *files*."""
+    return lambda sets, **_config: {key: list(files) for key in sets}
 
 
 class TestMatUpdater(MayaTkTestCase):
@@ -61,7 +66,7 @@ class TestMatUpdater(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps")
     def test_preset_string_config(self, mock_prepare):
         """Test passing a preset string to update_materials."""
-        mock_prepare.return_value = [self.temp_tex]
+        mock_prepare.side_effect = _made(self.temp_tex)
 
         self.updater.update_materials(
             materials=[self.mat], config="Unity HDRP", verbose=False
@@ -87,7 +92,7 @@ class TestMatUpdater(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps")
     def test_dict_config(self, mock_prepare):
         """Test passing a dictionary to update_materials."""
-        mock_prepare.return_value = [self.temp_tex]
+        mock_prepare.side_effect = _made(self.temp_tex)
 
         self.updater.update_materials(
             materials=[self.mat],
@@ -104,7 +109,7 @@ class TestMatUpdater(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps")
     def test_explicit_args_override(self, mock_prepare):
         """Test explicit args overriding preset."""
-        mock_prepare.return_value = [self.temp_tex]
+        mock_prepare.side_effect = _made(self.temp_tex)
 
         self.updater.update_materials(
             materials=[self.mat],
@@ -122,7 +127,7 @@ class TestMatUpdater(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps")
     def test_dry_run(self, mock_prepare):
         """Test dry_run flag."""
-        mock_prepare.return_value = [self.temp_tex]
+        mock_prepare.side_effect = _made(self.temp_tex)
 
         self.updater.update_materials(
             materials=[self.mat],
@@ -137,7 +142,7 @@ class TestMatUpdater(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps")
     def test_optimize_flag(self, mock_prepare):
         """Test optimize flag propagation."""
-        mock_prepare.return_value = [self.temp_tex]
+        mock_prepare.side_effect = _made(self.temp_tex)
 
         self.updater.update_materials(
             materials=[self.mat], config={"optimize": False}, verbose=False
@@ -151,7 +156,7 @@ class TestMatUpdater(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps")
     def test_return_value(self, mock_prepare):
         """Test return value structure."""
-        mock_prepare.return_value = [self.temp_tex]
+        mock_prepare.side_effect = _made(self.temp_tex)
 
         results = self.updater.update_materials(materials=[self.mat], verbose=False)
 
@@ -197,7 +202,7 @@ class TestMatUpdater(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps")
     def test_materials_none(self, mock_prepare):
         """Test materials=None behavior."""
-        mock_prepare.return_value = [self.temp_tex]
+        mock_prepare.side_effect = _made(self.temp_tex)
 
         # Ensure we have at least one material (self.mat)
         results = self.updater.update_materials(materials=None, verbose=False)
@@ -255,7 +260,7 @@ class TestMatUpdater(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps")
     def test_max_size_resize_logic(self, mock_prepare, mock_update, mock_disconnect):
         """Test that resize flag is correctly derived from max_size."""
-        mock_prepare.return_value = [self.temp_tex]
+        mock_prepare.side_effect = _made(self.temp_tex)
 
         # Case 1: max_size is None -> resize should be False
         self.updater.update_materials(
@@ -290,7 +295,7 @@ class TestMatUpdater(MayaTkTestCase):
         self, mock_prepare, mock_update, mock_disconnect
     ):
         """Test that 'rename' parameter is passed to MapFactory when set in config."""
-        mock_prepare.return_value = [self.temp_tex]
+        mock_prepare.side_effect = _made(self.temp_tex)
 
         # Test with rename=True (Copy All)
         self.updater.update_materials(
@@ -320,7 +325,7 @@ class TestMatUpdater(MayaTkTestCase):
         self, mock_prepare, mock_env
     ):
         """The mayatk flag resolves sourceimages and forwards discover_dir."""
-        mock_prepare.return_value = [self.temp_tex]
+        mock_prepare.side_effect = _made(self.temp_tex)
         fake_sourceimages = os.path.dirname(self.temp_tex)
         mock_env.return_value = fake_sourceimages
 
@@ -348,7 +353,7 @@ class TestMatUpdater(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps")
     def test_discover_disabled_no_discover_dir(self, mock_prepare, mock_env):
         """With discovery off, discover_dir is never passed to the factory."""
-        mock_prepare.return_value = [self.temp_tex]
+        mock_prepare.side_effect = _made(self.temp_tex)
 
         self.updater.update_materials(
             materials=[self.mat],
@@ -400,6 +405,13 @@ class TestMaterialUpdaterStingray(MayaTkTestCase):
             ptk.ImgUtils.save_image(
                 ptk.ImgUtils.create_image("RGBA", (16, 16), (200, 128, 0, 64)), path
             )
+        # A material is rebuilt from the maps it reads; the environment maps
+        # its graph brings are not its set.
+        node = cmds.shadingNode("file", asTexture=True, name="test_stingray_color")
+        cmds.setAttr(
+            f"{node}.fileTextureName", self.textures["Base_Color"], type="string"
+        )
+        cmds.connectAttr(f"{node}.outColor", f"{self.mat}.TEX_color_map", force=True)
 
     def tearDown(self):
         import shutil
@@ -413,7 +425,7 @@ class TestMaterialUpdaterStingray(MayaTkTestCase):
         updater = MatUpdater()
 
         with patch("pythontk.MapFactory.prepare_maps") as mock_prepare:
-            mock_prepare.return_value = list(self.textures.values())
+            mock_prepare.side_effect = _made(*self.textures.values())
 
             updater.update_materials(
                 materials=[self.mat],
@@ -450,7 +462,7 @@ class TestMaterialUpdaterStingray(MayaTkTestCase):
             self.textures["Roughness"],
         ]
 
-        with patch("pythontk.MapFactory.prepare_maps", return_value=processed_files):
+        with patch("pythontk.MapFactory.prepare_maps", side_effect=_made(*processed_files)):
             updater.update_materials(materials=[self.mat], config="Unity HDRP")
 
             # Check Metallic (R of MSAO)
@@ -533,7 +545,7 @@ class TestMaterialUpdaterMoveLogic(MayaTkTestCase):
     def test_skip_move_if_in_target(self, mock_move, mock_prepare):
         """Test that files already in target folder are NOT moved."""
         # Setup: processed file is SAME as source file (already in target)
-        mock_prepare.return_value = [self.source_file]
+        mock_prepare.side_effect = _made(self.source_file)
 
         # Config: move_to_folder is the temp dir (where source file is)
         config = {"move_to_folder": self.temp_dir, "copy_all": True}
@@ -554,8 +566,8 @@ class TestMaterialUpdaterMoveLogic(MayaTkTestCase):
         with open(other_file, "w") as f:
             f.write("dummy")
 
-        mock_prepare.return_value = [other_file]
-        mock_move.return_value = [os.path.join(self.temp_dir, "other_BaseColor.png")]
+        mock_prepare.side_effect = _made(other_file)
+        mock_move.return_value = os.path.join(self.temp_dir, "other_BaseColor.png")
 
         # Config: move_to_folder is the temp dir
         config = {"move_to_folder": self.temp_dir, "copy_all": True}
@@ -565,7 +577,7 @@ class TestMaterialUpdaterMoveLogic(MayaTkTestCase):
         # Verify move_file WAS called
         mock_move.assert_called()
         args, _ = mock_move.call_args
-        self.assertIn(other_file, args[0])
+        self.assertEqual(other_file, args[0])
         self.assertEqual(args[1], self.temp_dir)
 
 

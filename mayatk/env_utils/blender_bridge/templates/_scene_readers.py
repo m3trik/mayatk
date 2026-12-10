@@ -6,10 +6,8 @@
 # scripts hold one text. It uses what the script it is placed in defines (its
 # imports, its run's values).
 
-# glTF containers the conversion opens by IMPORT rather than by open_mainfile.
-_GLTF_EXTENSIONS = (".glb", ".gltf")
-# Blender file_format -> the extension its saved file must carry. A glTF's images
-# are named without one ("Image_0"), and image.save() picks the encoder from the
+# Blender file_format -> the extension its saved file must carry. An image a glTF
+# brought in is named without one ("Image_0"), and image.save() picks the encoder from the
 # extension, so guessing wrong writes a PNG called .jpg that Maya then misreads.
 _IMAGE_EXTENSIONS = {
     "PNG": ".png",
@@ -198,15 +196,14 @@ def _classified_names(bpy):
     return names
 
 
-def _unpack_images(bpy, missing_only=False):
-    """Write every PACKED image to TEX_DIR and repoint its datablock at the file.
+def _unpack_images(bpy):
+    """Write each image stored in the .blend whose own file is not on disk to
+    TEX_DIR and repoint its datablock at the file.
 
-    Load-bearing for a glTF source: the container holds its images, so without this
-    every one of them resolves to no on-disk file -- the FBX route would write a
-    file-less texture manifest (a NAMED warning and gray materials on the Maya side)
-    and the USD route's KEEP texture mode would reference nothing. A .blend's
-    images point at files already, all but one stored in it whose own file is not
-    on disk: *missing_only* writes those alone.
+    A .blend's images point at files already, all but these: without this, such an
+    image resolves to no on-disk file -- the FBX route would write a file-less
+    texture manifest (a NAMED warning and gray materials on the Maya side) and the
+    USD route's KEEP texture mode would reference nothing.
 
     Each file is named for the MAP TYPE its socket implies (see _map_suffix), not for
     the datablock -- the Maya-side rebuild classifies by filename, and "Image_0" is
@@ -227,9 +224,7 @@ def _unpack_images(bpy, missing_only=False):
     classified = _classified_names(bpy)
     taken, saved = set(), 0
     for image in bpy.data.images:
-        if image.packed_file is None:
-            continue
-        if missing_only and _resolved_image_file(bpy, image):
+        if image.packed_file is None or _resolved_image_file(bpy, image):
             continue
         if image.file_format in _MAYA_UNREADABLE_FORMATS:
             # Re-encoded on save (measured on 5.1): a glTF's WebP map written as
@@ -252,75 +247,16 @@ def _unpack_images(bpy, missing_only=False):
     print("unpacked %d packed image(s) to %s" % (saved, TEX_DIR))
 
 
-def _import_gltf(bpy):
-    """Import SRC_PATH, tolerant of the importer's home moving between versions.
-
-    ``import_scene.gltf`` is the long-standing spelling; Blender's newer file
-    handlers register importers under ``wm.*``, so the ``wm.gltf_import`` fallback
-    keeps a rename from breaking the pull -- the same per-version tolerance the
-    export call applies to its kwargs.
-    """
-    missing = []
-    for name, op in (
-        ("import_scene.gltf", getattr(bpy.ops.import_scene, "gltf", None)),
-        ("wm.gltf_import", getattr(bpy.ops.wm, "gltf_import", None)),
-    ):
-        if op is None:
-            continue
-        try:
-            op(filepath=SRC_PATH)
-            return
-        except Exception as e:
-            # Only an UNREGISTERED spelling moves on to the next one. A registered
-            # importer that refuses the file has said why, and that reason is the
-            # error -- trying the other spelling would bury it under "could not
-            # be found" (measured: KHR_texture_basisu, reported three times over).
-            if "could not be found" not in str(e):
-                raise RuntimeError(re.sub(r"^Error:\s*", "", str(e).strip())) from None
-            missing.append(name)
-    raise RuntimeError(
-        "no glTF importer in this Blender (tried %s)" % ", ".join(missing or ["none"])
-    )
-
-
-def _drop_material_extras(bpy):
-    """Remove the custom properties the glTF importer copies onto MATERIALS from
-    their ``extras``.
-
-    Blender's FBX exporter writes a material's custom properties, and Maya's FBX
-    importer cannot place one of them: it errors per property per mesh
-    ("setAttr: No object matches name: ...|<material>.fromFBX" -- 56 lines for one
-    FBX2glTF deliverable, every material of which carries ``extras.fromFBX``). They
-    describe the file the glTF was converted FROM, not the scene. Object extras
-    stay: those land as attributes.
-    """
-    dropped = 0
-    for mat in bpy.data.materials:
-        for key in list(mat.keys()):
-            del mat[key]
-            dropped += 1
-    if dropped:
-        print("dropped %d glTF material extra(s)" % dropped)
-
-
 def open_source(bpy):
-    """Load SRC_PATH into the conversion session.
+    """Load SRC_PATH, a .blend, into the conversion session (``open_mainfile``
+    replaces it).
 
-    A .blend REPLACES the session (``open_mainfile``). A glTF is *imported* into it,
-    so the factory startup scene is emptied first -- ``--factory-startup`` still
-    loads the default cube/camera/light, which would otherwise ride the intermediate
-    straight into the user's Maya scene. Nothing downstream can tell the two source
-    kinds apart after this.
+    An image stored in it with no file on disk would cross as nothing (no reader of
+    the manifest can open it), so each is written out first (:func:`_unpack_images`).
+    A glTF never comes here: Maya converts one with pythontk's built-in converter,
+    and ``BlenderSceneImport.convert`` refuses it.
     """
-    if os.path.splitext(SRC_PATH)[1].lower() not in _GLTF_EXTENSIONS:
-        bpy.ops.wm.open_mainfile(filepath=SRC_PATH, load_ui=False)
-        # An image stored in the .blend with no file on disk would cross as
-        # nothing: no reader of the manifest can open it.
-        _unpack_images(bpy, missing_only=True)
-        return
-    bpy.ops.wm.read_factory_settings(use_empty=True)
-    _import_gltf(bpy)
-    _drop_material_extras(bpy)
+    bpy.ops.wm.open_mainfile(filepath=SRC_PATH, load_ui=False)
     _unpack_images(bpy)
 
 

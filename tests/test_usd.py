@@ -978,7 +978,7 @@ class TestSampledExport(MayaTkTestCase):
         for frame, value in ((1, 0.0), (30, 29.0)):
             cmds.setKeyframe(cube, attribute="translateX", time=frame, value=value, itt="linear", ott="linear")
         cmds.currentTime(1)
-        for flags in ({}, {"staticSingleSample": True}):  # the split export, and one pass
+        for flags in ({}, {"frameStride": 1.0}):  # the split export, and one pass
             cmds.setAttr(cube + ".translateX", 50.0)
             path = os.path.join(self.out, "posed.usd")
             UsdUtils.export(
@@ -1194,8 +1194,10 @@ class TestSampledExport(MayaTkTestCase):
                 state[str(p)] = tuple(spec.targetPathList.GetAddedOrExplicitItems())
         return state
 
-    def _assert_one_pass(self, mine, theirs):
-        """*mine* is *theirs*; returns ``(sampled attributes, samples)``."""
+    def _assert_one_pass(self, mine, theirs, tracks_at_least=11):
+        """*mine* is *theirs*, which samples at least *tracks_at_least* attributes
+        (a value that never changes is a default); returns ``(sampled attributes,
+        samples)``."""
         a, b = self._usd_state(mine), self._usd_state(theirs)
         self.assertEqual(sorted(set(a) ^ set(b)), [], "prims/properties differ")
         self.assertEqual(
@@ -1203,7 +1205,7 @@ class TestSampledExport(MayaTkTestCase):
         )
         tracks = [v for v in b.values() if isinstance(v, tuple) and len(v) == 3]
         tracks = [v for v in tracks if v[1]]
-        self.assertGreater(len(tracks), 10, "the scene must sample for real")
+        self.assertGreaterEqual(len(tracks), tracks_at_least, "the scene must sample for real")
         return len(tracks), sum(len(v[1]) for v in tracks)
 
     def _sampled_visibility(self, path):
@@ -1215,7 +1217,11 @@ class TestSampledExport(MayaTkTestCase):
         self._visibility_cases()
         path, calls = self._export()
         self.assertEqual(cmds.currentTime(query=True), 12)
-        shared = dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, exportBlendShapes=False)
+        shared = dict(
+            UsdUtils.INTERCHANGE_EXPORT_OPTIONS,
+            exportBlendShapes=False,
+            staticSingleSample=False,
+        )
         self.assertEqual(
             [flags for flags, _ in calls],
             [
@@ -1228,7 +1234,8 @@ class TestSampledExport(MayaTkTestCase):
                 ),
             ],
             "a one-frame pass with every flag, then the sampled pass without "
-            "visibility (and without blendshapes: the scene has none)",
+            "visibility (and without blendshapes: the scene has none); lone "
+            "samples are made defaults in the merge, never in a pass",
         )
         self.assertEqual(sorted(os.listdir(self.out)), ["sampled.usd"])
         attrs, samples = self._assert_one_pass(path, self._one_pass())
@@ -1247,7 +1254,8 @@ class TestSampledExport(MayaTkTestCase):
         path, calls = self._export(selection_only=True)
         self.assertEqual(len(calls), 2, [flags for flags, _ in calls])
         cmds.select(["|root|blink_grp", "|root|unmerged_mesh", "|root|mover"])
-        self._assert_one_pass(path, self._one_pass(selection_only=True))
+        # The three visibility tracks below and the mover's translate.
+        self._assert_one_pass(path, self._one_pass(selection_only=True), tracks_at_least=4)
         self.assertEqual(
             self._sampled_visibility(path),
             [
@@ -1316,6 +1324,54 @@ class TestSampledExport(MayaTkTestCase):
         self.assertFalse(any(calls[-1][1].values()), "a fallback prunes nothing")
         self._assert_one_pass(path, self._one_pass())
 
+    def test_an_attribute_that_never_changes_is_a_default_maya_reads(self):
+        """REGRESSION (2026-12-05, the test course): mayaUsd's sparse writer
+        gives an attribute it samples, whose value never changes, one sample at
+        the first frame and no default -- here a mesh whose history is keyed
+        flat and a group keyed in place -- and Maya's own import then assigns
+        the mesh no UV set ("Unable to retrieve and assign data for UV set
+        <map1>"). Every USD written from Maya states such an attribute as a
+        default, the split export too (``staticSingleSample``, held equal to
+        one pass of it). Added: 2026-12-09"""
+        import maya.api.OpenMaya as om
+        from pxr import Sdf
+
+        cmds.playbackOptions(animationStartTime=1, animationEndTime=10, minTime=1, maxTime=10)
+        cube, make = cmds.polyCube(name="still_cube")
+        group = cmds.group(empty=True, name="still_grp")
+        mover = cmds.polyCube(name="mover", constructionHistory=False)[0]
+        for frame in (1, 10):
+            cmds.setKeyframe(make, attribute="width", time=frame, value=2.0)
+            cmds.setKeyframe(group, attribute="translateX", time=frame, value=3.0)
+        self._keys(mover, "translateY", [(1, 0), (10, 5)], step=False)
+        cmds.currentTime(1)
+        path, calls = self._export()
+        self.assertEqual(len(calls), 2, "the split export, not one pass")
+        layer = Sdf.Layer.FindOrOpen(path)
+        layer.Reload(True)
+        found = []
+        layer.Traverse(layer.pseudoRoot.path, found.append)
+        lone = [
+            str(p)
+            for p in found
+            if p.IsPropertyPath() and layer.GetNumTimeSamplesForPath(p) == 1
+        ]
+        self.assertEqual(lone, [])
+        self.assertTrue(layer.GetAttributeAtPath("/still_cube.primvars:map1").HasDefaultValue())
+        self.assertEqual(len(layer.ListTimeSamplesForPath("/mover.xformOp:translate")), 10)
+        a, b = self._usd_state(path), self._usd_state(self._one_pass())
+        self.assertEqual({k: (a.get(k), b.get(k)) for k in set(a) | set(b) if a.get(k) != b.get(k)}, {})
+        cmds.file(new=True, force=True)
+        said = []
+        callback = om.MCommandMessage.addCommandOutputCallback(lambda message, *_: said.append(message))
+        try:
+            UsdUtils.import_scene(path)
+        finally:
+            om.MMessage.removeCallback(callback)
+        self.assertEqual([m for m in said if "UV set" in m], [])
+        mesh = cmds.ls("still_cube*", type="mesh", long=True)[0]
+        self.assertEqual(cmds.polyEvaluate(mesh, uvcoord=True, uvSetName="map1"), 14)
+
     def test_a_flag_that_moves_prims_exports_in_one_pass(self):
         """The split finds prims by DAG path: a flag that puts them elsewhere
         (here namespaces stripped) sends the export through one plain pass."""
@@ -1324,12 +1380,13 @@ class TestSampledExport(MayaTkTestCase):
         self.assertEqual(len(calls), 1)
         self.assertTrue(calls[0][0]["exportVisibility"])
 
-    def test_a_flag_that_blinds_the_one_frame_pass_exports_in_one_pass(self):
-        """``staticSingleSample`` writes the one-frame pass's lone samples as
-        defaults, so that pass no longer shows what moves: an expression-driven
-        transform (not animated to ``MAnimUtil``) read as static, sat out the
-        sampled pass under ``prune_static``, and shipped frozen (measured: its
-        translate a default where one pass samples 30 frames). It takes one pass."""
+    def test_lone_samples_are_made_defaults_after_the_passes(self):
+        """``staticSingleSample`` in the one-frame pass would write its lone
+        samples as defaults, so that pass would no longer show what moves: an
+        expression-driven transform (not animated to ``MAnimUtil``) read as
+        static, sat out the sampled pass under ``prune_static``, and shipped
+        frozen (measured: its translate a default where one pass samples 30
+        frames). So both passes run without it and the merge takes it."""
         cmds.playbackOptions(
             animationStartTime=1, animationEndTime=30, minTime=1, maxTime=30
         )
@@ -1339,13 +1396,16 @@ class TestSampledExport(MayaTkTestCase):
         mover = cmds.group(empty=True, name="mover")
         self._keys(mover, "translateX", [(1, 0), (30, 5)], step=False)
         path, calls = self._export(prune_static=True, staticSingleSample=True)
+        self.assertEqual(
+            [flags["staticSingleSample"] for flags, _ in calls], [False, False]
+        )
         a = self._usd_state(path)
         b = self._usd_state(self._one_pass(staticSingleSample=True))
         self.assertEqual(
             {k: (a.get(k), b.get(k)) for k in set(a) | set(b) if a.get(k) != b.get(k)},
             {},
         )
-        self.assertEqual(len(calls), 1, [flags for flags, _ in calls])
+        self.assertEqual(len(a["/quiet_grp/expr_cube.xformOp:translate"][1]), 30)
 
 
 class _AuthoredLayers(MayaTkTestCase):
@@ -2020,6 +2080,235 @@ class TestSingleRoot(_AuthoredLayers):
         )
         layer = Sdf.Layer.FindOrOpen(path)  # held: a temporary layer expires mid-read
         self.assertEqual([spec.name for spec in layer.rootPrims], ["_2_wall_kit"])
+
+
+class TestOneObjectOnePrim(MayaTkTestCase):
+    """A transform and its shape stay one object through USD, whatever hangs under
+    the transform (``ptk.UsdObjects``): mayaUsd writes the shape of one with
+    children as a prim of its own, and reads that back as an object of its own."""
+
+    def setUp(self):
+        super().setUp()
+        self.tempdir = tempfile.mkdtemp(prefix="usd_objects_")
+        UsdUtils.load_plugin()
+        self.group = cmds.group(empty=True, name="GRP")
+
+    def tearDown(self):
+        shutil.rmtree(self.tempdir, ignore_errors=True)
+        super().tearDown()
+
+    def cube(self, name, parent="GRP"):
+        node = cmds.polyCube(name=name, constructionHistory=False)[0]
+        cmds.setAttr(node + ".translate", 1, 2, 3)
+        return cmds.ls(cmds.parent(node, parent, relative=True), long=True)[0]
+
+    def held(self, node, name):
+        """*node* in the group as *name*, with a mesh of its own under it."""
+        node = cmds.parent(cmds.rename(node, name), self.group)[0]
+        self.cube(name + "_kid", node)
+        return node
+
+    def export(self, name="out.usda", **options):
+        path = os.path.join(self.tempdir, name)
+        options = dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, frameRange=(1, 8), **options)
+        return UsdUtils.export(path, objects=[self.group], options=options)
+
+    @staticmethod
+    def prims(path):
+        """``{path: (type, whether it says it is its parent's data)}`` of the group's objects."""
+        from pxr import Usd, UsdGeom
+
+        stage = Usd.Stage.Open(path)
+        return {
+            str(p.GetPath()).replace("/GRP/", ""): (p.GetTypeName(), bool(p.GetCustomDataByKey("dataOfParent")))
+            for p in stage.Traverse()
+            if p.IsA(UsdGeom.Imageable) and str(p.GetPath()).startswith("/GRP/") and not p.IsA(UsdGeom.Scope)
+        }
+
+    @staticmethod
+    def tree():
+        """``{DAG path under the group: node type}``."""
+        nodes = cmds.ls("|GRP", dag=True, long=True)[1:]
+        return {n.replace("|GRP|", ""): cmds.nodeType(n) for n in nodes}
+
+    def test_a_mesh_a_light_and_a_camera_with_children_come_back_as_they_were(self):
+        pin = self.cube("pin")
+        for frame, value in ((1, 0.0), (8, 90.0)):
+            cmds.setKeyframe(pin, attribute="rotateY", time=frame, value=value)
+        self.cube("clip", self.cube("arm", pin))
+        self.held(cmds.camera()[0], "eye")
+        self.held(cmds.listRelatives(cmds.spotLight(), parent=True)[0], "lamp")
+        before = self.tree()
+        for name in ("out.usda", "out.usdz"):
+            with self.subTest(file=name):
+                path = self.export(name)
+                prims = self.prims(path)
+                self.assertEqual(prims["pin"], ("Xform", False))
+                self.assertEqual(
+                    {p for p, (_type, data) in prims.items() if data},
+                    {"pin/pinShape", "pin/arm/armShape", "eye/eyeShape", "lamp/lampShape"},
+                )
+                cmds.file(new=True, force=True)
+                UsdUtils.import_scene(path)
+                self.assertEqual(self.tree(), before)
+                self.assertAlmostEqual(cmds.getAttr("pin.rotateY", time=8), 90.0, places=3)
+                self.assertAlmostEqual(cmds.getAttr("arm.translateY"), 2.0, places=5)
+
+    def test_a_shape_hidden_alone_hides_alone(self):
+        self.cube("still_kid", self.cube("still"))
+        cmds.setAttr("stillShape.visibility", False)
+        self.cube("blink_kid", self.cube("blink"))
+        for frame, value in ((1, 1), (4, 0), (7, 1)):
+            cmds.setKeyframe("blinkShape", attribute="visibility", time=frame, value=value, outTangentType="step")
+        path = self.export()
+        rate = cmds.currentUnit(query=True, time=True)
+        for unit, scale in ((rate, 1.0), ("ntscf" if rate != "ntscf" else "film", None)):
+            with self.subTest(unit=unit):
+                cmds.file(new=True, force=True)
+                cmds.currentUnit(time=unit)
+                UsdUtils.import_scene(path)
+                if scale is None:  # the stage's seconds hold, whatever the scene's rate
+                    scale = ptk.VidUtils.get_frame_rate(unit) / ptk.VidUtils.get_frame_rate(rate)
+                self.assertFalse(cmds.getAttr("stillShape.visibility"))
+                self.assertTrue(cmds.getAttr("still.visibility") and cmds.getAttr("still_kidShape.visibility"))
+                shown = [bool(cmds.getAttr("blinkShape.visibility", time=f * scale)) for f in (1, 3, 4, 6, 7, 8)]
+                self.assertEqual(shown, [True, True, False, False, True, True])
+                self.assertTrue(all(cmds.getAttr("blink.visibility", time=f * scale) for f in range(1, 9)))
+
+    def test_what_is_no_part_of_the_scene_leaves_one_prim(self):
+        """A constraint under a mesh makes mayaUsd write the mesh apart; it goes, so the two are one again."""
+        pin = self.cube("pin")
+        cmds.setKeyframe(pin, attribute="translateX", time=1, value=0)
+        cmds.setKeyframe(pin, attribute="translateX", time=8, value=5)
+        cmds.parentConstraint(pin, self.cube("rider"), maintainOffset=True)
+        path = self.export()
+        self.assertEqual(self.prims(path), {"pin": ("Mesh", False), "rider": ("Mesh", False)})
+        world = cmds.xform("rider", query=True, matrix=True, worldSpace=True)
+        cmds.file(new=True, force=True)
+        UsdUtils.import_scene(path)
+        for a, b in zip(world, cmds.xform("rider", query=True, matrix=True, worldSpace=True)):
+            self.assertAlmostEqual(a, b, places=4)
+
+    def test_a_group_and_the_one_object_in_it_stay_two(self):
+        """mayaUsd writes no transform that does nothing, so the layer alone cannot tell the two from one."""
+        node = self.cube("inner", cmds.group(empty=True, name="outer", parent=self.group))
+        cmds.setAttr(node + ".translate", 0, 0, 0)
+        path = self.export()
+        self.assertEqual(self.prims(path), {"outer": ("Xform", False), "outer/inner": ("Mesh", False)})
+
+    def test_unmerged_prims_are_written_as_asked_and_still_read_as_one(self):
+        self.cube("pin")
+        before = self.tree()
+        path = self.export(mergeTransformAndShape=False)
+        self.assertEqual(self.prims(path), {"pin": ("Xform", False), "pin/pinShape": ("Mesh", True)})
+        cmds.file(new=True, force=True)
+        UsdUtils.import_scene(path)
+        self.assertEqual(self.tree(), before)
+
+    def test_a_dual_quaternion_skin_with_a_child_keeps_its_method(self):
+        cmds.select(self.group)
+        joints = [cmds.joint(name=f"bone{i}", relative=True, position=(0, 5 if i else 0, 0)) for i in range(2)]
+        mesh = cmds.polyCylinder(name="hose", height=10, subdivisionsY=6, constructionHistory=False)[0]
+        mesh = cmds.parent(mesh, self.group)[0]
+        cmds.skinCluster(joints, mesh, toSelectedBones=True, skinMethod=1)
+        self.cube("clip", mesh)
+        path = self.export()
+        cmds.file(new=True, force=True)
+        UsdUtils.import_scene(path)
+        shapes = [s for s in cmds.ls(type="mesh", noIntermediate=True) if "hose" in s]
+        self.assertEqual(len(shapes), 1)
+        cluster = cmds.ls(cmds.listHistory(shapes[0]), type="skinCluster")
+        self.assertEqual([cmds.getAttr(c + ".skinningMethod") for c in cluster], [1])
+
+    def test_a_mesh_with_a_keyed_blend_shape_comes_back_with_it_and_no_joint(self):
+        """USD states a blend shape through a skeleton that carries it alone, which the
+        import made a joint of (``ptk.UsdJoints.blend_shapes_alone``). Fixed: 2026-12-09"""
+        base = self.cube("shaped")
+        target = cmds.polyCube(name="bulge", constructionHistory=False)[0]
+        cmds.scale(1.5, 1.5, 1.5, target + ".vtx[*]")
+        blend = cmds.blendShape(target, base, name="shapes")[0]
+        cmds.delete(target)
+        cmds.setKeyframe(blend, attribute="w[0]", time=1, value=0.0)
+        cmds.setKeyframe(blend, attribute="w[0]", time=8, value=1.0)
+        weight = cmds.getAttr(blend + ".w[0]", time=4)
+
+        def tree():
+            nodes = cmds.ls("|GRP", dag=True, long=True, noIntermediate=True)[1:]
+            return {n.replace("|GRP|", ""): cmds.nodeType(n) for n in nodes}
+
+        before = tree()
+        path = self.export()
+        cmds.file(new=True, force=True)
+        UsdUtils.import_scene(path)
+        self.assertEqual(tree(), before)
+        self.assertEqual(cmds.ls(type=("joint", "skinCluster")), [])
+        blends = cmds.ls(cmds.listHistory("|GRP|shaped"), type="blendShape")
+        self.assertEqual(len(blends), 1)
+        self.assertTrue(cmds.keyframe(blends[0], query=True, keyframeCount=True))
+        self.assertAlmostEqual(cmds.getAttr(blends[0] + ".w[0]", time=4), weight, places=4)
+
+    def test_a_keyed_shape_from_blender_is_one_transform_its_shape_still_keyed(self):
+        """Blender writes an object with shape keys as a ``SkelRoot`` (the object, its
+        transform) over its mesh (its data, ``dataOfParent``); mayaUsd reads blend shapes
+        under a ``SkelRoot`` alone, so the two are not joined before the read and came
+        in as a group over the mesh (``shaped|Cube_001``). Fixed: 2026-12-09"""
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdSkel
+
+        cmds.delete(self.group)
+        path = os.path.join(self.tempdir, "from_blender.usda").replace("\\", "/")
+        stage = Usd.Stage.CreateNew(path)
+        UsdGeom.SetStageMetersPerUnit(stage, 0.01)
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+        stage.SetStartTimeCode(1)
+        stage.SetEndTimeCode(8)
+        root = UsdSkel.Root.Define(stage, "/shaped")
+        root.AddTranslateOp().Set(Gf.Vec3d(1, 2, 3))
+        root.AddRotateXYZOp().Set(Gf.Vec3f(30, 0, 0))
+        root.GetPrim().CreateAttribute("userProperties:blender:object_name", Sdf.ValueTypeNames.String).Set("shaped")
+        mesh = UsdGeom.Mesh.Define(stage, "/shaped/Cube_001")
+        corners = [(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+        mesh.CreatePointsAttr(corners)
+        mesh.CreateFaceVertexCountsAttr([4] * 6)
+        mesh.CreateFaceVertexIndicesAttr([0, 1, 3, 2, 2, 3, 7, 6, 6, 7, 5, 4, 4, 5, 1, 0, 2, 6, 4, 0, 7, 3, 1, 5])
+        mesh.CreateSubdivisionSchemeAttr("none")
+        data = mesh.GetPrim()
+        data.SetCustomDataByKey("dataOfParent", True)
+        data.CreateAttribute("userProperties:blender:data_name", Sdf.ValueTypeNames.String).Set("Cube.001")
+        shape = UsdSkel.BlendShape.Define(stage, "/shaped/Cube_001/bulge")
+        shape.CreateOffsetsAttr([Gf.Vec3f(*c) * 0.5 for c in corners])
+        shape.CreatePointIndicesAttr(list(range(8)))
+        binding = UsdSkel.BindingAPI.Apply(data)
+        binding.CreateBlendShapesAttr(["bulge"])
+        binding.CreateBlendShapeTargetsRel().SetTargets([shape.GetPath()])
+        binding.CreateSkeletonRel().SetTargets(["/shaped/Skel"])
+        binding.CreateJointIndicesPrimvar(constant=False, elementSize=1).Set([0] * 8)
+        binding.CreateJointWeightsPrimvar(constant=False, elementSize=1).Set([1.0] * 8)
+        skeleton = UsdSkel.Skeleton.Define(stage, "/shaped/Skel")
+        skeleton.CreateJointsAttr(["joint1"])
+        skeleton.CreateBindTransformsAttr([Gf.Matrix4d(1)])
+        skeleton.CreateRestTransformsAttr([Gf.Matrix4d(1)])
+        anim = UsdSkel.Animation.Define(stage, "/shaped/Skel/Anim")
+        anim.CreateBlendShapesAttr(["bulge"])
+        weights = anim.CreateBlendShapeWeightsAttr()
+        for frame in range(1, 9):
+            weights.Set([(frame - 1) / 7.0], frame)
+        UsdSkel.BindingAPI.Apply(skeleton.GetPrim()).CreateAnimationSourceRel().SetTargets([anim.GetPath()])
+        stage.SetDefaultPrim(root.GetPrim())
+        stage.GetRootLayer().Save()
+
+        UsdUtils.import_scene(path)
+        held = [p for p in cmds.ls(type="mesh", long=True, noIntermediate=True) if "Cube_001" in p or "shaped" in p]
+        self.assertEqual(held, ["|shaped|shapedShape"])
+        self.assertEqual(cmds.ls(type=("joint", "skinCluster")), [])
+        self.assertEqual(
+            [round(v, 4) for v in cmds.xform("|shaped", query=True, translation=True, worldSpace=True)],
+            [1.0, 2.0, 3.0],
+        )
+        self.assertAlmostEqual(cmds.getAttr("|shaped.rotateX"), 30.0, places=4)
+        blends = cmds.ls(cmds.listHistory(held[0]), type="blendShape")
+        self.assertEqual(len(blends), 1)
+        self.assertTrue(cmds.keyframe(blends[0], query=True, keyframeCount=True))
+        self.assertAlmostEqual(cmds.getAttr(blends[0] + ".w[0]", time=4), 3 / 7.0, places=4)
 
 
 if __name__ == "__main__":

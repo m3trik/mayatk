@@ -585,6 +585,25 @@ class TestWire(MayaTkTestCase):
         (bump,) = cmds.listConnections(f"{self.mat}.normalCamera", source=True, destination=False)
         self.assertEqual((cmds.nodeType(bump), cmds.getAttr(f"{bump}.bumpInterp")), ("bump2d", 1))
 
+    def test_a_usd_preview_surfaces_normal_is_the_image_unpacked(self):
+        """Its normal input takes the tangent-space normal itself: the image's
+        color through the file node's gain 2 and offset -1, as mayaUsd's
+        import builds it -- never a bump node. Added: 2026-12-09"""
+        cmds.loadPlugin("mayaUsdPlugin", quiet=True)
+        preview = cmds.shadingNode("usdPreviewSurface", asShader=True, name="wr_preview")
+        self._round_trip([self._map("baseColor", "crate.png"), self._map("normal", "crate_n.png")], preview)
+        (file_node,) = cmds.listConnections(f"{preview}.normal", source=True, destination=False)
+        self.assertEqual(cmds.nodeType(file_node), "file")
+        self.assertEqual(cmds.getAttr(f"{file_node}.colorGain")[0], (2.0, 2.0, 2.0))
+        self.assertEqual(cmds.getAttr(f"{file_node}.colorOffset")[0], (-1.0, -1.0, -1.0))
+        self.assertEqual(cmds.ls(type="bump2d"), [])
+        # A height map is no tangent-space normal: refused, nothing built.
+        height = self._map("bump", "height.png")
+        self.assertFalse(MatManifest.builds("usdPreviewSurface", height))
+        (why,) = MatManifest.wire(preview, [height])
+        self.assertIn("never a height", why)
+        self.assertEqual(cmds.ls(type="bump2d"), [])
+
     def test_a_bump_goes_over_the_normal_map_whichever_is_listed_first(self):
         self._round_trip([self._map("bump", "height.png"), self._map("normal", "crate_n.png")])
 

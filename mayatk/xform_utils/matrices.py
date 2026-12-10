@@ -63,6 +63,19 @@ _SINGULAR_MATRIX_ATTRS = frozenset(
     }
 )
 
+#: The plugs whose inputs place (or show) what a transform holds: anything but an
+#: animCurve driving one places it (:meth:`Matrices.places_nothing`). A prefix match:
+#: ``rotate`` covers the pivots, the axis and the order too.
+_PLACEMENT_PLUGS = (
+    "translate",
+    "rotate",
+    "scale",
+    "shear",
+    "visibility",
+    "offsetParentMatrix",
+    "inheritsTransform",
+)
+
 
 # --------------------------------------------------------------------------------------------
 # Exceptions
@@ -731,6 +744,47 @@ class _DagTransforms:
         node = str(node)
         cmds.setAttr(f"{node}.inheritsTransform", True)
         cmds.setAttr(f"{node}.offsetParentMatrix", *list(MMatrix()), type="matrix")
+
+    @staticmethod
+    def places_nothing(node: str, tolerance: float = 1e-4) -> bool:
+        """Whether the transform *node* holds what is under it where its parent
+        would, so it may go, what it holds then under its parent, and nothing moves.
+
+        Its local matrix and its ``offsetParentMatrix`` sit within *tolerance* of
+        identity per element, it inherits its parent's, and nothing but a key curve
+        drives a plug that places or shows it. ``xform -m -os`` reads the local TRS
+        alone, so a level zeroed through its offset parent matrix, one that ignores
+        its parent (:meth:`pin_world_matrix`), or one an expression or a constraint
+        drives would read as free, and removing it moved what it holds. A key curve
+        is the caller's to judge: one held at its channel's value is noise, any
+        other moves it. So is a level hidden by its own ``visibility``, which
+        nothing drives: its value is not read here, and removing it shows what it
+        holds.
+        """
+        node = str(node)
+
+        def at_identity(values) -> bool:
+            return len(values or []) == 16 and _MatrixMath.is_identity(MMatrix(values), tolerance)
+
+        if not at_identity(cmds.xform(node, query=True, matrix=True, objectSpace=True)):
+            return False
+        if not cmds.getAttr(f"{node}.inheritsTransform"):
+            return False
+        if cmds.attributeQuery("offsetParentMatrix", node=node, exists=True):
+            if not at_identity(cmds.getAttr(f"{node}.offsetParentMatrix")):
+                return False
+        links = (
+            cmds.listConnections(
+                node, source=True, destination=False, connections=True, plugs=True, skipConversionNodes=True
+            )
+            or []
+        )
+        for plug, source in zip(links[::2], links[1::2]):
+            if plug.split(".", 1)[-1].startswith(_PLACEMENT_PLUGS) and not cmds.objectType(
+                source.split(".", 1)[0], isAType="animCurve"
+            ):
+                return False
+        return True
 
 
 class _NodeBuilders:

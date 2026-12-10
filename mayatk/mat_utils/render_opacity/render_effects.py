@@ -1076,26 +1076,21 @@ class RenderEffects(ptk.LoggingMixin):
         Returns:
             The published JSON string, or ``None`` when cleared.
         """
-        record = cls._publish_record(
-            ptk.ExportContext(mode=ptk.ExportContext.AUTHORING)
+        # The one publish path of this record outside an export pipeline: the
+        # channel CLEARED when the scene keys no effect, so a stale one never
+        # outlives its curves.
+        record = cls.export_record(ptk.ExportContext(mode=ptk.ExportContext.AUTHORING))
+        # What the commit stored; one it refused is said there, left as stored.
+        text = FbxUtils.publish_authored({ptk.SceneRecords.VISIBILITY: record}).published(
+            ptk.SceneRecords.VISIBILITY
         )
-        if record is None:
+        if text is None:
             return None
         cls.logger.info(
             "Render effects: published %d curve(s).",
             len(record.payload.get("curves") or []),
         )
-        return record.text
-
-    @classmethod
-    def _publish_record(cls, ctx: ptk.ExportContext) -> Optional[ptk.Record]:
-        """:meth:`export_record` under *ctx*, committed at authoring time
-        (``FbxUtils.publish_authored``) -- the channel CLEARED when the scene
-        keys no effect, so a stale one never outlives its curves.
-        The one publish path of this record outside an export pipeline."""
-        record = cls.export_record(ctx)
-        FbxUtils.publish_authored({ptk.SceneRecords.VISIBILITY: record})
-        return record
+        return text
 
     # ------------------------------------------------------------------
     # Internals

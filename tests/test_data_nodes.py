@@ -606,6 +606,22 @@ class TestCarrierCrossings(MayaTkTestCase):
         self.assertIsNone(ptk.SceneRecords.LIGHTMAPS.load(DataNodes))
         self.assertFalse(cmds.objExists("data_export1"))
 
+    def test_a_record_that_does_not_merge_stays_on_its_carrier(self):
+        """The carrier went with a record this build could not read (BACKLOG
+        2026-12-04): it stays, holding that record alone, so a later merge
+        brings in nothing twice."""
+        carriers = self._foreign(private={"audio_file_map": {"2": "b.wav"}})
+        node = carriers[PRIVATE]
+        cmds.addAttr(node, longName="light_rigs", dataType="string")
+        cmds.setAttr(f"{node}.light_rigs", "{written by a newer build", type="string")
+        ctx = DataNodes.merge_carriers(carriers, source="MOD")
+        self.assertEqual(
+            ptk.SceneRecords.AUDIO_FILE_MAP.load(DataNodes), {"2": "b.wav"}
+        )
+        self.assertTrue(cmds.objExists(node))
+        self.assertEqual(cmds.listAttr(node, userDefined=True), ["light_rigs"])
+        self.assertTrue(any("light_rigs" in n for n in ctx.notes), ctx.notes)
+
     def test_the_plan_names_what_a_merge_would_keep(self):
         carriers = self._foreign(private={"audio_file_map": {"2": "b.wav"}})
         plan = DataNodes.merge_plan(carriers)

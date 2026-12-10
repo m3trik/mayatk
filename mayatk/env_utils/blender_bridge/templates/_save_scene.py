@@ -54,6 +54,10 @@ FBX_PATH = r"__PAYLOAD_PATH__"
 USD_EXTENSIONS = (".usd", ".usda", ".usdc", ".usdz")
 # Written to the staged file; the user gets it under its own name.
 OUT_FILE = r"__OUT_FILE__"
+# What the save writes before it renames to OUT_FILE, its last step: a Blender that
+# dies part way through its save leaves no OUT_FILE, so the run fails and the user's
+# file stands (the exit code cannot say it: success is judged by the artifact).
+OUT_PART = r"__OUT_PART__"
 ARTIFACT_FILE = r"__ARTIFACT_FILE__"
 # Roots for blendertk + pythontk, resolved in the parent Maya. Blender ignores
 # PYTHONPATH, so without these the manifest replay below can never import.
@@ -174,9 +178,11 @@ def save():
         traceback.print_exc()
     seal_streams()
 
+    # Beside OUT_FILE, so a path the file names relative to itself holds.
     bpy.ops.wm.save_as_mainfile(
-        filepath=OUT_FILE, check_existing=False, relative_remap=False
+        filepath=OUT_PART, check_existing=False, relative_remap=False
     )
+    os.replace(OUT_PART, OUT_FILE)  # last: OUT_FILE exists once the save finished
     print("Saved {} object(s) into {}".format(len(new), OUT_FILE))
 
 

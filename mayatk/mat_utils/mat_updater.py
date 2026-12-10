@@ -7,7 +7,7 @@ except ImportError:
 
 import os
 import logging
-from typing import List, Dict, Any, Optional, Union, Callable, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 import pythontk as ptk
 
@@ -194,7 +194,6 @@ class MatUpdater(ptk.LoggingMixin):
             config_obj = cfg_kwargs
 
             results = {}
-            texture_cache = {}
 
             # Pre-resolve materials (get_mats always returns name strings, which
             # the downstream cmds.* calls need in Maya 2025).
@@ -283,72 +282,44 @@ class MatUpdater(ptk.LoggingMixin):
                 or config_obj.get("resize", True)
                 or config_obj.get("pack", True)
             )
+            # Each material's own files, and the sets they make: one per distinct
+            # list, converted from its own files alone. Two materials may read
+            # different maps under one name, from two folders, beside maps they
+            # share; a set found by its base name gave one the other's.
+            mat_files = {mat: cls._texture_files(mat) for mat in materials}
+            mat_sets = {mat: cls._texture_set(files) for mat, files in mat_files.items()}
+            sets = {tuple(own): own for own in mat_sets.values() if own}
             processed_sets = {}
-            mat_to_files = {}
+            # The paths the run may not write: every file the scene reads, then
+            # each it writes itself, by what it is made from. And where each
+            # file moved or copied to the output folder went.
+            paths = (cmds.getAttr(f"{n}.fileTextureName") for n in cmds.ls(type="file"))
+            read = (MatUtils.resolve_path(path, search=False) for path in paths if path)
+            held, landed = ptk.FileDependencies.holding(filter(None, read)), {}
 
-            # Track globally moved files to prevent "File not found" errors when multiple materials share textures
-            globally_moved_files = set()
-
-            if run_factory:
-                # 1. Collect all files
-                all_files = set()
-
-                for mat in materials:
-                    # Get source files. ``cmds.listHistory`` has no ``type``
-                    # flag; filter manually.
-                    history = cmds.listHistory(mat) or []
-                    file_nodes = [h for h in history if cmds.nodeType(h) == "file"]
-                    files = []
-                    for f in file_nodes:
-                        try:
-                            path = cmds.getAttr(f"{f}.fileTextureName")
-                            resolved = MatUtils.resolve_path(path)
-                            if resolved and os.path.isfile(resolved):
-                                files.append(resolved)
-                            elif resolved:
-                                cls.logger.warning(
-                                    f"Resolved path is not a file: '{resolved}' for node '{f}'"
-                                )
-                            elif path:
-                                cls.logger.info(
-                                    f"Could not resolve path: '{path}' for node '{f}'"
-                                )
-                        except Exception:
-                            continue
-
-                    # Ensure unique paths
-                    files = sorted(list(set(files)))
-
-                    if files:
-                        mat_to_files[mat] = files
-                        all_files.update(files)
-
-                # 2. Batch Process
-                if all_files:
-                    if report:
-                        cls.logger.log_group(
-                            "Batch Processing",
-                            [
-                                f"{len(all_files)} unique texture(s) across "
-                                f"{len(mat_to_files)} material(s)",
-                                "Preparing maps...",
-                            ],
-                        )
-
-                    try:
-                        # Extract max_workers to avoid double argument error
-                        batch_config = config_obj.copy()
-                        max_workers = batch_config.pop("max_workers", 1)
-
-                        processed_sets = ptk.MapFactory.prepare_maps(
-                            list(all_files),
-                            output_dir=move_to_folder,
-                            max_workers=max_workers,
-                            **batch_config,
-                        )
-                    except Exception as e:
-                        cls.logger.error(f"Batch processing failed: {e}")
-                        processed_sets = {}
+            if run_factory and sets:
+                if report:
+                    cls.logger.log_group(
+                        "Batch Processing",
+                        [
+                            f"{len({f for own in sets.values() for f in own})} unique "
+                            f"texture(s) across {len(sets)} set(s)",
+                            "Preparing maps...",
+                        ],
+                    )
+                try:
+                    # Extract max_workers to avoid double argument error
+                    batch_config = config_obj.copy()
+                    max_workers = batch_config.pop("max_workers", 1)
+                    processed_sets = ptk.MapFactory.prepare_maps(
+                        sets,
+                        output_dir=move_to_folder,
+                        max_workers=max_workers,
+                        held=held,
+                        **batch_config,
+                    )
+                except Exception as e:
+                    cls.logger.error(f"Batch processing failed: {e}")
 
             total_mats = len(materials)
             connected_total = 0
@@ -362,163 +333,22 @@ class MatUpdater(ptk.LoggingMixin):
                 # logging puts a paragraph break between every texture.
                 mat_log: List[str] = []
 
-                # Get source files
-                if run_factory and mat in mat_to_files:
-                    files = mat_to_files[mat]
-                else:
-                    history = cmds.listHistory(mat) or []
-                    file_nodes = [h for h in history if cmds.nodeType(h) == "file"]
-                    if not file_nodes:
-                        cls.logger.info(f"No file nodes found connected to {mat_link}.")
-                        continue
-
-                    files = []
-                    for f in file_nodes:
-                        try:
-                            path = cmds.getAttr(f"{f}.fileTextureName")
-                            f_name = CoreUtils.short_name(f)
-                            resolved = MatUtils.resolve_path(path)
-                            if resolved and os.path.isfile(resolved):
-                                files.append(resolved)
-                            elif resolved:
-                                node_link = cls.logger.log_link(
-                                    f_name, "select", node=f_name
-                                )
-                                cls.logger.warning(
-                                    f"Resolved path is not a file: '{resolved}' for node {node_link}"
-                                )
-                            elif path:
-                                node_link = cls.logger.log_link(
-                                    f_name, "select", node=f_name
-                                )
-                                cls.logger.info(
-                                    f"Could not resolve path: '{path}' for node {node_link}"
-                                )
-                        except Exception:
-                            continue
-
-                    # Ensure unique paths
-                    files = sorted(list(set(files)))
-
-                    if not files:
-                        cls.logger.warning(
-                            f"Found {len(file_nodes)} file nodes on {mat_link}, but no valid paths could be resolved."
-                        )
-                        continue
-
-                # A rebuild wires back only the maps it classifies BY NAME, so
-                # a material none of whose own textures names a map type would
-                # come out of it with nothing: a projected shadow's silhouette
-                # (``BODY_shadow.png``) left its plane untextured and opaque in
-                # an export (2026-10-15). Nothing to rebuild -- left as authored.
-                own = [
-                    f
-                    for f in files
-                    if os.path.splitext(os.path.basename(f))[0].lower()
-                    not in cls.IGNORED_ENV_SETS
-                ]
-                if own and not any(ptk.MapFactory.resolve_map_type(f) for f in own):
+                files, own = mat_files[mat], mat_sets[mat]
+                if not files:
+                    continue  # said by `_texture_files`
+                if not own:
                     cls.logger.info(
                         f"{mat_link}: left as authored -- none of its textures "
                         "names a map type: "
-                        + ", ".join(os.path.basename(f) for f in own)
+                        + ", ".join(os.path.basename(f) for f in files)
                     )
                     continue
 
-                # Determine if we need to run the factory
-                processed_files = []
-
                 if run_factory:
-                    cache_key = tuple(sorted(files))
-
-                    # 1. Check Cache
-                    if cache_key in texture_cache:
-                        mat_log.append("Using cached maps (shared texture set).")
-                        processed_files = texture_cache[cache_key]
-
-                    else:
-                        # 2. Try Batch Lookup
-                        # We only use batch results if the material's files belong to a SINGLE set.
-                        # If they span multiple sets, we must re-process to allow cross-set packing.
-                        batch_success = False
-
-                        # Filter out common environment maps that shouldn't be treated as texture sets
-                        # These are often connected to slots but aren't part of the material's identity
-                        local_sets = {}
-
-                        if processed_sets and isinstance(processed_sets, dict):
-                            raw_sets = ptk.MapFactory.group_textures_by_set(files)
-                            local_sets = {
-                                k: v
-                                for k, v in raw_sets.items()
-                                if k not in cls.IGNORED_ENV_SETS
-                            }
-
-                            # If filtering removed everything (e.g. material only has env maps),
-                            # restore raw sets to avoid having 0 sets (though this is a weird edge case)
-                            if not local_sets and raw_sets:
-                                local_sets = raw_sets
-
-                            if len(local_sets) == 1:
-                                base_name = list(local_sets.keys())[0]
-                                if base_name in processed_sets:
-                                    processed_files = processed_sets[base_name]
-                                    batch_success = True
-                            elif len(local_sets) > 1:
-                                # Attempt to find a common root set (detecting unknown maps like Curvature as part of main set)
-                                keys = sorted(local_sets.keys(), key=len)
-                                root = keys[0]
-                                is_subset = True
-                                for k in keys[1:]:
-                                    if not k.startswith(root):
-                                        is_subset = False
-                                        break
-
-                                if is_subset and root in processed_sets:
-                                    processed_files = processed_sets[root]
-                                    batch_success = True
-                                    mat_log.append(
-                                        f"Merged {len(local_sets)} sets into '{root}' (ignoring unknown suffixes)."
-                                    )
-
-                        # 3. Manual Process (Re-process)
-                        if not batch_success:
-                            if len(local_sets) > 1:
-                                mat_log.append(
-                                    f"Textures span {len(local_sets)} sets — re-processing as one:"
-                                )
-                                mat_log.extend(
-                                    f"  {s_name}: "
-                                    + ", ".join(
-                                        sorted(os.path.basename(f) for f in s_files)
-                                    )
-                                    for s_name, s_files in local_sets.items()
-                                )
-                            else:
-                                # Distinct from the batch pass's "Preparing
-                                # maps..." — this set wasn't reusable from it.
-                                mat_log.append("Re-processed for this material.")
-
-                            try:
-                                # Extract max_workers to avoid collision with kwargs
-                                manual_config = config_obj.copy()
-                                max_workers = manual_config.pop("max_workers", 1)
-
-                                processed_files = ptk.MapFactory.prepare_maps(
-                                    files,
-                                    output_dir=move_to_folder,
-                                    group_by_set=False,  # Always force single set for per-material context
-                                    max_workers=max_workers,
-                                    **manual_config,
-                                )
-                                texture_cache[cache_key] = processed_files
-                            except Exception as e:
-                                cls.logger.error(f"Error preparing maps: {e}")
-                                continue
+                    processed_files = processed_sets.get(tuple(own))
                 else:
                     mat_log.append("Skipping factory (using existing textures).")
                     processed_files = files
-
                 if not processed_files:
                     continue
 
@@ -528,160 +358,20 @@ class MatUpdater(ptk.LoggingMixin):
                         f"[Dry Run] Skipping move/copy to '{move_to_folder}'."
                     )
                 elif move_to_folder:
-                    import shutil
-
-                    target_folder = move_to_folder
                     # ``copy_all`` is the legacy spelling of transfer_mode="copy"
                     # (pre-combo configs/presets may still carry it); explicit
                     # transfer_mode wins.
-                    transfer_mode = config_obj.get(
+                    mode = config_obj.get(
                         "transfer_mode",
                         "copy" if config_obj.get("copy_all") else "move",
                     )
-
-                    files_to_move = []
-                    files_to_copy = []
-                    files_to_keep = []
-
-                    target_folder_norm = (
-                        os.path.normpath(target_folder) if target_folder else None
+                    processed_files = cls._transfer(
+                        processed_files,
+                        move_to_folder,
+                        copied=files if mode == "copy" else (),
+                        held=held,
+                        landed=landed,
                     )
-
-                    # Determine action for each file
-                    source_set = set(os.path.normpath(f) for f in files if f)
-
-                    for f in processed_files:
-                        if not f:
-                            continue
-
-                        # Check existence (if not found, we can't move/copy it)
-                        if not os.path.exists(f):
-                            # It might have been moved already?
-                            # If so, we hope it's handled by globally_moved_files logic or kept as is?
-                            # For now, stick to existing patterns.
-                            if f in globally_moved_files:
-                                # It was moved to target already (presumably)
-                                # But we need the NEW path.
-                                # Wait, globally_moved_files stores the SOURCE path that was moved.
-                                # This is getting complicated.
-                                pass
-                            # Just continue if it doesn't exist
-                            # cls.logger.warning(f"File not found: {f}")
-                            # files_to_keep.append(f) # Keep the broken path?
-                            continue
-
-                        f_norm = os.path.normpath(f)
-
-                        # Check if already in target folder
-                        if (
-                            target_folder_norm
-                            and os.path.normpath(os.path.dirname(f))
-                            == target_folder_norm
-                        ):
-                            files_to_keep.append(f)
-                            continue
-
-                        # Determine if this is a Source File or a Generated/New File
-                        is_source = f_norm in source_set
-
-                        # Decision Logic
-                        if transfer_mode == "copy":
-                            if is_source:
-                                files_to_copy.append(f)  # Copy source file
-                            else:
-                                files_to_move.append(f)  # Move generated file
-                        elif transfer_mode == "move":
-                            files_to_move.append(f)  # Move everything
-                        else:
-                            # Fallback / Default (treat as move)
-                            files_to_move.append(f)
-
-                    # --- EXECUTE MOVES ---
-                    # Filter out files that have already been moved in this session
-                    files_to_move = [
-                        f for f in files_to_move if f not in globally_moved_files
-                    ]
-
-                    # Filter out system files
-                    maya_location = os.environ.get("MAYA_LOCATION", "").replace(
-                        "\\", "/"
-                    )
-                    if maya_location:
-                        files_to_move = [
-                            f
-                            for f in files_to_move
-                            if not os.path.normpath(f)
-                            .replace("\\", "/")
-                            .startswith(maya_location)
-                        ]
-
-                    moved_files = []
-                    if files_to_move:
-                        try:
-                            # Double check existence before call
-                            valid_moves = [
-                                f for f in files_to_move if os.path.exists(f)
-                            ]
-                            if valid_moves:
-                                res = ptk.FileUtils.move_file(
-                                    valid_moves,
-                                    target_folder,
-                                    overwrite=True,
-                                    create_dir=True,
-                                )
-                                if isinstance(res, str):
-                                    moved_files = [res]
-                                else:
-                                    moved_files = res
-
-                                globally_moved_files.update(valid_moves)
-                        except Exception as e:
-                            cls.logger.error(f"Error moving files: {e}")
-                            # Fallback: assume they didn't move
-                            files_to_keep.extend(files_to_move)
-
-                    # --- EXECUTE COPIES ---
-                    copied_files = []
-                    if files_to_copy:
-                        try:
-                            # Ensure target exists
-                            if not os.path.exists(target_folder):
-                                os.makedirs(target_folder)
-
-                            for f in files_to_copy:
-                                if not os.path.exists(f):
-                                    continue
-
-                                # Use ptk.FileUtils.copy_file (preferred) or shutil fallback
-                                # Note: ptk copy_file returns the new path
-                                try:
-                                    if hasattr(ptk.FileUtils, "copy_file"):
-                                        new_path = ptk.FileUtils.copy_file(
-                                            f,
-                                            target_folder,
-                                            overwrite=True,
-                                            create_dir=False,
-                                        )
-                                    else:
-                                        # Fallback to manual shutil if method missing
-                                        dest = os.path.join(
-                                            target_folder, os.path.basename(f)
-                                        )
-                                        shutil.copy2(f, dest)
-                                        new_path = dest
-
-                                    copied_files.append(new_path)
-                                except Exception as ie:
-                                    cls.logger.error(f"Failed to copy {f}: {ie}")
-                                    files_to_keep.append(
-                                        f
-                                    )  # Fallback to keeping old path
-
-                        except Exception as e:
-                            cls.logger.error(f"Error copying files: {e}")
-
-                    # Reconstruct processed_files
-                    processed_files = files_to_keep + moved_files + copied_files
 
                 # Disconnect existing attributes driven by these files to prevent stale connections
                 disconnected = cls.disconnect_associated_attributes(
@@ -723,6 +413,117 @@ class MatUpdater(ptk.LoggingMixin):
                     level="SUCCESS",
                 )
             return results
+
+    @classmethod
+    def _texture_files(cls, mat: str) -> List[str]:
+        """The files *mat*'s texture nodes read, sorted, each once; a node whose
+        path leads to none is said, and so is a material with none at all."""
+        mat_link = cls.logger.log_link(CoreUtils.short_name(mat), "select", node=str(mat))
+        # ``cmds.listHistory`` has no ``type`` flag; filter manually.
+        history = cmds.listHistory(mat) or []
+        file_nodes = [h for h in history if cmds.nodeType(h) == "file"]
+        if not file_nodes:
+            cls.logger.info(f"No file nodes found connected to {mat_link}.")
+            return []
+        files = set()
+        for node in file_nodes:
+            try:
+                path = cmds.getAttr(f"{node}.fileTextureName")
+                resolved = MatUtils.resolve_path(path)
+            except Exception:
+                continue
+            name = CoreUtils.short_name(node)
+            node_link = cls.logger.log_link(name, "select", node=name)
+            if resolved and os.path.isfile(resolved):
+                files.add(resolved)
+            elif resolved:
+                cls.logger.warning(
+                    f"Resolved path is not a file: '{resolved}' for node {node_link}"
+                )
+            elif path:
+                cls.logger.info(f"Could not resolve path: '{path}' for node {node_link}")
+        if not files:
+            cls.logger.warning(
+                f"Found {len(file_nodes)} file nodes on {mat_link}, but no valid "
+                "paths could be resolved."
+            )
+        return sorted(files)
+
+    @classmethod
+    def _texture_set(cls, files: List[str]) -> List[str]:
+        """*files* without the environment maps a shader brings
+        (:attr:`IGNORED_ENV_SETS`): the set a material is rebuilt from.
+
+        Empty when none of them names a map type. A rebuild wires back only the
+        maps it classifies BY NAME, so such a material would come out of it with
+        nothing: a projected shadow's silhouette (``BODY_shadow.png``) left its
+        plane untextured and opaque in an export (2026-10-15).
+        """
+        own = [
+            f
+            for f in files
+            if os.path.splitext(os.path.basename(f))[0].lower()
+            not in cls.IGNORED_ENV_SETS
+        ]
+        return own if any(ptk.MapFactory.resolve_map_type(f) for f in own) else []
+
+    @classmethod
+    def _transfer(
+        cls,
+        paths: List[str],
+        folder: str,
+        copied: Iterable[str],
+        held: Dict[str, Tuple[str, ...]],
+        landed: Dict[str, str],
+    ) -> List[str]:
+        """*paths* as they stand once each is in *folder*.
+
+        A file of *copied* (a material's sources in copy mode) is copied there,
+        any other moved, under its own name or, where a different file of the
+        run holds it, the one :meth:`ptk.FileDependencies.claim_path` gives. A
+        file already there stays, one Maya ships stays with Maya, and one that
+        could not be transferred stays where it is, said. A path with no file
+        behind it is left out.
+
+        Parameters:
+            paths: The files a material is about to read.
+            folder: The output folder.
+            copied: The files to copy rather than move.
+            held: The run's claimed paths in *folder*, updated.
+            landed: ``{file: where the run put it}``, updated: a file two
+                materials read goes once and reaches both.
+        """
+        maya = os.environ.get("MAYA_LOCATION", "")
+        target = os.path.normcase(os.path.normpath(folder))
+        copied = {os.path.normpath(f) for f in copied if f}
+        result = []
+        for path in paths:
+            spelled = os.path.normcase(os.path.normpath(path)) if path else path
+            if spelled in landed:
+                result.append(landed[spelled])
+                continue
+            if not path or not os.path.exists(path):
+                continue
+            copy = os.path.normpath(path) in copied
+            if os.path.normcase(os.path.normpath(os.path.dirname(path))) == target or (
+                not copy and maya and ptk.FileUtils.is_under(path, maya)
+            ):
+                result.append(path)
+                continue
+            name = os.path.basename(
+                ptk.FileDependencies.claim_path(
+                    os.path.join(folder, os.path.basename(path)), [path], held
+                )
+            )
+            put = ptk.FileUtils.copy_file if copy else ptk.FileUtils.move_file
+            try:
+                landed[spelled] = put(path, folder, new_name=name)
+            except Exception as e:
+                cls.logger.error(f"Could not {'copy' if copy else 'move'} {path}: {e}")
+                result.append(path)
+                continue
+            result.append(landed[spelled])
+        return result
 
     @classmethod
     def _retype_materials(

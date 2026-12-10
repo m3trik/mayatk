@@ -12,11 +12,12 @@ A copy is tagged on the shader node itself: ``emissiveGroup`` (the group),
 The emission scalar a copy keys is the shader's own
 (``ShaderAttributeMap.EMISSION_WEIGHT_ATTRS``: Standard Surface's and
 aiStandardSurface's ``emission``, openPBR's ``emissionLuminance``,
-StingrayPBS's ``emissive_intensity``). openPBR's is a luminance in nits,
-which only gates its emission (the map's ``gate`` mode): the copy keys its
-nits, so the viewport dims with the weight, and its ``render_effects`` entry
-states the strength the ``materials`` record states its base at, 1
-(:meth:`MayaEmissiveGroups.published_strength`). A Lambert, Blinn or Phong glows by
+StingrayPBS's ``emissive_intensity``). openPBR's is a luminance in nits: the
+copy keys its nits, so the viewport dims with the weight, and its
+``render_effects`` entry states the strength the ``materials`` record states
+its base at, the luminance as a weight (x 0.001,
+``ShaderAttributeMap.VALUE_SCALES``;
+:meth:`MayaEmissiveGroups.published_strength`). A Lambert, Blinn or Phong glows by
 its ``incandescence`` colour (the materials record's glTF emissive colour):
 its copy's incandescence is the base's times the weight, keyed per channel,
 the base's colour kept on the copy (``emissiveGroupColour``) as what the
@@ -161,8 +162,7 @@ class _MayaEmissiveGroupsInternal:
     def _emission_attr(material: str) -> Optional[str]:
         from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
 
-        entry = ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.get(cmds.nodeType(material))
-        return entry[0] if entry else None
+        return ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.get(cmds.nodeType(material))
 
     @classmethod
     def _colour_shader(cls, material: str) -> bool:
@@ -597,17 +597,14 @@ class MayaEmissiveGroups(_MayaEmissiveGroupsInternal, ptk.PureEmissiveGroupsHost
 
     def published_strength(self, material: str, strength: float) -> float:
         # As the materials record states the shader's weight
-        # (``ShaderAttributeMap.emission_weight``): a ``gate`` scalar --
-        # openPBR's emissionLuminance, in nits -- decides whether it emits and
-        # never scales it; a ``multiply`` one (Standard Surface,
-        # aiStandardSurface, StingrayPBS) and a colour shader's 1 are the
-        # strength as they stand.
+        # (``ShaderAttributeMap.emission_weight``): the scalar times its
+        # scale -- openPBR's emissionLuminance, in nits, x 0.001; a weight
+        # (Standard Surface, aiStandardSurface, StingrayPBS) and a colour
+        # shader's 1 as they stand.
         from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
 
-        entry = ShaderAttributeMap.EMISSION_WEIGHT_ATTRS.get(cmds.nodeType(material))
-        if entry is not None and entry[1] == "gate":
-            return 1.0 if float(strength) > 0.0 else 0.0
-        return float(strength)
+        scale = ShaderAttributeMap.emission_weight_scale(cmds.nodeType(material))
+        return float(strength) * scale
 
     def key_emission(
         self, material: str, value: float, frame: Optional[float] = None, stepped: bool = False

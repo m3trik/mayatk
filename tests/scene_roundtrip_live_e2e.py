@@ -56,6 +56,7 @@ a venv-driven bake of the production module completes (verified 2026-09-20).
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -131,6 +132,13 @@ import maya.standalone
 maya.standalone.initialize(name="python")
 SRC, DST = sys.argv[1], sys.argv[2]
 from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
+# A pull writes its media into the open project, and mayapy opens the user's own: a throwaway one,
+# beside this run's hops.
+import maya.cmds as cmds
+import pythontk as ptk
+_project = os.path.join(os.path.dirname(os.path.abspath(DST)), "project")
+ptk.Workspace.create(_project)
+cmds.workspace(_project, openWorkspace=True)
 try:
     got = BlenderSceneImport(log_level="INFO").bake_scene(
         SRC, via=__VIA__, use_cache=False, project=__PROJECT__
@@ -438,6 +446,26 @@ for side in ("L", "R"):
     cmds.parent(anchor, plug)
     cmds.skinCluster(cmds.ls(chain, long=True) + [anchor], tube,
                      toSelectedBones=True, maximumInfluences=2)
+    # A part that rides the skin's middle joint, holding another.
+    clip = cmds.parent(cmds.polyCube(name="rt_" + side + "_clip", width=3)[0], chain[1], relative=True)[0]
+    cmds.setAttr(clip + ".translate", 1, 4, 0)
+    tab = cmds.parent(cmds.polyCube(name="rt_" + side + "_tab")[0], clip, relative=True)[0]
+    cmds.setAttr(tab + ".translate", 0, 2, 1)
+    for node in (clip, tab):
+        cmds.sets(node, edit=True, forceElement=sg)
+
+# A rigid prop: joints that skin nothing, each with the part that turns with it.
+cmds.select(cmds.group(empty=True, name="rt_LAMP"))
+cmds.setAttr("rt_LAMP.translate", 60, 0, -20)
+hinges = [cmds.joint(name="rt_hinge%d" % i, relative=True, position=p)
+          for i, p in enumerate([(0, 0, 0), (0, 12, 0), (0, 9, 3)])]
+cmds.setAttr(hinges[1] + ".jointOrient", 15, 25, 35)
+for hinge, angle in zip(hinges, (40, 55, -30)):
+    cmds.setKeyframe(hinge, attribute="rotateZ", t=1, v=0)
+    cmds.setKeyframe(hinge, attribute="rotateZ", t=30, v=angle)
+    part = cmds.parent(cmds.polyCube(name=hinge.replace("hinge", "strut"), height=6)[0], hinge, relative=True)[0]
+    cmds.setAttr(part + ".translate", 0, 4, 0)
+    cmds.sets(part, edit=True, forceElement=sg)
 
 # A part that turns on driven keys, holding parts that do not move, near the origin and
 # far from it: a bake samples the still ones through float32 matrices, whose steps grow
@@ -568,6 +596,15 @@ for plug, path in (
 cube = cmds.polyCube(name="rt_sign")[0]
 cmds.setAttr(cube + ".translate", 26, 0, 0)
 cmds.sets(cube, edit=True, forceElement=lost_sg)
+# A mesh under a group of its own short name, as production scenes hold them: Blender
+# holds one object per name, so the bridge sends the twin as ``<name>_1``.
+shell = cmds.group(empty=True, name="rt_shell")
+cmds.setAttr(shell + ".translate", 32, 0, 0)
+inner = cmds.group(empty=True, name="rt_shell_inner", parent=shell)
+twin = cmds.parent(cmds.polyCube(name="rt_shell_part")[0], inner, relative=True)[0]
+cmds.setKeyframe(twin, attribute="visibility", time=1, value=1)
+cmds.setKeyframe(twin, attribute="visibility", time=24, value=0)
+cmds.rename(twin, "rt_shell")
 cmds.file(rename=OUT)
 cmds.file(save=True, type="mayaAscii", force=True)
 print("===FIXTURE OK===", flush=True)
@@ -590,13 +627,41 @@ def _whole(clock):
 _PLACE_TOLERANCE = 0.5
 
 
-def _shown_otherwise(source, got):
+def _arrived(source, got):
+    """``({a source mesh: the name it arrived under}, [those that did not arrive])``.
+
+    A mesh arrives under its own name, or -- where another transform of the source
+    shares its short name (the name is no key of the source's ``stands``) -- under
+    ``<name>_<n>``: Blender holds one object per name, so the bridge sends each twin
+    of a short name renamed apart (``uniquify_short_names``), and it keeps that name."""
+    shown, there = source.get("shown", {}), got.get("shown", {})
+    under, lost, taken = {}, [], set()
+    for name in sorted(shown):
+        if name in there:
+            under[name] = name
+            continue
+        twins = [] if name in source.get("stands", {}) else sorted(
+            other
+            for other in there
+            if other not in shown and other not in taken and re.fullmatch(re.escape(name) + r"_\d+", other)
+        )
+        if twins:
+            under[name] = twins[0]
+            taken.add(twins[0])
+        else:
+            lost.append(name)
+    return under, lost
+
+
+def _shown_otherwise(source, got, under=None):
     """``[(name, as the source's screen has it, as this one does)]`` of every mesh
-    both censuses know that shows where the other is hidden, at any of the frames."""
+    both censuses know that shows where the other is hidden, at any of the frames;
+    *under* names a mesh that arrived renamed (:func:`_arrived`)."""
+    under = under or {}
     return sorted(
-        (name, "".join("10"[not v] for v in was), "".join("10"[not v] for v in got[name]))
+        (name, "".join("10"[not v] for v in was), "".join("10"[not v] for v in got[under.get(name, name)]))
         for name, was in source.items()
-        if name in got and got[name] != was
+        if under.get(name, name) in got and got[under.get(name, name)] != was
     )
 
 
@@ -814,6 +879,13 @@ def main(argv=None):
                     not gone,
                     f"{len(gone)} of {len(src_census.get('worn_files', ()))} not named: {', '.join(gone[:8])}",
                 )
+                # What is missing is compared with nothing below: a joint's parts were.
+                under, lost = _arrived(src_census, got)
+                ok &= check(
+                    f"hop {hop}: every mesh of the source is there",
+                    not lost,
+                    f"{len(lost)} of {len(src_census.get('shown', {}))} missing: {', '.join(lost[:8])}",
+                )
                 # Counts cannot see a part sent to the world's origin: each trip
                 # moved one more, and only a curve count said so.
                 off = _misplaced(src_census.get("stands", {}), got.get("stands", {}))
@@ -822,7 +894,7 @@ def main(argv=None):
                     not off,
                     f"{len(off)} elsewhere: {off[:6]}" if off else f"{len(got.get('stands', {}))} compared",
                 )
-                other = _shown_otherwise(src_census.get("shown", {}), got.get("shown", {}))
+                other = _shown_otherwise(src_census.get("shown", {}), got.get("shown", {}), under)
                 ok &= check(
                     f"hop {hop}: the screen shows what the source's does",
                     not other,

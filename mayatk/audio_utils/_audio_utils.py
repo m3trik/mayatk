@@ -278,7 +278,7 @@ class AudioUtils(ptk.HelpMixin):
 
         The file name is the TRACK ID with the file's extension: an
         ``audio`` event names its track, and a consumer matches the
-        clip by that name (unitytk's importer, by stem) -- so an FBX
+        clip by that name (a Unity importer, by stem) -- so an FBX
         deliverable embeds each track's audio under it
         (``FbxUtils.embed_dependencies``). A track with no file on disk is
         left out.
