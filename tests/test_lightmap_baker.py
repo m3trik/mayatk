@@ -3988,6 +3988,25 @@ class TestAtlasPlanFirst(MayaTkTestCase):
 
         self.assertEqual(seen["plan"], baker.atlas_plan(objects))
 
+    def test_a_layout_already_dense_enough_is_kept_with_no_warning(self):
+        """Keeping the better of two layouts is the refit working: only a pack that failed is a warning (the
+        panel's log showed one for every screw of a bake with nothing wrong)."""
+        sg = self._sg("bakeDense")
+        cube = self._generated("bakeDense", sg, 1.0)
+        baker = LightmapBaker(resolution=256)
+        packed = mock.Mock(succeeded=[cube], failed=[])
+        plan = baker.atlas_plan([cube], refit=True)
+
+        def said(result):
+            with mock.patch.object(UvUtils, "pack_uvs", return_value=result):
+                with self.assertLogs(baker.logger, "INFO") as logs:
+                    self.assertEqual(baker._fit_layouts(plan), [])
+            return [record.levelname for record in logs.records]
+
+        self.assertEqual(said(packed), ["INFO"])
+        packed.succeeded, packed.failed = [], [(cube, "no room")]
+        self.assertEqual(said(packed), ["WARNING"])
+
     def _layouts(self, objects):
         """Each object's lightmap layout as it stands: its UV triangles."""
         out = {}

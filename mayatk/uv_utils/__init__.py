@@ -1,6 +1,6 @@
 # !/usr/bin/python
 # coding=utf-8
-"""UV tools, Texture Combine (atlas combine, UV and texture transfer), the RizomUV bridge.
+"""UV tools, Shell Xform, Texture Combine (atlas combine, UV and texture transfer), the RizomUV bridge.
 
 - Packing with two engines (``_uv_pack``), an external auto-unwrap round trip (``_auto_unwrap``), and texture-budget
   analysis (``_uv_budget``).

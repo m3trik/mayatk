@@ -23,15 +23,6 @@ def tidy(objects):
 
 Every class is at the package root, and so are the `*_utils` classes' methods: `mtk.freeze_transforms` is `mtk.XformUtils.freeze_transforms`, and the class-qualified form never collides. Find any public name with `python -m pythontk ops run api.search "query=<words>"`, or `api_search` over MCP (the [agent setup](https://github.com/m3trik/m3trik/blob/main/docs/design/AGENT_INSTRUCTIONS.md#elsewhere)).
 
-## Smart Bake
-
-`SmartBake` finds what drives each channel (constraints, set-driven keys, expressions, IK, an `offsetParentMatrix` network) and bakes only those, onto an override layer, leaving keyed channels alone. The time range comes from the drivers' own animation. The scene keeps a record of the bake, so it can be taken back even after the scene is saved and reopened.
-
-```python
-result = mtk.SmartBake(optimize_keys=True).execute()   # every DAG transform; objects=[...] narrows it
-mtk.SmartBake.restore()                                # the drivers resume
-```
-
 ## Scene audit
 
 The audit counts rendered and unique triangles (every instance counted), draw calls and each material's texture cost (a GPU estimate), and lists what to fix first, the top contributors, missing textures and leftover UV snapshots. `adaptive=True` budgets each object by its size (the Adaptive, Game Ready profile).

@@ -3769,7 +3769,7 @@ class LightmapBaker(ptk.LoggingMixin):
         whole map. Returns the objects re-laid; one the pack refuses, or one
         it would not make denser by ``ptk.UvPack.CELL_GAIN`` (a box
         projection's thousands of shells, their gutters filling the page),
-        keeps its layout, warned.
+        keeps its layout and is named in the log, a refusal as a warning.
 
         The bake's reads of a re-laid layout (:meth:`_cached_reads`) are
         dropped, so what follows -- sizes, coverage, crop -- reads it as it now
@@ -3795,7 +3795,7 @@ class LightmapBaker(ptk.LoggingMixin):
                 every = [f"{shape}.map[*]"]
                 before = self._fresh_extent_area(obj)
                 current = (cmds.polyUVSet(shape, query=True, currentUVSet=True) or [None])[0]
-                why = "no result"
+                why, log = "no result", self.logger.warning
                 try:
                     cmds.polyUVSet(shape, currentUVSet=True, uvSet=uv_set)
                     backup = UvUtils.snapshot_uv_sets([shape])
@@ -3822,7 +3822,7 @@ class LightmapBaker(ptk.LoggingMixin):
                             # Islands too many for their gutters (a box
                             # projection's thousands of shells) can cover
                             # less than the layout it had: never a worse map.
-                            why = "no denser than the layout it has"
+                            why, log = "no denser than the layout it has", self.logger.info
                         else:
                             kept = True
                     finally:
@@ -3835,15 +3835,15 @@ class LightmapBaker(ptk.LoggingMixin):
                             self._fresh_extent_area(obj)
                 except Exception as error:  # noqa: BLE001 - keeps its layout
                     kept = False
-                    why = str(error)
+                    why, log = str(error), self.logger.warning
                 finally:
                     if current:
                         cmds.polyUVSet(shape, currentUVSet=True, uvSet=current)
                 if kept:
                     fitted.append(obj)
                     continue
-                self.logger.warning(
-                    "%s: its lightmap layout could not be re-laid to its cell (%s); "
+                log(
+                    "%s: its lightmap layout was not re-laid to its cell (%s); "
                     "it keeps the one it has.",
                     obj.rsplit("|", 1)[-1],
                     why,

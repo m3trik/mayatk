@@ -1167,7 +1167,7 @@ class TextureBaker(ptk.LoggingMixin):
                     continue
                 if written:
                     results[long_name] = written
-                    self.logger.info("Baked %s -> %s", leaf, written)
+                    self.logger.info("Baked %s -> %s", leaf, os.path.basename(written))
                     continue
                 # The render returned without writing the map: stopped from
                 # its own window (which returns normally), or failed before
@@ -2674,7 +2674,7 @@ class TextureBaker(ptk.LoggingMixin):
             out_path = self._place_in_output_space(raw, out_path, used)
             used.add(out_path)
             results[long_name] = out_path
-            self.logger.info("Baked %s -> %s", leaf, out_path)
+            self.logger.info("Baked %s -> %s", leaf, os.path.basename(out_path))
 
         if not cancelled:
             self._tick(on_progress, total, total, last_leaf)

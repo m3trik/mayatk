@@ -1,6 +1,6 @@
 # !/usr/bin/python
 # coding=utf-8
-"""NURBS surfaces, ``ImageTracer``, curve to tube.
+"""NURBS surfaces, image tracer, curve to tube.
 
 NURBS: curves lofted, revolved and measured (``NurbsUtils``), a tube swept along a curve (``CurveToTube``), and images
 traced into curves and meshes (``ImageTracer``).
