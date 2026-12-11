@@ -7,7 +7,6 @@ from __future__ import annotations
 import logging
 from typing import Optional, Tuple, Union
 import numpy as np
-from scipy.spatial import KDTree
 
 try:
     import maya.cmds as cmds
@@ -434,7 +433,7 @@ class GeometryMatcher(_GeometryMatcherInternal):
         if len(pts1) == 0:
             # match_clouds declares two empty clouds identical (stage-1
             # short-circuit) — honor the same convention instead of crashing
-            # the KDTree query on a zero-size array.
+            # the nearest-point query on a zero-size array.
             return True
 
         # Identity if matrix is None or an MMatrix-equivalent identity
@@ -463,8 +462,7 @@ class GeometryMatcher(_GeometryMatcherInternal):
         pts2_h = np.hstack([pts2, ones])
         pts2_parent = np.dot(pts2_h, mat2)[:, :3]
 
-        tree = KDTree(pts2_parent)
-        dists, _ = tree.query(pts1_target, k=1)
+        dists, _ = ptk.PointCloud.nn_query(pts2_parent, pts1_target)
         max_dist = np.max(dists)
 
         return max_dist <= self.tolerance
