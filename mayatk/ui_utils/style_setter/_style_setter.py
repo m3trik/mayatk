@@ -5,7 +5,7 @@
 The blendertk counterpart (``btk.StyleSetter``) reskins Blender's full widget chrome through
 Blender's native ``interface_theme`` preset system. Maya has no equivalent for widget chrome —
 its Qt style (``adskdarkflatui``) is a compiled native ``QStyle`` with no exported stylesheet or
-theme file, so there's nothing scriptable to reskin there (see ``blendertk/docs/STRUCTURE.md``).
+theme file, so there's nothing scriptable to reskin there (see ``blendertk/docs/design/structure.md``).
 
 What Maya *does* expose scriptably is its "Colors" preferences — ``cmds.displayRGBColor``
 (direct RGBA colors: viewport background, 300+ named UI colors), ``cmds.colorIndex`` (a 31-slot

@@ -21,7 +21,7 @@ def tidy(objects):
         mtk.freeze_transforms(objects)
 ```
 
-Every class is at the package root, and so are the `*_utils` classes' methods: `mtk.freeze_transforms` is `mtk.XformUtils.freeze_transforms`, and the class-qualified form never collides. Find any public name with `python -m pythontk ops run api.search "query=<words>"`, or `api_search` over MCP (the [agent setup](https://github.com/m3trik/m3trik/blob/main/docs/AGENT_INSTRUCTIONS.md#elsewhere)).
+Every class is at the package root, and so are the `*_utils` classes' methods: `mtk.freeze_transforms` is `mtk.XformUtils.freeze_transforms`, and the class-qualified form never collides. Find any public name with `python -m pythontk ops run api.search "query=<words>"`, or `api_search` over MCP (the [agent setup](https://github.com/m3trik/m3trik/blob/main/docs/design/AGENT_INSTRUCTIONS.md#elsewhere)).
 
 ## Smart Bake
 
@@ -60,7 +60,7 @@ By default every `connect()` launches a new instance, so a session someone has o
 
 ## Live WebXR preview
 
-`mtk.WebXrPreview().push()` converts the selection to glTF and publishes it to a loopback server, so a tab left open, including one in a PC-tethered headset, swaps to the new version on its next poll. Baked lightmaps and the scene's records ride along. What it builds and what survives the trip: [Live WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/webxr_preview.md) (pythontk).
+`mtk.WebXrPreview().push()` converts the selection to glTF and publishes it to a loopback server, so a tab left open, including one in a PC-tethered headset, swaps to the new version on its next poll. Baked lightmaps and the scene's records ride along. What it builds and what survives the trip: [Live WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/reference/webxr_preview.md) (pythontk).
 
 ## uitk editors
 
@@ -80,5 +80,5 @@ mtk.MayaUiHandler.instance().editors.show("ui_browser")
 ## Links
 
 - **[Front page](README.md)**: what mayatk is, its packages, and each tool's guide.
-- **[blendertk's structure map](https://github.com/m3trik/blendertk/blob/main/docs/STRUCTURE.md)**: each part of this package beside its Blender twin, and what is absent on either side.
+- **[blendertk's structure map](https://github.com/m3trik/blendertk/blob/main/docs/design/structure.md)**: each part of this package beside its Blender twin, and what is absent on either side.
 - **[Test suite](../tests/README.md)**: how the tests run, in a Maya of their own.

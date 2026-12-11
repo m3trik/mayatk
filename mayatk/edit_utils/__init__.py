@@ -1,9 +1,15 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Edit utilities for Maya.
+"""``Selection``, naming, primitives, snap, bevel, bridge, mirror, duplicate (linear, radial, grid), curtain
+rig, rack builder, LODs.
 
-All classes are lazy-loaded via mayatk root package.
-Import from mayatk directly: from mayatk import EditUtils, Selection, Primitives, etc.
+- ``Bevel``, ``Bridge``, ``CutOnAxis``, ``TargetWeld``, ``Snap``: edges beveled and bridged, a mesh cut on an axis,
+  vertices welded and snapped.
+- ``DuplicateLinear``, ``DuplicateRadial``, ``DuplicateGrid``: copies in a line, a circle, a grid.
+- ``Primitives``, ``DynamicPipe``, ``RackBuilder``: primitives, a pipe lofted along locators, a 19-inch rack.
+- ``LodUtils``: LOD groups read, made and conformed to the one convention.
+- ``Selection``: selection by type, hierarchy and rig.
+- :mod:`.naming`, :mod:`.curtain`, :mod:`.macros`: renaming, draped cloth, hotkey macros.
 """
 
 # Lazy-loaded via parent package - no explicit imports needed

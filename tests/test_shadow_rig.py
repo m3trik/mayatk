@@ -1435,7 +1435,7 @@ class TestShadowRig(_ShadowCase):
         self.assertEqual(rec["silhouette"]["texture"], "Box_shadow.png")
         self.assertAlmostEqual(rec["intensity"], 1.0, places=3)
         # v3: the engine's runtime inputs ride the record (the contract in
-        # mayatk/docs/shadow_rig_morphing.md); a projected rig's type is its
+        # pythontk/docs/reference/formats/shadow_planes.md); a projected rig's type is its
         # silhouette's draw, and it carries a horizon map like any rig.
         self.assertNotIn("type", rec)
         self.assertTrue(rec["silhouette"]["draw"])

@@ -1,9 +1,9 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Display utilities for Maya.
+"""Visibility and isolation, color ID, exploded view, viewport overlays.
 
-All classes are lazy-loaded via mayatk root package.
-Import from mayatk directly: from mayatk import DisplayUtils
+Display: visibility, isolation and templating (``DisplayUtils``), objects tagged and selected by color (``ColorId``),
+and an exploded view (``ExplodedView``).
 """
 
 # Lazy-loaded via parent package - no explicit imports needed

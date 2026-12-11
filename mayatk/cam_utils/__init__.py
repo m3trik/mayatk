@@ -1,9 +1,9 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Camera utilities for Maya.
+"""Cameras, clip planes, view snapshots, visibility per camera.
 
-All classes are lazy-loaded via mayatk root package.
-Import from mayatk directly: from mayatk import CamUtils
+Cameras: ``CamUtils`` (camera groups, view state, safe frames, a camera from the view) and ``CameraVisibility``
+(Maya's Display > Per Camera Visibility).
 """
 
 # Lazy-loaded via parent package - no explicit imports needed

@@ -1,6 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
-"""
-Direct import is not necessary or wanted.
-Modules are lazy loaded and their exposure is defined in the package's root level main __init__.
+"""Renderer switching and render settings.
+
+Rendering: render settings and their presets (``RenderUtils``); :mod:`.presets` holds the built-in presets as read-only
+JSON.
 """

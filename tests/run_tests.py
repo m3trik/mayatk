@@ -1855,7 +1855,7 @@ finally:
             "errors": errors,
             "skipped": skipped,
             # Skips are not passes -- a batch-skipped GUI module must not pad
-            # the badge (ecosystem rule: m3trik/docs/TEST_BADGE_STANDARD.md).
+            # the badge (ecosystem rule: m3trik/docs/design/TEST_BADGE_STANDARD.md).
             "passed": tests - failures - errors - skipped,
             "failed": failures + errors,
             "failed_modules": failed_modules,
@@ -1948,7 +1948,7 @@ finally:
 
         Delegates to the ecosystem-wide SSoT (``ptk.StatusBadge``). ``passed``
         must be individual test cases with skips excluded, so mayatk's number is
-        comparable with its siblings'. See m3trik/docs/TEST_BADGE_STANDARD.md.
+        comparable with its siblings'. See m3trik/docs/design/TEST_BADGE_STANDARD.md.
         """
         from pythontk.core_utils.status_badge import StatusBadge
 

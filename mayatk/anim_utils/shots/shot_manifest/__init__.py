@@ -1,6 +1,5 @@
 # !/usr/bin/python
 # coding=utf-8
-"""
-Direct import is not necessary or wanted.
-Modules are lazy loaded and their exposure is defined in the package's root level main __init__.
+"""The Shot Manifest's Maya half: ``ShotManifest`` over pythontk's manifest engine, what its panel needs from Maya
+(``ManifestHost``), and the build's range resolution (``RangeResolver``).
 """
