@@ -29,8 +29,7 @@ the rate alone (`{"version": 3, "shots": [], "fps"}`); a write that carries no a
   equal.
 - The record states no frames: the takes are the timing. At export the take list is the shot store's
   (`ShotStore.declared_takes`); after the write, the file's own (`ptk.FbxFile.take_windows`).
-- A reader refuses an older version (version 1's frame ranges, version 2's index-bound GLB block) with its cure:
-  re-export the file.
+- A reader refuses an older version with its cure: re-export the file.
 
 **Every take is an exact slice of the animation.** Maya's take split restricts each curve to a take's window, which
 would leave a shot with no key inside it without a channel and stop a take at its last key. So `FbxUtils.apply_takes`

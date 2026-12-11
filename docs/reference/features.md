@@ -129,7 +129,7 @@ A tool's name links to its guide; each guide covers both hosts. Signatures are r
 | [WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/reference/webxr_preview.md) | both | The selection in a browser or headset tab that swaps on each push, built by the exporter's own GLB pipeline |
 | Unity bridge | both | The exporter's checked delivery handed to a Unity project through the Unity Scripts app |
 | [Hierarchy Sync](https://github.com/m3trik/tentacle/blob/main/docs/tools/hierarchy_sync.md) | both | Diffs a scene against a reference and repairs it: stubs, quarantine, renames, reparents, objects pulled in fresh; each repair one undo step |
-| Scene-data sidecar | both | The record written beside each export, versioned and compared the same on both hosts |
+| Scene-data sidecar | both | Each export's record of what it shipped, kept in a per-user store and never beside the file: the baseline the next export's hierarchy check compares against, the same on both hosts |
 | [Reference Manager](https://github.com/m3trik/tentacle/blob/main/docs/tools/reference_manager.md) | both | References (Maya) or linked libraries (Blender) behind one panel: add, remove, convert, import, and the workspace's scene files |
 | [Workspaces](https://github.com/m3trik/tentacle/blob/main/docs/tools/workspaces.md) | both | Project folders that serve Maya and Blender alike: found, created, switched and templated, with a map of them all |
 | Scene files and settings | both | Unsaved-work checks, open, save, recent files; units, frame rates and ranges as one record the bridges carry |

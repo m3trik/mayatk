@@ -1,6 +1,7 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-11 -- Docs: every page tightened and checked against the code (`docs/`).** The data-node pages say that only the WebXR preview turns on data export; the Unity bridge runs the Scene Exporter.
 - **2026-12-11 -- Fixed: `LightmapBaker.from_preset` takes `record=` and `refuse_unlit=` (`light_utils/lightmap_baker/lightmap_baker.py`).** Both were dropped in silence, so a bake asked to record nothing recorded itself in the scene. Tests: `tests/test_lightmap_baker.py` `test_from_preset_carries_the_non_numeric_overrides` (red first).
 - **2026-12-11 -- Docs: the Shot Sequencer's clips are recorded again in the room's baked light (`docs/images/`).**
 - **2026-12-11 -- Fixed: the Auto Instancer, Shader Templates, Render Effects and Shadow Rig work on a Maya with nothing added to it (`pyproject.toml`, `core_utils/auto_instancer/geometry_matcher.py`).** The first two did not load, and the others found no attribute preset: they read YAML and scipy, which Maya does not ship and mayatk did not declare. PyYAML is now a dependency, so an install brings it; the Auto Instancer asks pythontk for nearest points, which uses scipy where it is installed. Tests: `tests/mock_tests/test_import_surface.py` (red first).

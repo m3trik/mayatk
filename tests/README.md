@@ -4,7 +4,7 @@ Run mayatk's suites in a Maya of the tooling's own, and write a new one.
 
 ## Before you start
 
-- **Never a Maya a person opened** ([AGENTS.md](../../AGENTS.md)): a run uses fresh `mayapy` processes, and its GUI
+- **Never a Maya a person opened** ([AGENTS.md](../AGENTS.md)): a run uses fresh `mayapy` processes, and its GUI
   pass launches a new, hidden Maya; with `--reuse`, mayapys this tooling launched and keeps. `force_new_instance=False`
   is for mock-only tests alone.
 - **A Maya install.** `mayapy` comes from `--mayapy`, else `MAYATK_MAYAPY`, else the newest install, else `PATH`. The

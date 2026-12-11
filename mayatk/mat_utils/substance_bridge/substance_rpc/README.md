@@ -5,7 +5,7 @@ The Painter half of the Substance bridge:
 - [`client.py`](client.py) is the Python client that finds and drives one.
 - [`installer.py`](installer.py) installs the plugin into Painter's plugins folder, or stages it for a Painter the bridge launches.
 
-Stock Painter binds **no** RPC port of its own; `--enable-remote-scripting` is a no-op (verified 2026-05-18). This plugin is what lets a bridge run a script in Painter.
+Stock Painter binds **no** RPC port of its own; `--enable-remote-scripting` is a no-op. This plugin is what lets a bridge run a script in Painter.
 
 ## Finding a Painter
 

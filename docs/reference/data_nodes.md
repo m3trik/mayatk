@@ -180,14 +180,14 @@ history, never part of the deliverable.
 Only an **export-all** picks it up by itself (`Visible` collects geometry;
 `Selected` ships the user's picks):
 
-1. **Scene Exporter** (recommended) -- the default-on *Export Scene Data Node*
-   task publishes the records and adds every carrier, in every export mode.
+1. **Scene Exporter** (recommended; the Unity bridge runs it) -- the default-on
+   *Export Scene Data Node* task publishes the records and adds every carrier,
+   in every export mode.
    Turned off, the finished file lets go of every carrier and of the files only
    a record names, and its note says so; what the records state in the format's
    own terms stays.
 2. **A hand-off whose consumer reads the records** -- `MayaExportMixin`'s
-   `include_data_export`: on for `WebXrPreview` and `UnityBridge`, off by
-   default. The carrier joins the set (never the strip-materials duplicate)
+   `include_data_export`: on for `WebXrPreview`, off by default. The carrier joins the set (never the strip-materials duplicate)
    and is never *created* just to ship.
 3. **File ▸ Export Selection** -- select `data_export` yourself.
 
@@ -198,8 +198,8 @@ a classmethod that reads the scene and returns the record -- or `None`, which
 CLEARS it (deleting the last shot must not leave its takes riding into the
 next export): `animation` `ShotStore.produce_export_records`, `audio`
 `AudioClips`, `render_effects` `RenderEffects`, `shadows` `ShadowRig`,
-`articulation` `ArticulatedRig`,
-`lightmaps` `LightmapRecords`, `materials` `MaterialRecords` (each
+`articulation` `ArticulatedRig`, `lightmaps` `LightmapRecords`, `lods`
+`LodUtils`, `materials` `MaterialRecords` (each
 `export_record(ctx)`). `ptk.ExportSnapshot.assemble` orders them by `after`
 and hands each the `ptk.ExportContext` -- the exporter's decisions as inputs
 (`rendering`, `scope`), and, through
@@ -332,7 +332,7 @@ deleted). The carrier's non-record attributes -- an audio track's keyed enum
 | `DataNodes.OWNERS` | record key to the DCC class keeping state beside it (its crossing hooks) |
 
 Older carriers heal on their own: pre-`DataNodes` audio carriers and the single-enum `audio_trigger` schema migrate
-through `mayatk.audio_utils.migrate.migrate_legacy_triggers`; a record stored as a `mirror_attr` proxy pair is healed
+through `mayatk.audio_utils.migrate.Migrate.migrate_legacy_triggers`; a record stored as a `mirror_attr` proxy pair is healed
 on its next write (a plain attribute replaces it), clear or remove (both dropped).
 
 ## Links
