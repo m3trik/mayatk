@@ -30,6 +30,8 @@ dependencies = [
     # state= (older uitk requires it); the Marmoset panel's require_output_dir(mode)
     # has needed >=1.3.85 since before.
     "uitk>=1.14.5",
+    # The shader and attribute templates are YAML, and Maya ships no reader.
+    "PyYAML>=6.0",
 ]
 
 # No Unity extra: the Unity delivery is extapps' Unity Scripts app, which tentacle

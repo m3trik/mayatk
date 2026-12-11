@@ -29,18 +29,16 @@ _PKG = _REPO / "mayatk"
 # now has a stand-in outside Maya, so ``mtk.ScriptConsole`` resolves anywhere.)
 MAYA_BOUND = {}
 
-# What a Maya install provides (PyMEL is also banned outright): a module that
-# cannot find one of these needs Maya to import. Any other missing top-level
-# package is an optional third-party one this machine lacks -- scipy for the
-# auto instancer, PyYAML for the shader templates -- which fails the same way
-# inside Maya, so it is not this test's finding.
-_MAYA_ROOTS = frozenset({"maya", "pymel", "ufe", "mtoa", "arnold", "mayaUsd"})
+# Neither Maya nor ``pyproject.toml`` brings these: hidden from the probe, so a
+# module that imports one unguarded fails here as it does on a clean Maya, and
+# not only on a machine that lacks it.
+_UNDECLARED = ("scipy",)
 
 # One pass over the surface, three findings: each module that fails to import,
 # each maya name a module answers ``is None`` for (its no-Maya branch) that its
 # guard leaves UNBOUND -- the branch then raises NameError instead of
 # answering -- and the module whose import created a QApplication.
-_PROBE = r"""
+_PROBE = f"import sys; sys.modules.update(dict.fromkeys({_UNDECLARED!r}))" + r"""
 import importlib, json, re, sys
 checked = re.compile(r"\b(cmds|mel|om|om2|oma|omui|omr)\s+is\s+(?:not\s+)?None\b")
 failed, unbound, app_by = {}, {}, None
@@ -55,8 +53,7 @@ for name in json.loads(sys.stdin.read()):
     try:
         module = importlib.import_module(name)
     except BaseException as error:
-        missing = error.name if isinstance(error, ModuleNotFoundError) else None
-        failed[name] = [f"{type(error).__name__}: {error}", missing]
+        failed[name] = f"{type(error).__name__}: {error}"
         continue
     finally:
         if app_by is None and _app_exists():
@@ -87,8 +84,8 @@ def _surface_modules():
     names = []
     for path in sorted(_PKG.rglob("*.py")):
         parts = list(path.relative_to(_REPO).with_suffix("").parts)
-        if "templates" in parts:
-            continue  # exec-templates: they run inside Blender / Marmoset
+        if "templates" in parts or "plugin_src" in parts:
+            continue  # they run inside another application (Blender, Toolbag)
         stem = path.stem
         if stem.endswith("_ui") and path.with_name(stem[:-3] + ".ui").exists():
             continue  # the gitignored compile cache uitk writes beside a .ui
@@ -150,18 +147,12 @@ class TestImportSurface(unittest.TestCase):
 
     def test_every_module_imports_without_maya(self):
         self.assertGreater(len(self.names), 100, "the package walk found nothing")
-        failed = {}
-        for name, (error, missing) in self.found["failed"].items():
-            root = (missing or "").partition(".")[0]
-            if missing and root not in _MAYA_ROOTS and root != "mayatk":
-                with self.subTest(module=name):
-                    self.skipTest(f"needs {root!r}, which is not installed here")
-                continue
-            failed[name] = error
+        failed = self.found["failed"]
         self.assertEqual(
             failed,
             {},
-            "module(s) that need Maya to import -- try-guard the maya imports:\n"
+            "module(s) a clean machine cannot import -- try-guard a maya import, "
+            "declare a package in pyproject.toml:\n"
             + "\n".join(f"  {name}: {error}" for name, error in sorted(failed.items())),
         )
 
