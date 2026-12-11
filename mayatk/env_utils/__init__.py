@@ -1,7 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Scene Exporter, FBX and USD, ``MayaConnection``, scene files, workspace, namespace sandbox, references,
-hierarchy sync, the Blender and Unity bridges, the live WebXR preview.
+"""Scene Exporter, FBX and USD, ``MayaConnection``, scene files, workspaces, namespace sandbox, reference manager,
+hierarchy sync, the DCC Bridge to Blender, the Unity bridge, the live WebXR preview.
 
 - ``EnvUtils``: the scene file and its settings (units, frame rate).
 - ``FbxUtils``, ``UsdUtils``: FBX's MEL commands and options, and USD through Maya's ``mayaUsd``, with

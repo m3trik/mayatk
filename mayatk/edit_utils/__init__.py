@@ -1,7 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
-"""``Selection``, naming, primitives, snap, bevel, bridge, mirror, duplicate (linear, radial, grid), curtain
-rig, rack builder, LODs.
+"""``Selection``, naming, primitives, snap, bevel, bridge, mirror, cut on axis, duplicate linear, duplicate radial,
+duplicate grid, dynamic pipe, curtain, rack builder, LODs.
 
 - ``Bevel``, ``Bridge``, ``CutOnAxis``, ``TargetWeld``, ``Snap``: edges beveled and bridged, a mesh cut on an axis,
   vertices welded and snapped.

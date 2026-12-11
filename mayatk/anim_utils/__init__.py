@@ -1,7 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Keys and curves, the shots system (Shot Sequencer, Shot Manifest; shots in the FBX, and in Unity), Smart
-Bake, Key Stash, blendshape animation, playblast.
+"""Keys and curves, shots (Shot Sequencer, Shot Manifest; shots in the FBX, and in Unity), Smart Bake, Key Stash,
+Blendshape Animator, playblast.
 
 - ``AnimUtils``: keys found, made, retimed, copied and reduced; tangents, bookend keys, animation layers and the
   playback clock, each in its internal module (``_key_query``, ``_key_edit``, ``_key_timing``, ``_key_transfer``,

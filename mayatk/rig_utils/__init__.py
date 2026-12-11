@@ -1,6 +1,6 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Controls, skinning, IK, tube, wheel, telescope and shadow rigs, the Articulated Rig.
+"""Controls, skinning, IK, the Tube Rig, Wheel Rig, Telescope Rig, Shadow Rig and Articulated Rig.
 
 - ``Controls``: NURBS animation controls, from presets.
 - ``SkinUtils``: binding, weights read and written in batch, transferred and made procedurally.

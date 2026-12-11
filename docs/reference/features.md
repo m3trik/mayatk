@@ -4,7 +4,7 @@ Every feature of both packages, by package, as the front pages' tables list them
 
 **Nav**: [← mayatk](../README.md) · [User guide](../USER_GUIDE.md) · [blendertk](https://github.com/m3trik/blendertk/blob/main/docs/README.md) · [blendertk's user guide](https://github.com/m3trik/blendertk/blob/main/docs/USER_GUIDE.md) · [Structure map](https://github.com/m3trik/blendertk/blob/main/docs/design/structure.md)
 
-A feature's name links to its guide, where one exists; each guide covers both hosts. Signatures are read live: `api_describe`, or `help()`.
+A tool's name links to its guide; each guide covers both hosts. Signatures are read live: `api_describe`, or `help()`.
 
 ## anim_utils
 
@@ -12,11 +12,11 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 |---|---|---|
 | [Shot Sequencer](https://github.com/m3trik/tentacle/blob/main/docs/tools/shot_sequencer.md) | both | Edits shots on one timeline: define, slide, resize, split, merge, pad and respace them, each object's keys rippling with its shot and the gaps held; each edit is one undo step, written back to the scene |
 | [Shot Manifest](https://github.com/m3trik/tentacle/blob/main/docs/tools/shot_manifest.md) | both | Builds the scene's shots from a procedure's build sheet (a CSV or a Google Sheets link), one per step with its objects, fades and highlights keyed; Build brings them back in line without touching an animator's keys |
-| Shot store and detection | both | The one shot model the sequencer, the manifest and the exporter read, kept in the scene and out of every export; shots found from the animation or from selected keys |
-| [Smart Bake](../USER_GUIDE.md#smart-bake) | both | Finds what drives each channel (constraints, driven keys, expressions, IK, motion paths; in Blender drivers and driven shape keys too) and bakes only that, over the drivers' own range; Restore takes it back, after a reopen too |
+| [Shot store and detection](https://github.com/m3trik/tentacle/blob/main/docs/tools/shots.md) | both | The one shot model the sequencer, the manifest and the exporter read, kept in the scene and out of every export; shots found from the animation or from selected keys |
+| [Smart Bake](https://github.com/m3trik/tentacle/blob/main/docs/tools/smart_bake.md) | both | Finds what drives each channel (constraints, driven keys, expressions, IK, motion paths; in Blender drivers and driven shape keys too) and bakes only that, over the drivers' own range; Restore takes it back, after a reopen too |
 | World-fit bake | Maya | Reparents nodes and keys the transforms that reproduce their sampled world matrices, so a sheared chain exports as plain translate, rotate and scale |
-| Key Stash | both | Parks selected keys as named clips outside the working animation, to preview, retrieve or drop later; a stashed clip never reaches an export and survives a reopen |
-| Blendshape Animator | both | A morph between two meshes with in-between shapes for custom curve control, edited and finalized for export; Blender rebuilds Maya's in-between interpolation with corrective shape keys |
+| [Key Stash](https://github.com/m3trik/tentacle/blob/main/docs/tools/key_stash.md) | both | Parks selected keys as named clips outside the working animation, to preview, retrieve or drop later; a stashed clip never reaches an export and survives a reopen |
+| [Blendshape Animator](https://github.com/m3trik/tentacle/blob/main/docs/tools/blendshape_animator.md) | both | A morph between two meshes with in-between shapes for custom curve control, edited and finalized for export; Blender rebuilds Maya's in-between interpolation with corrective shape keys |
 | Playblast | both | Captures the viewport once and encodes every movie and image sequence from that capture, with the scene's sound; Maya adds native movies and an Arnold render |
 | Key scaling | both | Retimes keys uniformly or by speed around one pivot, per object or per group of overlapping motion, split at holds, one undo step |
 | Key staggering | both | Offsets each object's animation in sequence or at intervals: a gap, an overlap, a share of the duration, reversed |
@@ -40,7 +40,7 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 
 | Feature | Hosts | What it does |
 |---|---|---|
-| Audio Clips | both | Places audio files on the timeline as clips: add, rename, replace, key, trim and remove; Maya mixes the tracks into one composite WAV for its single Time Slider slot |
+| [Audio Clips](https://github.com/m3trik/tentacle/blob/main/docs/tools/audio_clips.md) | both | Places audio files on the timeline as clips: add, rename, replace, key, trim and remove; Maya mixes the tracks into one composite WAV for its single Time Slider slot |
 | Audio tracks | both | Maya: each track's keyed on and off events on the scene's data node, with waveforms and batched edits; Blender: sound strips in the Video Sequence Editor |
 | Audio segments | both | The spans the Shot Sequencer and the Shot Manifest draw as an audio track |
 | Audio compositor | Maya | Keeps Maya's audio nodes in step with the keyed track events, leaving audio nodes you made alone |
@@ -87,8 +87,8 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 
 | Feature | Hosts | What it does |
 |---|---|---|
-| Color ID | both | Color-codes objects across material, outliner, wireframe and vertex channels, selects by color within a tolerance, resets; one undo step each |
-| Exploded view | both | Pushes objects apart to see inside, each one's position stored on it so it returns exactly, after a reopen too |
+| [Color ID](https://github.com/m3trik/tentacle/blob/main/docs/tools/color_id.md) | both | Color-codes objects across material, outliner, wireframe and vertex channels, selects by color within a tolerance, resets; one undo step each |
+| [Exploded view](https://github.com/m3trik/tentacle/blob/main/docs/tools/exploded_view.md) | both | Pushes objects apart to see inside, each one's position stored on it so it returns exactly, after a reopen too |
 | Visibility and isolation | both | Shows and hides objects and tests whether a node truly renders, its parents included; Maya adds new nodes to every isolated viewport |
 | X-ray, wireframe, template | both | Toggled on objects or on everything else, the first object deciding for the group |
 | Smooth preview | both | The smooth-mesh preview level, or a Subdivision Surface modifier's in Blender |
@@ -99,18 +99,18 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 
 | Feature | Hosts | What it does |
 |---|---|---|
-| Linear, radial and grid duplicates | both | Copies along a line with progression curves, around a pivot, or in a 3D grid spaced from the bounding box, previewed live |
-| Mirror, cut on axis | both | Mirrors across an axis, merged, separate or as a live instance; slices meshes along an axis, deleting a side and mirroring the rest; previewed live |
-| Bevel, bridge | both | Bevels edges and bridges loops with the host's own tools, previewed live |
-| Curtain | both | Drapes a pleated curtain from a rail (a curve, edges, locators or a generated rail), with a rig to adjust it |
-| Dynamic pipe | both | A pipe that follows a chain of handles you move |
+| [Linear](https://github.com/m3trik/tentacle/blob/main/docs/tools/duplicate_linear.md), [radial](https://github.com/m3trik/tentacle/blob/main/docs/tools/duplicate_radial.md) and [grid](https://github.com/m3trik/tentacle/blob/main/docs/tools/duplicate_grid.md) duplicates | both | Copies along a line with progression curves, around a pivot, or in a 3D grid spaced from the bounding box, previewed live |
+| [Mirror](https://github.com/m3trik/tentacle/blob/main/docs/tools/mirror.md), [cut on axis](https://github.com/m3trik/tentacle/blob/main/docs/tools/cut_on_axis.md) | both | Mirrors across an axis, merged, separate or as a live instance; slices meshes along an axis, deleting a side and mirroring the rest; previewed live |
+| [Bevel](https://github.com/m3trik/tentacle/blob/main/docs/tools/bevel.md), [bridge](https://github.com/m3trik/tentacle/blob/main/docs/tools/bridge.md) | both | Bevels edges and bridges loops with the host's own tools, previewed live |
+| [Curtain](https://github.com/m3trik/tentacle/blob/main/docs/tools/curtain.md) | both | Drapes a pleated curtain from a rail (a curve, edges, locators or a generated rail), with a rig to adjust it |
+| [Dynamic pipe](https://github.com/m3trik/tentacle/blob/main/docs/tools/dynamic_pipe.md) | both | A pipe that follows a chain of handles you move |
 | Combine and separate | both | Joins meshes (per material too), splits loose parts, groups and ungroups keeping world transforms |
 | Merge, weld and boolean | both | Merges vertices by tolerance or in pairs, drags one vertex onto another (a modal tool in Blender), detaches, booleans and wedges |
 | Subdivision and reduction | both | Triangulates, quadrangulates, subdivides, turns smooth preview into polygons, decimates and dissolves planar faces |
-| Snap | both | Vertices to the closest target vertex, onto a surface at an offset, or to the grid |
+| [Snap](https://github.com/m3trik/tentacle/blob/main/docs/tools/snap.md) | both | Vertices to the closest target vertex, onto a surface at an offset, or to the grid |
 | Overlaps | both | Duplicate overlapping objects and coincident faces, checked against the animation so parked props aren't flagged |
 | Selection | both | Select by type, angle, similarity, island or edge path, inverted or constrained; Blender remembers pick order, which it doesn't on its own |
-| Naming | both | Finds, renames and suffixes objects with wildcards, case and character fixes, type and location suffixes |
+| [Naming](https://github.com/m3trik/tentacle/blob/main/docs/tools/naming.md) | both | Finds, renames and suffixes objects with wildcards, case and character fixes, type and location suffixes |
 | Primitives | both | Primitives by category, sized and placed from the selection |
 | LOD groups | both | Reads, groups, generates and conforms LODs to the `_LOD0`...`_LODn` names Unity reads |
 | Convert, delete, symmetry | both | The Convert menu's conversions, delete by what the selection is, modeling symmetry read and set |
@@ -125,13 +125,13 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 | [Scene Exporter](https://github.com/m3trik/tentacle/blob/main/docs/tools/scene_exporter.md) | both | Exports through tasks and checks: a failed check stops the run before a file is written, what a target needs is changed for the file only and put back, each target a preset |
 | FBX, [shots in Unity](shot_export_unity.md) | both | FBX with presets, each shot a named take Unity imports as a clip, media embedded, the scene's records in its user properties |
 | GLB and USD | both | GLB (from the checked FBX in Maya, Blender's own writer in Blender) and USD, with the same verbs on both hosts |
-| [Maya and Blender bridges](https://github.com/m3trik/blendertk/blob/main/docs/USER_GUIDE.md#the-maya-bridge) | both | Sends the selection to the other app, writes its native scene with no window, imports its scenes, and carries the rig (rebuilt where it can be), the lights and the scene's settings; Maya also imports glTF with no Blender |
+| [DCC Bridge](https://github.com/m3trik/tentacle/blob/main/docs/tools/dcc_bridge.md) | both | Sends the selection to the other app, writes its native scene with no window, imports its scenes, and carries the rig (rebuilt where it can be), the lights and the scene's settings; Maya also imports glTF with no Blender |
 | [WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/reference/webxr_preview.md) | both | The selection in a browser or headset tab that swaps on each push, built by the exporter's own GLB pipeline |
 | Unity bridge | both | The exporter's checked delivery handed to a Unity project through the Unity Scripts app |
-| Hierarchy Sync | both | Diffs a scene against a reference and repairs it: stubs, quarantine, renames, reparents, objects pulled in fresh; each repair one undo step |
+| [Hierarchy Sync](https://github.com/m3trik/tentacle/blob/main/docs/tools/hierarchy_sync.md) | both | Diffs a scene against a reference and repairs it: stubs, quarantine, renames, reparents, objects pulled in fresh; each repair one undo step |
 | Scene-data sidecar | both | The record written beside each export, versioned and compared the same on both hosts |
-| Reference Manager | both | References (Maya) or linked libraries (Blender) behind one panel: add, remove, convert, import, and the workspace's scene files |
-| Workspaces | both | Project folders that serve Maya and Blender alike: found, created, switched and templated, with a map of them all |
+| [Reference Manager](https://github.com/m3trik/tentacle/blob/main/docs/tools/reference_manager.md) | both | References (Maya) or linked libraries (Blender) behind one panel: add, remove, convert, import, and the workspace's scene files |
+| [Workspaces](https://github.com/m3trik/tentacle/blob/main/docs/tools/workspaces.md) | both | Project folders that serve Maya and Blender alike: found, created, switched and templated, with a map of them all |
 | Scene files and settings | both | Unsaved-work checks, open, save, recent files; units, frame rates and ranges as one record the bridges carry |
 | Drive the app from outside | both | A fresh Maya or headless Blender launched, code run in it, and only what was launched closed |
 | Operation host | both | `pythontk ops` operations run in a fresh mayapy or Blender, saving only what a finished run changed |
@@ -149,7 +149,7 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 | Lightmap records | both | The markers and manifest a bake leaves, and the files they name repaired, renamed or relocated, each one undo step |
 | [Light Rig](https://github.com/m3trik/tentacle/blob/main/docs/tools/light_rig.md) | both | Named light rigs saved, applied, swapped and restored, each light kept in UsdLux's terms so a rig lands as saved in any scene, in either app |
 | Light statements | both | Lights read as host-neutral statements, and built from them |
-| HDR Manager | both | The scene's HDR environment: map, intensity, exposure, rotation, backdrop, resolution |
+| [HDR Manager](https://github.com/m3trik/tentacle/blob/main/docs/tools/hdr_manager.md) | both | The scene's HDR environment: map, intensity, exposure, rotation, backdrop, resolution |
 | Lights from geometry | both | A real area light per light-fixture mesh, yours to edit; Maya re-fits placement and keeps your intensity and color |
 | Light queries, light layers | Maya | Which lights actually contribute, Arnold's included; each light of a rig baked alone for look matching |
 | Lightmap web export, world lighting | Blender | A bake shipped in Blender's own GLB, its maps embedded; the world's HDRI and ambient, ray visibility, light and emission strength in batch |
@@ -158,20 +158,20 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 
 | Feature | Hosts | What it does |
 |---|---|---|
-| Game Shader | both | A PBR network built from a texture set by map type: StingrayPBS, Standard Surface or OpenPBR in Maya, Principled in Blender, per engine profile |
+| [Game Shader](https://github.com/m3trik/tentacle/blob/main/docs/tools/game_shader.md) | both | A PBR network built from a texture set by map type: StingrayPBS, Standard Surface or OpenPBR in Maya, Principled in Blender, per engine profile |
 | [Emissive groups](https://github.com/m3trik/tentacle/blob/main/docs/tools/emissive_groups.md) | both | Keyable glow for a group of faces, which wear a copy of their material made for the group, the base untouched |
-| Render effects | both | Keyable opacity and highlight per object, carried to the engines, the authored material never duplicated |
-| Material Updater | both | A material's textures reprocessed (format, size, optimization) and the materials rewired to the results |
-| Texture Path Editor | both | Every texture with its path: relocate, respell, find and copy, rename, fix lightmap paths, each one undo step |
+| [Render effects](https://github.com/m3trik/tentacle/blob/main/docs/tools/render_effects.md) | both | Keyable opacity and highlight per object, carried to the engines, the authored material never duplicated |
+| [Material Updater](https://github.com/m3trik/tentacle/blob/main/docs/tools/mat_updater.md) | both | A material's textures reprocessed (format, size, optimization) and the materials rewired to the results |
+| [Texture Path Editor](https://github.com/m3trik/tentacle/blob/main/docs/tools/texture_path_editor.md) | both | Every texture with its path: relocate, respell, find and copy, rename, fix lightmap paths, each one undo step |
 | Texture paths | both | Project-relative or absolute paths, staged textures, renamed files (followed by undo in Blender), color spaces set per map type |
-| Shader templates | both | A material's network saved as a named template and rebuilt |
+| [Shader templates](https://github.com/m3trik/tentacle/blob/main/docs/tools/shader_templates.md) | both | A material's network saved as a named template and rebuilt |
 | Materials and duplicates | both | Material queries and assignment, find by material, duplicates merged, unused ones deleted |
 | Material reports | both | Each material's texture paths, sizes and formats, as text or HTML |
 | Texture Baker | both | Each object's shaded surface baked to a texture (Arnold or Maya's own in Maya, Cycles in Blender) |
 | Bake sets | both | The sets the bake tools read (bake source, excluded, isolated), saved with the file |
 | Material manifest | both | A material-to-texture map for external tools, read by the same walk the export record uses |
-| Image to Plane | both | One textured plane per image, sized to its pixel ratio |
-| Marmoset and Substance bridges | both | The selection sent with a material manifest to a Toolbag or Painter template, send-to or round trip |
+| [Image to Plane](https://github.com/m3trik/tentacle/blob/main/docs/tools/image_to_plane.md) | both | One textured plane per image, sized to its pixel ratio |
+| [Marmoset](https://github.com/m3trik/tentacle/blob/main/docs/tools/marmoset_bridge.md) and [Substance](https://github.com/m3trik/tentacle/blob/main/docs/tools/substance_bridge.md) bridges | both | The selection sent with a material manifest to a Toolbag or Painter template, send-to or round trip |
 | Arnold preview | Maya | An Arnold network beside a game material, so it previews in Arnold while only the game material exports |
 | Shader converter | Maya | A Blinn, Lambert or Phong retyped in place to an exportable PBR shader, textures and assignments kept |
 | Material snapshot | Maya | A material captured before a destructive step and restored after it |
@@ -182,7 +182,7 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 | Feature | Hosts | What it does |
 |---|---|---|
 | [Scene data nodes](data_nodes.md) | both | Tool data kept in the scene: a private record no export carries, and a deliverable record that rides every export |
-| Channels | both | The Channels panel's engine: shared attributes, connections, values, keys, locks and freezes |
+| [Channels](https://github.com/m3trik/tentacle/blob/main/docs/tools/channels.md) | both | The Channels panel's engine: shared attributes, connections, values, keys, locks and freezes |
 | Instances | both | Finds, creates and breaks instances; an instanced shape edited without moving its siblings |
 | Node queries | both | Types, parents, children, shapes, sets (collections in Blender), locks, a selection summary |
 | Deformer-safe history | Maya | History deleted without unbinding skins or blendShapes, and an error raised if a block would unbind one |
@@ -193,8 +193,8 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 
 | Feature | Hosts | What it does |
 |---|---|---|
-| Image Tracer | both | A raster image traced into editable curves, then filled as a mesh or a plane with holes |
-| Curve to Tube | both | A circular profile swept along curves, NURBS or polygon, UV-seamed |
+| [Image Tracer](https://github.com/m3trik/tentacle/blob/main/docs/tools/image_tracer.md) | both | A raster image traced into editable curves, then filled as a mesh or a plane with holes |
+| [Curve to Tube](https://github.com/m3trik/tentacle/blob/main/docs/tools/curve_to_tube.md) | both | A circular profile swept along curves, NURBS or polygon, UV-seamed |
 | Loft and revolve | both | A surface lofted between curves or loops, profiles revolved about an axis |
 | Curve actions | both | The Curves panel's operations; Blender also straightens, bends, curls, rebuilds, extends, projects, cuts and fills |
 | Curve measurement and placement | Maya | Lengths and arc lengths, closest CVs, a curve between two objects, objects duplicated along a curve |
@@ -210,9 +210,9 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 | Feature | Hosts | What it does |
 |---|---|---|
 | [Articulated Rig](https://github.com/m3trik/tentacle/blob/main/docs/tools/articulated_rig.md) | both | A prop of rigid parts rigged from how they touch (hinge, swivel, ball, slide), each control keyed in its joint's angle, with an IK end control and a grab tool; edits keep the animation |
-| Tube rig | both | Hoses, cables, pistons and tails rigged by strategy, the rig recorded so it is found after a restart |
+| [Tube rig](https://github.com/m3trik/tentacle/blob/main/docs/tools/tube_rig.md) | both | Hoses, cables, pistons and tails rigged by strategy, the rig recorded so it is found after a restart |
 | [Shadow rig](https://github.com/m3trik/tentacle/blob/main/docs/tools/shadow_rig.md) | both | The target's projected shadow on a ground plane that follows a light, for Unity and WebXR |
-| Wheel, telescope rigs | both | Wheels that roll with their control's travel; segments that telescope between two handles |
+| [Wheel](https://github.com/m3trik/tentacle/blob/main/docs/tools/wheel_rig.md), [telescope](https://github.com/m3trik/tentacle/blob/main/docs/tools/telescope_rig.md) rigs | both | Wheels that roll with their control's travel; segments that telescope between two handles |
 | Rig transfer | both | A rig read into a host-neutral graph and rebuilt in the other app where it can be, the rest baked; nothing that drives the scene is skipped |
 | Controls, locators, space switches | both | Control shapes from presets, objects under zeroed locators, switch attributes driving constraints |
 | Joints, bones and binding | both | Chains read and inverted, skins rebound keeping weights, Quick Rig or HumanIK (Maya) and Rigify (Blender) |
@@ -243,12 +243,12 @@ A feature's name links to its guide, where one exists; each guide covers both ho
 | Texture Transfer | both | Textures moved between UV layouts by texel remap: no rays, no bake |
 | Unwrap and unfold | both | Auto-unwrap (hard surface or organic), unfold along seams, cylinder and tube unwraps, with what blocked reported |
 | Packing | both | Shells packed into UDIM tiles without re-cutting, under one no-overlap check, as one undo step |
-| Shell layout | both | Orient, align, distribute, gather, randomize, straighten, move, rotate, scale and mirror shells; UDIM tiles and gutters |
+| [Shell layout](https://github.com/m3trik/tentacle/blob/main/docs/tools/shell_xform.md) | both | Orient, align, distribute, gather, randomize, straighten, move, rotate, scale and mirror shells; UDIM tiles and gutters |
 | Stacking, pins and seams | both | Shells stacked (by similar shape too) and unstacked, pins set and weighted, seams cut and sewn, hard edges cut |
 | Texel density | both | Read and set for a map size |
 | Lightmap UVs and UV sets | both | A packed lightmap UV set at channel 1; UV sets reordered and cleaned |
 | UV layout hand-off, transfer | both | UV layouts applied from another app, the layout exported as an image, UVs copied between meshes of different topology |
-| RizomUV bridge | both | Meshes sent to RizomUV or round-tripped headlessly (pack, unwrap, optimize), the UVs brought back |
+| [RizomUV bridge](https://github.com/m3trik/tentacle/blob/main/docs/tools/rizom_bridge.md) | both | Meshes sent to RizomUV or round-tripped headlessly (pack, unwrap, optimize), the UVs brought back |
 | UV budget, UV snapshot | Maya | How many maps a set of surfaces needs at what texel density; the UV set backed up before a destructive step |
 
 ## xform_utils
