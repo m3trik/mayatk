@@ -897,7 +897,7 @@ class TestAssignedTextureStaging(unittest.TestCase):
 
         staged = SubstanceBridge()._stage_textures(["dummy_obj"], str(self.out_dir))
 
-        self.assertEqual(list(staged.values()), [str(first), str(second)], "each staged file's source")
+        self.assertEqual(list(staged.values()), [(str(first),), (str(second),)], "each staged file's sources")
         self.assertEqual([Path(p).read_bytes() for p in staged], [b"from-a", b"from-b"])
         self.assertEqual([Path(p).name for p in staged], ["Body_BaseColor.png", "b_Body_BaseColor.png"],
                          "told apart ahead of the name: its end still reads as the map's type")
@@ -919,10 +919,10 @@ class TestAssignedTextureStaging(unittest.TestCase):
 
         read = {Path(p).name: (Path(p).read_bytes(), src) for p, src in staged.items()}
         self.assertEqual(read, {
-            "Body_AO.png": (b"orm-a:Body_AO.png", str(first)),
-            "Body_Roughness.png": (b"orm-a:Body_Roughness.png", str(first)),
-            "b_Body_AO.png": (b"orm-b:Body_AO.png", str(second)),
-            "b_Body_Roughness.png": (b"orm-b:Body_Roughness.png", str(second)),
+            "Body_AO.png": (b"orm-a:Body_AO.png", (str(first),)),
+            "Body_Roughness.png": (b"orm-a:Body_Roughness.png", (str(first),)),
+            "b_Body_AO.png": (b"orm-b:Body_AO.png", (str(second),)),
+            "b_Body_Roughness.png": (b"orm-b:Body_Roughness.png", (str(second),)),
         })
 
     def test_another_materials_authored_map_and_a_channel_stay_two_files(self):
@@ -938,9 +938,62 @@ class TestAssignedTextureStaging(unittest.TestCase):
         staged = SubstanceBridge()._stage_textures(["dummy_obj"], str(self.out_dir))
 
         read = {Path(p).name: (Path(p).read_bytes(), src) for p, src in staged.items()}
-        self.assertEqual(read["Body_AO.png"], (b"authored-b", str(authored)))
-        self.assertEqual(read["a_Body_AO.png"], (b"orm-a:Body_AO.png", str(packed)))
+        self.assertEqual(read["Body_AO.png"], (b"authored-b", (str(authored),)))
+        self.assertEqual(read["a_Body_AO.png"], (b"orm-a:Body_AO.png", (str(packed),)))
         self.assertEqual(len(read), 3)
+
+    def test_a_channel_is_dropped_for_its_folders_authored_map_whoever_holds_the_name(self):
+        """B's ``Body_AO.png``, read first, held the plain name: A's ORM then shipped its
+        occlusion channel beside A's authored map, and the by-product was the one paired."""
+        packed, unused = self._two_folders("Body_ORM.png", b"orm-a", b"unused")
+        unused.unlink()
+        authored = {}
+        for folder in ("a", "b"):
+            authored[folder] = Path(self.tmpdir) / "src" / folder / "Body_AO.png"
+            authored[folder].write_bytes(b"authored-" + folder.encode())
+        self._patch_unpacker_by_source(["Body_AO.png", "Body_Roughness.png"])
+        # The packed map's path spelled another way than its folder mate's: one folder still.
+        self._patch_mat_utils([str(authored["b"]), str(packed).replace("\\", "/"), str(authored["a"])])
+
+        staged = SubstanceBridge()._stage_textures(["dummy_obj"], str(self.out_dir))
+
+        self.assertEqual(
+            {Path(p).name: Path(p).read_bytes() for p in staged},
+            {
+                "Body_Roughness.png": b"orm-a:Body_Roughness.png",
+                "Body_AO.png": b"authored-b",
+                "a_Body_AO.png": b"authored-a",
+            },
+        )
+
+    def test_one_content_in_two_folders_is_one_file_made_from_both(self):
+        """It kept the last folder as its source, so the first material was paired with nothing."""
+        first, second = self._two_folders("Body_Normal.png", b"same", b"same")
+        self._patch_mat_utils([str(first), str(second)])
+
+        staged = SubstanceBridge()._stage_textures(["dummy_obj"], str(self.out_dir))
+
+        self.assertEqual(
+            {Path(p).name: made for p, made in staged.items()},
+            {"Body_Normal.png": (str(first), str(second))},
+        )
+
+    def test_a_source_already_in_the_output_folder_is_never_written_over(self):
+        """A map read first from another folder took the name and was copied over the original."""
+        original = self.out_dir / "Body_BaseColor.png"
+        original.write_bytes(b"original")
+        other = Path(self.tmpdir) / "src" / "b" / "Body_BaseColor.png"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_bytes(b"from-b")
+        self._patch_mat_utils([str(other), str(original)])
+
+        staged = SubstanceBridge()._stage_textures(["dummy_obj"], str(self.out_dir))
+
+        self.assertEqual(original.read_bytes(), b"original")
+        self.assertEqual(
+            {Path(p).name: Path(p).read_bytes() for p in staged},
+            {"Body_BaseColor.png": b"original", "b_Body_BaseColor.png": b"from-b"},
+        )
 
     def test_staged_paths_are_unique(self):
         """A duplicated destination becomes a duplicated ``--mesh-map`` argv pair."""
@@ -1376,8 +1429,8 @@ class TestMeshMapAssignments(unittest.TestCase):
             "MAT_B": {"normal": "C:/maya/b/Body_Normal.png"},
         }
         sources = {
-            "C:/out/Body_Normal.png": "C:/maya/a/Body_Normal.png",
-            "C:/out/b_Body_Normal.png": "C:/maya/b/Body_Normal.png",
+            "C:/out/Body_Normal.png": ("C:/maya/a/Body_Normal.png",),
+            "C:/out/b_Body_Normal.png": ("C:/maya/b/Body_Normal.png",),
         }
         self.assertEqual(
             SubstanceBridge._mesh_map_assignments(materials, list(sources), sources=sources),
@@ -1392,7 +1445,7 @@ class TestMeshMapAssignments(unittest.TestCase):
             "MAT_A": {"baseColor": "C:/maya/a/Body_BaseColor.png"},
             "MAT_B": {"normal": "C:/maya/b/Body_Normal.png"},
         }
-        sources = {"C:/out/Body_Normal.png": "C:/maya/b/Body_Normal.png"}
+        sources = {"C:/out/Body_Normal.png": ("C:/maya/b/Body_Normal.png",)}
         self.assertEqual(
             SubstanceBridge._mesh_map_assignments(materials, list(sources), sources=sources),
             {"MAT_B": {"normal": "C:/out/Body_Normal.png"}},
@@ -1404,8 +1457,8 @@ class TestMeshMapAssignments(unittest.TestCase):
             "MAT_B": {"roughness": "C:/maya/b/Body_ORM.png"},
         }
         sources = {
-            "C:/out/Body_AO.png": "C:/maya/a/Body_ORM.png",
-            "C:/out/b_Body_AO.png": "C:/maya/b/Body_ORM.png",
+            "C:/out/Body_AO.png": ("C:/maya/a/Body_ORM.png",),
+            "C:/out/b_Body_AO.png": ("C:/maya/b/Body_ORM.png",),
         }
         self.assertEqual(
             SubstanceBridge._mesh_map_assignments(materials, list(sources), sources=sources),
@@ -1413,6 +1466,33 @@ class TestMeshMapAssignments(unittest.TestCase):
                 "MAT_A": {"ambient_occlusion": "C:/out/Body_AO.png"},
                 "MAT_B": {"ambient_occlusion": "C:/out/b_Body_AO.png"},
             },
+        )
+
+    def test_one_staged_file_made_from_two_materials_maps_goes_to_both(self):
+        materials = {
+            "MAT_A": {"ao": "C:/maya/a/Body_AO.png"},
+            "MAT_B": {"ao": "C:/maya/b/Body_AO.png"},
+        }
+        sources = {"C:/out/Body_AO.png": ("C:/maya/a/Body_AO.png", "C:/maya/b/Body_AO.png")}
+        self.assertEqual(
+            SubstanceBridge._mesh_map_assignments(materials, list(sources), sources=sources),
+            {
+                "MAT_A": {"ambient_occlusion": "C:/out/Body_AO.png"},
+                "MAT_B": {"ambient_occlusion": "C:/out/Body_AO.png"},
+            },
+        )
+
+    def test_a_materials_authored_map_is_taken_before_its_packed_maps_channel(self):
+        """In two folders both ship (staging cannot tell one material's from two's): the
+        authored map is the material's, the channel a by-product."""
+        materials = {"MAT": {"roughness": "C:/maya/packed/Body_ORM.png", "ao": "C:/maya/tex/Body_AO.png"}}
+        sources = {
+            "C:/out/packed_Body_AO.png": ("C:/maya/packed/Body_ORM.png",),
+            "C:/out/Body_AO.png": ("C:/maya/tex/Body_AO.png",),
+        }
+        self.assertEqual(
+            SubstanceBridge._mesh_map_assignments(materials, list(sources), sources=sources),
+            {"MAT": {"ambient_occlusion": "C:/out/Body_AO.png"}},
         )
 
     def test_unpacked_component_resolves_to_its_source_material(self):

@@ -1204,6 +1204,7 @@ class TestProjectSetupOps(unittest.TestCase):
         )
         self.assertEqual(self.painter.subscriptions, [])
 
+
 class TestInstallerLaunchAtStart(unittest.TestCase):
     """The person's *Install in Painter* turns on Painter's switch to start the
     plugin at launch (Painter starts a ``plugins/`` module only when

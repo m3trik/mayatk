@@ -43,8 +43,7 @@ from uitk.bridge import (
 # The Painter-side ``substance_rpc`` plugin is that missing surface: knobs
 # it can reach (``PAINTER_RESOLUTION``, and the bake source the
 # ``BAKE_SOURCE_SET`` row defines) are applied through the plugin --
-# immediately on an open project, otherwise held and replayed when one
-# opens. The rest (normal-map format, project template, tangent mode) are
+# on the open project, and refused when none is open. The rest (normal-map format, project template, tangent mode) are
 # still New Project dialog territory: they are only honored at project
 # *creation*, which the plugin does not drive.
 PARAMS: "dict[str, AttributeSpec]" = {
