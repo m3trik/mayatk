@@ -1059,7 +1059,9 @@ class SequencerHost:
             new_end: Where it ends after it.
             ledger: The store's ``edit_ledger``: its claims on the retimed keys
                 are carried with them, as every retime does
-                (``_ShotApplyInternal._claims_follow``); ``None`` skips that.
+                (``_ShotApplyInternal._claims_follow``), and a key a behavior
+                wrote stays on its frame, as an object's own retime leaves it
+                (``ShotSequencer.scale_object_keys``); ``None`` skips both.
 
         Returns:
             ``True`` when a scale was actually issued -- a caller that
@@ -1068,28 +1070,31 @@ class SequencerHost:
         """
         from mayatk.anim_utils._anim_utils import AnimUtils
         from mayatk.anim_utils.shots._shot_apply import ShotApply
+        from mayatk.anim_utils.shots.shot_sequencer._shot_sequencer import (
+            ShotSequencer,
+        )
 
-        curves = cls.curves_for_attr(obj_name, attr_name)
+        curves = [str(crv) for crv in cls.curves_for_attr(obj_name, attr_name)]
         if not curves:
             return False
         if abs(old_end - old_start) < 1e-6:
             return False
         ratio = (new_end - new_start) / (old_end - old_start)
-        for crv in curves:
-            with ShotApply._claims_follow(
-                ledger,
-                [str(crv)],
-                (old_start, old_end),
-                lambda t: new_start + (t - old_start) * ratio,
-            ):
-                with AnimUtils.exact_scale():  # GUI Maya rounds a scaled key
-                    cmds.scaleKey(
-                        str(crv),
-                        time=(old_start, old_end),
-                        newStartTime=new_start,
-                        newEndTime=new_end,
-                    )
-        return True
+        window = (old_start, old_end)
+        with ShotSequencer._keys_held(curves, ledger, window) as still:
+            curves = [crv for crv in curves if crv not in still]
+            for crv in curves:
+                with ShotApply._claims_follow(
+                    ledger, [crv], window, lambda t: new_start + (t - old_start) * ratio
+                ):
+                    with AnimUtils.exact_scale():  # GUI Maya rounds a scaled key
+                        cmds.scaleKey(
+                            crv,
+                            time=window,
+                            newStartTime=new_start,
+                            newEndTime=new_end,
+                        )
+        return bool(curves)
 
     @staticmethod
     def commit_curve_moves(curve_moves: Dict, ledger=None, eps: float = 1e-3) -> None:

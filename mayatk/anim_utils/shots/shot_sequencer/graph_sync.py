@@ -55,6 +55,8 @@ class GraphSync:
       shot_id), ...], "plug": "obj.attr"}}`` -- ``register_key_targets(name,
       source)`` and
       ``_add_selection_key_actions(menu, targets, suffix)``;
+    * a look's keys left where their build put them: ``_looks_note(looks)``
+      and ``_say_nothing_moved(looks)``;
     * after an edit: ``_sync_to_widget()``, ``_sync_combobox()`` and
       ``_set_footer(text)``.
 
@@ -380,13 +382,21 @@ class GraphSync:
         curve_moves: Dict[str, dict] = {}
         shot_extents: Dict[int, tuple] = {}
         shots = seq.sorted_shots()
+        n = sum(len(rows) for _c, rows in edits)
+        left: set = set()  # the looks whose keys a time move left
         for curve, rows in edits:
             shifted = [(t, dv) for t, _dt, dv in rows if abs(dv) > 1e-9]
             if shifted:
                 values[curve] = shifted
             pairs = []
-            for t, dt, _dv in rows:
+            for t, dt, dv in rows:
                 if abs(dt) <= 1e-6:
+                    continue
+                look = seq.ledger.behavior_at(curve, t)
+                if look:
+                    # Its build places it (``ShotSequencer.looks_on``).
+                    left.add(look)
+                    n -= abs(dv) <= 1e-9
                     continue
                 sid = self._shot_at(t, dt, shots)
                 pairs.append((t, t + dt, sid))
@@ -398,8 +408,8 @@ class GraphSync:
                 curve_moves[curve] = {"curve": curve, "pairs": pairs, "plug": plug}
         if not values and not curve_moves:
             self._on_preview_cancelled()  # nothing to commit: hand live writes back
+            ctl._say_nothing_moved(left)
             return
-        n = sum(len(rows) for _c, rows in edits)
         bounds = self._bounds()
         with self._edit("graphkeys"):
             # Values first, at the keys' old times: the time commit's
@@ -420,7 +430,8 @@ class GraphSync:
                 # and skipping the reconcile is most of its cost.
                 seq.reconcile_system_edits()
         self._after(
-            f"Moved {n} key{'s' if n != 1 else ''} in the graph",
+            f"Moved {n} key{'s' if n != 1 else ''} in the graph"
+            + (f" · {ctl._looks_note(left)}" if left else ""),
             bounds=self._bounds() != bounds,
             curves=[c for c, _rows in edits],
         )
