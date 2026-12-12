@@ -1,6 +1,7 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-12 -- Docs: the Scene Exporter's clips are recorded again (`docs/images/scene_exporter*`).** The FBX Preset row shows `game_asset`, the default, where it showed 'None'.
 - **2026-12-12 -- Changed: the Scene Exporter's defaults are a preset file, `game_asset`, and the `"None"` entry is gone (`env_utils/scene_exporter/_scene_exporter.py` `presets`, `default_fbx_preset`, `_load_run_preset`, `_DEFAULT_PRESET_SWITCHES`; `env_utils/fbx_utils.py` `FbxUtils.write_export_preset`, `export_preset_subdir`, `user_preset_root`, `PRESET_ROOT_ENV`, all new; decided 2026-11-27).** A run with no preset chosen reset the plug-in and set options held in code (`_default_fbx_options`, `_apply_default_fbx_options`, both removed): the one configuration nobody could see or edit.
   - **What it loads now**: `game_asset.fbxexportpreset`, the plug-in's own factory preset with Preserve Instances, Smoothing Groups and Embed Media on. It is written, when the scan holds no preset of that name, where the plug-in's editor lists it (`FBX/Presets/<plug-in version>/export` under Maya's user app directory), from the plug-in on that machine, and is the person's to edit from then on.
   - **The list**: `presets` leads with it and holds no `"None"`; `perform_export(preset_file=None)` loads it. What a GLB requires is set over it as over any preset, and logged.
