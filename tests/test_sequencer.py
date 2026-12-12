@@ -4177,6 +4177,90 @@ class TestRetimesLandExactlyWithAutoSnapOn(unittest.TestCase):
         self.assertEqual(seq.ledger.key_times(crv), [11.5])
 
 
+@unittest.skipUnless(HAS_MAYA, "requires Maya")
+class TestAClipScaleHoldsALooksKeys(unittest.TestCase):
+    """One object's clip scaled (``resize_object``): a key a behavior wrote
+    stays on its frame, with its claim, while the animator's keys scale -- on
+    a curve of the look's own and on one it shares with the animator's.
+
+    Bug: the scale carried a ``hide``'s fade with the motion (135, 150 ->
+    170, 200, measured with the Shot Manifest's own keyer) and the next build
+    put it back over its take, which keeps its frames through an object's
+    retime: the clip split in two there, unsaid.
+    """
+
+    def setUp(self):
+        cmds.file(new=True, force=True)
+        self.cube = cmds.polyCube(name="SCREW")[0]
+        for t, v in ((100, 0.0), (140, 5.0)):
+            cmds.setKeyframe(self.cube, at="translateZ", t=t, v=v)
+        for t, v in ((135, 1.0), (150, 0.0)):
+            cmds.setKeyframe(self.cube, at="visibility", t=t, v=v)
+        self.motion = self._curve_of(self.cube, "translateZ")
+        self.look = self._curve_of(self.cube, "visibility")
+        cmds.keyTangent(self.look, time=(135, 135), outTangentType="step")
+        self.seq = ShotSequencer([ShotBlock(0, "B01", 100, 300, [self.cube])])
+        for t in (135.0, 150.0):
+            self.seq.ledger.record_authored(self.look, t, 0, "hide", "SCREW")
+        self.claims = [(self.look, 135.0), (self.look, 150.0)]
+
+    def tearDown(self):
+        ShotStore.clear_active()
+
+    @staticmethod
+    def _curve_of(node, attr):
+        return cmds.listConnections(f"{node}.{attr}", type="animCurve")[0]
+
+    @staticmethod
+    def _times(crv):
+        return [round(t, 3) for t in cmds.keyframe(crv, q=True, timeChange=True) or []]
+
+    def test_a_grown_clip_leaves_the_look_on_its_frames(self):
+        kept = self.seq.resize_object(0, self.cube, 100, 150, 100, 200)
+        self.assertEqual(self._times(self.motion), [100.0, 180.0])
+        self.assertEqual(self._times(self.look), [135.0, 150.0])
+        self.assertEqual(self.seq.ledger.authored(), self.claims)
+        self.assertEqual(kept, ["hide"])
+
+    def test_a_shrunk_clip_leaves_the_look_on_its_frames(self):
+        self.seq.resize_object(0, self.cube, 100, 150, 100, 130)
+        self.assertEqual(self._times(self.motion), [100.0, 124.0])
+        self.assertEqual(self._times(self.look), [135.0, 150.0])
+        self.assertEqual(self.seq.ledger.authored(), self.claims)
+
+    def test_the_animators_key_on_the_looks_curve_still_scales(self):
+        cmds.setKeyframe(self.cube, at="visibility", t=110, v=1.0)
+        self.seq.resize_object(0, self.cube, 100, 150, 100, 200)
+        self.assertEqual(self._times(self.look), [120.0, 135.0, 150.0])
+        self.assertEqual(self.seq.ledger.authored(), self.claims)
+        values = cmds.keyframe(self.look, q=True, valueChange=True)
+        self.assertEqual([round(v, 3) for v in values], [1.0, 1.0, 0.0])
+        self.assertEqual(
+            cmds.keyTangent(self.look, q=True, time=(135, 135), outTangentType=True),
+            ["step"],
+            "the held key is the key it was",
+        )
+
+    def test_another_objects_look_in_the_span_is_not_this_clips(self):
+        other = cmds.polyCube(name="LID")[0]
+        for t, v in ((120, 0.0), (130, 1.0)):
+            cmds.setKeyframe(other, at="visibility", t=t, v=v)
+        theirs = self._curve_of(other, "visibility")
+        for t in (120.0, 130.0):
+            self.seq.ledger.record_authored(theirs, t, 0, "show", "LID")
+        kept = self.seq.resize_object(0, self.cube, 100, 150, 100, 200)
+        self.assertEqual(kept, ["hide"])
+        self.assertEqual(self._times(theirs), [120.0, 130.0])
+
+    def test_a_whole_shots_retime_still_carries_the_look(self):
+        """The shot's takes scale with it, so a look keyed over one does too."""
+        self.seq.resize_shot(0, 100, 500)
+        self.assertEqual(self._times(self.look), [170.0, 200.0])
+        self.assertEqual(
+            self.seq.ledger.authored(), [(self.look, 170.0), (self.look, 200.0)]
+        )
+
+
 class TestExplicitPlacementsFollowTheClosingRule(unittest.TestCase):
     """The closing rule for the explicit placements too (maintainer
     2026-10-11, "ALL of them"): a band move, a slide, a Ctrl edge and Move to

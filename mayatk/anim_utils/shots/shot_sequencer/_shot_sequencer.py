@@ -6,6 +6,7 @@ Changing one shot's duration or position ripples downstream shots.
 """
 
 import bisect
+import contextlib
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -1819,6 +1820,50 @@ class ShotSequencer(_ShotSequencerCore):
             if tids:
                 b.mark_dirty(tids)
 
+    @contextlib.contextmanager
+    def _keys_held(self, curves, hold: Optional[Dict[str, List[float]]], window):
+        """Keep *hold*'s keys (``{curve: [time, ...]}``) on their frames
+        through a ``scaleKey`` of *curves* over *window*.
+
+        ``scaleKey`` takes a curve's every key in a time range, so a held key
+        is lifted off its curve for the scale and put back after it, the key
+        it was (:meth:`_snapshot_curve_keys` / :meth:`_restore_curve_keys`).
+        Its claim never moves: ``_claims_follow`` carries the claims of the
+        keys it finds in the window, and a lifted key is not there.  A curve
+        with no other key in the window has nothing to scale, and is left
+        out of the scale instead: cutting a curve's last key deletes the node
+        its claims are keyed by.
+
+        Yields ``(still, kept)``: the curves to leave out of the scale, and
+        every curve a key was held on.
+        """
+        import maya.cmds as cmds
+
+        eps = 1e-3
+        still, kept, lifted = set(), set(), []
+        for crv in curves if hold else ():
+            mine = hold.get(crv)
+            if not mine:
+                continue
+            times = cmds.keyframe(crv, q=True, time=window, timeChange=True) or []
+            held = [t for t in times if any(abs(t - m) <= eps for m in mine)]
+            if not held:
+                continue
+            kept.add(crv)
+            if len(held) == len(times):
+                still.add(crv)
+                continue
+            for t in held:
+                span = (t - eps, t + eps)
+                weighted, records = self._snapshot_curve_keys(crv, span)
+                cmds.cutKey(crv, time=span, clear=True)
+                lifted.append((crv, records, weighted))
+        try:
+            yield still, kept
+        finally:
+            for crv, records, weighted in lifted:
+                self._restore_curve_keys(crv, records, weighted)
+
     def scale_object_keys(
         self,
         obj: str,
@@ -1827,7 +1872,8 @@ class ShotSequencer(_ShotSequencerCore):
         new_start: float,
         new_end: float,
         _scaled: Optional[set] = None,
-    ) -> None:
+        hold: Optional[Dict[str, List[float]]] = None,
+    ) -> List[str]:
         """Scale (and optionally shift) keyframes of *obj* from
         [old_start, old_end] into [new_start, new_end].
 
@@ -1849,6 +1895,12 @@ class ShotSequencer(_ShotSequencerCore):
             _scaled: The curves a pass over several nodes already scaled
                 (:meth:`scale_shot_keys`); this node's are added to it, and
                 a curve in it is not scaled again.
+            hold: ``{curve: [time, ...]}`` of keys to leave on their frames,
+                with their claims (:meth:`_keys_held`): the looks a behavior
+                keyed, when one object's clip is scaled (``resize_object``).
+
+        Returns:
+            The curves of *hold* that are *obj*'s, whose keys stayed.
         """
         import maya.cmds as cmds
         from mayatk.anim_utils._anim_utils import AnimUtils
@@ -1859,9 +1911,9 @@ class ShotSequencer(_ShotSequencerCore):
         # node, and cmds.scaleKey raises on ambiguity (see _shot_nodes).
         matches = cmds.ls(obj, long=True)
         if not matches:
-            return
+            return []
         if abs(old_end - old_start) < 1e-6:
-            return
+            return []
         node = self._disambiguate_matches(matches)
         ratio = (new_end - new_start) / (old_end - old_start)
         curves = self._anim_curves_of(node, None)
@@ -1870,22 +1922,30 @@ class ShotSequencer(_ShotSequencerCore):
             todo = [c for c in curves if c not in _scaled]
             _scaled.update(curves)
             if curves and not todo:
-                return  # a node sharing every curve with one already scaled
+                return []  # a node sharing every curve with one already scaled
             if len(todo) < len(curves):
                 targets, curves = sorted(todo), todo  # the shared ones are done
-        with ShotApply._claims_follow(
-            self.ledger,
-            curves,
-            (old_start, old_end),
-            lambda t: new_start + (t - old_start) * ratio,
-        ):
-            with AnimUtils.exact_scale():  # GUI Maya rounds a scaled key
-                cmds.scaleKey(
-                    targets,
-                    time=(old_start, old_end),
-                    newStartTime=new_start,
-                    newEndTime=new_end,
-                )
+        window = (old_start, old_end)
+        with self._keys_held(curves, hold, window) as (still, kept):
+            if still:  # nothing on these scales
+                curves = [c for c in curves if c not in still]
+                targets = sorted(curves)
+            if not targets:
+                return sorted(kept)
+            with ShotApply._claims_follow(
+                self.ledger,
+                curves,
+                window,
+                lambda t: new_start + (t - old_start) * ratio,
+            ):
+                with AnimUtils.exact_scale():  # GUI Maya rounds a scaled key
+                    cmds.scaleKey(
+                        targets,
+                        time=window,
+                        newStartTime=new_start,
+                        newEndTime=new_end,
+                    )
+        return sorted(kept)
 
     # ---- system-authored edits (ledger-backed) ---------------------------
     #
