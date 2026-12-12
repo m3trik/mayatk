@@ -1,6 +1,7 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-12 -- Tests: which channels a freeze covers is held as the twins' rule (`tests/test_xform_utils.py` `TestFreezeNamesItsChannels`, new).** None named freezes the whole transform, a named one excludes the others; blendertk's `freeze_transforms` now follows it and its tests hold the same cases.
 - **2026-12-12 -- Fixed: a test run in a GUI Maya no longer writes its throwaway project to the recent-projects list (`tests/_suite_driver.py` `_sandbox_workspace`; `tests/test_mat_marmoset_bridge.py` `_temp_workspace`).** The run set its project through `EnvUtils.set_current_workspace`, which in a GUI Maya is File > Set Project: MEL `setProject` saves the folder to the recent projects at once. Measured: nine deleted `maya_workspace_*` folders in the person's list and one project of theirs. The run now opens its project, and gives the found one back, with `workspace -openWorkspace`.
   - Tests: `tests/test_suite_driver.py` `test_a_gui_run_leaves_the_recent_projects_alone` (red first); after a GUI pass in a Maya of the run's own, the recent-projects file is byte for byte what it was.
 - **2026-12-12 -- Tests: the `cmds` name-and-flag check runs in every full run, and writes only to a folder of its own (`tests/test_cmds_syntax.py`, new; `tests/check_cmds_syntax.py` `main`, `_temp_store`).** Nothing ran `check_cmds_syntax.py`; `test_cmds_syntax` now runs it over `mayatk/mayatk` in a mayapy of its own (about 8 s; 1,380 flags, none unknown).
