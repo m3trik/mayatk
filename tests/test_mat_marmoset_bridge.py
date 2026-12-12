@@ -222,18 +222,20 @@ class TestMarmosetBridgeExport(MayaTkTestCase):
         return fake_run
 
     def _temp_workspace(self):
-        """Open a throwaway Maya project; restore the previous one on cleanup."""
-        import shutil
+        """Open a throwaway Maya project; reopen the previous one on cleanup.
 
-        from mayatk.env_utils._env_utils import EnvUtils
+        Opened, never set (``EnvUtils.set_current_workspace``): in the GUI
+        pass that is File > Set Project, which writes the folder to the
+        person's recent-projects list."""
+        import shutil
 
         previous = cmds.workspace(query=True, rootDirectory=True)
         root = tempfile.mkdtemp(prefix="marmoset_ws_")
-        EnvUtils.set_current_workspace(root)
+        cmds.workspace(root, openWorkspace=True)
 
         def _restore():
             if previous and os.path.isdir(previous):
-                EnvUtils.set_current_workspace(previous)
+                cmds.workspace(previous, openWorkspace=True)
             shutil.rmtree(root, ignore_errors=True)
 
         self.addCleanup(_restore)

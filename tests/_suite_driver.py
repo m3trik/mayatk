@@ -390,19 +390,25 @@ def _sandbox_workspace():
     The way out matters as much: the in-session harness (Script Editor,
     ``MayaTestRunner().run_tests``) runs the suite inside the USER's Maya, and
     the throwaway project left open there is deleted when Maya exits -- with
-    whatever they saved into its default folders in between. ``EnvUtils`` is
-    the class bound on the way in: the module loop purges mayatk between
-    modules, and its workspace calls need nothing the purge takes.
+    whatever they saved into its default folders in between.
+
+    Both ways the project is OPENED (``workspace -openWorkspace``), never set
+    as File > Set Project sets one (``EnvUtils.set_current_workspace`` in a
+    GUI Maya): MEL ``setProject`` writes it to the person's recent-projects
+    list at once -- measured: eight runs, eight deleted ``maya_workspace_*``
+    folders there and none of their projects.
     """
     previous = None
     try:
+        import maya.cmds as cmds
         import pythontk as ptk
         from mayatk.env_utils._env_utils import EnvUtils
 
         previous = EnvUtils.workspace_root()
         root = ptk.TempArtifacts("maya_workspace", policy="session").dir_path()
         EnvUtils.create_workspace(root)
-        print(f"[Sandbox] maya workspace -> {EnvUtils.set_current_workspace(root)}")
+        cmds.workspace(root, openWorkspace=True)
+        print(f"[Sandbox] maya workspace -> {root}")
     except Exception as e:
         print(f"[Sandbox] maya workspace override failed: {e}")
     try:
@@ -410,8 +416,8 @@ def _sandbox_workspace():
     finally:
         if previous:
             try:
-                restored = EnvUtils.set_current_workspace(previous)
-                print(f"[Sandbox] maya workspace restored -> {restored}")
+                cmds.workspace(previous, openWorkspace=True)
+                print(f"[Sandbox] maya workspace restored -> {previous}")
             except Exception as e:
                 print(f"[Sandbox] maya workspace restore failed: {e}")
 

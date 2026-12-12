@@ -462,6 +462,23 @@ class TestTheRunGivesTheProjectBack(DriverTestCase):
 
         self.assertEqual(os.path.normpath(self.cmds.root), self.project)
 
+    def test_a_gui_run_leaves_the_recent_projects_alone(self):
+        """In a GUI Maya ``EnvUtils.set_current_workspace`` sets a project as
+        File > Set Project does, and MEL ``setProject`` writes it to the
+        recent-projects list at once (``savePrefs -file recents``). Measured:
+        after eight runs the person's list held eight deleted
+        ``maya_workspace_*`` folders and none of their projects. The run
+        opens its project and gives the found one back without it."""
+        from mayatk.env_utils import _env_utils
+
+        self.cmds.about = lambda **kwargs: False  # a GUI Maya
+        with mock.patch.object(_env_utils, "mel", create=True) as mel:
+            self.driver.run_suite(self.config)
+
+        self.assertEqual(mel.eval.call_args_list, [])
+        self.assertEqual(len(self.cmds.opened), 2, self.cmds.opened)
+        self.assertEqual(os.path.normpath(self.cmds.root), self.project)
+
 
 class TestTheSandboxOutlivesOnlyALaunchedMaya(DriverTestCase):
     """Every run is sandboxed; only in a Maya the runner launched for good.
