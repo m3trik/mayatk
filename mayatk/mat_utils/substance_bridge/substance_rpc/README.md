@@ -32,7 +32,7 @@ The server refuses any request a web page could send: an `Origin` header, a non-
 | `project.info` | `{is_open, name, uuid, file_path, mesh_path, needs_saving}` |
 | `project.open` / `create` / `save` / `save_as` / `close` | Painter's project calls (`create` takes mesh maps, a resolution, the UDIM workflow) |
 | `mesh.reload` / `mesh.reload_status` | Reload the open project's mesh (async; the Update Mesh script) |
-| `project.set_resolution`, `bake.set_high_poly`, `textures.apply_mesh_maps`, `bake.pending_setup` | Project setup, applied now or held until a project opens |
+| `project.set_resolution`, `bake.set_high_poly`, `textures.apply_mesh_maps` | Project setup, on the open project (refused when none is open) |
 | `bake.lighting_to_diffuse`, `bake.mesh_maps` | The bakes the built-in scripts call; the first lays the baked AO (and curvature) map over Base Color as a fill layer painted from it |
 | `system.ping` / `list_ops` / `describe` / `identity` / `version` | Liveness, discovery, this instance, versions |
 

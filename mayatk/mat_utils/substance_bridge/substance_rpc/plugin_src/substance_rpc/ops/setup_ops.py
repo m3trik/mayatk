@@ -8,38 +8,17 @@ applies a map to *every* texture set at once (so a multi-material asset
 gets one material's AO smeared across all of them). The DCC bridges
 route all three here instead.
 
-Both share one problem: the bridge dispatches them right after launching
-Painter, when the user still has the New Project wizard in front of them
-and ``project.is_open()`` is False. Erroring there would make the
-knobs work only on already-open projects -- exactly the case the
-bridges care least about. So each op **applies now if it can, and
-otherwise arms itself**: the pending value is stored and replayed the
-moment a project opens, via Painter's event dispatcher.
-
-Pending values are last-write-wins and are consumed on apply, so a
-second send before the wizard closes supersedes the first rather than
-queueing, and a value can never leak into a later, unrelated project.
+Each works on the open project and refuses when none is open: a value held
+for "the next project to open" would land on whichever project that is, a
+person's own included, and a bridge changes a project only by the hand that
+sent it. The bridges' scripts call these once their project is open (a
+template's ``when_idle`` step).
 """
 
 import os
 
 from .. import run_on_main_thread
 from .. import register
-
-
-# Values awaiting a project. ``None`` = nothing pending for that knob.
-_pending = {"resolution": None, "high_poly": None, "mesh_maps": None}
-
-# True once the project-opened listener is connected (idempotent arming).
-_listener_connected = False
-
-# The (event, callback) pair actually subscribed, so :func:`teardown` can
-# undo it. Painter's dispatcher has no "disconnect everything" call, and a
-# callback left live across a plugin disable would keep mutating projects.
-_subscription = None
-
-
-# -- Deferral plumbing -----------------------------------------------------
 
 
 def _project_is_open():
@@ -54,89 +33,12 @@ def _project_is_open():
         return False
 
 
-def _connect_listener():
-    """Subscribe to the project-ready event once; no-op outside Painter.
-
-    ``ProjectEditionEntered`` is preferred over ``ProjectOpened``: it fires
-    when the project is actually editable, which is when texture sets exist
-    and baking parameters can be written. Older Painter APIs that lack it
-    fall back to ``ProjectOpened``.
-    """
-    global _listener_connected, _subscription
-    if _listener_connected:
-        return
-    try:
-        import substance_painter.event as spevent  # noqa: PLC0415
-    except ImportError:
-        return
-    event = getattr(spevent, "ProjectEditionEntered", None) or getattr(
-        spevent, "ProjectOpened", None
-    )
-    dispatcher = getattr(spevent, "DISPATCHER", None)
-    if event is None or dispatcher is None:
-        print("[substance_rpc] no project event available; cannot defer setup.")
-        return
-    dispatcher.connect(event, _on_project_ready)
-    _subscription = (dispatcher, event)
-    _listener_connected = True
-
-
-def teardown():
-    """Drop any pending values and unsubscribe (plugin-disable hook).
-
-    Without this, disabling the plugin would leave a live callback that
-    still rewrites a project's resolution / high poly the next time one
-    opens -- long after the user turned the bridge off. Safe to call when
-    nothing was ever armed.
-    """
-    global _listener_connected, _subscription
-    _pending.update({key: None for key in _pending})
-    subscription, _subscription = _subscription, None
-    _listener_connected = False
-    if subscription is None:
-        return
-    dispatcher, event = subscription
-    try:
-        dispatcher.disconnect(event, _on_project_ready)
-    except Exception as exc:  # noqa: BLE001 -- teardown must never raise
-        print(f"[substance_rpc] could not disconnect project listener: {exc}")
-
-
-def _on_project_ready(*_args):
-    """Apply (and consume) whatever was pending when the project opened.
-
-    Each knob is isolated: one that fails must not swallow the others, and
-    none of them may propagate out of a Painter event callback.
-    """
-    for slot, apply, label in (
-        ("resolution", _apply_resolution, "resolution"),
-        ("high_poly", _apply_high_poly, "high poly"),
-        ("mesh_maps", _apply_mesh_maps, "mesh maps"),
-    ):
-        value, _pending[slot] = _pending[slot], None
-        if not value:
-            continue
-        try:
-            apply(value)
-            print(f"[substance_rpc] applied deferred {label}: {value}")
-        except Exception as exc:  # noqa: BLE001 -- never break Painter's event
-            print(f"[substance_rpc] deferred {label} FAILED: {exc}")
-
-
-def _defer(slot, value, label):
-    """Stash *value* for replay on project-open and report that back."""
-    _pending[slot] = value
-    _connect_listener()
-    return {
-        "applied": False,
-        "deferred": bool(_listener_connected),
-        slot: value,
-        "detail": (
-            f"No project open; {label} will be applied when one opens."
-            if _listener_connected
-            else f"No project open and no event dispatcher; {label} was dropped."
-        ),
-    }
+def _require_project(what):
+    """Raise unless a project is open: *what* is set on the open project, or not at all."""
+    if not _project_is_open():
+        raise RuntimeError(
+            f"No project is open in Painter; open or create the project first, then set {what}."
+        )
 
 
 def _texture_set_name(texture_set):
@@ -170,19 +72,18 @@ def set_resolution(size=0):
     """Set the document resolution of every texture set to *size* px square.
 
     Painter's dropped ``--resolution`` flag, re-exposed. A *size* of 0
-    (or falsy) clears any pending value and does nothing -- the panel's
-    "Project default" choice.
+    (or falsy) does nothing -- the panel's "Project default" choice.
 
-    Returns ``{"applied": bool, ...}``; ``applied`` is False when the
-    value was deferred to the next project-open.
+    Returns ``{"applied": bool, ...}``; ``applied`` is False for a *size* of 0.
+
+    Raises:
+        RuntimeError: no project is open.
     """
     size = int(size or 0)
     if size <= 0:
-        _pending["resolution"] = None
         return {"applied": False, "skipped": True, "detail": "No resolution requested."}
 
-    if not _project_is_open():
-        return _defer("resolution", size, "the resolution")
+    _require_project("the resolution")
 
     names = run_on_main_thread(_apply_resolution, size)
     return {"applied": True, "size": size, "texture_sets": names}
@@ -233,19 +134,18 @@ def set_high_poly(mesh_path=""):
     """Set the Hipoly Mesh of every texture set's baking parameters.
 
     *mesh_path* is a local path or a ``file:///`` URL; an empty value
-    clears any pending high poly and does nothing.
+    does nothing.
 
     Raises:
         ValueError: *mesh_path* is not a file on disk.
+        RuntimeError: no project is open.
     """
     if not mesh_path:
-        _pending["high_poly"] = None
         return {"applied": False, "skipped": True, "detail": "No high poly requested."}
     if "://" not in str(mesh_path) and not os.path.isfile(str(mesh_path)):
         raise ValueError(f"High-poly mesh not found on disk: {mesh_path!r}")
 
-    if not _project_is_open():
-        return _defer("high_poly", mesh_path, "the high poly")
+    _require_project("the high poly")
 
     applied = run_on_main_thread(_apply_high_poly, mesh_path)
     return {"applied": True, "mesh_path": mesh_path, "texture_sets": applied}
@@ -368,25 +268,18 @@ def apply_mesh_maps(manifest_path=""):
     material's AO across all of them.
 
     *manifest_path* is the ``<name>.materials.json`` the bridge wrote; an
-    empty value clears any pending assignment and does nothing.
+    empty value does nothing.
 
     Raises:
         ValueError: *manifest_path* is not a file on disk.
+        RuntimeError: no project is open.
     """
     if not manifest_path:
-        _pending["mesh_maps"] = None
         return {"applied": False, "skipped": True, "detail": "No manifest given."}
     if not os.path.isfile(manifest_path):
         raise ValueError(f"Manifest not found on disk: {manifest_path!r}")
 
-    if not _project_is_open():
-        return _defer("mesh_maps", manifest_path, "the mesh maps")
+    _require_project("the mesh maps")
 
     applied = run_on_main_thread(_apply_mesh_maps, manifest_path)
     return {"applied": bool(applied), "texture_sets": applied}
-
-
-@register("bake.pending_setup")
-def pending_setup():
-    """Return what is queued for the next project-open (diagnostics)."""
-    return {"listener": _listener_connected, **_pending}

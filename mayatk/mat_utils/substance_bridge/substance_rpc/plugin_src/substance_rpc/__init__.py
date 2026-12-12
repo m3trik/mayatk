@@ -248,9 +248,7 @@ def start_plugin():
 def close_plugin():
     """Painter lifecycle hook: shut the RPC server down and remove its menu.
 
-    Also drops the deferred project-setup listener: a disabled plugin must not
-    keep rewriting the next project that opens. A pause ends with it: ticking
-    the plugin on again is switching it back on.
+    A pause ends with it: ticking the plugin on again is switching it back on.
     """
     PLUGIN.stop()
     _disconnect_events()
@@ -261,9 +259,3 @@ def close_plugin():
         script_ops.set_paused(False)
     except Exception as exc:  # noqa: BLE001 -- shutdown must never raise
         print(f"[substance_rpc] pause not reset: {exc}")
-    try:
-        from .ops import setup_ops
-
-        setup_ops.teardown()
-    except Exception as exc:  # noqa: BLE001 -- shutdown must never raise
-        print(f"[substance_rpc] setup teardown failed: {exc}")
