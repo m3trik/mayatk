@@ -614,14 +614,15 @@ class SubstanceEngine(ptk.HandoffBridge):
         texture_prefix, texture_suffix = _params.Parameters.affix_parts(
             merged_params.get("PAINTER_TEXTURE_AFFIX")
         )
-        staged_textures: List[str] = []
+        staged_sources: Dict[str, str] = {}
         if include_textures and scope_objects:
-            staged_textures = self._stage_assigned_textures(
+            staged_sources = self._stage_textures(
                 scope_objects,
                 output_dir,
                 prefix=texture_prefix,
                 suffix=texture_suffix,
             )
+        staged_textures: List[str] = list(staged_sources)
 
         # -- Optional material manifest -----------------------------------
         mesh_maps: Dict[str, Dict[str, str]] = {}
@@ -639,6 +640,7 @@ class SubstanceEngine(ptk.HandoffBridge):
                 staged_textures,
                 prefix=texture_prefix,
                 suffix=texture_suffix,
+                sources=staged_sources,
             )
             if mesh_maps:
                 manifest["mesh_maps"] = mesh_maps
@@ -1001,6 +1003,7 @@ class SubstanceEngine(ptk.HandoffBridge):
         staged: List[str],
         prefix: str = "",
         suffix: str = "",
+        sources: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Dict[str, str]]:
         """``{material: {usage: staged_path}}`` for the mesh maps we shipped.
 
@@ -1018,21 +1021,48 @@ class SubstanceEngine(ptk.HandoffBridge):
         suffix from both sides (and the user affix from the staged side) so
         ``body_ORM.png`` -> ``hero_body_AO.png`` still resolves to the
         material that referenced ``body_ORM.png``.
+
+        Two materials' maps may share that name (``a/Body_Normal.png``,
+        ``b/Body_Normal.png``), so where *sources* says which file a staged
+        one was made from (:meth:`_stage_textures`), a material takes the
+        files made from its own slots' paths first, and never one made from a
+        path another material's slot holds; a staged file is then read by its
+        source's set, whatever name staging gave it to tell it apart.
         """
         if not materials or not staged:
             return {}
+        sources = sources or {}
 
-        # Staged mesh maps grouped by base texture name -> {usage: path}. Each
-        # batch reads its files against each other (`classify_textures`), so a
-        # set named for a lobe (`Hero_Coat`) keeps its normal a mesh map.
-        by_base: Dict[str, Dict[str, str]] = {}
+        def same(path: str) -> str:
+            return os.path.normcase(os.path.abspath(path))
+
+        slots_of = {
+            material: {same(p) for p in slots.values() if p}
+            for material, slots in materials.items()
+        }
+        claimed = set().union(*slots_of.values())
+        source_bases = {
+            path: base
+            for path, (_type, base) in ptk.MapFactory.classify_textures(
+                sorted(set(sources.values()))
+            ).items()
+        }
+
+        # Staged mesh maps grouped by base texture name -> (usage, path, its
+        # source). Each batch reads its files against each other
+        # (`classify_textures`), so a set named for a lobe (`Hero_Coat`) keeps
+        # its normal a mesh map.
+        by_base: Dict[str, List[Tuple[str, str, Optional[str]]]] = {}
         readings = ptk.MapFactory.classify_textures(
             staged, prefix=prefix, suffix=suffix
         )
         for path, (map_type, base) in readings.items():
             usage = cls.MESH_MAP_TYPES.get(map_type)
             if usage:
-                by_base.setdefault(base, {}).setdefault(usage, path)
+                source = sources.get(path)
+                by_base.setdefault(source_bases.get(source, base), []).append(
+                    (usage, path, same(source) if source else None)
+                )
 
         assignments: Dict[str, Dict[str, str]] = {}
         for material, slots in materials.items():
@@ -1049,8 +1079,13 @@ class SubstanceEngine(ptk.HandoffBridge):
             )
             found: Dict[str, str] = {}
             for base in bases:
-                for usage, path in by_base.get(base, {}).items():
-                    found.setdefault(usage, path.replace("\\", "/"))
+                entries = by_base.get(base, ())
+                for usage, path, source in entries:  # made from its own slots' paths
+                    if source in slots_of[material]:
+                        found.setdefault(usage, path.replace("\\", "/"))
+                for usage, path, source in entries:  # else by the set's name, where no slot holds its source
+                    if source not in claimed:
+                        found.setdefault(usage, path.replace("\\", "/"))
             if found:
                 assignments[material] = found
         return assignments
@@ -1075,6 +1110,16 @@ class SubstanceEngine(ptk.HandoffBridge):
         prefix: str = "",
         suffix: str = "",
     ) -> List[str]:
+        """The paths :meth:`_stage_textures` staged, in its order."""
+        return list(self._stage_textures(objects, output_dir, prefix, suffix))
+
+    def _stage_textures(
+        self,
+        objects: List[Any],
+        output_dir: str,
+        prefix: str = "",
+        suffix: str = "",
+    ) -> Dict[str, str]:
         """Copy every texture assigned to *objects*' materials into *output_dir*.
 
         Reads the resolved texture paths through :meth:`_assigned_texture_paths`
@@ -1097,15 +1142,23 @@ class SubstanceEngine(ptk.HandoffBridge):
         on purpose. The return stays a flat list of staged paths, so a caller
         that only needs "what landed in the folder" is unaffected.
 
-        Packed sources are staged **first** so that a material carrying both
-        ``body_ORM.png`` and an authored ``body_AO.png`` -- which land on the
-        same destination name -- ends up with the authored map: it is the real
-        thing, the packed file's occlusion channel is a by-product. Left to
-        material-graph order the winner would flip run to run.
+        One staged name holds one content (``ptk.FileDependencies.claim_path``):
+        two materials' maps that share a file name (``a/Body_BaseColor.png``,
+        ``b/Body_BaseColor.png``) are two files, the second told apart by its
+        folder ahead of the name (``b_Body_BaseColor.png``), so the name's end
+        still reads as the map's type; the same content from two folders is
+        one. Authored maps claim their names first, so a material carrying both
+        ``body_ORM.png`` and an authored ``body_AO.png`` -- one destination
+        name -- ends up with the authored map: it is the real thing, the packed
+        file's occlusion channel a by-product, and that channel is dropped.
+        Another material's map is no by-product of this one's, so there both
+        ship.
 
-        Returns the list of staged destination paths, de-duplicated: a
-        destination reached twice is one file, and listing it twice would emit
-        a duplicate ``--mesh-map`` pair on Painter's command line.
+        Returns ``{staged path: the source it was made from}``, in the order
+        staged (a packed source's components first): what
+        :meth:`_mesh_map_assignments` pairs a staged file to its material by.
+        A destination reached twice is one entry, and listing it twice would
+        emit a duplicate ``--mesh-map`` pair on Painter's command line.
         """
         import shutil
 
@@ -1113,7 +1166,7 @@ class SubstanceEngine(ptk.HandoffBridge):
             paths = self._assigned_texture_paths(objects)
         except Exception as e:  # noqa: BLE001 -- staging is best-effort
             self.logger.warning(f"Texture collection failed: {e}")
-            return []
+            return {}
 
         sources: List[str] = []
         for src in paths:
@@ -1122,46 +1175,77 @@ class SubstanceEngine(ptk.HandoffBridge):
                 self.logger.warning("Assigned texture missing on disk: %s", src)
                 continue
             sources.append(src)
+        sources = ptk.remove_duplicates(sources)  # a map two materials share is read once
 
-        # Packed first (see docstring): a later plain copy overwrites the
-        # component it collides with, which is the precedence we want.
-        sources.sort(
-            key=lambda p: ptk.MapFactory.resolve_map_type(p) not in self._UNPACKERS
-        )
         # The base each affix wraps, the sources read as one batch: a set named
         # for a lobe (`Hero_Coat`) keeps its whole name ahead of the suffix.
         readings = ptk.MapFactory.classify_textures(
             sources, prefix=prefix, suffix=suffix
         )
 
-        staged: List[str] = []
-        for src in sources:
-            components = self._unpack_packed_map(src, output_dir, prefix, suffix)
-            if components is not None:
-                staged.extend(components)
-                continue
-            dst = os.path.join(
+        def named(src: str) -> str:
+            return os.path.join(
                 output_dir,
                 self._affix_basename(
                     os.path.basename(src), prefix, suffix, core=readings[src][1]
                 ),
             )
+
+        def copy(src: str, dst: str) -> bool:
             try:
                 if os.path.abspath(src) != os.path.abspath(dst):
                     shutil.copyfile(src, dst)
             except OSError as e:
                 self.logger.warning("Could not stage %s -> %s: %s", src, dst, e)
-                continue
-            staged.append(dst)
-        result = ptk.remove_duplicates(staged)
+                return False
+            return True
+
+        claim = ptk.FileDependencies.claim_path
+        held: Dict[str, Tuple[str, ...]] = {}
+        packed = [
+            src
+            for src in sources
+            if ptk.MapFactory.resolve_map_type(src) in self._UNPACKERS
+        ]
+        # Authored maps claim first (see docstring): a channel then finds its
+        # set's authored map holding the name.
+        copies = {
+            src: claim(named(src), [src], held) for src in sources if src not in packed
+        }
+        staged: Dict[str, str] = {}
+        # An unpacker writes its own fixed names into the folder it is given, so
+        # each packed source unpacks into a folder of its own and its channels
+        # are copied to the names they claim.
+        with ptk.TempArtifacts.scoped("substance_unpack") as scratch:
+            for src in packed:
+                components = self._unpack_packed_map(
+                    src, scratch.dir_path(), prefix, suffix
+                )
+                if components is None:  # it did not split: staged as it is
+                    copies[src] = claim(named(src), [src], held)
+                    continue
+                for component in components:
+                    dst = os.path.join(output_dir, os.path.basename(component))
+                    holder = held.get(os.path.abspath(dst).lower(), ())
+                    if any(
+                        own in copies and os.path.dirname(own) == os.path.dirname(src)
+                        for own in holder
+                    ):
+                        continue  # its set's authored map holds the name
+                    dst = claim(dst, [src], held)
+                    if copy(component, dst):
+                        staged[dst] = src
+        for src, dst in copies.items():
+            if copy(src, dst):
+                staged[dst] = src
         # ONE grouped record for the whole staging pass — a line per texture
         # put a paragraph break between every file in the panel's output.
-        if result and self.logger.isEnabledFor(logging.INFO):
+        if staged and self.logger.isEnabledFor(logging.INFO):
             self.logger.log_group(
-                f"Staged {len(result)} texture(s)",
-                [os.path.basename(p) for p in result],
+                f"Staged {len(staged)} texture(s)",
+                [os.path.basename(p) for p in staged],
             )
-        return result
+        return staged
 
     #: Packed map type -> the :class:`pythontk.MapFactory` unpacker for it.
     #: Keys are ``MapFactory.resolve_map_type`` results, so a type the

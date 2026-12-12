@@ -861,6 +861,87 @@ class TestAssignedTextureStaging(unittest.TestCase):
                 )
                 self.assertIn(str(self.out_dir / "obj_Roughness.png"), staged)
 
+    def _two_folders(self, name, first=b"from-a", second=b"from-b"):
+        """Two materials' maps of one file name, each in its material's own folder."""
+        made = []
+        for folder, content in (("a", first), ("b", second)):
+            path = Path(self.tmpdir) / "src" / folder / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(content)
+            made.append(path)
+        return made
+
+    def _patch_unpacker_by_source(self, produced_names):
+        """Stub the ORM split: each of *produced_names*, holding its source's bytes and its name."""
+        from unittest.mock import patch
+
+        import pythontk as ptk
+
+        def _fake(src, output_dir=None, save=True):
+            out = []
+            for name in produced_names:
+                path = Path(output_dir) / name
+                path.write_bytes(Path(src).read_bytes() + b":" + name.encode())
+                out.append(str(path))
+            return out
+
+        patcher = patch.object(ptk.MapFactory, "unpack_orm_texture", staticmethod(_fake))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_two_materials_same_named_maps_stay_two_files(self):
+        """``a/Body_BaseColor.png`` and ``b/Body_BaseColor.png`` landed on one staged file:
+        the second overwrote the first and both materials were paired with it, nothing said."""
+        first, second = self._two_folders("Body_BaseColor.png")
+        self._patch_mat_utils([str(first), str(second)])
+
+        staged = SubstanceBridge()._stage_textures(["dummy_obj"], str(self.out_dir))
+
+        self.assertEqual(list(staged.values()), [str(first), str(second)], "each staged file's source")
+        self.assertEqual([Path(p).read_bytes() for p in staged], [b"from-a", b"from-b"])
+        self.assertEqual([Path(p).name for p in staged], ["Body_BaseColor.png", "b_Body_BaseColor.png"],
+                         "told apart ahead of the name: its end still reads as the map's type")
+
+    def test_one_map_two_materials_share_is_staged_once(self):
+        first, second = self._two_folders("Body_BaseColor.png", b"same", b"same")
+        self._patch_mat_utils([str(first), str(second)])
+
+        staged = SubstanceBridge()._stage_assigned_textures(["dummy_obj"], str(self.out_dir))
+
+        self.assertEqual([Path(p).name for p in staged], ["Body_BaseColor.png"])
+
+    def test_two_packed_maps_of_one_name_keep_their_own_channels(self):
+        first, second = self._two_folders("Body_ORM.png", b"orm-a", b"orm-b")
+        self._patch_unpacker_by_source(["Body_AO.png", "Body_Roughness.png"])
+        self._patch_mat_utils([str(first), str(second)])
+
+        staged = SubstanceBridge()._stage_textures(["dummy_obj"], str(self.out_dir))
+
+        read = {Path(p).name: (Path(p).read_bytes(), src) for p, src in staged.items()}
+        self.assertEqual(read, {
+            "Body_AO.png": (b"orm-a:Body_AO.png", str(first)),
+            "Body_Roughness.png": (b"orm-a:Body_Roughness.png", str(first)),
+            "b_Body_AO.png": (b"orm-b:Body_AO.png", str(second)),
+            "b_Body_Roughness.png": (b"orm-b:Body_Roughness.png", str(second)),
+        })
+
+    def test_another_materials_authored_map_and_a_channel_stay_two_files(self):
+        """Inside one set the authored map wins and the channel is dropped; between two
+        materials neither is the other's by-product, so both ship."""
+        packed, _ = self._two_folders("Body_ORM.png", b"orm-a", b"unused")
+        _.unlink()
+        authored = Path(self.tmpdir) / "src" / "b" / "Body_AO.png"
+        authored.write_bytes(b"authored-b")
+        self._patch_unpacker_by_source(["Body_AO.png", "Body_Roughness.png"])
+        self._patch_mat_utils([str(packed), str(authored)])
+
+        staged = SubstanceBridge()._stage_textures(["dummy_obj"], str(self.out_dir))
+
+        read = {Path(p).name: (Path(p).read_bytes(), src) for p, src in staged.items()}
+        self.assertEqual(read["Body_AO.png"], (b"authored-b", str(authored)))
+        self.assertEqual(read["a_Body_AO.png"], (b"orm-a:Body_AO.png", str(packed)))
+        self.assertEqual(len(read), 3)
+
     def test_staged_paths_are_unique(self):
         """A duplicated destination becomes a duplicated ``--mesh-map`` argv pair."""
         src_dir = Path(self.tmpdir) / "src"
@@ -1285,6 +1366,52 @@ class TestMeshMapAssignments(unittest.TestCase):
             {
                 "MAT_Body": {"normal": "C:/out/body_Normal.png"},
                 "MAT_Head": {"normal": "C:/out/head_Normal.png"},
+            },
+        )
+
+    def test_same_named_maps_of_two_materials_go_each_to_its_own(self):
+        """Two materials whose maps share a file name: by name alone both took the first."""
+        materials = {
+            "MAT_A": {"normal": "C:/maya/a/Body_Normal.png"},
+            "MAT_B": {"normal": "C:/maya/b/Body_Normal.png"},
+        }
+        sources = {
+            "C:/out/Body_Normal.png": "C:/maya/a/Body_Normal.png",
+            "C:/out/b_Body_Normal.png": "C:/maya/b/Body_Normal.png",
+        }
+        self.assertEqual(
+            SubstanceBridge._mesh_map_assignments(materials, list(sources), sources=sources),
+            {
+                "MAT_A": {"normal": "C:/out/Body_Normal.png"},
+                "MAT_B": {"normal": "C:/out/b_Body_Normal.png"},
+            },
+        )
+
+    def test_a_material_takes_no_map_another_materials_slot_holds(self):
+        materials = {
+            "MAT_A": {"baseColor": "C:/maya/a/Body_BaseColor.png"},
+            "MAT_B": {"normal": "C:/maya/b/Body_Normal.png"},
+        }
+        sources = {"C:/out/Body_Normal.png": "C:/maya/b/Body_Normal.png"}
+        self.assertEqual(
+            SubstanceBridge._mesh_map_assignments(materials, list(sources), sources=sources),
+            {"MAT_B": {"normal": "C:/out/Body_Normal.png"}},
+        )
+
+    def test_an_unpacked_channel_goes_to_the_material_of_its_packed_source(self):
+        materials = {
+            "MAT_A": {"roughness": "C:/maya/a/Body_ORM.png"},
+            "MAT_B": {"roughness": "C:/maya/b/Body_ORM.png"},
+        }
+        sources = {
+            "C:/out/Body_AO.png": "C:/maya/a/Body_ORM.png",
+            "C:/out/b_Body_AO.png": "C:/maya/b/Body_ORM.png",
+        }
+        self.assertEqual(
+            SubstanceBridge._mesh_map_assignments(materials, list(sources), sources=sources),
+            {
+                "MAT_A": {"ambient_occlusion": "C:/out/Body_AO.png"},
+                "MAT_B": {"ambient_occlusion": "C:/out/b_Body_AO.png"},
             },
         )
 
