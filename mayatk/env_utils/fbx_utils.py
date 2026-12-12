@@ -247,12 +247,26 @@ class FbxUtils(ptk.HelpMixin):
         exported twice in one session ships a different mesh count.
 
         Call before applying options (or before an unconfigured write) so an
-        export starts deterministic. Unlike :meth:`reset_import` there is no
-        Maya-2025 quirk to repair afterwards: the factory export state is the
-        one a fresh session has.
+        export starts deterministic. One thing it does not put back: the
+        file's unit. Once an export has chosen one
+        (``FBXExportConvertUnitString``), later writes state it through any
+        number of resets (measured 2026-12-12, Maya 2025 / FBX 2020.3.6: a
+        centimeter scene wrote meters after a reset, and after a second), so
+        a writer that needs one unit states it (:attr:`AXIS_UNIT_OPTIONS`).
         """
         FbxUtils.load_plugin()
         mel.eval("FBXResetExport")
+
+    #: A file's axis and unit, stated: Y up, centimeters, unscaled, whatever
+    #: the scene's and whatever the session's last export chose. For a writer
+    #: whose reader measures in the file's units (a baker's cage and ray
+    #: distances); set over :meth:`reset_export`, which leaves the unit as it
+    #: found it.
+    AXIS_UNIT_OPTIONS = {
+        "FBXExportUpAxis": "y",
+        "FBXExportConvertUnitString": "cm",
+        "FBXExportScaleFactor": 1.0,
+    }
 
     @staticmethod
     def set_fbx_options(options: Dict[str, Any]):
@@ -311,6 +325,7 @@ class FbxUtils(ptk.HelpMixin):
         options: Optional[Dict[str, Any]] = None,
         selection_only: bool = True,
         plan: Optional["FbxUtils.WritePlan"] = None,
+        reset: bool = False,
     ) -> str:
         """Export geometry to an FBX file.
 
@@ -330,6 +345,12 @@ class FbxUtils(ptk.HelpMixin):
             selection_only: If True export selected; if False export entire scene.
             plan: The writer's :meth:`write_plan`, already applied; None reads
                 what the settings hold once *preset_file* and *options* are in.
+            reset: Start from the plug-in's factory options
+                (:meth:`reset_export`), then *preset_file* and *options*: a
+                writer that arms nothing first asks for it, so what it does
+                not pin is never the session's last export's. Off by default:
+                a caller's bake range or take split, set before this call, is
+                export state a reset would wipe.
 
         Returns:
             The absolute path of the exported file.
@@ -354,6 +375,9 @@ class FbxUtils(ptk.HelpMixin):
             raise RuntimeError(
                 "Export requested for selection, but nothing is selected."
             )
+
+        if reset:
+            cls.reset_export()
 
         if preset_file:
             cls.load_preset(preset_file)

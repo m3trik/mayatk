@@ -1016,6 +1016,66 @@ class TestFbxUtilsExportWithOptions(MayaTkTestCase):
         )
         self.assertTrue(os.path.isfile(result))
 
+    @staticmethod
+    def _written(path):
+        """``(up axis, meters per unit, meshes)`` as *path* states them."""
+        fbx = ptk.FbxFile.load(path)
+        rows = [
+            row["props"]
+            for block in fbx.section("GlobalSettings")["children"]
+            if block["name"] == "Properties70"
+            for row in block["children"]
+        ]
+        up = next(int(p[4]) for p in rows if p[0] == b"UpAxis")
+        return up, fbx.meters_per_unit(), fbx.objects_census().get("Geometry", 0)
+
+    STICKY = {
+        "FBXExportUpAxis": "z",
+        "FBXExportConvertUnitString": "m",
+        "FBXExportInstances": True,
+    }
+
+    def _instanced_cube(self, name):
+        cube = cmds.polyCube(name=name)[0]
+        return [cube, cmds.instance(cube)[0]]
+
+    def test_a_reset_write_starts_from_the_factory_axis_and_switches(self):
+        """Export options are sticky: a write that asks for a reset starts from
+        the plug-in's factory options, then its own. Measured 2026-12-12: after
+        an export set Z up and instances, the next write was Z-up, its two
+        instances one mesh."""
+        objects = self._instanced_cube("fbx_reset_cube")
+        FbxUtils.set_fbx_options(self.STICKY)
+        kept = FbxUtils.export(os.path.join(self.tempdir, "kept.fbx"), objects=objects)
+        self.assertEqual(self._written(kept)[::2], (2, 1), "the session's last export")
+        fresh = FbxUtils.export(
+            os.path.join(self.tempdir, "fresh.fbx"), objects=objects, reset=True
+        )
+        self.assertEqual(self._written(fresh)[::2], (1, 2))
+
+    def test_a_reset_writes_options_are_set_over_the_factory_ones(self):
+        out = FbxUtils.export(
+            os.path.join(self.tempdir, "options.fbx"),
+            objects=self._instanced_cube("fbx_reset_options_cube"),
+            options={"FBXExportInstances": True},
+            reset=True,
+        )
+        self.assertEqual(self._written(out)[::2], (1, 1))
+
+    def test_the_stated_axis_and_unit_hold_where_a_reset_leaves_the_unit(self):
+        """A reset does not put the file's unit back (``reset_export``): a
+        writer that needs one states it."""
+        objects = self._instanced_cube("fbx_axis_unit_cube")
+        FbxUtils.set_fbx_options(self.STICKY)
+        FbxUtils.export(os.path.join(self.tempdir, "kept.fbx"), objects=objects)
+        out = FbxUtils.export(
+            os.path.join(self.tempdir, "stated.fbx"),
+            objects=objects,
+            options=FbxUtils.AXIS_UNIT_OPTIONS,
+            reset=True,
+        )
+        self.assertEqual(self._written(out), (1, 0.01, 2))
+
     def test_export_with_nonexistent_preset_raises(self):
         """preset_file pointing to a missing path should raise FileNotFoundError."""
         cube = cmds.polyCube(name="fbx_bad_preset_cube")[0]
@@ -2425,7 +2485,9 @@ class TestAShotlessTakeDeclaresWhatItHolds(MayaTkTestCase):
 
     def _frames(self, path):
         fbx = ptk.FbxFile.load(path, raw_payloads=False, span_arrays=("KeyTime",))
-        frames = lambda spans: {k: tuple(round(t * 24, 3) for t in v) for k, v in spans.items()}
+        def frames(spans):
+            return {k: tuple(round(t * 24, 3) for t in v) for k, v in spans.items()}
+
         return frames(fbx.take_windows()), frames(fbx.take_spans())
 
     def _playback(self):

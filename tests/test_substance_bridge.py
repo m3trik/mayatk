@@ -670,6 +670,24 @@ class TestTemplateDiscovery(unittest.TestCase):
             self.assertIn(("my_bake", SEND_TO), SubstanceBridge.list_template_modes())
 
 
+class TestTheFbxWriteStartsFromFactoryOptions(unittest.TestCase):
+    """The FBX plug-in's export options are sticky, and the Painter set pins
+    most of them, not all: the write asks ``FbxUtils.export`` for a reset
+    (proven on a file in ``test_fbx_utils``), so what it leaves unpinned is
+    the factory's, never the session's last export's."""
+
+    def test_the_painter_write_asks_for_a_reset(self):
+        from unittest import mock
+
+        from mayatk.mat_utils.substance_bridge import _substance_bridge
+
+        bridge = SubstanceBridge.__new__(SubstanceBridge)
+        with mock.patch.object(_substance_bridge.FbxUtils, "export") as export:
+            bridge._export_model_fbx("out.fbx", ["box"], {}, {"FBXExportUpAxis": "y"})
+        self.assertIs(export.call_args.kwargs.get("reset"), True)
+        self.assertEqual(export.call_args.kwargs["options"], {"FBXExportUpAxis": "y"})
+
+
 class TestFbxOptionsField(unittest.TestCase):
     """FBX_OPTIONS template field parsing + merge precedence."""
 
