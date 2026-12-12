@@ -7,6 +7,7 @@ and the ``export`` driver.
 """
 
 import os
+import re
 import logging
 import shutil
 import struct
@@ -1062,9 +1063,87 @@ class TestFbxUtilsExportWithOptions(MayaTkTestCase):
         )
         self.assertEqual(self._written(out)[::2], (1, 1))
 
-    def test_the_stated_axis_and_unit_hold_where_a_reset_leaves_the_unit(self):
-        """A reset does not put the file's unit back (``reset_export``): a
-        writer that needs one states it."""
+    def test_a_reset_puts_back_the_unit_an_earlier_export_chose(self):
+        """Bug: the plug-in's own reset leaves the unit an earlier export
+        chose, so a write that reset still stated meters and scaled every
+        root node by 0.01 (measured 2026-12-12, Maya 2025 / FBX 2020.3.6).
+        ``reset_export`` now states the factory unit, centimeters: what the
+        plug-in's Automatic writes whatever the scene works in."""
+        objects = self._instanced_cube("fbx_reset_unit_cube")
+        FbxUtils.set_fbx_options(self.STICKY)
+        kept = FbxUtils.export(os.path.join(self.tempdir, "kept.fbx"), objects=objects)
+        self.assertEqual(self._written(kept)[1], 1.0, "the session's last export")
+        fresh = FbxUtils.export(
+            os.path.join(self.tempdir, "fresh.fbx"), objects=objects, reset=True
+        )
+        self.assertEqual(self._written(fresh), (1, 0.01, 2))
+
+    def test_a_reset_writes_centimeters_in_a_scene_that_works_in_meters(self):
+        """The factory unit is Maya's internal one, not the working unit: a
+        fresh session's file states centimeters in a meter scene, and so does
+        a reset write after an export that chose meters."""
+        cmds.currentUnit(linear="m")
+        self.addCleanup(cmds.currentUnit, linear="cm")
+        objects = self._instanced_cube("fbx_reset_meter_cube")
+        FbxUtils.set_fbx_options(self.STICKY)
+        FbxUtils.export(os.path.join(self.tempdir, "kept.fbx"), objects=objects)
+        fresh = FbxUtils.export(
+            os.path.join(self.tempdir, "fresh.fbx"), objects=objects, reset=True
+        )
+        self.assertEqual(self._written(fresh)[1], 0.01)
+
+    def test_a_reset_puts_back_the_scale_factor(self):
+        """The plug-in's reset leaves ``FBXExportScaleFactor`` too."""
+        mel.eval("FBXExportScaleFactor 10")
+        FbxUtils.reset_export()
+        self.assertEqual(mel.eval("FBXExportScaleFactor -q"), 1.0)
+
+    def _preset(self, name, unit=None):
+        """The factory preset as a file of the test's, its units Automatic or,
+        with *unit*, naming one."""
+        path = os.path.join(self.tempdir, name + ".fbxexportpreset")
+        self.assertTrue(FbxUtils.write_export_preset(path, {"Instances": False}))
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        if unit:
+            with open(path, "r", encoding="utf-8", newline="") as f:
+                text = f.read()
+            text, automatic = re.subn(
+                r'(<DynamicScaleConversion\b[^>]*\bv=")1(")', r"\g<1>0\g<2>", text
+            )
+            index = re.search(rf'enumItem_(\d+)="{unit}"', text.split("<UnitsSelector")[1])
+            text, named = re.subn(
+                r'(<UnitsSelector\b[^>]*enumSelected=")[A-Za-z]+("\s+v=")\d+(")',
+                rf"\g<1>{unit}\g<2>{index.group(1)}\g<3>",
+                text,
+            )
+            self.assertEqual((automatic, named), (1, 1))
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+        return path
+
+    def test_a_preset_load_puts_back_the_unit_where_its_units_are_automatic(self):
+        """Bug: a preset load leaves the earlier export's unit as a reset did,
+        so a run that loaded a preset still stated meters. ``load_preset``
+        states the factory unit where the preset's units are Automatic."""
+        objects = self._instanced_cube("fbx_preset_unit_cube")
+        FbxUtils.set_fbx_options(self.STICKY)
+        FbxUtils.export(os.path.join(self.tempdir, "kept.fbx"), objects=objects)
+        FbxUtils.load_preset(self._preset("automatic"))
+        out = FbxUtils.export(os.path.join(self.tempdir, "loaded.fbx"), objects=objects)
+        self.assertEqual(self._written(out)[1], 0.01)
+
+    def test_a_preset_that_names_a_unit_keeps_it(self):
+        """A preset whose units name one is the person's choice: the load
+        sets it, and nothing is stated over it."""
+        objects = self._instanced_cube("fbx_preset_meters_cube")
+        FbxUtils.load_preset(self._preset("meters", unit="Meters"))
+        out = FbxUtils.export(os.path.join(self.tempdir, "meters.fbx"), objects=objects)
+        self.assertEqual(self._written(out)[1], 1.0)
+        os.remove(out)
+
+    def test_the_stated_axis_and_unit_hold_over_a_reset(self):
+        """A writer whose reader measures in the file's units states its axis
+        and unit over the reset (``AXIS_UNIT_OPTIONS``)."""
         objects = self._instanced_cube("fbx_axis_unit_cube")
         FbxUtils.set_fbx_options(self.STICKY)
         FbxUtils.export(os.path.join(self.tempdir, "kept.fbx"), objects=objects)

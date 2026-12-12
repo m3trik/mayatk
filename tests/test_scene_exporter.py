@@ -9050,6 +9050,26 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
         self.assertTrue(mel.eval("FBXExportEmbeddedTextures -q"))
         self.assertEqual(mel.eval("FBXExportUpAxis -q"), "y")
 
+    def test_a_runs_preset_puts_back_the_unit_an_earlier_export_chose(self):
+        """Bug: a preset load leaves the unit an earlier export chose, as the
+        plug-in's reset does (``FbxUtils.FACTORY_UNIT_OPTIONS``), so a run
+        after an export in meters still stated meters and scaled every root
+        node by 0.01. The run's load goes through ``FbxUtils.load_preset``,
+        which states the factory unit where the preset's is Automatic.
+        Fixed: 2026-12-12"""
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        cube = cmds.polyCube(name="unit_cube")[0]
+        FbxUtils.load_plugin()
+        FbxUtils.set_fbx_options(
+            {"FBXExportSmoothingGroups": True, "FBXExportConvertUnitString": "m"}
+        )
+        kept = FbxUtils.export(os.path.join(self.out, "kept.fbx"), objects=[cube])
+        self.assertEqual(ptk.FbxFile.load(kept).meters_per_unit(), 1.0)
+        self.exporter._load_run_preset(glb_deliverable=False)
+        run = FbxUtils.export(os.path.join(self.out, "run.fbx"), objects=[cube])
+        self.assertEqual(ptk.FbxFile.load(run).meters_per_unit(), 0.01)
+
     def test_a_glb_runs_fbx_keeps_its_lights_whatever_a_prior_writer_left(self):
         """A GLB run's FBX is the delivered FBX of an FBX + GLB run, which
         keeps its native lights: the default preset states the writer's

@@ -247,26 +247,35 @@ class FbxUtils(ptk.HelpMixin):
         exported twice in one session ships a different mesh count.
 
         Call before applying options (or before an unconfigured write) so an
-        export starts deterministic. One thing it does not put back: the
-        file's unit. Once an export has chosen one
-        (``FBXExportConvertUnitString``), later writes state it through any
-        number of resets (measured 2026-12-12, Maya 2025 / FBX 2020.3.6: a
-        centimeter scene wrote meters after a reset, and after a second), so
-        a writer that needs one unit states it (:attr:`AXIS_UNIT_OPTIONS`).
+        export starts deterministic. The unit is part of it
+        (:attr:`FACTORY_UNIT_OPTIONS`): the plug-in's own reset leaves the
+        unit and the scale factor an earlier export chose.
         """
         FbxUtils.load_plugin()
         mel.eval("FBXResetExport")
+        FbxUtils.set_fbx_options(FbxUtils.FACTORY_UNIT_OPTIONS)
 
-    #: A file's axis and unit, stated: Y up, centimeters, unscaled, whatever
-    #: the scene's and whatever the session's last export chose. For a writer
-    #: whose reader measures in the file's units (a baker's cage and ray
-    #: distances); set over :meth:`reset_export`, which leaves the unit as it
-    #: found it.
-    AXIS_UNIT_OPTIONS = {
-        "FBXExportUpAxis": "y",
+    #: The unit half of the plug-in's factory state, stated: centimeters,
+    #: unscaled. Centimeters is Maya's internal unit, which the plug-in's
+    #: Automatic writes whatever the scene works in (a fresh session's file
+    #: states centimeters in a meter scene). ``FBXResetExport`` and a preset
+    #: load both leave what an earlier export chose (measured 2026-12-12,
+    #: Maya 2025 / FBX 2020.3.6: after ``FBXExportConvertUnitString m`` every
+    #: later file stated meters and scaled each root node by 0.01, through any
+    #: number of resets and loads; the unit properties read the same
+    #: throughout), so :meth:`reset_export` and :meth:`load_preset` state it.
+    FACTORY_UNIT_OPTIONS = {
         "FBXExportConvertUnitString": "cm",
         "FBXExportScaleFactor": 1.0,
     }
+
+    #: The property a preset's Automatic units checkbox sets.
+    _AUTOMATIC_UNITS_PROPERTY = '"Export|AdvOptGrp|UnitsGrp|DynamicScaleConversion"'
+
+    #: A file's axis and unit, stated: Y up, centimeters, unscaled, whatever
+    #: the scene's. For a writer whose reader measures in the file's units (a
+    #: baker's cage and ray distances), over a preset as over a reset.
+    AXIS_UNIT_OPTIONS = {"FBXExportUpAxis": "y", **FACTORY_UNIT_OPTIONS}
 
     @staticmethod
     def set_fbx_options(options: Dict[str, Any]):
@@ -386,7 +395,24 @@ class FbxUtils(ptk.HelpMixin):
             raise FileNotFoundError(f"FBX preset not found: {preset_path}")
         formatted = preset_path.replace("\\", "/")
         mel.eval(f'FBXLoadExportPresetFile -f "{formatted}"')
+        FbxUtils._state_loaded_units()
         logger.info(f"Loaded FBX export preset: {formatted}")
+
+    @staticmethod
+    def _state_loaded_units() -> None:
+        """Finish a preset load's unit: a load leaves the unit and the scale
+        factor an earlier export chose, as the plug-in's reset does
+        (:attr:`FACTORY_UNIT_OPTIONS`). A preset that names a unit does set
+        it, so the unit is stated only where the preset's is Automatic; no
+        preset holds a scale factor, so that is always put back."""
+        options = dict(FbxUtils.FACTORY_UNIT_OPTIONS)
+        try:
+            automatic = mel.eval(f"FBXProperty {FbxUtils._AUTOMATIC_UNITS_PROPERTY} -q")
+        except RuntimeError:  # a plug-in without the property: its factory unit
+            automatic = True
+        if not automatic:
+            del options["FBXExportConvertUnitString"]
+        FbxUtils.set_fbx_options(options)
 
     @classmethod
     def export(

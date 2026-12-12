@@ -1485,15 +1485,15 @@ class SceneExporter(ptk.SceneExporterBase):
             raise RuntimeError(f"Failed to ensure fbxmaya plugin is loaded: {e}") from e
 
         if preset_file:
-            self.logger.debug(f"Loading FBX export preset: {preset_file}")
-            preset_path_escaped = preset_file.replace("\\", "/")
+            from mayatk.env_utils.fbx_utils import FbxUtils
 
+            self.logger.debug(f"Loading FBX export preset: {preset_file}")
             try:
-                mel.eval(f'FBXLoadExportPresetFile -f "{preset_path_escaped}"')
-                self.logger.info(
-                    f"Loaded FBX export preset from {preset_path_escaped}."
-                )
-            except RuntimeError as e:
+                # The one loader: it states the unit a load leaves as an
+                # earlier export chose it (``FbxUtils.FACTORY_UNIT_OPTIONS``).
+                FbxUtils.load_preset(preset_file)
+                self.logger.info(f"Loaded FBX export preset from {preset_file}.")
+            except (RuntimeError, FileNotFoundError) as e:
                 self.logger.error(f"Failed to load FBX export preset: {e}")
                 raise RuntimeError(f"Failed to load FBX export preset: {e}")
 
