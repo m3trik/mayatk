@@ -44,7 +44,7 @@ $MAYAPY = "C:\Program Files\Autodesk\Maya2025\bin\mayapy.exe"
 $env:PYTHONPATH = "$PWD\mayatk;$PWD\pythontk;$PWD\uitk"
 ```
 
-- **Pre-flight (no Maya)** — `ruff check . --select E9,F82` (syntax + undefined names, tests included) is green — keep it so. Bare `ruff check .` reports legacy errors — fix only what you introduce. **Command-name check (mayapy)** — `& $MAYAPY mayatk/tests/check_cmds_syntax.py` validates every `cmds.*` / `mel.eval` name against the live registry (`--report` writes a file; append paths to scope).
+- **Pre-flight (no Maya)** — `ruff check . --select E9,F82` (syntax + undefined names, tests included) is green — keep it so. Bare `ruff check .` reports legacy errors — fix only what you introduce. **Command-name check (mayapy)** — `check_cmds_syntax.py` validates every `cmds.*` / `mel.eval` name and flag against the live registry, in an app folder of its own; `test_cmds_syntax` runs it in every full run (by hand: `& $MAYAPY mayatk/tests/check_cmds_syntax.py`; `--report` writes a file; append paths to scope).
 - **Base classes** `tests/base_test.py` → `MayaTkTestCase` (scene reset in `setUp`) / `QuickTestCase` (no reset); interactive-only tests `@skipIfBatch`. **Runner** `tests/run_tests.py` (in-session harness `tests/_suite_driver.py`). **Connection** `env_utils/maya_connection.py` (Port / Standalone / Interactive).
 
 | Test kind | How to tell | Run |

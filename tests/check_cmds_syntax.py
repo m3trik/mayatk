@@ -629,29 +629,45 @@ def main() -> int:
         print("\nNothing to validate.")
         return 0
 
-    # Phase 2: Maya standalone
+    # Phase 2: Maya standalone, in an app folder of the check's own. A probe
+    # is a real call, and several write where Maya's app folder points: a
+    # saved workspace, a playblast, a render, a scene. Measured in the folder
+    # of the person who ran it: True.avi, scenes/True, images/True.png and a
+    # rewritten workspace.mel in their default project.
     print("\nPhase 2: initializing Maya standalone...")
-    import maya.standalone
-
-    maya.standalone.initialize()
-    print("  Maya ready")
-
     error_count = 0
-    try:
-        print("\nPhase 3: validating...")
-        results, flag_probe_count = validate(findings, flag_uses)
-        error_count = report(results, flag_probe_count)
+    with _temp_store() as tmp:
+        os.environ["MAYA_APP_DIR"] = tmp.dir_path("maya_app")
+        import maya.standalone
 
-        if write_report:
-            report_path = Path(__file__).parent / "cmds_syntax_report.txt"
-            buf = io.StringIO()
-            report(results, flag_probe_count, out=buf)
-            report_path.write_text(buf.getvalue(), encoding="utf-8")
-            print(f"\nReport saved: {report_path}")
-    finally:
-        maya.standalone.uninitialize()
+        maya.standalone.initialize()
+        print("  Maya ready")
+        try:
+            print("\nPhase 3: validating...")
+            results, flag_probe_count = validate(findings, flag_uses)
+            error_count = report(results, flag_probe_count)
+
+            if write_report:
+                report_path = Path(__file__).parent / "cmds_syntax_report.txt"
+                buf = io.StringIO()
+                report(results, flag_probe_count, out=buf)
+                report_path.write_text(buf.getvalue(), encoding="utf-8")
+                print(f"\nReport saved: {report_path}")
+        finally:
+            maya.standalone.uninitialize()
 
     return 1 if error_count else 0
+
+
+def _temp_store():
+    """The temp store the check's Maya keeps its app folder in (removed on a
+    clean exit, swept by age otherwise)."""
+    try:
+        import pythontk as ptk
+    except ImportError:  # run bare, with no PYTHONPATH: the workspace's copy
+        sys.path.insert(0, str(SCRIPTS_DIR / "pythontk"))
+        import pythontk as ptk
+    return ptk.TempArtifacts.scoped("mtk_cmds_syntax")
 
 
 if __name__ == "__main__":

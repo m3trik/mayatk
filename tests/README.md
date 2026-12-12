@@ -43,7 +43,8 @@ headless (`--module-timeout`), is deferred to one GUI pass at the end, in a new 
 
 **The static checks**, no Maya session: `test_static_analysis.py` (pyflakes over `mayatk/`, skipped without
 pyflakes); `check_cmds_syntax.py` (every `cmds.*` and `mel.eval` command and flag against Maya's registry, needs
-`mayapy`); `check_cmds_naming.py` (naming pitfalls in `cmds` use, needs `mayapy`).
+`mayapy`; `test_cmds_syntax.py` runs it in a full run); `check_cmds_naming.py` (naming pitfalls in `cmds` use, needs
+`mayapy`).
 
 **Write a test** on a base class from `base_test.py`:
 

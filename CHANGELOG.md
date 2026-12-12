@@ -1,6 +1,9 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-12 -- Tests: the `cmds` name-and-flag check runs in every full run, and writes only to a folder of its own (`tests/test_cmds_syntax.py`, new; `tests/check_cmds_syntax.py` `main`, `_temp_store`).** Nothing ran `check_cmds_syntax.py`; `test_cmds_syntax` now runs it over `mayatk/mayatk` in a mayapy of its own (about 8 s; 1,380 flags, none unknown).
+  - **The check takes an app folder of its own** (`MAYA_APP_DIR`, a temp folder) before Maya starts. A probe is a real call: measured, a run left `True.avi`, `scenes/True` and `images/True.png` in the default project of whoever ran it, and rewrote its `workspace.mel`.
+  - Tests: `tests/test_cmds_syntax.py`, two (the stray-write one red first).
 - **2026-12-12 -- Fixed: a write that resets the FBX plug-in, or loads a preset, no longer keeps the unit an earlier export chose (`env_utils/fbx_utils.py` `FbxUtils.reset_export`, `load_preset`, `FACTORY_UNIT_OPTIONS`, new; `env_utils/scene_exporter/_scene_exporter.py` `load_fbx_export_preset`).** The plug-in's own reset and a preset load both leave the unit and the scale factor as an earlier export set them: after one export in meters, every later file stated meters and scaled each root node by 0.01, whichever writer wrote it (a hand-off, a RizomUV send, a Scene Exporter run).
   - **A reset states the factory unit**: centimeters, unscaled. Centimeters is what the plug-in's Automatic writes whatever the scene works in (measured, Maya 2025 / FBX 2020.3.6: a fresh session's file states centimeters in a meter scene).
   - **A preset load does too**, where the preset's units are Automatic; a preset that names a unit keeps it. The Scene Exporter loads through `FbxUtils.load_preset` (it called the plug-in itself).
