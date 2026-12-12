@@ -264,6 +264,8 @@ def skipIfBatch(reason: str = "Interactive-only (needs GUI Maya)"):
 #: (:meth:`MayaTkTestCase.open_throwaway_project`); kept referenced so its
 #: session cleanup fires.
 _project_store = None
+#: Likewise its FBX preset root (:meth:`MayaTkTestCase.use_throwaway_fbx_presets`).
+_preset_store = None
 
 
 class MayaTkTestCase(unittest.TestCase):
@@ -302,11 +304,39 @@ class MayaTkTestCase(unittest.TestCase):
         except Exception as e:  # noqa: BLE001 - never block a test on this
             print(f"Warning: could not open a throwaway project: {e}")
 
+    @staticmethod
+    def use_throwaway_fbx_presets():
+        """Make sure FBX presets are read and written under the temp root.
+
+        A Scene Exporter run with no preset chosen loads the shipped default
+        preset, written when absent into the person's FBX preset folder and
+        theirs to edit: a module run straight under mayapy would write it
+        there and then be shaped by their edit. Batch only, and only where
+        nothing names a root yet: the suite driver names the run's
+        (``_sandbox_fbx_presets``) and gives it back.
+        """
+        global _preset_store
+        if not _is_batch():
+            return
+        try:
+            import pythontk as ptk
+            from mayatk.env_utils.fbx_utils import FbxUtils
+
+            if os.environ.get(FbxUtils.PRESET_ROOT_ENV):
+                return
+            _preset_store = ptk.TempArtifacts(
+                "mtk_test_fbx_presets", policy="session", max_age_days=1
+            )
+            os.environ[FbxUtils.PRESET_ROOT_ENV] = _preset_store.dir_path()
+        except Exception as e:  # noqa: BLE001 - never block a test on this
+            print(f"Warning: could not sandbox the FBX presets: {e}")
+
     @classmethod
     def setUpClass(cls):
         """Set up once for all tests in the class."""
         cls.test_messages = []
         cls.open_throwaway_project()
+        cls.use_throwaway_fbx_presets()
 
     def setUp(self):
         """Set up clean Maya scene for each test.

@@ -344,6 +344,38 @@ def _sandbox_shots_prefs(temp_dir):
 
 
 @contextlib.contextmanager
+def _sandbox_fbx_presets():
+    """Point the FBX preset root at a throwaway folder for the run
+    (``FbxUtils.PRESET_ROOT_ENV``), and give the name back on the way out.
+
+    A Scene Exporter run with no preset chosen loads the shipped default
+    preset, which it writes when absent and a person may edit: under Maya's
+    own user app directory a test would write that file into their preset
+    folder and, once they had edited it, be shaped by their edit. An
+    environment name, so it outlives the module loop's purge of mayatk and a
+    spawned mayapy inherits it.
+    """
+    name = previous = None
+    try:
+        import pythontk as ptk
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        root = ptk.TempArtifacts("maya_fbx_presets", policy="session").dir_path()
+        name, previous = FbxUtils.PRESET_ROOT_ENV, os.environ.get(FbxUtils.PRESET_ROOT_ENV)
+        os.environ[name] = root
+        print(f"[Sandbox] fbx presets -> {root}")
+    except Exception as e:
+        print(f"[Sandbox] fbx presets override failed: {e}")
+    try:
+        yield
+    finally:
+        if name and previous is None:
+            os.environ.pop(name, None)
+        elif name:
+            os.environ[name] = previous
+
+
+@contextlib.contextmanager
 def _sandbox_workspace():
     """Run the block in a throwaway Maya project, inside the sandbox temp root,
     and reopen the project the run found on the way out.
@@ -704,7 +736,8 @@ def run_suite(config):
             # real until the standing guards are carried over to it.
             sandbox.rearm()
 
-        with _sandbox_shots_prefs(config.get("temp_dir")), _sandbox_workspace():
+        prefs = _sandbox_shots_prefs(config.get("temp_dir"))
+        with prefs, _sandbox_workspace(), _sandbox_fbx_presets():
             return _run_modules(config)
 
 

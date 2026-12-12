@@ -2526,6 +2526,72 @@ class TestAShotlessTakeDeclaresWhatItHolds(MayaTkTestCase):
         self.assertEqual(windows.get("ShotA"), (10.0, 40.0), "a shot's take is its own window")
 
 
+class TestWriteExportPreset(QuickTestCase):
+    """``FbxUtils.write_export_preset``: a preset of ours is the plug-in's own
+    factory preset with its switches set, written on this machine from this
+    plug-in (the plug-in has no command that saves one). Measured 2026-12-12,
+    Maya 2025 / FBX 2020.3.6: loaded over a session another writer left Z-up,
+    triangulated and ASCII with no cameras, the file put each flag read back
+    to its factory value and its own switches on."""
+
+    SWITCHES = {"Instances": True, "SmoothingGroups": True, "EmbedTexture": True}
+
+    def setUp(self):
+        super().setUp()
+        store = ptk.TempArtifacts("fbx_write_preset", policy="scoped")
+        self.addCleanup(store.cleanup)
+        self.path = os.path.join(store.dir_path(), "made", "ours.fbxexportpreset")
+        FbxUtils.reset_export()
+        self.addCleanup(FbxUtils.reset_export)
+
+    def test_the_preset_loads_to_the_factory_state_with_its_switches_on(self):
+        self.assertTrue(FbxUtils.write_export_preset(self.path, self.SWITCHES))
+        factory = {
+            flag: mel.eval(f"{flag} -q")
+            for flag in ("FBXExportCameras", "FBXExportLights", "FBXExportTriangulate")
+        }
+        for left in (
+            "FBXExportInstances -v false",
+            "FBXExportUpAxis z",
+            "FBXExportTriangulate -v true",
+            "FBXExportInAscii -v true",
+            "FBXExportCameras -v false",
+        ):
+            mel.eval(left)
+
+        FbxUtils.load_preset(self.path)
+
+        for flag in (
+            "FBXExportInstances",
+            "FBXExportSmoothingGroups",
+            "FBXExportEmbeddedTextures",
+        ):
+            self.assertTrue(mel.eval(f"{flag} -q"), flag)
+        self.assertEqual(mel.eval("FBXExportUpAxis -q"), "y")
+        self.assertFalse(mel.eval("FBXExportInAscii -q"))
+        for flag, value in factory.items():
+            self.assertEqual(mel.eval(f"{flag} -q"), value, flag)
+
+    def test_a_switch_can_be_turned_off_as_well(self):
+        self.assertTrue(FbxUtils.write_export_preset(self.path, {"Camera": False}))
+        FbxUtils.load_preset(self.path)
+        self.assertFalse(mel.eval("FBXExportCameras -q"))
+
+    def test_a_switch_the_factory_preset_does_not_state_writes_nothing(self):
+        self.assertFalse(
+            FbxUtils.write_export_preset(self.path, {"NoSuchSwitch": True})
+        )
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_the_presets_folder_is_the_plug_in_versions_export_one(self):
+        """Where the plug-in's own editor lists a version's export presets,
+        under ``FBX/Presets`` of Maya's user app directory."""
+        version = cmds.pluginInfo("fbxmaya", query=True, version=True)
+        self.assertEqual(
+            FbxUtils.export_preset_subdir(), os.path.join(version, "export")
+        )
+
+
 class TestNonInheritingWrite(MayaTkTestCase):
     """FBX has no "do not inherit": Maya's writer ships a node with
     ``inheritsTransform`` off as though it inherited -- a baking write keys its

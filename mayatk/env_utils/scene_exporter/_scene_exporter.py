@@ -101,16 +101,16 @@ class SceneExporter(ptk.SceneExporterBase):
         return objs
 
     def _get_preset_dir(self) -> Optional[str]:
-        """The FBX preset directory — Maya's user app directory, always.
+        """The FBX preset directory — Maya's user app directory, always
+        (``FbxUtils.user_preset_root``).
 
         Fixed rather than user-configurable (the old Set / Use Default
         directory pair), mirroring blendertk's fixed per-user preset store:
         one less setting to drift, and the panels stay 1:1.
         """
-        try:
-            return EnvUtils.get_env_info("user_app_path")
-        except (KeyError, ValueError):
-            return None
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        return FbxUtils.user_preset_root()
 
     #: Where Maya itself keeps FBX presets, relative to the scan root. The scan
     #: root is the whole user app directory (``Documents/maya``), which is the
@@ -144,7 +144,10 @@ class SceneExporter(ptk.SceneExporterBase):
 
     @property
     def presets(self) -> Dict[str, Optional[str]]:
-        """Return available presets ({name: filepath}, plus a leading "None" entry).
+        """The available presets, ``{name: filepath}``, the shipped default
+        (:attr:`DEFAULT_FBX_PRESET`) leading: what a run with none chosen
+        loads, written here when the scan holds no preset of its name
+        (:meth:`_write_default_fbx_preset`).
 
         Cached: the panel re-reads it on every show and the scan is recursive
         over the whole Maya user app directory. The cache key carries the directory's
@@ -167,7 +170,7 @@ class SceneExporter(ptk.SceneExporterBase):
         if cache_key != getattr(self, "_preset_cache_key", None):
             self.logger.debug(f"Preset directory: {preset_dir}")
             setattr(self, "_preset_cache_key", cache_key)
-            presets = {"None": None}
+            presets = {}
 
             if stamp is None:
                 self.logger.warning(
@@ -199,11 +202,21 @@ class SceneExporter(ptk.SceneExporterBase):
                         presets[name] = f
                 except Exception as e:
                     self.logger.error(f"Error accessing preset directory: {e}")
+                if self.DEFAULT_FBX_PRESET not in presets:
+                    written = self._write_default_fbx_preset()
+                    if written:
+                        presets[self.DEFAULT_FBX_PRESET] = written
+                        # The write is this scan's own: keyed as it left the
+                        # directory, the next read is served from the cache.
+                        self._preset_cache_key = (
+                            preset_dir,
+                            os.stat(preset_dir).st_mtime_ns,
+                        )
 
-            setattr(self, "_cached_presets", presets)
+            setattr(self, "_cached_presets", self.default_preset_first(presets))
 
         # Return the cached presets
-        return getattr(self, "_cached_presets", {"None": None})
+        return getattr(self, "_cached_presets", {})
 
     def refresh_fbx_presets(self) -> Dict[str, Optional[str]]:
         """Re-scan the FBX preset directory now and return :attr:`presets` -- the
@@ -218,6 +231,70 @@ class SceneExporter(ptk.SceneExporterBase):
         """
         self._invalidate_preset_cache()
         return self.presets
+
+    #: What the shipped default preset turns on over the plug-in's factory
+    #: one, ``{preset element: its FBXExport command}``. Each is factory OFF
+    #: and wrong for every deliverable this exporter writes (measured
+    #: 2026-08-29, Maya 2025 / FBX 2020.3.6):
+    #:
+    #: * Preserve Instances: off, a production assembly wrote 1511 meshes
+    #:   where the instanced truth is 537, and the per-instance lightmap atlas
+    #:   the bake pipeline rests on has nothing to share.
+    #: * Smoothing Groups: the hard-edge information they carry cannot be
+    #:   reconstructed downstream.
+    #: * Embed Media: nothing ships beside a deliverable (the user's rule,
+    #:   2026-10-05), and FBX2glTF embeds only what the FBX carries -- a GLB
+    #:   from a session nobody had primed arrived with ZERO images. Set on
+    #:   every run besides (:attr:`_SELF_CONTAINED_FBX_OPTIONS`).
+    #:
+    #: Everything else keeps the factory value: cameras and lights are content
+    #: (on; the viewer opens through the start camera, and leaving lights out
+    #: is the export's choice, never a converter's), and triangulation is off
+    #: (the converter triangulates on the way to glTF, and Maya refuses it
+    #: alongside smoothing groups).
+    _DEFAULT_PRESET_SWITCHES = {
+        "Instances": "FBXExportInstances",
+        "SmoothingGroups": "FBXExportSmoothingGroups",
+        "EmbedTexture": "FBXExportEmbeddedTextures",
+    }
+
+    def _write_default_fbx_preset(self) -> Optional[str]:
+        """Write the shipped default preset (:attr:`DEFAULT_FBX_PRESET`) where
+        the plug-in's own editor lists it -- ``<plug-in version>/export`` under
+        :meth:`fbx_preset_dir` -- as the plug-in's factory preset with
+        :attr:`_DEFAULT_PRESET_SWITCHES` on (``FbxUtils.write_export_preset``):
+        made on this machine from this plug-in, and the person's to edit from
+        then on. Twin of blendertk's shipped ``game_asset.json``.
+
+        Returns:
+            The path written; ``None`` where there is no preset folder, the
+            plug-in ships no factory preset, or the folder refuses the write.
+        """
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        folder = self.fbx_preset_dir()
+        if not folder:
+            return None
+        try:
+            path = os.path.join(
+                folder,
+                FbxUtils.export_preset_subdir(),
+                f"{self.DEFAULT_FBX_PRESET}.fbxexportpreset",
+            )
+            switches = dict.fromkeys(self._DEFAULT_PRESET_SWITCHES, True)
+            if not FbxUtils.write_export_preset(path, switches):
+                return None
+        except (OSError, RuntimeError, ValueError) as e:
+            self.logger.debug(f"The default FBX preset was not written: {e}")
+            return None
+        self.logger.info(f"Wrote the default FBX preset: {path}")
+        return path
+
+    def default_fbx_preset(self) -> Optional[str]:
+        """The file of the preset a run loads when none is chosen
+        (:attr:`DEFAULT_FBX_PRESET`): the person's own of that name, else the
+        one :attr:`presets` writes. ``None`` where neither exists."""
+        return self.presets.get(self.DEFAULT_FBX_PRESET)
 
     def fbx_preset_dir(self) -> Optional[str]:
         """Maya's own FBX preset folder (``FBX/Presets`` under the user app
@@ -635,17 +712,12 @@ class SceneExporter(ptk.SceneExporterBase):
                     "The FBX export preset does not apply to a USD export "
                     f"(ignored: {self.preset_file})."
                 )
-            elif self.preset_file:
-                self.load_fbx_export_preset(self.preset_file, verify=True)
-                self._pin_self_contained()
-                if create_glb_enabled:
-                    self._pin_glb_requirements()
             elif not usd:
-                self._apply_default_fbx_options(create_glb_enabled)
+                self._load_run_preset(create_glb_enabled)
             if run.exclude_audio and not usd:
                 self._pin_excluded_audio()
-            # The settings as the preset (or the reset) left them: what this
-            # run's write plan decides from, before any task writes them.
+            # The settings as the preset left them: what this run's write
+            # plan decides from, before any task writes them.
             self.task_manager.capture_write_baseline()
 
             self._progress_note("Preparing export…")
@@ -1179,11 +1251,19 @@ class SceneExporter(ptk.SceneExporterBase):
         plan = ptk.LodChain.variant_plan(LodUtils.groups(selection))
         self._state_lod_variants(written, plan, ptk.UsdLayers.author_lod_variants)
 
-    #: What a GLB deliverable cannot ship without, whoever configured the run
-    #: (see :meth:`_default_fbx_options` for each measurement): FBX2glTF embeds
-    #: only the media the FBX carries, and with no tangent layer the viewer
-    #: invents the normal-map basis. Pinned over a loaded preset as well -- a
-    #: preset owns content choices, never these (:meth:`_pin_glb_requirements`).
+    #: What a GLB deliverable cannot ship without, whoever configured the run:
+    #: FBX2glTF embeds only the media the FBX carries, and with no tangent
+    #: layer the CONSUMER invents the normal-map basis. glTF says a client
+    #: should compute one when ``TANGENT`` is absent, and clients disagree:
+    #: three.js switches the whole material to a screen-space derivative basis
+    #: and flips the green channel to compensate (r169 ``GLTFLoader``,
+    #: ``useDerivativeTangents``), so the same file can read bumps as dents
+    #: somewhere else. Measured on a production assembly, all 525 primitives
+    #: shipped without tangents. Set over the run's preset, the shipped
+    #: default included -- a preset owns content choices, never these
+    #: (:meth:`_pin_glb_requirements`). In ``fbx_glb`` one FBX write serves
+    #: both deliverables, so the accompanying FBX carries tangents too: a GLB
+    #: must not depend on which formats ship beside it.
     _GLB_REQUIRED_FBX_OPTIONS = {
         "FBXExportEmbeddedTextures": True,
         "FBXExportTangents": True,
@@ -1203,90 +1283,53 @@ class SceneExporter(ptk.SceneExporterBase):
     #: writes them in the same objects (``ptk.FbxMedia.embed_dependencies``).
     _EXCLUDE_AUDIO_FBX_OPTIONS = {"FBXExportAudio": False}
 
-    def _default_fbx_options(self, glb_deliverable: bool) -> Dict[str, Any]:
-        """FBX export flags for a run that names NO preset.
+    def _load_run_preset(self, glb_deliverable: bool) -> None:
+        """Start the run's FBX settings from its preset -- the one chosen,
+        else the shipped default (:meth:`default_fbx_preset`) -- then set what
+        every deliverable, and a GLB, needs over it, saying what that changed.
 
-        This path writes the FBX with ``cmds.file(...)`` directly and applies
-        no options of its own, so without these the deliverable is shaped by
-        whatever the last FBX operation in the session left behind -- and with
-        a bare ``FBXResetExport``, by a factory state that is wrong for every
-        deliverable this panel writes. Both halves were measured (2026-08-29,
-        Maya 2025 / FBX 2020.3.6):
+        A run is never shaped by the session it runs in: this path writes the
+        FBX with ``cmds.file(...)`` directly, so without a preset the
+        deliverable took whatever the last FBX operation left behind. Before
+        the task pipeline, because ``set_bake_animation_range`` and
+        ``apply_declared_takes`` WRITE this same state after it.
 
-        * ``FBXExportInstances`` -- factory **off**. The substance bridge also
-          turns it off for its own exports, which is why the hand-off mixin
-          pins it back. Off, a production assembly exported 1511 meshes where
-          the instanced truth is 537, and the per-instance lightmap atlas the
-          whole bake pipeline rests on has nothing to share.
-        * ``FBXExportEmbeddedTextures`` -- factory **off**, and FBX2glTF can
-          only embed what the FBX carries. A GLB deliverable written from a
-          session nobody had primed therefore arrived with ZERO images: the
-          only reason this was not seen is that a WebXR preview push, which
-          pins the flag, usually ran first in the same Maya. Pinned for every
-          run (:attr:`_SELF_CONTAINED_FBX_OPTIONS`): every dependency rides
-          inside the deliverable and nothing ships beside it (the user's rule,
-          2026-10-05), so an FBX carries its maps as a GLB does.
-        * ``FBXExportSmoothingGroups`` -- factory **off**, and the hard-edge
-          information it carries cannot be reconstructed downstream. The mixin
-          pins it for every hand-off for that reason.
-        * ``FBXExportTangents`` -- factory **off**, which leaves a normal-mapped
-          deliverable's tangent basis for the CONSUMER to invent. glTF says a
-          client should compute one when ``TANGENT`` is absent, and clients
-          disagree: three.js switches the whole material to a screen-space
-          derivative basis and flips the green channel to compensate (r169
-          ``GLTFLoader``, ``useDerivativeTangents``), so the same file can read
-          bumps as dents somewhere else. Measured on a production assembly, all
-          525 primitives shipped without tangents and the normal maps therefore
-          rendered through that fallback. Pinned for a GLB, whose whole point is
-          that it looks the same in a viewer nobody here controls.
-
-        Cameras and lights keep their factory value (on) in every run.
-        Cameras, as the preview's writer lets them through
-        (``WebXrPreview._fbx_options``): the viewer opens its views through
-        the start camera (the deliverer's ``user_pos``) and the highlight pass
-        aims its eye from it; elsewhere they are ordinary content. Lights:
-        a file carries the lights it is exported with -- the delivered FBX
-        keeps the lights its writer writes, each set from its statement by
-        ``MeshConvert.FBX_LIGHT_CONVENTION`` right after the write
-        (``FbxUtils.state_lights``: the writer knows no Arnold exposure or
-        color temperature), and the GLB build states each as
-        ``KHR_lights_punctual`` (``MeshConvert.state_glb_lights``); leaving
-        lights out is the export's choice, never a converter's.
-        Triangulation keeps its factory value everywhere -- the
-        converter triangulates on the way to glTF anyway, and Maya refuses it
-        alongside smoothing groups.
-
-        **What this means for ``fbx_glb``**: one FBX write serves both
-        deliverables, so the GLB-shaped flags reshape the accompanying FBX too
-        -- it embeds its media and carries tangents. That trade is inherent to
-        the mode (embedding is forced on it by the GLB needing pixels), and it
-        is resolved in the GLB's favor deliberately: a GLB must not depend on
-        which formats happen to ship beside it.
+        Where no default preset exists and none can be written, the run starts
+        from the plug-in's factory options with
+        :attr:`_DEFAULT_PRESET_SWITCHES` on, and says so.
 
         Parameters:
             glb_deliverable: Whether this run writes a ``.glb`` (``glb`` or
                 ``fbx_glb``), which is what makes embedded media and tangents
                 mandatory.
-
-        Returns:
-            ``{FBXExport* command: value}`` for :meth:`FbxUtils.set_fbx_options`.
         """
-        options = {
-            "FBXExportInstances": True,
-            "FBXExportSmoothingGroups": True,
-            **self._SELF_CONTAINED_FBX_OPTIONS,
-        }
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        # getattr: ``perform_export`` sets the attribute; a caller of this
+        # alone (a check, a test) names none.
+        chosen = getattr(self, "preset_file", None)
+        self.preset_file = chosen or self.default_fbx_preset()
+        if self.preset_file:
+            self.load_fbx_export_preset(self.preset_file, verify=True)
+        else:
+            options = dict.fromkeys(self._DEFAULT_PRESET_SWITCHES.values(), True)
+            FbxUtils.reset_export()
+            FbxUtils.set_fbx_options(options)
+            self.logger.warning(
+                f"The default FBX preset ('{self.DEFAULT_FBX_PRESET}') was not "
+                "found and could not be written: this run starts from the FBX "
+                f"plug-in's factory options with {', '.join(options)} on."
+            )
+        self._pin_self_contained()
         if glb_deliverable:
-            options.update(self._GLB_REQUIRED_FBX_OPTIONS)
-        return options
+            self._pin_glb_requirements()
 
     def _warn_if_animation_excluded(self) -> bool:
         """Say so when an animated export set is about to ship with no animation.
 
         The last thing checked before the write, because it is the only moment
         that knows what will ACTUALLY happen: the Animation include group is a
-        sticky global that an export PRESET carries its own value for, and a
-        preset bypasses :meth:`_apply_default_fbx_options` entirely. With it
+        sticky global that an export PRESET carries its own value for. With it
         off, the plugin writes zero AnimationStacks whatever the bake flags say
         -- so every animation task in the pipeline runs, logs its success, and
         is discarded. Measured on a production assembly (2026-08-30): a
@@ -1325,35 +1368,14 @@ class SceneExporter(ptk.SceneExporterBase):
             f"include group ({FbxUtils.ANIMATION_INCLUDE_PROPERTY}) is off, while "
             "the export set has keyframes. That switch belongs to the loaded FBX "
             f"preset{f' ({os.path.basename(preset)})' if preset else ''}"
-            " — choose a preset that includes animation, or clear the preset to "
-            "use the exporter's own defaults."
+            " — turn Animation on in it (Edit FBX Preset), or choose a preset "
+            "that includes it."
         )
         return True
 
-    def _apply_default_fbx_options(self, glb_deliverable: bool) -> None:
-        """Reset the plugin's sticky export state, then pin :meth:`_default_fbx_options`.
-
-        Ordered reset-then-pin so the run starts from a KNOWN state rather than
-        a session-dependent one, and then only the flags that would degrade the
-        deliverable are moved off it. Runs before the task pipeline, because
-        ``set_bake_animation_range`` and ``apply_declared_takes`` deliberately
-        WRITE this same state and must not be undone by a later reset.
-        """
-        from mayatk.env_utils.fbx_utils import FbxUtils
-
-        options = self._default_fbx_options(glb_deliverable)
-        FbxUtils.reset_export()
-        FbxUtils.set_fbx_options(options)
-        self.logger.debug(
-            "No FBX preset: export options reset to factory defaults, then "
-            f"pinned {options} so the write neither inherits this session's "
-            "FBX state nor silently drops instancing, smoothing or media."
-        )
-
     def _pin_fbx_options(self, options: Dict[str, Any], why: str) -> None:
-        """Pin *options* over what the run starts from -- a loaded preset or
-        the reset defaults -- and, where a loaded preset had any otherwise, say
-        which and *why*: the preset's other settings stand."""
+        """Pin *options* over the run's preset and, where the preset had any
+        otherwise, say which and *why*: the preset's other settings stand."""
         from mayatk.env_utils.fbx_utils import FbxUtils
 
         overridden = [o for o, v in options.items() if FbxUtils.export_flag(o) != v]
@@ -1411,7 +1433,7 @@ class SceneExporter(ptk.SceneExporterBase):
         6000.3: a 7 KB value arrived as 7 characters, a 20 KB one as a prefab
         holding only its root, while binary carried 300 KB intact -- and the
         handoff record alone is past that. ASCII can only reach a run through
-        a loaded preset (the default pins reset to binary); a preset owns
+        a preset that chooses it (the shipped default writes binary); a preset owns
         content choices, never whether the deliverable's metadata can be read,
         so this pins binary over it the way :meth:`_pin_glb_requirements` pins
         what a GLB needs, and says so. A run that leaves the node out of its

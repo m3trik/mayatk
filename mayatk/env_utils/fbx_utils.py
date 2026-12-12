@@ -299,6 +299,78 @@ class FbxUtils(ptk.HelpMixin):
                     except RuntimeError:
                         mel.eval(f'{option} -v "{value}"')
 
+    #: Names a folder that stands in for Maya's user app directory as the
+    #: root of a person's FBX presets (:meth:`user_preset_root`): a test
+    #: run's, so no run reads a person's edited preset or writes one into
+    #: their folder (blendertk's store moves with ``UITK_PRESETS_ROOT``).
+    PRESET_ROOT_ENV = "MAYATK_FBX_PRESET_ROOT"
+
+    @classmethod
+    def user_preset_root(cls) -> Optional[str]:
+        """The root a person's FBX presets live under: Maya's user app
+        directory, where the plug-in keeps them in ``FBX/Presets`` and
+        artists keep them loose (or the folder :attr:`PRESET_ROOT_ENV`
+        names). ``None`` when Maya cannot say."""
+        override = os.environ.get(cls.PRESET_ROOT_ENV)
+        if override:
+            return override
+        try:
+            return os.path.normpath(cmds.internalVar(userAppDir=True))
+        except (AttributeError, RuntimeError):
+            return None
+
+    #: The plug-in's own factory export preset, from the plug-in's folder:
+    #: the one its editor lists first, stating what ``FBXResetExport`` restores.
+    _FACTORY_EXPORT_PRESET = os.path.join(
+        "FBX", "Presets", "export", "Autodesk Media and Entertainment.fbxexportpreset"
+    )
+
+    @staticmethod
+    def export_preset_subdir() -> str:
+        """Where the plug-in's own preset editor lists this version's export
+        presets, under ``FBX/Presets`` of Maya's user app directory:
+        ``<plug-in version>/export``."""
+        FbxUtils.load_plugin()
+        version = cmds.pluginInfo("fbxmaya", query=True, version=True)
+        return os.path.join(version, "export")
+
+    @classmethod
+    def write_export_preset(cls, path: str, switches: Dict[str, bool]) -> bool:
+        """Write *path* as the plug-in's factory export preset with *switches*
+        set: the plug-in has no command that saves a preset, so one of ours is
+        its own file with our switches, made on this machine from this plug-in.
+
+        Parameters:
+            path: The ``.fbxexportpreset`` to write; its folder is made.
+            switches: ``{element: on}``, each an on/off property of the preset
+                by its element name (``"Instances"``, ``"EmbedTexture"``).
+
+        Returns:
+            Whether the file was written. False, and nothing written, where
+            the plug-in ships no factory preset here or that preset states a
+            switch other than once.
+        """
+        cls.load_plugin()
+        plugin = cmds.pluginInfo("fbxmaya", query=True, path=True)
+        factory = os.path.join(os.path.dirname(plugin), cls._FACTORY_EXPORT_PRESET)
+        try:  # newline="": the file's own line endings, read and written
+            with open(factory, "r", encoding="utf-8", newline="") as f:
+                text = f.read()
+        except OSError:
+            return False
+        for element, on in switches.items():
+            text, stated = re.subn(
+                rf'(<{re.escape(element)}\b[^>]*\bv=")[01](")',
+                rf"\g<1>{int(bool(on))}\g<2>",
+                text,
+            )
+            if stated != 1:
+                return False
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        return True
+
     @staticmethod
     def load_preset(preset_path: str):
         """Load an FBX export preset file.
