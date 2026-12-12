@@ -148,6 +148,33 @@ class TestLightLayerBaker(MayaTkTestCase):
         self.assertEqual(set(cmds.ls(type="camera")), cameras)
         self.assertEqual(cmds.getAttr("defaultArnoldRenderOptions.AASamples"), aa)
 
+    # ------------------------------------------------------------------ the worker's end
+    def test_a_stopped_gui_worker_leaves_without_mayas_teardown(self):
+        """It left through ``os._exit(0)``, which on Windows still runs every
+        DLL's detach: a hidden GUI Maya then sat in its own exit, one thread
+        left, until its launcher's timeout (measured: 180 s of 180)."""
+        from unittest import mock
+
+        from qtpy import QtCore
+
+        ticks = []
+        timer = mock.MagicMock()
+        timer.timeout.connect.side_effect = ticks.append
+        queue = mock.MagicMock()
+        queue.stopping.return_value = True
+        self.addCleanup(setattr, self.Baker, "_gui_timer", None)
+        with mock.patch.object(ptk, "JobQueue", return_value=queue), mock.patch.object(
+            QtCore, "QTimer", return_value=timer
+        ), mock.patch.object(cmds, "evalDeferred", side_effect=lambda start: start()), mock.patch.object(
+            ptk.ProcessExit, "hard_exit"
+        ) as hard_exit, mock.patch.object(os, "_exit") as raw_exit, mock.patch.object(cmds, "quit"):
+            self.Baker.serve_gui("queue-folder", "scene.ma")
+            (tick,) = ticks
+            tick()
+        queue.end.assert_called_once_with()
+        hard_exit.assert_called_once_with(0)
+        raw_exit.assert_not_called()
+
     # ------------------------------------------------------------------ the worker's scene
     def test_a_worker_records_the_save_it_baked_and_reopens_a_newer_one(self):
         """Layers baked before a save are told from layers after it, and a
