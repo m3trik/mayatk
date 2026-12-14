@@ -570,7 +570,7 @@ class LightmapBaker(ptk.LoggingMixin):
         # passes. Filtering to the preset keys alone silently DROPPED them, so
         # from_preset("mobile", device="GPU") built a baker on the scene's
         # device and said nothing (the Blender twin had the same hole).
-        for key in ("device", "baker"):
+        for key in ("device", "baker", "record", "refuse_unlit"):
             if key in overrides:
                 kwargs[key] = overrides[key]
         return cls(**kwargs)

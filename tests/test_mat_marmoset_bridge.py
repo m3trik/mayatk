@@ -116,6 +116,38 @@ class TestMarmosetBridgeExport(MayaTkTestCase):
         shutil.rmtree(self.out_dir, ignore_errors=True)
         super().tearDown()
 
+    def test_the_fbx_write_takes_nothing_from_the_sessions_last_export(self):
+        """Measured 2026-12-12: a bake sent after an export that set Z up,
+        meters and instances wrote a Z-up file, a meter a unit, its two
+        instances one mesh; sent first in the session, Y up, centimeters, two."""
+        import pythontk as ptk
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        def written(path):
+            fbx = ptk.FbxFile.load(path)
+            rows = [
+                row["props"]
+                for block in fbx.section("GlobalSettings")["children"]
+                if block["name"] == "Properties70"
+                for row in block["children"]
+            ]
+            up = next(int(p[4]) for p in rows if p[0] == b"UpAxis")
+            return up, fbx.meters_per_unit(), fbx.objects_census().get("Geometry", 0)
+
+        cube = cmds.polyCube(name="marmoset_sticky_cube")[0]
+        copy = cmds.instance(cube)[0]
+        self.addCleanup(FbxUtils.reset_export)
+        FbxUtils.set_fbx_options(
+            {
+                "FBXExportUpAxis": "z",
+                "FBXExportConvertUnitString": "m",
+                "FBXExportInstances": True,
+            }
+        )
+        path = os.path.join(self.out_dir, "sticky.fbx")
+        MarmosetBridge(toolbag_path="not-used.exe")._export_model_fbx(path, [cube, copy], {})
+        self.assertEqual(written(path), (1, 0.01, 2))
+
     def test_send_loads_fbx_plugin_and_writes_artefacts(self):
         """send() must load fbxmaya, write the FBX, and emit a valid script."""
         if cmds.pluginInfo("fbxmaya", query=True, loaded=True):
@@ -190,18 +222,20 @@ class TestMarmosetBridgeExport(MayaTkTestCase):
         return fake_run
 
     def _temp_workspace(self):
-        """Open a throwaway Maya project; restore the previous one on cleanup."""
-        import shutil
+        """Open a throwaway Maya project; reopen the previous one on cleanup.
 
-        from mayatk.env_utils._env_utils import EnvUtils
+        Opened, never set (``EnvUtils.set_current_workspace``): in the GUI
+        pass that is File > Set Project, which writes the folder to the
+        person's recent-projects list."""
+        import shutil
 
         previous = cmds.workspace(query=True, rootDirectory=True)
         root = tempfile.mkdtemp(prefix="marmoset_ws_")
-        EnvUtils.set_current_workspace(root)
+        cmds.workspace(root, openWorkspace=True)
 
         def _restore():
             if previous and os.path.isdir(previous):
-                EnvUtils.set_current_workspace(previous)
+                cmds.workspace(previous, openWorkspace=True)
             shutil.rmtree(root, ignore_errors=True)
 
         self.addCleanup(_restore)

@@ -424,6 +424,32 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         return cmds.ls(selection=True, **kwargs) or []
 
     @staticmethod
+    def select(objects, mode: str = "replace") -> List[str]:
+        """Set the selection to those of *objects* that exist: what a panel
+        shared by both hosts selects with. Twin of blendertk's
+        ``CoreUtils.select``.
+
+        Parameters:
+            objects: Nodes or components, by name or path; ``None`` entries
+                and names that match nothing are skipped.
+            mode: ``"replace"`` (the default; with nothing that exists it
+                clears the selection), ``"add"`` or ``"remove"``.
+
+        Returns:
+            What was selected or deselected, by long name.
+        """
+        if mode not in ("replace", "add", "remove"):
+            raise ValueError(f"mode must be 'replace', 'add' or 'remove', not {mode!r}")
+        names = [str(obj) for obj in objects or () if obj]
+        # ``cmds.ls([])`` lists the whole scene: no names, nothing found.
+        found = (cmds.ls(names, long=True) or []) if names else []
+        if mode == "replace":
+            cmds.select(found, replace=True) if found else cmds.select(clear=True)
+        elif found:
+            cmds.select(found, **{"add" if mode == "add" else "deselect": True})
+        return found
+
+    @staticmethod
     def active_object() -> Optional[str]:
         """The selection's lead object: the last one selected, which Maya draws
         green and makes the target of parent, constraints and align. A selected

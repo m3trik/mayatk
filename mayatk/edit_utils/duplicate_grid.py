@@ -32,6 +32,9 @@ class DuplicateGrid(ptk.LoggingMixin):
     ) -> Union[str, List[str]]:
         """Duplicate objects in a grid pattern.
 
+        The source is the grid's first cell: copies fill the other cells only,
+        so none stands on the source (a 1x1x1 grid makes nothing).
+
         The source objects are never reparented or otherwise mutated — only
         read (for the bounding box) and duplicated. This keeps the operation
         safe under the hermetic Preview: an earlier version grouped the
@@ -41,8 +44,9 @@ class DuplicateGrid(ptk.LoggingMixin):
 
         Parameters:
             objects (List[str]): List of objects to duplicate.
-            dimensions (Tuple[int, int, int]): Number of copies in x, y, z.
-                Negative counts lay the grid out in the opposite direction.
+            dimensions (Tuple[int, int, int]): Number of cells in x, y, z, the
+                source's own cell included. Negative counts lay the grid out in
+                the opposite direction.
             spacing (float | Tuple[float, float, float]): Extra spacing between
                 copies (added to the bounding-box size on each axis). A single
                 float applies uniformly to all three axes; a ``(sx, sy, sz)``
@@ -56,7 +60,7 @@ class DuplicateGrid(ptk.LoggingMixin):
         Returns:
             Union[str, List[str]]: The container group (``"instance"`` /
             ``"copy"``) or a single-element list holding the combined mesh
-            (``"combine"``).
+            (``"combine"``); an empty list when there is nothing to make.
         """
         if mode not in cls.MODES:
             raise ValueError(f"Invalid mode {mode!r}; expected one of {cls.MODES}.")
@@ -79,6 +83,9 @@ class DuplicateGrid(ptk.LoggingMixin):
         # A zero dimension produces no volume — bail before any scene mutation
         # (also matches the documented early-out the slots rely on).
         if not (x_count and y_count and z_count):
+            return []
+        # One cell is the source's own: nothing to make.
+        if abs(x_count * y_count * z_count) == 1:
             return []
 
         # Only "instance" shares shapes; "combine"/"copy" need real geometry.
@@ -107,6 +114,13 @@ class DuplicateGrid(ptk.LoggingMixin):
         for obj in objects:
             dup = cmds.duplicate(obj, returnRootsOnly=True)[0]
             cmds.parent(dup, proto)
+        # The source is the grid's first cell: the prototype's own copies stand
+        # on it, so once every other cell is made from them they are removed
+        # (by UUID: replication renames and reparents them). In instance mode
+        # the other cells keep the shape they share.
+        first_cell = cmds.ls(
+            cmds.listRelatives(proto, children=True, fullPath=True) or [], uuid=True
+        )
 
         # Replicate flat along each axis. Each axis costs O(count) command calls
         # (one duplicate + one batched reparent per step) — total O(X+Y+Z), not
@@ -121,6 +135,7 @@ class DuplicateGrid(ptk.LoggingMixin):
         volume = cls._replicate_axis(
             plane, z_count, (0, 0, step_z), instance, "temp_grid_volume"
         )
+        cmds.delete(cmds.ls(first_cell, long=True))
 
         final_objects = cmds.listRelatives(volume, children=True, fullPath=True) or []
 

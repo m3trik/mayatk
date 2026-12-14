@@ -247,12 +247,35 @@ class FbxUtils(ptk.HelpMixin):
         exported twice in one session ships a different mesh count.
 
         Call before applying options (or before an unconfigured write) so an
-        export starts deterministic. Unlike :meth:`reset_import` there is no
-        Maya-2025 quirk to repair afterwards: the factory export state is the
-        one a fresh session has.
+        export starts deterministic. The unit is part of it
+        (:attr:`FACTORY_UNIT_OPTIONS`): the plug-in's own reset leaves the
+        unit and the scale factor an earlier export chose.
         """
         FbxUtils.load_plugin()
         mel.eval("FBXResetExport")
+        FbxUtils.set_fbx_options(FbxUtils.FACTORY_UNIT_OPTIONS)
+
+    #: The unit half of the plug-in's factory state, stated: centimeters,
+    #: unscaled. Centimeters is Maya's internal unit, which the plug-in's
+    #: Automatic writes whatever the scene works in (a fresh session's file
+    #: states centimeters in a meter scene). ``FBXResetExport`` and a preset
+    #: load both leave what an earlier export chose (measured 2026-12-12,
+    #: Maya 2025 / FBX 2020.3.6: after ``FBXExportConvertUnitString m`` every
+    #: later file stated meters and scaled each root node by 0.01, through any
+    #: number of resets and loads; the unit properties read the same
+    #: throughout), so :meth:`reset_export` and :meth:`load_preset` state it.
+    FACTORY_UNIT_OPTIONS = {
+        "FBXExportConvertUnitString": "cm",
+        "FBXExportScaleFactor": 1.0,
+    }
+
+    #: The property a preset's Automatic units checkbox sets.
+    _AUTOMATIC_UNITS_PROPERTY = '"Export|AdvOptGrp|UnitsGrp|DynamicScaleConversion"'
+
+    #: A file's axis and unit, stated: Y up, centimeters, unscaled, whatever
+    #: the scene's. For a writer whose reader measures in the file's units (a
+    #: baker's cage and ray distances), over a preset as over a reset.
+    AXIS_UNIT_OPTIONS = {"FBXExportUpAxis": "y", **FACTORY_UNIT_OPTIONS}
 
     @staticmethod
     def set_fbx_options(options: Dict[str, Any]):
@@ -285,6 +308,78 @@ class FbxUtils(ptk.HelpMixin):
                     except RuntimeError:
                         mel.eval(f'{option} -v "{value}"')
 
+    #: Names a folder that stands in for Maya's user app directory as the
+    #: root of a person's FBX presets (:meth:`user_preset_root`): a test
+    #: run's, so no run reads a person's edited preset or writes one into
+    #: their folder (blendertk's store moves with ``UITK_PRESETS_ROOT``).
+    PRESET_ROOT_ENV = "MAYATK_FBX_PRESET_ROOT"
+
+    @classmethod
+    def user_preset_root(cls) -> Optional[str]:
+        """The root a person's FBX presets live under: Maya's user app
+        directory, where the plug-in keeps them in ``FBX/Presets`` and
+        artists keep them loose (or the folder :attr:`PRESET_ROOT_ENV`
+        names). ``None`` when Maya cannot say."""
+        override = os.environ.get(cls.PRESET_ROOT_ENV)
+        if override:
+            return override
+        try:
+            return os.path.normpath(cmds.internalVar(userAppDir=True))
+        except (AttributeError, RuntimeError):
+            return None
+
+    #: The plug-in's own factory export preset, from the plug-in's folder:
+    #: the one its editor lists first, stating what ``FBXResetExport`` restores.
+    _FACTORY_EXPORT_PRESET = os.path.join(
+        "FBX", "Presets", "export", "Autodesk Media and Entertainment.fbxexportpreset"
+    )
+
+    @staticmethod
+    def export_preset_subdir() -> str:
+        """Where the plug-in's own preset editor lists this version's export
+        presets, under ``FBX/Presets`` of Maya's user app directory:
+        ``<plug-in version>/export``."""
+        FbxUtils.load_plugin()
+        version = cmds.pluginInfo("fbxmaya", query=True, version=True)
+        return os.path.join(version, "export")
+
+    @classmethod
+    def write_export_preset(cls, path: str, switches: Dict[str, bool]) -> bool:
+        """Write *path* as the plug-in's factory export preset with *switches*
+        set: the plug-in has no command that saves a preset, so one of ours is
+        its own file with our switches, made on this machine from this plug-in.
+
+        Parameters:
+            path: The ``.fbxexportpreset`` to write; its folder is made.
+            switches: ``{element: on}``, each an on/off property of the preset
+                by its element name (``"Instances"``, ``"EmbedTexture"``).
+
+        Returns:
+            Whether the file was written. False, and nothing written, where
+            the plug-in ships no factory preset here or that preset states a
+            switch other than once.
+        """
+        cls.load_plugin()
+        plugin = cmds.pluginInfo("fbxmaya", query=True, path=True)
+        factory = os.path.join(os.path.dirname(plugin), cls._FACTORY_EXPORT_PRESET)
+        try:  # newline="": the file's own line endings, read and written
+            with open(factory, "r", encoding="utf-8", newline="") as f:
+                text = f.read()
+        except OSError:
+            return False
+        for element, on in switches.items():
+            text, stated = re.subn(
+                rf'(<{re.escape(element)}\b[^>]*\bv=")[01](")',
+                rf"\g<1>{int(bool(on))}\g<2>",
+                text,
+            )
+            if stated != 1:
+                return False
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        return True
+
     @staticmethod
     def load_preset(preset_path: str):
         """Load an FBX export preset file.
@@ -300,7 +395,24 @@ class FbxUtils(ptk.HelpMixin):
             raise FileNotFoundError(f"FBX preset not found: {preset_path}")
         formatted = preset_path.replace("\\", "/")
         mel.eval(f'FBXLoadExportPresetFile -f "{formatted}"')
+        FbxUtils._state_loaded_units()
         logger.info(f"Loaded FBX export preset: {formatted}")
+
+    @staticmethod
+    def _state_loaded_units() -> None:
+        """Finish a preset load's unit: a load leaves the unit and the scale
+        factor an earlier export chose, as the plug-in's reset does
+        (:attr:`FACTORY_UNIT_OPTIONS`). A preset that names a unit does set
+        it, so the unit is stated only where the preset's is Automatic; no
+        preset holds a scale factor, so that is always put back."""
+        options = dict(FbxUtils.FACTORY_UNIT_OPTIONS)
+        try:
+            automatic = mel.eval(f"FBXProperty {FbxUtils._AUTOMATIC_UNITS_PROPERTY} -q")
+        except RuntimeError:  # a plug-in without the property: its factory unit
+            automatic = True
+        if not automatic:
+            del options["FBXExportConvertUnitString"]
+        FbxUtils.set_fbx_options(options)
 
     @classmethod
     def export(
@@ -311,6 +423,7 @@ class FbxUtils(ptk.HelpMixin):
         options: Optional[Dict[str, Any]] = None,
         selection_only: bool = True,
         plan: Optional["FbxUtils.WritePlan"] = None,
+        reset: bool = False,
     ) -> str:
         """Export geometry to an FBX file.
 
@@ -330,6 +443,12 @@ class FbxUtils(ptk.HelpMixin):
             selection_only: If True export selected; if False export entire scene.
             plan: The writer's :meth:`write_plan`, already applied; None reads
                 what the settings hold once *preset_file* and *options* are in.
+            reset: Start from the plug-in's factory options
+                (:meth:`reset_export`), then *preset_file* and *options*: a
+                writer that arms nothing first asks for it, so what it does
+                not pin is never the session's last export's. Off by default:
+                a caller's bake range or take split, set before this call, is
+                export state a reset would wipe.
 
         Returns:
             The absolute path of the exported file.
@@ -354,6 +473,9 @@ class FbxUtils(ptk.HelpMixin):
             raise RuntimeError(
                 "Export requested for selection, but nothing is selected."
             )
+
+        if reset:
+            cls.reset_export()
 
         if preset_file:
             cls.load_preset(preset_file)

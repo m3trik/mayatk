@@ -495,6 +495,29 @@ class TestCaptureView(MayaTkTestCase):
         with self.assertRaises(ValueError):
             mtk.CamUtils.capture_view(camera="no_such_camera")
 
+    def test_a_scene_with_other_renderable_cameras_still_writes_its_image(self):
+        """Once two cameras are renderable Maya names a render by its camera
+        (``<camera>/<name>``), which turns the absolute name the capture gives
+        into one under the project's images folder: no image, and a stray
+        folder in the project. Found on a production scene with shot cameras."""
+        with ptk.TempArtifacts(prefix="mtk_capture_project_") as tmp:
+            project = str(tmp.path(""))
+            os.makedirs(project, exist_ok=True)
+            previous = cmds.workspace(query=True, rootDirectory=True)
+            cmds.workspace(project, openWorkspace=True)  # where a wrong name would land: never the user's project
+            try:
+                shot, shot_shape = cmds.camera(name="shot_cam")
+                cmds.setAttr(f"{shot_shape}.renderable", True)
+                self.assertEqual(self.png_size(mtk.CamUtils.capture_view(width=64, height=48)), (64, 48))
+                self.assertEqual(
+                    self.png_size(mtk.CamUtils.capture_view(camera=shot, width=64, height=48)), (64, 48)
+                )
+                self.assertTrue(cmds.getAttr(f"{shot_shape}.renderable"), "left renderable, as it was")
+                self.assertTrue(cmds.getAttr("perspShape.renderable"))
+                self.assertEqual(os.listdir(project), [], "nothing is written to the project")
+            finally:
+                cmds.workspace(previous, openWorkspace=True)
+
     def _card(self, color):
         """A card of one flat *color* (a surface shader: no light changes it),
         and a camera looking straight at it."""

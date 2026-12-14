@@ -43,8 +43,7 @@ from uitk.bridge import (
 # The Painter-side ``substance_rpc`` plugin is that missing surface: knobs
 # it can reach (``PAINTER_RESOLUTION``, and the bake source the
 # ``BAKE_SOURCE_SET`` row defines) are applied through the plugin --
-# immediately on an open project, otherwise held and replayed when one
-# opens. The rest (normal-map format, project template, tangent mode) are
+# on the open project, and refused when none is open. The rest (normal-map format, project template, tangent mode) are
 # still New Project dialog territory: they are only honored at project
 # *creation*, which the plugin does not drive.
 PARAMS: "dict[str, AttributeSpec]" = {
@@ -84,7 +83,7 @@ PARAMS: "dict[str, AttributeSpec]" = {
                 "set_bake_source_from_selection",
                 "Store the current selection as this scene's bake source\n"
                 "(a set saved with the scene, shared with the\n"
-                "Marmoset bridge). A non-empty set ships automatically --\n"
+                "Marmoset bridge). A non-empty set ships automatically:\n"
                 "there is no second checkbox to remember.",
             ),
             (
@@ -108,7 +107,7 @@ PARAMS: "dict[str, AttributeSpec]" = {
             "Whenever the set has members, a send also exports them to a\n"
             "companion ``<name>_source.fbx`` and wires it into Painter's\n"
             "baking options as the Hipoly Mesh (Painter's name for the\n"
-            "slot). An empty/absent set ships nothing -- the set's contents\n"
+            "slot). An empty/absent set ships nothing: the set's contents\n"
             "ARE the switch.\n\n"
             "Hidden geometry needs no special handling: FBX carries it\n"
             "verbatim, so the scene is never modified by the export."
@@ -135,7 +134,7 @@ PARAMS: "dict[str, AttributeSpec]" = {
             "materials and stage them alongside the FBX in the output\n"
             "folder. Painter's New Project dialog can then point at the\n"
             "same folder via 'Import Baked Maps' to wire them into\n"
-            "texture sets -- Painter auto-detects channel by the filename\n"
+            "texture sets: Painter auto-detects channel by the filename\n"
             "suffix (e.g. '_normal', '_ao').\n\n"
             "Channel-packed sources (ORM / MRAO / MSAO /\n"
             "MetallicSmoothness / AlbedoTransparency) are always split\n"
@@ -153,7 +152,7 @@ PARAMS: "dict[str, AttributeSpec]" = {
         default={"text": "", "mode": "auto"},
         tooltip=(
             "Optional affix applied to every staged texture's name.\n"
-            "Useful for namespacing maps in Painter's shelf -- 'character_'\n"
+            "Useful for namespacing maps in Painter's shelf: 'character_'\n"
             "renames 'body_normal.png' to 'character_body_normal.png' on\n"
             "the way out.\n\n"
             "The icon button pins the side when the spelling does not say:\n"

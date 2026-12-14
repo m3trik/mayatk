@@ -218,37 +218,39 @@ class RackBuilder(ptk.LoggingMixin):
     def _punch_rail_holes(self, rail: str, bay: BaySpec) -> str:
         """Subtract the EIA-310 hole column from *rail*; return the cut result.
 
-        Builds one aperture at the rail's base, arrays it UP the rail on the
+        Builds one aperture below the rail's base, arrays it UP the rail on the
         standard (averaged) pitch via :class:`DuplicateGrid`, then a single
         boolean cut. The rail spans ``[0, frame_h]`` in Y, so the column is
         anchored to that base — not the rail center.
         """
+        holes_per_u = len(EIA310.HOLE_PITCH_MM)
+        count = bay.ru * holes_per_u
+        # Uniform average pitch keeps the array node-count low; the visual read
+        # of the triplet pattern is preserved by the per-U grouping.
+        avg_pitch = EIA310.U_MM / holes_per_u
         aperture = self._box(
             f"{rail}_holeSeed",
             (EIA310.HOLE_SIZE_MM, EIA310.HOLE_SIZE_MM, EIA310.PANEL_THICKNESS_MM * 6.0),
             (0.0, 0.0, 0.0),
         )
-        # Seed = the first (bottom) hole, half the standard 0.5-in gap above the
-        # base U line; DuplicateGrid leaves the seed in place and offsets the
-        # copies in +Y, so the column stacks UP the rail from here.
+        # The grid's first cell is its source's and not part of the result, so
+        # the seed stands one pitch below the first (bottom) hole -- half the
+        # standard 0.5-in gap above the base U line -- and the `count` cells
+        # above it are the column, stacking UP the rail.
         rail_x = cmds.getAttr(f"{rail}.translateX")
+        first_y_mm = EIA310.HOLE_PITCH_MM[0] / 2.0
         cmds.move(
-            rail_x, self._u(EIA310.HOLE_PITCH_MM[0] / 2.0), 0.0, aperture, absolute=True
+            rail_x, self._u(first_y_mm - avg_pitch), 0.0, aperture, absolute=True
         )
-
-        holes_per_u = len(EIA310.HOLE_PITCH_MM)
-        count = bay.ru * holes_per_u
-        # Uniform average pitch keeps the array node-count low; the visual read
-        # of the triplet pattern is preserved by the per-U grouping. "combine"
-        # merges the column into ONE mesh so the boolean is a single clean cut
-        # (a "copy"/"instance" group is not a valid boolean operand).
-        avg_pitch = EIA310.U_MM / holes_per_u
+        # "combine" merges the column into ONE mesh so the boolean is a single
+        # clean cut (a "copy"/"instance" group is not a valid boolean operand).
         combined = DuplicateGrid.duplicate_grid(
             [aperture],
-            dimensions=(1, count, 1),
+            dimensions=(1, count + 1, 1),
             spacing=self._u(avg_pitch) - self._u(EIA310.HOLE_SIZE_MM),
             mode="combine",
         )
+        cmds.delete(aperture)
         column = combined[0] if isinstance(combined, list) else combined
         # operation=2 → difference (rail minus the hole column).
         # constructionHistory=False returns only [transform] (no boolOp node).

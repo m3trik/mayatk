@@ -4215,5 +4215,144 @@ class TestUvPanelOperations(MayaTkTestCase):
         evaluate.assert_called_once_with("UVCreateSnapshot")
 
 
+class TestUvFootprint(MayaTkTestCase):
+    """``UvUtils.get_texture_footprint``: the part of a map the selected mesh, or faces, read (the Color Swap's Limit to
+    Selection): their UV triangles, and those of every other face reading the map. Added: 2026-12-13."""
+
+    def setUp(self):
+        import os
+        import shutil
+        import tempfile
+
+        from mayatk.mat_utils.texture_path_editor import TexturePathEditor
+
+        super().setUp()
+        self.tmp_root = tempfile.mkdtemp(prefix="footprint_test_")
+        self.addCleanup(shutil.rmtree, self.tmp_root, ignore_errors=True)
+        self.source = os.path.join(self.tmp_root, "tools_BaseColor.png").replace("\\", "/")
+        other = os.path.join(self.tmp_root, "crate_BaseColor.png").replace("\\", "/")
+        for path in (self.source, other):
+            with open(path, "wb") as handle:
+                handle.write(b"PNG")
+        # Two meshes on one map, each on its own half of it, and a third on another map.
+        self.left = cmds.polyPlane(name="fp_left", subdivisionsX=2, subdivisionsY=2, constructionHistory=False)[0]
+        self.right = cmds.polyPlane(name="fp_right", subdivisionsX=2, subdivisionsY=2, constructionHistory=False)[0]
+        self.crate = cmds.polyPlane(name="fp_crate", subdivisionsX=1, subdivisionsY=1, constructionHistory=False)[0]
+        cmds.polyEditUV(f"{self.left}.map[*]", pivotU=0, pivotV=0, scaleU=0.5, scaleV=1)
+        cmds.polyEditUV(f"{self.right}.map[*]", pivotU=0, pivotV=0, scaleU=0.5, scaleV=1)
+        cmds.polyEditUV(f"{self.right}.map[*]", uValue=0.5, vValue=0, relative=True)
+        self.file, self.place, self.group = self._material("fp_tools", self.source)
+        cmds.sets(self.left, self.right, edit=True, forceElement=self.group)
+        cmds.sets(self.crate, edit=True, forceElement=self._material("fp_crate_mat", other)[2])
+        cmds.select(clear=True)
+        self.editor = TexturePathEditor()
+
+    @staticmethod
+    def _material(name, path):
+        material = cmds.shadingNode("lambert", asShader=True, name=name)
+        group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=name + "SG")
+        cmds.connectAttr(f"{material}.outColor", f"{group}.surfaceShader")
+        node = cmds.shadingNode("file", asTexture=True, name=name + "_file")
+        place = cmds.shadingNode("place2dTexture", asUtility=True, name=name + "_place")
+        cmds.connectAttr(f"{place}.outUV", f"{node}.uvCoord")
+        cmds.connectAttr(f"{place}.outUvFilterSize", f"{node}.uvFilterSize")
+        cmds.setAttr(f"{node}.fileTextureName", path, type="string")
+        cmds.connectAttr(f"{node}.outColor", f"{material}.color")
+        return node, place, group
+
+    def test_the_selected_mesh_is_the_part_and_the_other_readers_the_rest(self):
+        cmds.select(self.left)
+        part, rest = UvUtils.get_texture_footprint(self.source)
+        self.assertEqual((part.shape, rest.shape), ((8, 3, 2), (8, 3, 2)), "four quads each, as triangles")
+        self.assertLessEqual(float(part[..., 0].max()), 0.5 + 1e-6)
+        self.assertGreaterEqual(float(rest[..., 0].min()), 0.5 - 1e-6, "the crate reads another map: never counted")
+        self.assertEqual(self.editor.readers(self.source), [self.file])
+
+    def test_selected_faces_are_the_part_and_their_meshs_other_faces_the_rest(self):
+        cmds.select(f"{self.left}.f[0]")
+        part, rest = UvUtils.get_texture_footprint(self.source)
+        self.assertEqual((len(part), len(rest)), (2, 14), "one quad; the mesh's other three and the other mesh's four")
+        whole = UvUtils.get_uv_triangles(self.left)
+        self.assertTrue((part == whole[:2]).all())
+        self.assertTrue((UvUtils.get_uv_triangles(self.left, faces=[0]) == whole[:2]).all())
+        self.assertEqual(len(UvUtils.get_uv_triangles(self.left, faces=[])), 0, "no face named is none, not all")
+        cmds.select(clear=True)
+        named, _rest = UvUtils.get_texture_footprint(self.source, faces=[f"{self.right}.f[0:1]"])
+        self.assertEqual(len(named), 4, "faces named in code, with nothing selected")
+        self.assertGreaterEqual(float(named[..., 0].min()), 0.5 - 1e-6)
+
+    def test_a_group_is_the_meshes_under_it_and_points_the_faces_they_hold(self):
+        """A selected group stands for its meshes, as in Maya's own tools. Points or edges select the faces they
+        hold whole, which is what Blender counts as a selected face: the two hosts limit to the same faces."""
+        group = cmds.group(self.left, name="fp_group")
+        cmds.select(group)
+        part, rest = UvUtils.get_texture_footprint(self.source)
+        self.assertEqual((len(part), len(rest)), (8, 8), "the mesh under the group; the other mesh is the rest")
+        cmds.select(f"{self.left}.vtx[0:1]", f"{self.left}.vtx[3:4]")  # the four corners of face 0
+        self.assertEqual(len(UvUtils.get_texture_footprint(self.source)[0]), 2, "the one face those points hold")
+        cmds.select(f"{self.left}.vtx[4]")  # the middle point: it touches all four faces and holds none
+        self.assertEqual(len(UvUtils.get_texture_footprint(self.source)[0]), 0)
+
+    def test_only_the_faces_wearing_the_material_read_the_map(self):
+        cmds.sets(f"{self.left}.f[2:3]", edit=True, forceElement="initialShadingGroup")
+        cmds.select(self.left)
+        part, rest = UvUtils.get_texture_footprint(self.source)
+        self.assertEqual((len(part), len(rest)), (4, 8), "two of its quads wear another material")
+
+    def test_a_selection_that_reads_another_map_has_no_part_of_this_one(self):
+        cmds.select(self.crate)
+        part, rest = UvUtils.get_texture_footprint(self.source)
+        self.assertEqual((part.shape, len(rest)), ((0, 3, 2), 16))
+        cmds.select(clear=True)
+        self.assertEqual(UvUtils.get_texture_footprint(self.source)[0].shape, (0, 3, 2), "nothing selected")
+        cmds.select("fp_tools", cmds.camera()[0])
+        self.assertEqual(len(UvUtils.get_texture_footprint(self.source)[0]), 0, "a material and a camera: no face")
+        none, rest = UvUtils.get_texture_footprint(self.tmp_root + "/unread.png")
+        self.assertEqual((len(none), len(rest)), (0, 0), "a map no node reads")
+
+    def test_a_map_its_faces_do_not_read_one_to_one_is_refused(self):
+        """A repeated or offset placement, or a tiled set, reads a texel from more than one place in the layout:
+        the faces' UVs no longer say which texels are theirs."""
+        cmds.select(self.left)
+        cmds.setAttr(f"{self.place}.repeatU", 2)
+        with self.assertRaises(ValueError):
+            UvUtils.get_texture_footprint(self.source)
+        cmds.setAttr(f"{self.place}.repeatU", 1)
+        cmds.setAttr(f"{self.place}.offsetV", 0.25)
+        with self.assertRaises(ValueError):
+            UvUtils.get_texture_footprint(self.source)
+        cmds.setAttr(f"{self.place}.offsetV", 0)
+        self.assertEqual(len(UvUtils.get_texture_footprint(self.source)[0]), 8, "plain again")
+        cmds.setAttr(f"{self.file}.uvTilingMode", 3)
+        with self.assertRaises(ValueError):
+            UvUtils.get_texture_footprint(self.source)
+
+    def test_the_footprint_is_the_selected_meshs_texels_of_the_map(self):
+        """End to end with the engine that masks by it: V runs up in the layout and down in the file."""
+        cmds.polyEditUV(f"{self.left}.map[*]", pivotU=0, pivotV=0, scaleU=1, scaleV=0.5)  # the lower left quarter
+        cmds.select(self.left)
+        part, rest = UvUtils.get_texture_footprint(self.source)
+        mask = ptk.ImgUtils.uv_region_mask(part, 8, rest, padding=0)
+        expected = np.zeros((8, 8), dtype=bool)
+        expected[4:, :4] = True
+        self.assertTrue(np.array_equal(mask, expected), mask.astype(int).tolist())
+        grown = ptk.ImgUtils.uv_region_mask(part, 8, rest, padding=2)
+        self.assertTrue(grown[3, :3].all() and not grown[:, 4:].any(), "padding where no face is, none of the other mesh")
+        self.assertFalse(grown[3, 3], "a texel as near the other mesh as this one is left as it is")
+
+    def test_the_uv_set_the_map_is_linked_to_is_the_one_read(self):
+        shape = cmds.listRelatives(self.left, shapes=True, fullPath=True)[0]
+        cmds.polyUVSet(shape, copy=True, uvSet="map1", newUVSet="alt")
+        cmds.polyUVSet(shape, currentUVSet=True, uvSet="alt")
+        cmds.polyEditUV(f"{self.left}.map[*]", uValue=0, vValue=0.25, relative=True)
+        cmds.select(self.left)
+        self.assertLessEqual(
+            float(UvUtils.get_texture_footprint(self.source)[0][..., 1].max()), 1.0 + 1e-6,
+            "a texture with no link reads the mesh's first set, whichever is current",
+        )
+        cmds.uvLink(make=True, uvSet=f"{shape}.uvSet[1].uvSetName", texture=self.file)
+        self.assertAlmostEqual(float(UvUtils.get_texture_footprint(self.source)[0][..., 1].max()), 1.25, places=5)
+
+
 if __name__ == "__main__":
     unittest.main()

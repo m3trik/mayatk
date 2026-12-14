@@ -403,21 +403,21 @@ class _TextureTasksMixin(_TaskDataMixin):
         self._log_healed_lightmaps(LightmapRecords.heal_lightmap_paths(objects))
 
     def convert_textures(self, template) -> None:
-        """Convert the export materials' textures to *template* via the Map Updater.
+        """Convert the export materials' textures to *template* via the Material Converter.
 
         The task half of the Texture Template combobox (``cmb005``) -- the check
         half is :meth:`check_material_compatibility`, and ``b000`` folds the one
         selection into both, so there is a single definition to manage.
         Delegates wholesale to
-        :meth:`mayatk.mat_utils.mat_updater.MatUpdater.update_materials` with
-        the template as its workflow config -- exactly the conversion the Map
-        Updater panel runs, scoped to the export materials.
+        :meth:`mayatk.mat_utils.mat_converter.MatConverter.convert_materials` with
+        the template as its workflow config -- exactly the conversion the Material
+        Converter panel runs, scoped to the export materials.
 
         **Non-destructive by default** (``run.texture_write_back`` unset -- the
         Texture Output combo at "Export Copies"): the export materials'
         upstream wiring is snapshotted verbatim
         (:meth:`~mayatk.mat_utils.mat_snapshot.MatSnapshot.capture_network`),
-        the Map Updater runs in its copy mode into this run's staging dir
+        the Material Converter runs in its copy mode into this run's staging dir
         (:meth:`_texture_staging_dir`, as ``optimize_textures`` stages), the
         write reads the rewired graph, and ONE deferred restore puts the
         original network back (new nodes gone, stale connections broken,
@@ -429,7 +429,7 @@ class _TextureTasksMixin(_TaskDataMixin):
         touched in this mode.
 
         **Write-back mode** (Texture Output at "Scene Files (In Place)"): the
-        Map Updater's plain in-place migration -- the rewiring persists,
+        Material Converter's plain in-place migration -- the rewiring persists,
         converted maps land beside their sources, and the rewired paths are
         relativized here if ``convert_to_relative_paths`` is on (this task
         now runs after it, so the staged mode's absolute paths are never
@@ -444,7 +444,7 @@ class _TextureTasksMixin(_TaskDataMixin):
 
         if not template:
             return None
-        from mayatk.mat_utils.mat_updater import MatUpdater
+        from mayatk.mat_utils.mat_converter import MatConverter
         from mayatk.mat_utils.mat_snapshot import MatSnapshot
 
         materials = self._get_all_materials()
@@ -494,7 +494,7 @@ class _TextureTasksMixin(_TaskDataMixin):
         # masks this conversion could not bring to the template fail the
         # export cleanly, with the residuals named and this error above them.
         try:
-            MatUpdater.update_materials(materials=materials, config=config)
+            MatConverter.convert_materials(materials=materials, config=config)
         except Exception:  # noqa: BLE001 — the paired check is the gate
             self.logger.error(
                 f"Texture conversion to {template!r} failed; "

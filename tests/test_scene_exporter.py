@@ -7347,18 +7347,18 @@ class TestTexturePathPipeline(MayaTkTestCase):
         self.assertEqual(msgs, [])
 
     def test_convert_textures_updates_export_materials_to_the_template(self):
-        """The task half: delegates to MatUpdater with the template as config,
+        """The task half: delegates to MatConverter with the template as config,
         scoped to the export materials, and invalidates the material caches so
-        the post-conversion check reads fresh state. Patched at MatUpdater --
+        the post-conversion check reads fresh state. Patched at MatConverter --
         the conversion engine has its own suite; this pins the delegation, the
         no-template no-op, and the cache invalidation."""
-        from mayatk.mat_utils import mat_updater
+        from mayatk.mat_utils import mat_converter
 
         self._textured_shader("sourceimages/probe_ct.png", name="probeCtMat")
         self.tm.objects = [self.cube_long]
-        with patch.object(mat_updater.MatUpdater, "update_materials") as updater:
+        with patch.object(mat_converter.MatConverter, "convert_materials") as converter:
             self.tm.convert_textures(None)
-            updater.assert_not_called()  # 'As Authored' must not touch anything
+            converter.assert_not_called()  # 'As Authored' must not touch anything
 
             self.assertTrue(self.tm._get_all_materials())  # prime the cache
             self.assertIsNotNone(self.tm._cached_materials)
@@ -7366,8 +7366,8 @@ class TestTexturePathPipeline(MayaTkTestCase):
                 texture_write_back=True
             )  # in-place migration
             self.tm.convert_textures("glTF 2.0")
-            updater.assert_called_once()
-            kwargs = updater.call_args.kwargs
+            converter.assert_called_once()
+            kwargs = converter.call_args.kwargs
             self.assertEqual(kwargs.get("config"), "glTF 2.0")
             self.assertTrue(kwargs.get("materials"), "export materials must be passed")
             self.assertNotIn(
@@ -7381,7 +7381,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
         )
 
     def test_convert_textures_stages_and_restores_the_network_by_default(self):
-        """Texture Output at "Export Copies": the Map Updater runs in COPY mode
+        """Texture Output at "Export Copies": the Material Converter runs in COPY mode
         into this run's staging dir (sources never moved), and the deferred
         restore reverses the rewrite verbatim -- the file node the conversion
         added is gone, the original connection is back, and a temp staging
@@ -7389,7 +7389,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
 
         Added: 2026-08-16
         """
-        from mayatk.mat_utils import mat_updater
+        from mayatk.mat_utils import mat_converter
 
         tex = os.path.join(self.ws_src, "probe_stage.png").replace("\\", "/")
         with open(tex, "w") as f:
@@ -7426,7 +7426,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
             return {}
 
         with patch.object(
-            mat_updater.MatUpdater, "update_materials", side_effect=_fake_rewire
+            mat_converter.MatConverter, "convert_materials", side_effect=_fake_rewire
         ):
             self.tm.convert_textures("glTF 2.0")
 
@@ -7450,15 +7450,15 @@ class TestTexturePathPipeline(MayaTkTestCase):
         self.assertFalse(os.path.exists(staging), "temp staging must be removed")
 
     def test_convert_textures_failure_defers_to_the_check(self):
-        """A MatUpdater exception must not abort the export pipeline.
+        """A MatConverter exception must not abort the export pipeline.
 
         TaskFactory re-raises task exceptions, so unguarded, one unreadable
         texture kills the whole export with a traceback -- while the designed
         failure path is the paired check, which validates the actual post-task
         state and fails cleanly with the residuals named. The guard is what
-        makes the check's own message ("see the Map Updater log above") true.
+        makes the check's own message ("see the Material Converter log above") true.
         """
-        from mayatk.mat_utils import mat_updater
+        from mayatk.mat_utils import mat_converter
 
         self._textured_shader("sourceimages/probe_cf.png", name="probeCfMat")
         self.tm.objects = [self.cube_long]
@@ -7477,7 +7477,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
             raise RuntimeError("unreadable texture")
 
         with patch.object(
-            mat_updater.MatUpdater, "update_materials", side_effect=_half_done_then_boom
+            mat_converter.MatConverter, "convert_materials", side_effect=_half_done_then_boom
         ):
             self.tm.convert_textures("glTF 2.0")  # must not raise
         self.assertIsNone(
@@ -7503,7 +7503,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
         Added: 2026-09-13
         """
         import re
-        from mayatk.mat_utils import mat_updater
+        from mayatk.mat_utils import mat_converter
 
         tex = os.path.join(self.ws_src, "pipe_big.png")
         with open(tex, "wb") as f:
@@ -7544,7 +7544,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
         # of the assertion; running it twice is a no-op).
         self.addCleanup(self.tm.run_deferred_restores)
         with patch.object(
-            mat_updater.MatUpdater, "update_materials", side_effect=_fake_rewire
+            mat_converter.MatConverter, "convert_materials", side_effect=_fake_rewire
         ):
             self.tm.convert_textures("glTF 2.0")
         self.assertNotEqual(seen["new"], file_node)
@@ -8882,6 +8882,11 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
         self.exporter = SceneExporter()
         self.out = tempfile.mkdtemp(prefix="unconfigured_fbx_")
         self.addCleanup(shutil.rmtree, self.out, ignore_errors=True)
+        # The shipped default preset is written into, and read from, a folder
+        # of this test's: never a person's edited copy.
+        self.presets = tempfile.mkdtemp(prefix="unconfigured_fbx_presets_")
+        self.addCleanup(shutil.rmtree, self.presets, ignore_errors=True)
+        self.exporter._get_preset_dir = lambda: self.presets
 
     def _keyed_export_set(self, name):
         """A group whose CHILD carries keys — the shape of a real export set."""
@@ -8977,7 +8982,10 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
         """
         from mayatk.env_utils.webxr_preview import WebXrPreview
 
-        options = self.exporter._default_fbx_options(glb_deliverable=True)
+        options = {
+            **dict.fromkeys(SceneExporter._DEFAULT_PRESET_SWITCHES.values(), True),
+            **SceneExporter._GLB_REQUIRED_FBX_OPTIONS,
+        }
         self.assertEqual(
             options,
             {
@@ -9002,14 +9010,8 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
         from mayatk.env_utils.scene_exporter.task_manager import TaskManager
 
         cube = cmds.polyCube(name="fbx_glb_probe")[0]
-        seen = {}
-
-        def _record(glb_deliverable):
-            seen["glb"] = glb_deliverable
-            return {}
-
         with (
-            patch.object(SceneExporter, "_default_fbx_options", side_effect=_record),
+            patch.object(SceneExporter, "_pin_glb_requirements") as pinned,
             patch.object(TaskManager, "run_tasks", return_value=False),
         ):
             self.exporter.perform_export(
@@ -9017,39 +9019,95 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
                 objects=[cube],
                 tasks={"output_format": "fbx_glb", "smart_bake": False},
             )
-        self.assertIs(seen.get("glb"), True)
+        pinned.assert_called_once()
 
     def test_an_fbx_run_embeds_its_media_and_keeps_its_content_choices(self):
         """An FBX deliverable carries its maps -- nothing ships beside it (the
         user's rule, 2026-10-05) -- and its cameras and lights are content
-        the writer's own value decides."""
-        options = self.exporter._default_fbx_options(glb_deliverable=False)
-        self.assertIs(options["FBXExportEmbeddedTextures"], True)
-        self.assertIs(options["FBXExportInstances"], True)
-        self.assertNotIn("FBXExportCameras", options)
-        self.assertNotIn("FBXExportLights", options)
+        the preset decides: the shipped default leaves them at the plug-in's
+        factory value (on), and turns on no tangents, a GLB's requirement."""
+        import maya.mel as mel
 
-    def test_the_pins_survive_a_poisoned_session(self):
+        mel.eval("FBXExportTangents -v true")  # what a GLB run before it left
+        self.exporter._load_run_preset(glb_deliverable=False)
+        self.assertTrue(mel.eval("FBXExportEmbeddedTextures -q"))
+        self.assertTrue(mel.eval("FBXExportInstances -q"))
+        self.assertTrue(mel.eval("FBXExportCameras -q"))
+        self.assertTrue(mel.eval("FBXExportLights -q"))
+        self.assertFalse(mel.eval("FBXExportTangents -q"))
+
+    def test_the_default_preset_survives_a_poisoned_session(self):
         """The end-to-end property: whatever ran before, the live plugin state
-        after this call is the pinned one."""
+        after a run with no preset chosen is the shipped default's."""
         import maya.mel as mel
 
         mel.eval("FBXExportInstances -v false")  # what a prior bridge leaves
         mel.eval("FBXExportSmoothingGroups -v false")
-        self.exporter._apply_default_fbx_options(glb_deliverable=True)
+        mel.eval("FBXExportUpAxis z")
+        self.exporter._load_run_preset(glb_deliverable=True)
         self.assertTrue(mel.eval("FBXExportInstances -q"))
         self.assertTrue(mel.eval("FBXExportSmoothingGroups -q"))
         self.assertTrue(mel.eval("FBXExportEmbeddedTextures -q"))
+        self.assertEqual(mel.eval("FBXExportUpAxis -q"), "y")
+
+    def test_a_runs_preset_puts_back_the_unit_an_earlier_export_chose(self):
+        """Bug: a preset load leaves the unit an earlier export chose, as the
+        plug-in's reset does (``FbxUtils.FACTORY_UNIT_OPTIONS``), so a run
+        after an export in meters still stated meters and scaled every root
+        node by 0.01. The run's load goes through ``FbxUtils.load_preset``,
+        which states the factory unit where the preset's is Automatic.
+        Fixed: 2026-12-12"""
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        cube = cmds.polyCube(name="unit_cube")[0]
+        FbxUtils.load_plugin()
+        FbxUtils.set_fbx_options(
+            {"FBXExportSmoothingGroups": True, "FBXExportConvertUnitString": "m"}
+        )
+        kept = FbxUtils.export(os.path.join(self.out, "kept.fbx"), objects=[cube])
+        self.assertEqual(ptk.FbxFile.load(kept).meters_per_unit(), 1.0)
+        self.exporter._load_run_preset(glb_deliverable=False)
+        run = FbxUtils.export(os.path.join(self.out, "run.fbx"), objects=[cube])
+        self.assertEqual(ptk.FbxFile.load(run).meters_per_unit(), 0.01)
 
     def test_a_glb_runs_fbx_keeps_its_lights_whatever_a_prior_writer_left(self):
         """A GLB run's FBX is the delivered FBX of an FBX + GLB run, which
-        keeps its native lights: the reset leaves the writer's factory value
-        (on), whatever a hand-off before it pinned. Added: 2026-12-05"""
+        keeps its native lights: the default preset states the writer's
+        factory value (on), whatever a hand-off before it pinned.
+        Added: 2026-12-05"""
         import maya.mel as mel
 
         mel.eval("FBXExportLights -v false")  # what the hand-off mixin pins
-        self.exporter._apply_default_fbx_options(glb_deliverable=True)
+        self.exporter._load_run_preset(glb_deliverable=True)
         self.assertTrue(mel.eval("FBXExportLights -q"))
+
+    def test_a_glb_over_the_default_preset_says_what_it_turned_on(self):
+        """What a GLB requires is a logged override over the default preset
+        as over any other: the preset's file says tangents off."""
+        import maya.mel as mel
+
+        with self.assertLogs(self.exporter.logger, level="INFO") as logs:
+            self.exporter._load_run_preset(glb_deliverable=True)
+        self.assertTrue(mel.eval("FBXExportTangents -q"))
+        self.assertIn("FBXExportTangents turned on", "\n".join(logs.output))
+
+    def test_a_run_with_no_preset_folder_starts_from_the_factory_options(self):
+        """Where no default preset can be written (Maya's user app directory
+        is unknown), the run still starts from the plug-in's factory options
+        with the default's switches on, never the session's, and says so."""
+        import maya.mel as mel
+
+        self.exporter._get_preset_dir = lambda: None
+        mel.eval("FBXExportInstances -v false")
+        mel.eval("FBXExportLights -v false")
+        with self.assertLogs(self.exporter.logger, level="WARNING") as logs:
+            self.exporter._load_run_preset(glb_deliverable=False)
+        self.assertIsNone(self.exporter.preset_file)
+        self.assertTrue(mel.eval("FBXExportInstances -q"))
+        self.assertTrue(mel.eval("FBXExportSmoothingGroups -q"))
+        self.assertTrue(mel.eval("FBXExportEmbeddedTextures -q"))
+        self.assertTrue(mel.eval("FBXExportLights -q"))
+        self.assertIn("game_asset", "\n".join(logs.output))
 
     def test_an_animated_export_that_will_carry_no_animation_says_so(self):
         """The half ``apply_takes`` cannot own: no shots, or the takes task off.
@@ -9133,10 +9191,11 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
         self.assertEqual(mel.eval("FBXExportBakeComplexStart -q"), 12)
         self.assertEqual(mel.eval("FBXExportBakeComplexEnd -q"), 98)
 
-    def test_a_named_preset_is_never_overridden(self):
-        """The preset IS the user's configuration. A preset that deliberately
-        disables instancing must not be silently corrected. (What a GLB itself
-        requires is the one exception -- see
+    def test_a_run_loads_its_preset_or_the_shipped_default(self):
+        """The preset IS the user's configuration, and with none chosen the
+        run loads the shipped default (``game_asset``), a preset like any
+        other: listed, edited in the plug-in's editor, never values held in
+        code. (What a GLB itself requires is the one exception -- see
         ``test_a_preset_cannot_strip_what_a_glb_requires``.)
 
         ``run_tasks`` is stubbed to fail so the run stops immediately after the
@@ -9152,7 +9211,6 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
 
         def _run(preset_file=None):
             with (
-                patch.object(SceneExporter, "_apply_default_fbx_options") as pinned,
                 patch.object(SceneExporter, "load_fbx_export_preset") as loaded,
                 patch.object(TaskManager, "run_tasks", return_value=False),
             ):
@@ -9162,16 +9220,13 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
                     preset_file=preset_file,
                     tasks={"output_format": "glb", "smart_bake": False},
                 )
-            return pinned.called, loaded.called
+            return [call.args[0] for call in loaded.call_args_list]
 
-        self.assertEqual(
-            _run(preset_file=None), (True, False), "no preset must pin the defaults"
-        )
-        self.assertEqual(
-            _run(preset_file=preset),
-            (False, True),
-            "a preset must replace the default pins",
-        )
+        default = self.exporter.default_fbx_preset()
+        self.assertEqual(os.path.basename(default), "game_asset.fbxexportpreset")
+        self.assertTrue(os.path.isfile(default))
+        self.assertEqual(_run(preset_file=None), [default])
+        self.assertEqual(_run(preset_file=preset), [preset])
 
     def test_a_preset_cannot_strip_what_a_glb_requires(self):
         """A preset owns content choices, never the GLB's own requirements.
@@ -9754,7 +9809,55 @@ class TestPresetDirectoryScan(QuickTestCase):
 
     def test_presets_lists_files_in_the_directory(self):
         self._write_preset("alpha")
-        self.assertEqual(sorted(self.exporter.presets), ["None", "alpha"])
+        self.assertEqual(list(self.exporter.presets), ["game_asset", "alpha"])
+
+    def _default_preset_path(self):
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        return os.path.join(
+            self.preset_dir,
+            "FBX",
+            "Presets",
+            FbxUtils.export_preset_subdir(),
+            "game_asset.fbxexportpreset",
+        )
+
+    def test_the_default_preset_is_written_where_the_plug_ins_editor_lists_it(self):
+        """What a run with no preset chosen loads is a file: the plug-in's
+        factory preset with Preserve Instances, Smoothing Groups and Embed
+        Media on, in the folder the plug-in's own editor lists."""
+        presets = self.exporter.presets
+        self.assertEqual(list(presets), ["game_asset"])
+        written = presets["game_asset"]
+        self.assertEqual(
+            os.path.normpath(written), os.path.normpath(self._default_preset_path())
+        )
+        summary = self.exporter.fbx_preset_summary(written)
+        self.assertIn("Preserve Instances: on", summary)
+        self.assertIn("Smoothing Groups: on", summary)
+        with open(written, encoding="utf-8") as f:
+            self.assertRegex(f.read(), r'<EmbedTexture\b[^>]*\bv="1"')
+        self.assertEqual(self.exporter.default_fbx_preset(), written)
+
+    def test_a_persons_own_default_preset_is_left_as_it_is(self):
+        """A preset of the default's name anywhere in the scan is theirs:
+        nothing is written beside it."""
+        mine = self._write_preset("game_asset")
+        self.assertEqual(
+            os.path.normpath(self.exporter.presets["game_asset"]),
+            os.path.normpath(mine),
+        )
+        with open(mine, "rb") as f:
+            self.assertEqual(f.read(), b"; fbx preset\n")
+        self.assertFalse(os.path.exists(self._default_preset_path()))
+
+    def test_an_edited_default_preset_is_not_written_again(self):
+        written = self.exporter.presets["game_asset"]
+        with open(written, "ab") as f:
+            f.write(b"<!-- edited -->")
+        self.exporter.refresh_fbx_presets()
+        with open(written, "rb") as f:
+            self.assertTrue(f.read().endswith(b"<!-- edited -->"))
 
     def test_a_presets_summary_reads_its_file_in_the_dialogs_words(self):
         """The panel's FBX Preset tooltip lists what the chosen preset decides
@@ -9914,13 +10017,14 @@ class TestPresetDirectoryScan(QuickTestCase):
         self.assertNotIn("beta", self.exporter.presets)
         self.assertIn("alpha", self.exporter.presets)
 
-    def test_missing_directory_yields_only_none(self):
+    def test_a_missing_directory_lists_nothing(self):
         """A directory that has gone away must not keep serving its old scan."""
         self._write_preset("alpha")
         self.assertIn("alpha", self.exporter.presets)
 
         shutil.rmtree(self.preset_dir)
-        self.assertEqual(list(self.exporter.presets), ["None"])
+        self.assertEqual(list(self.exporter.presets), [])
+        self.assertIsNone(self.exporter.default_fbx_preset())
 
     def test_refresh_rescans_regardless_of_the_mtime(self):
         """``refresh_fbx_presets`` -- the panel's refresh button. Its whole job is

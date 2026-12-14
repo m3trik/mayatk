@@ -1,9 +1,9 @@
 # !/usr/bin/python
 # coding=utf-8
 """
-Workflow / integration tests for mayatk.mat_utils.mat_updater
+Workflow / integration tests for mayatk.mat_utils.mat_converter
 
-Covers gaps not exercised by test_material_updater.py:
+Covers gaps not exercised by test_material_converter.py:
 - aiStandardSurface and multi-material flows
 - one set for materials that read the same files
 - IGNORED_ENV_SETS filtering
@@ -29,7 +29,7 @@ from unittest.mock import patch
 import maya.cmds as cmds
 
 from base_test import MayaTkTestCase
-from mayatk.mat_utils.mat_updater import MatUpdater
+from mayatk.mat_utils.mat_converter import MatConverter
 
 
 # ---------------------------------------------------------------------------
@@ -99,7 +99,7 @@ class TestRunFactorySkip(MayaTkTestCase):
             "resize": False,
             "pack": False,
         }
-        results = MatUpdater.update_materials(
+        results = MatConverter.convert_materials(
             materials=[self.mat], config=config, verbose=False
         )
         mock_prepare.assert_not_called()
@@ -114,18 +114,18 @@ class TestEmptyMaterials(MayaTkTestCase):
 
     def test_no_supported_materials(self):
         # Scene has nothing supported -> early return
-        results = MatUpdater.update_materials(materials=[], verbose=False)
+        results = MatConverter.convert_materials(materials=[], verbose=False)
         self.assertEqual(results, {})
 
     def test_materials_none_no_supported_in_scene(self):
         # Only an unsupported lambert exists
         cmds.shadingNode("lambert", asShader=True, name="lam_only")
-        results = MatUpdater.update_materials(materials=None, verbose=False)
+        results = MatConverter.convert_materials(materials=None, verbose=False)
         self.assertEqual(results, {})
 
 
 class TestPrepareMapsErrorPaths(MayaTkTestCase):
-    """Errors from MapFactory.prepare_maps must not crash update_materials."""
+    """Errors from MapFactory.prepare_maps must not crash convert_materials."""
 
     def setUp(self):
         super().setUp()
@@ -146,7 +146,7 @@ class TestPrepareMapsErrorPaths(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps", side_effect=RuntimeError("boom"))
     def test_an_error_is_swallowed(self, _mock):
         # Should not raise; results should still be a dict (empty body is fine)
-        results = MatUpdater.update_materials(materials=[self.mat], verbose=False)
+        results = MatConverter.convert_materials(materials=[self.mat], verbose=False)
         self.assertIsInstance(results, dict)
 
 
@@ -171,13 +171,13 @@ class TestEnvInfoRaises(MayaTkTestCase):
 
     @patch("pythontk.MapFactory.prepare_maps")
     @patch(
-        "mayatk.mat_utils.mat_updater.EnvUtils.get_env_info",
+        "mayatk.mat_utils.mat_converter.EnvUtils.get_env_info",
         side_effect=RuntimeError("no project"),
     )
     def test_env_info_raise_does_not_crash(self, _env, mock_prepare):
         mock_prepare.side_effect = _made(self.tex)
         # Relative path triggers the env_info lookup, which raises
-        results = MatUpdater.update_materials(
+        results = MatConverter.convert_materials(
             materials=[self.mat],
             config={"move_to_folder": "RelativeOnly", "dry_run": True},
             verbose=False,
@@ -215,7 +215,7 @@ class TestOneSetForTheSameFiles(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps")
     def test_the_factory_is_handed_the_files_once(self, mock_prepare):
         mock_prepare.side_effect = _made(self.tex)
-        results = MatUpdater.update_materials(
+        results = MatConverter.convert_materials(
             materials=[self.mat_a, self.mat_b], config={"convert": True}, verbose=False
         )
         self.assertEqual(mock_prepare.call_count, 1)
@@ -252,7 +252,7 @@ class TestIgnoredEnvSets(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps")
     def test_an_environment_map_is_not_converted(self, mock_prepare):
         mock_prepare.side_effect = _made(self.color)
-        results = MatUpdater.update_materials(
+        results = MatConverter.convert_materials(
             materials=[self.mat], config={"convert": True}, verbose=False
         )
         ((files,),) = [mock_prepare.call_args.args[0].values()]
@@ -289,7 +289,7 @@ class TestAMaterialIsOneSet(MayaTkTestCase):
     @patch("pythontk.MapFactory.prepare_maps")
     def test_two_base_names_are_handed_over_together(self, mock_prepare):
         mock_prepare.side_effect = _made(self.f1, self.f2)
-        results = MatUpdater.update_materials(
+        results = MatConverter.convert_materials(
             materials=[self.mat], config={"convert": True}, verbose=False
         )
         ((files,),) = [mock_prepare.call_args.args[0].values()]
@@ -340,7 +340,7 @@ class TestTransferModes(MayaTkTestCase):
         mock_move.return_value = os.path.join(self.out_dir, "color_GENERATED.png")
         mock_copy.return_value = os.path.join(self.out_dir, "color.png")
 
-        MatUpdater.update_materials(
+        MatConverter.convert_materials(
             materials=[self.mat],
             config={"move_to_folder": self.out_dir, "transfer_mode": "copy"},
             verbose=False,
@@ -360,7 +360,7 @@ class TestTransferModes(MayaTkTestCase):
         mock_prepare.side_effect = _made(self.src, self.gen)
         mock_move.side_effect = lambda path, folder, new_name: os.path.join(folder, new_name)
 
-        MatUpdater.update_materials(
+        MatConverter.convert_materials(
             materials=[self.mat],
             config={"move_to_folder": self.out_dir, "transfer_mode": "move"},
             verbose=False,
@@ -404,7 +404,7 @@ class TestGloballyMovedDedup(MayaTkTestCase):
         mock_prepare.side_effect = _made(self.shared)
         mock_move.return_value = os.path.join(self.out_dir, "shared_BaseColor.png")
 
-        MatUpdater.update_materials(
+        MatConverter.convert_materials(
             materials=[self.mat_a, self.mat_b],
             config={"move_to_folder": self.out_dir, "transfer_mode": "move"},
             verbose=False,
@@ -448,7 +448,7 @@ class TestMayaLocationFilter(MayaTkTestCase):
         mock_prepare.side_effect = _made(self.user_tex, sys_tex)
         mock_move.return_value = os.path.join(self.out_dir, "user.png")
 
-        MatUpdater.update_materials(
+        MatConverter.convert_materials(
             materials=[self.mat],
             config={"move_to_folder": self.out_dir, "transfer_mode": "move"},
             verbose=False,
@@ -484,7 +484,7 @@ class TestMoveFailureFallback(MayaTkTestCase):
     @patch("pythontk.FileUtils.move_file", side_effect=OSError("permission denied"))
     def test_move_failure_does_not_raise(self, _mock_move, mock_prepare):
         mock_prepare.side_effect = _made(self.tex)
-        results = MatUpdater.update_materials(
+        results = MatConverter.convert_materials(
             materials=[self.mat],
             config={"move_to_folder": self.out_dir, "transfer_mode": "move"},
             verbose=False,
@@ -517,7 +517,7 @@ class TestDisconnectAssociatedAttributes(MayaTkTestCase):
         cmds.setAttr(f"{fn}.fileTextureName", self.tex, type="string")
         cmds.connectAttr(f"{fn}.outColor", f"{mat}.baseColor")
         # Should be a no-op; connection survives
-        MatUpdater.disconnect_associated_attributes(
+        MatConverter.disconnect_associated_attributes(
             mat, [self.tex], config={"dry_run": True}
         )
         conns = cmds.listConnections(f"{mat}.baseColor", source=True) or []
@@ -529,7 +529,7 @@ class TestDisconnectAssociatedAttributes(MayaTkTestCase):
         cmds.setAttr(f"{fn}.fileTextureName", self.tex, type="string")
         cmds.connectAttr(f"{fn}.outColor", f"{mat}.baseColor")
 
-        MatUpdater.disconnect_associated_attributes(mat, [self.tex])
+        MatConverter.disconnect_associated_attributes(mat, [self.tex])
         conns = cmds.listConnections(f"{mat}.baseColor", source=True) or []
         self.assertEqual(conns, [], "baseColor should be disconnected")
 
@@ -556,7 +556,7 @@ class TestDisconnectAssociatedAttributes(MayaTkTestCase):
         except Exception:
             self.skipTest("Could not connect to TEX_color_map directly")
 
-        MatUpdater.disconnect_associated_attributes(mat, [self.tex])
+        MatConverter.disconnect_associated_attributes(mat, [self.tex])
         conns = cmds.listConnections(f"{mat}.TEX_color_map", source=True) or []
         self.assertEqual(conns, [], "TEX_color_map should be disconnected")
 
@@ -568,7 +568,7 @@ class TestDisconnectAssociatedAttributes(MayaTkTestCase):
 
         # Pass a path that does NOT match the file node's path
         unrelated = os.path.join(self.tmp, "OTHER.png").replace("\\", "/")
-        MatUpdater.disconnect_associated_attributes(mat, [unrelated])
+        MatConverter.disconnect_associated_attributes(mat, [unrelated])
         conns = cmds.listConnections(f"{mat}.baseColor", source=True) or []
         self.assertIn(fn, conns, "Unrelated path must not trigger disconnection")
 
@@ -588,7 +588,7 @@ class TestDisconnectAssociatedAttributes(MayaTkTestCase):
         for child in children:  # sanity: setup actually connected the children
             self.assertTrue(cmds.isConnected(f"{fn}.outColorG", f"{mat}.{child}"))
 
-        MatUpdater.disconnect_associated_attributes(mat, [self.tex])
+        MatConverter.disconnect_associated_attributes(mat, [self.tex])
 
         for child in children:
             self.assertFalse(
@@ -608,7 +608,7 @@ class TestDisconnectAssociatedAttributes(MayaTkTestCase):
         for child in children:
             cmds.connectAttr(f"{rev}.outputX", f"{mat}.{child}", force=True)
 
-        MatUpdater.disconnect_associated_attributes(mat, [self.tex])
+        MatConverter.disconnect_associated_attributes(mat, [self.tex])
 
         for child in children:
             self.assertFalse(
@@ -648,27 +648,27 @@ class TestUpdateNetwork(MayaTkTestCase):
             lambda textures, *a, **kw: (textures, [], [])
         )
 
-    @patch("mayatk.mat_utils.mat_updater.GameShader")
+    @patch("mayatk.mat_utils.mat_converter.GameShader")
     @patch("pythontk.MapFactory.filter_redundant_maps")
     def test_filter_redundant_maps_called(self, mock_filter, mock_gs):
         self._passthrough_opacity(mock_gs)
-        MatUpdater.update_network(self.mat, [self.color], {"dry_run": True})
+        MatConverter.update_network(self.mat, [self.color], {"dry_run": True})
         self.assertTrue(
             mock_filter.called,
             "filter_redundant_maps should be invoked on the inventory",
         )
 
-    @patch("mayatk.mat_utils.mat_updater.GameShader")
+    @patch("mayatk.mat_utils.mat_converter.GameShader")
     def test_connection_error_swallowed(self, mock_gs_cls):
         self._passthrough_opacity(mock_gs_cls)
         instance = mock_gs_cls.return_value
         instance.connect_standard_surface_nodes.side_effect = RuntimeError("nope")
         # Should not raise
-        result = MatUpdater.update_network(self.mat, [self.color], {})
+        result = MatConverter.update_network(self.mat, [self.color], {})
         self.assertIsInstance(result, dict)
 
     def test_dry_run_returns_inventory_no_connections(self):
-        result = MatUpdater.update_network(self.mat, [self.color], {"dry_run": True})
+        result = MatConverter.update_network(self.mat, [self.color], {"dry_run": True})
         # Inventory should be a dict of map_type -> path
         self.assertIsInstance(result, dict)
         # No real connection should have been made
@@ -685,7 +685,7 @@ class TestUpdateNetwork(MayaTkTestCase):
                 f.write("dummy")
             paths.append(p)
 
-        inventory = MatUpdater.update_network(
+        inventory = MatConverter.update_network(
             self.mat, paths, {"dry_run": True, "mask_map": False}
         )
         self.assertNotIn("MSAO", inventory, "Redundant MSAO should be dropped")
@@ -703,7 +703,7 @@ class TestUpdateNetwork(MayaTkTestCase):
                 f.write("dummy")
             paths.append(p)
 
-        inventory = MatUpdater.update_network(
+        inventory = MatConverter.update_network(
             self.mat, paths, {"dry_run": True, "mask_map": True}
         )
         self.assertIn("MSAO", inventory)
@@ -748,7 +748,7 @@ class TestAiStandardSurface(MayaTkTestCase):
 
     @patch("pythontk.MapFactory.prepare_maps")
     def test_ai_not_picked_up_by_materials_none(self, mock_prepare):
-        """An Arnold shader is OUT of scope for the updater.
+        """An Arnold shader is OUT of scope for the converter.
 
         This previously asserted the opposite -- that ``materials=None`` picked
         an ``aiStandardSurface`` up. It did, but ``update_network`` has no
@@ -761,9 +761,9 @@ class TestAiStandardSurface(MayaTkTestCase):
         bridges, which is why it excludes them from its own material queries).
         """
         mock_prepare.side_effect = _made(self.tex)
-        results = MatUpdater.update_materials(materials=None, verbose=False)
+        results = MatConverter.convert_materials(materials=None, verbose=False)
         self.assertNotIn(_short(self.mat), results)
-        self.assertNotIn("aiStandardSurface", MatUpdater.CONNECTORS)
+        self.assertNotIn("aiStandardSurface", MatConverter.CONNECTORS)
 
 
 # ---------------------------------------------------------------------------
@@ -801,7 +801,7 @@ class TestEndToEndIntegration(MayaTkTestCase):
 
     def test_dry_run_real_factory(self):
         """Dry run with real MapFactory: returns inventory, makes no FS changes."""
-        results = MatUpdater.update_materials(
+        results = MatConverter.convert_materials(
             materials=[self.mat],
             config={"dry_run": True, "convert": False, "optimize": False},
             verbose=False,

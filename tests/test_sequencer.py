@@ -4177,6 +4177,193 @@ class TestRetimesLandExactlyWithAutoSnapOn(unittest.TestCase):
         self.assertEqual(seq.ledger.key_times(crv), [11.5])
 
 
+@unittest.skipUnless(HAS_MAYA, "requires Maya")
+class TestAnObjectsEditHoldsALooksKeys(unittest.TestCase):
+    """One object's own keys edited (its clip scaled or moved, an attribute's
+    row, a point key): a key a behavior wrote stays on its frame, with its
+    claim, while the animator's keys go -- on a curve of the look's own and
+    on one it shares with the animator's.
+
+    Bug: the edit carried a ``hide``'s fade with the motion (a scale: 135,
+    150 -> 170, 200; a move by 20: -> 155, 170; its own row scaled: 150 ->
+    180; measured with the Shot Manifest's own keyer) and the next build put
+    it back over its take, which keeps its frames through an object's edit:
+    the clip split in two there, unsaid.
+    """
+
+    def setUp(self):
+        cmds.file(new=True, force=True)
+        self.cube = cmds.polyCube(name="SCREW")[0]
+        for t, v in ((100, 0.0), (140, 5.0)):
+            cmds.setKeyframe(self.cube, at="translateZ", t=t, v=v)
+        for t, v in ((135, 1.0), (150, 0.0)):
+            cmds.setKeyframe(self.cube, at="visibility", t=t, v=v)
+        self.motion = self._curve_of(self.cube, "translateZ")
+        self.look = self._curve_of(self.cube, "visibility")
+        cmds.keyTangent(self.look, time=(135, 135), outTangentType="step")
+        self.seq = ShotSequencer([ShotBlock(0, "B01", 100, 300, [self.cube])])
+        for t in (135.0, 150.0):
+            self.seq.ledger.record_authored(self.look, t, 0, "hide", "SCREW")
+        self.claims = [(self.look, 135.0), (self.look, 150.0)]
+
+    def tearDown(self):
+        ShotStore.clear_active()
+
+    @staticmethod
+    def _curve_of(node, attr):
+        return cmds.listConnections(f"{node}.{attr}", type="animCurve")[0]
+
+    @staticmethod
+    def _times(crv):
+        return [round(t, 3) for t in cmds.keyframe(crv, q=True, timeChange=True) or []]
+
+    def test_a_grown_clip_leaves_the_look_on_its_frames(self):
+        kept = self.seq.resize_object(0, self.cube, 100, 150, 100, 200)
+        self.assertEqual(self._times(self.motion), [100.0, 180.0])
+        self.assertEqual(self._times(self.look), [135.0, 150.0])
+        self.assertEqual(self.seq.ledger.authored(), self.claims)
+        self.assertEqual(kept, ["hide"])
+
+    def test_a_shrunk_clip_leaves_the_look_on_its_frames(self):
+        self.seq.resize_object(0, self.cube, 100, 150, 100, 130)
+        self.assertEqual(self._times(self.motion), [100.0, 124.0])
+        self.assertEqual(self._times(self.look), [135.0, 150.0])
+        self.assertEqual(self.seq.ledger.authored(), self.claims)
+
+    def test_the_animators_key_on_the_looks_curve_still_scales(self):
+        cmds.setKeyframe(self.cube, at="visibility", t=110, v=1.0)
+        self.seq.resize_object(0, self.cube, 100, 150, 100, 200)
+        self.assertEqual(self._times(self.look), [120.0, 135.0, 150.0])
+        self.assertEqual(self.seq.ledger.authored(), self.claims)
+        values = cmds.keyframe(self.look, q=True, valueChange=True)
+        self.assertEqual([round(v, 3) for v in values], [1.0, 1.0, 0.0])
+        self.assertEqual(
+            cmds.keyTangent(self.look, q=True, time=(135, 135), outTangentType=True),
+            ["step"],
+            "the held key is the key it was",
+        )
+
+    def test_another_objects_look_in_the_span_is_not_this_clips(self):
+        other = cmds.polyCube(name="LID")[0]
+        for t, v in ((120, 0.0), (130, 1.0)):
+            cmds.setKeyframe(other, at="visibility", t=t, v=v)
+        theirs = self._curve_of(other, "visibility")
+        for t in (120.0, 130.0):
+            self.seq.ledger.record_authored(theirs, t, 0, "show", "LID")
+        kept = self.seq.resize_object(0, self.cube, 100, 150, 100, 200)
+        self.assertEqual(kept, ["hide"])
+        self.assertEqual(self._times(theirs), [120.0, 130.0])
+
+    def test_a_whole_shots_retime_still_carries_the_look(self):
+        """The shot's takes scale with it, so a look keyed over one does too."""
+        self.seq.resize_shot(0, 100, 500)
+        self.assertEqual(self._times(self.look), [170.0, 200.0])
+        self.assertEqual(
+            self.seq.ledger.authored(), [(self.look, 170.0), (self.look, 200.0)]
+        )
+
+    def test_a_whole_shots_move_still_carries_the_look(self):
+        self.seq.move_shot(0, 140)
+        self.assertEqual(self._times(self.look), [175.0, 190.0])
+        self.assertEqual(
+            self.seq.ledger.authored(), [(self.look, 175.0), (self.look, 190.0)]
+        )
+
+    # ---- a moved clip ----------------------------------------------------------------
+    def _left_alone(self):
+        self.assertEqual(self._times(self.look), [135.0, 150.0])
+        self.assertEqual(self.seq.ledger.authored(), self.claims)
+
+    def test_a_moved_clip_leaves_the_look_on_its_frames(self):
+        kept = self.seq.move_object_in_shot(0, self.cube, 100, 150, 120)
+        self.assertEqual(self._times(self.motion), [120.0, 160.0])
+        self._left_alone()
+        self.assertEqual(kept, ["hide"])
+
+    def test_a_clip_moved_free_of_its_shot_leaves_the_look(self):
+        kept = self.seq.move_object_keys(self.cube, 100, 150, 80)
+        self.assertEqual(self._times(self.motion), [80.0, 120.0])
+        self._left_alone()
+        self.assertEqual(kept, ["hide"])
+
+    def test_the_animators_key_on_the_looks_curve_still_moves(self):
+        cmds.setKeyframe(self.cube, at="visibility", t=110, v=1.0)
+        self.seq.move_object_in_shot(0, self.cube, 100, 150, 120)
+        self.assertEqual(self._times(self.look), [130.0, 135.0, 150.0])
+        self.assertEqual(self.seq.ledger.authored(), self.claims)
+
+    def test_a_clip_of_a_look_alone_moves_nothing_and_grows_no_shot(self):
+        """An object the animator never keyed: its clip is the look's."""
+        lid = cmds.polyCube(name="LID")[0]
+        for t, v in ((120, 0.0), (130, 1.0)):
+            cmds.setKeyframe(lid, at="visibility", t=t, v=v)
+        theirs = self._curve_of(lid, "visibility")
+        for t in (120.0, 130.0):
+            self.seq.ledger.record_authored(theirs, t, 0, "show", "LID")
+        shot = self.seq.shot_by_id(0)
+        self.assertEqual(self.seq.move_object_in_shot(0, lid, 120, 130, 295), ["show"])
+        self.assertEqual(self.seq.resize_object(0, lid, 120, 130, 120, 320), ["show"])
+        self.assertEqual(self._times(theirs), [120.0, 130.0])
+        self.assertEqual((shot.start, shot.end), (100, 300))
+
+    # ---- the look's own row -------------------------------------------------------
+    def test_the_looks_own_row_moved_moves_nothing(self):
+        moved = self.seq.move_attribute_keys(
+            self.cube, "visibility", 20, window=(135, 150)
+        )
+        self.assertEqual(moved, 0)
+        self._left_alone()
+        self.assertTrue(self.seq.only_looks_on(self.cube, 135, 150, attr="visibility"))
+
+    def test_the_looks_own_row_scaled_scales_nothing(self):
+        scaled = SequencerHost.scale_attribute_keys(
+            self.cube, "visibility", 135, 150, 135, 180, ledger=self.seq.ledger
+        )
+        self.assertFalse(scaled, "nothing was scaled: no restore point to keep")
+        self._left_alone()
+
+    def test_the_animators_key_on_the_looks_row_still_scales(self):
+        cmds.setKeyframe(self.cube, at="visibility", t=138, v=1.0)
+        scaled = SequencerHost.scale_attribute_keys(
+            self.cube, "visibility", 135, 150, 135, 180, ledger=self.seq.ledger
+        )
+        self.assertTrue(scaled)
+        self.assertEqual(self._times(self.look), [135.0, 144.0, 150.0])
+        self.assertEqual(self.seq.ledger.authored(), self.claims)
+        self.assertFalse(self.seq.only_looks_on(self.cube, 135, 150, attr="visibility"))
+
+    def test_a_row_scaled_with_no_ledger_scales_every_key(self):
+        """The plain primitive, as a caller with no shot system has it."""
+        SequencerHost.scale_attribute_keys(self.cube, "visibility", 135, 150, 135, 180)
+        self.assertEqual(self._times(self.look), [135.0, 180.0])
+
+    def test_a_looks_point_key_dragged_stays(self):
+        self.seq.move_stepped_keys(self.cube, 135, 160, attr_name="visibility")
+        self._left_alone()
+
+    # ---- Move to Shot --------------------------------------------------------------
+    def _a_second_shot(self):
+        self.seq.store.update_shot(0, end=200)
+        return self.seq.define_shot("B02", 300, 400).shot_id
+
+    def test_move_to_shot_sends_the_motion_and_leaves_the_look(self):
+        dest = self._a_second_shot()
+        left = self.seq.move_sequences_to_shot(self.seq.collect_shot_sequences(0), dest)
+        self.assertEqual(left, ["hide"])
+        self.assertEqual(self._times(self.motion), [300.0, 340.0])
+        self._left_alone()
+        self.assertIn(self.cube, self.seq.shot_by_id(0).objects, "its look is there")
+
+    def test_move_to_shot_sends_no_clip_of_a_look_alone(self):
+        """Sent, it moved no key and still listed the object in the destination."""
+        cmds.cutKey(self.cube, at="translateZ", clear=True)
+        dest = self._a_second_shot()
+        left = self.seq.move_sequences_to_shot(self.seq.collect_shot_sequences(0), dest)
+        self.assertEqual(left, ["hide"])
+        self._left_alone()
+        self.assertEqual(list(self.seq.shot_by_id(dest).objects), [])
+
+
 class TestExplicitPlacementsFollowTheClosingRule(unittest.TestCase):
     """The closing rule for the explicit placements too (maintainer
     2026-10-11, "ALL of them"): a band move, a slide, a Ctrl edge and Move to

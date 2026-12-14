@@ -1,6 +1,6 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Test Suite for mat_utils.mat_updater.
+"""Test Suite for mat_utils.mat_converter.
 
 The texture pipeline itself is pinned upstream (pythontk's MapFactory) and the
 wiring by ``test_game_shader``; what is this class's own is *which materials a
@@ -15,7 +15,7 @@ import unittest
 import maya.cmds as cmds
 import pythontk as ptk
 
-from mayatk.mat_utils.mat_updater import MatUpdater
+from mayatk.mat_utils.mat_converter import MatConverter
 from mayatk.mat_utils.game_shader import GameShader
 from mayatk.mat_utils._mat_utils import MatUtils
 from mayatk.mat_utils.shader_converter import ShaderConverter
@@ -27,7 +27,7 @@ class _MaterialSceneMixin:
     """A textured blinn on a plane -- the legacy material the retype targets."""
 
     def build_blinn(self, name="legacy_blinn"):
-        self.artifacts = ptk.TempArtifacts("mtk_mat_updater", policy="scoped")
+        self.artifacts = ptk.TempArtifacts("mtk_mat_converter", policy="scoped")
         self.base_map = self._png(self.artifacts.dir_path(), "WALL_Base_Color")
 
         mat = cmds.shadingNode("blinn", asShader=True, name=name)
@@ -73,7 +73,7 @@ class _MaterialSceneMixin:
 
 
 class TestRetypeMaterials(MayaTkTestCase, _MaterialSceneMixin):
-    """``MatUpdater._retype_materials`` -- the pick, not the conversion.
+    """``MatConverter._retype_materials`` -- the pick, not the conversion.
 
     The conversion is ``ShaderConverter``'s and is pinned by
     ``test_shader_converter``; what this owns is which materials go into it and
@@ -92,7 +92,7 @@ class TestRetypeMaterials(MayaTkTestCase, _MaterialSceneMixin):
         # By UUID, not by name: the converter RECLAIMS the source's name, so
         # the entry that comes back reads identical while naming a new node.
         was = cmds.ls(self.mat, uuid=True)[0]
-        out = MatUpdater._retype_materials([self.mat], "standard_surface")
+        out = MatConverter._retype_materials([self.mat], "standard_surface")
         self.assertEqual(len(out), 1)
         self.assertEqual(cmds.nodeType(out[0]), "standardSurface")
         self.assertNotEqual(cmds.ls(out[0], uuid=True)[0], was)
@@ -111,12 +111,12 @@ class TestRetypeMaterials(MayaTkTestCase, _MaterialSceneMixin):
 
     def test_a_material_already_of_the_target_type_is_left_alone(self):
         already = cmds.shadingNode("standardSurface", asShader=True, name="pbr_mat")
-        out = MatUpdater._retype_materials([already], "standard_surface")
+        out = MatConverter._retype_materials([already], "standard_surface")
         self.assertEqual(out, [already])
         self.assertTrue(cmds.objExists(already))
 
     def test_dry_run_retypes_nothing(self):
-        out = MatUpdater._retype_materials([self.mat], "stingray", dry_run=True)
+        out = MatConverter._retype_materials([self.mat], "stingray", dry_run=True)
         self.assertEqual(out, [self.mat])
         self.assertEqual(cmds.nodeType(self.mat), "blinn")
 
@@ -125,14 +125,14 @@ class TestRetypeMaterials(MayaTkTestCase, _MaterialSceneMixin):
         validation -- so it would otherwise report a plan that cannot run."""
         for dry in (False, True):
             with self.assertRaises(ValueError):
-                MatUpdater._retype_materials([self.mat], "not_a_shader", dry_run=dry)
+                MatConverter._retype_materials([self.mat], "not_a_shader", dry_run=dry)
         self.assertEqual(cmds.nodeType(self.mat), "blinn")
 
     def test_an_unconvertible_material_keeps_its_place(self):
         """``convert`` reports None for a type it cannot read; the caller must
         carry the original forward rather than a hole in the list."""
         surface = cmds.shadingNode("useBackground", asShader=True, name="raw_surface")
-        out = MatUpdater._retype_materials([surface], "standard_surface")
+        out = MatConverter._retype_materials([surface], "standard_surface")
         self.assertEqual(out, [surface])
         self.assertTrue(cmds.objExists(surface))
 
@@ -165,7 +165,7 @@ class TestUpdateMaterialsRetype(MayaTkTestCase, _MaterialSceneMixin):
 
     def test_a_legacy_material_is_retyped_then_updated(self):
         was = cmds.ls(self.mat, uuid=True)[0]
-        results = MatUpdater.update_materials(
+        results = MatConverter.convert_materials(
             materials=[self.mat],
             config=dict(self.config),
             shader_type="standard_surface",
@@ -188,7 +188,7 @@ class TestUpdateMaterialsRetype(MayaTkTestCase, _MaterialSceneMixin):
         "no connector" -- the texture update never ran."""
         was = cmds.ls(self.mat, uuid=True)[0]
         try:
-            results = MatUpdater.update_materials(
+            results = MatConverter.convert_materials(
                 materials=[self.mat],
                 config=dict(self.config),
                 shader_type="open_pbr",
@@ -208,7 +208,7 @@ class TestUpdateMaterialsRetype(MayaTkTestCase, _MaterialSceneMixin):
     def test_without_a_shader_type_the_legacy_material_is_skipped(self):
         """The pre-existing behavior, pinned so the widening above is visibly
         the thing that changes it."""
-        results = MatUpdater.update_materials(
+        results = MatConverter.convert_materials(
             materials=[self.mat], config=dict(self.config)
         )
         self.assertEqual(results, {})
@@ -228,7 +228,7 @@ class TestUnclassifiedTexturesAreLeftAlone(MayaTkTestCase, _MaterialSceneMixin):
     def setUp(self):
         super().setUp()
         self.artifacts = ptk.TempArtifacts(
-            "mtk_mat_updater_unclassified", policy="scoped"
+            "mtk_mat_converter_unclassified", policy="scoped"
         )
         self.addCleanup(self.artifacts.cleanup)
         folder = self.artifacts.dir_path()
@@ -247,7 +247,7 @@ class TestUnclassifiedTexturesAreLeftAlone(MayaTkTestCase, _MaterialSceneMixin):
         cmds.sets(cmds.polyPlane(name="shadowPlane")[0], forceElement=sg)
 
     def test_the_exporters_template_conversion_keeps_the_silhouette(self):
-        MatUpdater.update_materials(
+        MatConverter.convert_materials(
             materials=[self.mat],
             config={
                 "preset": "glTF 2.0",
@@ -284,7 +284,7 @@ class TestMaterialsThatShareNames(MayaTkTestCase):
         from PIL import Image
 
         super().setUp()
-        self.artifacts = ptk.TempArtifacts("mtk_mat_updater_names", policy="scoped")
+        self.artifacts = ptk.TempArtifacts("mtk_mat_converter_names", policy="scoped")
         self.addCleanup(self.artifacts.cleanup)
         self.root = self.artifacts.dir_path()
         folders = {"clean": self.root, "worn": os.path.join(self.root, "worn")}
@@ -312,7 +312,7 @@ class TestMaterialsThatShareNames(MayaTkTestCase):
 
         out = os.path.join(self.root, "staged")
         config = {"preset": "glTF 2.0", "move_to_folder": out, "max_workers": 4, **config}
-        results = MatUpdater.update_materials(materials=list(self.mats.values()), config=config)
+        results = MatConverter.convert_materials(materials=list(self.mats.values()), config=config)
         read = {}
         for look, mat in self.mats.items():
             read[look] = {}
@@ -371,8 +371,8 @@ class TestMaterialsThatShareNames(MayaTkTestCase):
         path, folder = os.path.join(self.root, "rock_Base_Color.png"), os.path.join(self.root, "staged")
         os.makedirs(folder)
         run = {"folder": folder, "copied": (), "held": {}, "landed": {}}
-        first = MatUpdater._transfer([path.replace("\\", "/")], **run)
-        self.assertEqual(MatUpdater._transfer([path.replace("/", "\\")], **run), first)
+        first = MatConverter._transfer([path.replace("\\", "/")], **run)
+        self.assertEqual(MatConverter._transfer([path.replace("/", "\\")], **run), first)
 
 
 class TestUpdateNetworkKeepsOpacity(MayaTkTestCase):
@@ -391,7 +391,7 @@ class TestUpdateNetworkKeepsOpacity(MayaTkTestCase):
         super().setUp()
         from PIL import Image
 
-        self.artifacts = ptk.TempArtifacts("mtk_updater_opacity", policy="scoped")
+        self.artifacts = ptk.TempArtifacts("mtk_converter_opacity", policy="scoped")
         directory = self.artifacts.dir_path()
 
         self.base_map = os.path.join(directory, "DECAL_Base_Color.png")
@@ -413,7 +413,7 @@ class TestUpdateNetworkKeepsOpacity(MayaTkTestCase):
         )
 
     def test_a_standalone_opacity_map_reaches_the_colour_map_alpha(self):
-        connected = MatUpdater.update_network(
+        connected = MatConverter.update_network(
             self.mat, [self.base_map, self.opacity_map], {}
         )
 
@@ -431,16 +431,16 @@ class TestUpdateNetworkKeepsOpacity(MayaTkTestCase):
         self.assertEqual(
             cmds.getAttr(f"{self.mat}.use_opacity_map"),
             1.0,
-            "the selector must point the graph at the colour map's alpha",
+            "the selector must point the graph at the color map's alpha",
         )
         wired = cmds.listConnections(
             f"{self.mat}.TEX_color_map", source=True, destination=False
         )
-        self.assertTrue(wired, "a colour map must be wired")
+        self.assertTrue(wired, "a color map must be wired")
         packed = cmds.getAttr(f"{wired[0]}.fileTextureName")
         self.assertTrue(
             GameShader()._carries_alpha(packed),
-            f"the wired colour map must carry the opacity in its alpha: {packed}",
+            f"the wired color map must carry the opacity in its alpha: {packed}",
         )
 
     def test_a_uniformly_opaque_opacity_map_is_retired_not_wired(self):
@@ -457,19 +457,19 @@ class TestUpdateNetworkKeepsOpacity(MayaTkTestCase):
         base = os.path.join(self.artifacts.dir_path(), "SOLID_Base_Color.png")
         Image.new("RGB", (16, 16), (40, 90, 200)).save(base)
 
-        connected = MatUpdater.update_network(self.mat, [base, inert], {})
+        connected = MatConverter.update_network(self.mat, [base, inert], {})
 
         self.assertNotIn("Opacity", connected)
         self.assertNotIn(
             "Albedo_Transparency",
             connected,
-            "nothing to make transparent -- the colour map must not be rewritten",
+            "nothing to make transparent -- the color map must not be rewritten",
         )
         self.assertEqual(connected.get("Base_Color"), base)
 
 
 class TestRunScopeAcceptsWhatItCanRetype(MayaTkTestCase):
-    """The run's scope is filtered BEFORE ``update_materials`` sees it.
+    """The run's scope is filtered BEFORE ``convert_materials`` sees it.
 
     So what counts as supported has to widen with the Shader Type, or the
     option is unreachable for every material it exists for.
@@ -477,22 +477,22 @@ class TestRunScopeAcceptsWhatItCanRetype(MayaTkTestCase):
 
     def test_keep_current_type_accepts_only_the_wireable_types(self):
         self.assertEqual(
-            MatUpdater._acceptable_types(), tuple(sorted(MatUpdater.SUPPORTED_MAT_TYPES))
+            MatConverter._acceptable_types(), tuple(sorted(MatConverter.SUPPORTED_MAT_TYPES))
         )
         blinn = cmds.shadingNode("blinn", asShader=True)
-        self.assertEqual(MatUpdater._filter_supported([blinn]), [])
+        self.assertEqual(MatConverter._filter_supported([blinn]), [])
 
     def test_a_retype_target_accepts_what_the_converter_can_read(self):
-        types = MatUpdater._acceptable_types("stingray")
+        types = MatConverter._acceptable_types("stingray")
         self.assertIn("blinn", types)
         for node_type in ShaderConverter.CONVERTIBLE:
             self.assertIn(node_type, types)
         blinn = cmds.shadingNode("blinn", asShader=True)
-        self.assertEqual(MatUpdater._filter_supported([blinn], "stingray"), [blinn])
+        self.assertEqual(MatConverter._filter_supported([blinn], "stingray"), [blinn])
 
 
 class TestSelectedMaterials(MayaTkTestCase):
-    """``MatUpdater.selected_materials``: the panel's Selected Objects scope."""
+    """``MatConverter.selected_materials``: the panel's Selected Objects scope."""
 
     @staticmethod
     def _assigned(node_type, name):
@@ -509,30 +509,30 @@ class TestSelectedMaterials(MayaTkTestCase):
     def test_the_selected_geometrys_material(self):
         mat, plane = self._assigned("standardSurface", "sel_ss")
         cmds.select(plane, replace=True)
-        self.assertEqual(MatUpdater.selected_materials(), [mat])
+        self.assertEqual(MatConverter.selected_materials(), [mat])
 
     def test_a_material_node_selected_directly_counts_too(self):
         mat, _plane = self._assigned("standardSurface", "sel_node")
         cmds.select(mat, replace=True)
-        self.assertEqual(MatUpdater.selected_materials(), [mat])
+        self.assertEqual(MatConverter.selected_materials(), [mat])
 
     def test_nothing_selected_is_said(self):
         cmds.select(clear=True)
-        with self.assertLogs(MatUpdater.logger, level="WARNING") as logs:
-            self.assertEqual(MatUpdater.selected_materials(), [])
+        with self.assertLogs(MatConverter.logger, level="WARNING") as logs:
+            self.assertEqual(MatConverter.selected_materials(), [])
         self.assertIn("Nothing selected", logs.output[0])
 
     def test_an_unsupported_type_is_named_and_a_retype_brings_it_in(self):
         blinn, plane = self._assigned("blinn", "sel_blinn")
         cmds.select(plane, replace=True)
-        with self.assertLogs(MatUpdater.logger, level="WARNING") as logs:
-            self.assertEqual(MatUpdater.selected_materials(), [])
+        with self.assertLogs(MatConverter.logger, level="WARNING") as logs:
+            self.assertEqual(MatConverter.selected_materials(), [])
         self.assertIn("sel_blinn (blinn)", logs.output[0])
-        self.assertEqual(MatUpdater.selected_materials(shader_type="stingray"), [blinn])
+        self.assertEqual(MatConverter.selected_materials(shader_type="stingray"), [blinn])
 
 
 class TestMaterialsUsingTextures(MayaTkTestCase, _MaterialSceneMixin):
-    """``MatUpdater.materials_using_textures``: the panel's Browse... scope."""
+    """``MatConverter.materials_using_textures``: the panel's Browse... scope."""
 
     def setUp(self):
         super().setUp()
@@ -544,24 +544,24 @@ class TestMaterialsUsingTextures(MayaTkTestCase, _MaterialSceneMixin):
 
     def test_the_material_reading_a_picked_texture_once_the_run_can_act_on_it(self):
         # A blinn has no connector: only a retype brings it into the run.
-        self.assertEqual(MatUpdater.materials_using_textures([self.base_map]), [])
+        self.assertEqual(MatConverter.materials_using_textures([self.base_map]), [])
         self.assertEqual(
-            MatUpdater.materials_using_textures([self.base_map], shader_type="stingray"),
+            MatConverter.materials_using_textures([self.base_map], shader_type="stingray"),
             [self.mat],
         )
 
     def test_unreferenced_or_no_paths_find_nothing(self):
         ghost = os.path.join(self.artifacts.dir_path(), "ghost_Base_Color.png")
-        self.assertEqual(MatUpdater.materials_using_textures([ghost], "stingray"), [])
-        self.assertEqual(MatUpdater.materials_using_textures([], "stingray"), [])
+        self.assertEqual(MatConverter.materials_using_textures([ghost], "stingray"), [])
+        self.assertEqual(MatConverter.materials_using_textures([], "stingray"), [])
 
 
 class TestWhatThePanelOffers(unittest.TestCase):
-    """The choices the shared Material Updater panel builds its options from."""
+    """The choices the shared Material Converter panel builds its options from."""
 
     def test_shader_type_choices_are_the_converters_targets_in_order(self):
         """The panel's Shader Type combo saves its INDEX: TARGETS order rules."""
-        choices = MatUpdater.shader_type_choices()
+        choices = MatConverter.shader_type_choices()
         self.assertEqual([key for _, key in choices], list(ShaderConverter.TARGETS))
         self.assertEqual(
             [label for label, _ in choices],
@@ -569,16 +569,16 @@ class TestWhatThePanelOffers(unittest.TestCase):
         )
 
     def test_transfer_modes_are_the_ones_the_run_applies(self):
-        self.assertEqual(MatUpdater.TRANSFER_MODES, ("copy", "move"))
+        self.assertEqual(MatConverter.TRANSFER_MODES, ("copy", "move"))
 
     def test_texture_root_is_the_projects_sourceimages(self):
         from unittest.mock import patch
 
         with patch(
-            "mayatk.mat_utils.mat_updater.EnvUtils.get_env_info",
+            "mayatk.mat_utils.mat_converter.EnvUtils.get_env_info",
             return_value="C:/project/sourceimages",
         ) as env:
-            self.assertEqual(MatUpdater.texture_root(), "C:/project/sourceimages")
+            self.assertEqual(MatConverter.texture_root(), "C:/project/sourceimages")
         env.assert_called_once_with("sourceimages")
 
 

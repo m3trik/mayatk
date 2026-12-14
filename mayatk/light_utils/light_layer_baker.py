@@ -670,8 +670,10 @@ class LightLayerBaker(ptk.LoggingMixin):
             if queue_.stopping():
                 cls._gui_timer.stop()
                 queue_.end()
-                cmds.quit(force=True)
-                os._exit(0)  # quit is ignored with userSetup skipped (measured)
+                # Not cmds.quit (ignored with userSetup skipped) nor os._exit
+                # (it still runs Maya's teardown on Windows: a hidden GUI Maya
+                # then sat in its own exit to its launcher's timeout). Measured.
+                ptk.ProcessExit.hard_exit(0)
             queue_.step(cls._handle)
 
         def start() -> None:

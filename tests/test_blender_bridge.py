@@ -1365,6 +1365,285 @@ class TestHandoffShipsOneWholeTake(MayaTkTestCase):
         self.assertIs(WebXrPreview.split_takes, True)
 
 
+class TestARigsBendCrosses(MayaTkTestCase):
+    """A hand-off carries a rig's pose and motion whatever moves its joints,
+    and the skinning method the receiver deforms with.
+
+    A stretchy Tube Rig moves its bind joints through a connected
+    offsetParentMatrix, which the FBX write samples once (the hose shipped
+    straight), and skins dual-quaternion, which FBX does not tell Blender (a
+    linear skin of the same pose sits 0.9 off on this hose).
+    """
+
+    def setUp(self):
+        super().setUp()
+        tmp = ptk.TempArtifacts("mtk_bridge_rig_bend", policy="scoped")
+        self.addCleanup(tmp.cleanup)
+        self.fbx = tmp.path(extension=".fbx")
+
+    @staticmethod
+    def _hose(keyed=True):
+        """A Curve to Tube hose on a Tube Rig's spline mode, stretch on, its mid
+        control keyed at rest on 1 and moved on 10; not *keyed*, moved alone."""
+        import mayatk as mtk
+
+        curve = cmds.curve(ep=[(0, 0, 0), (20, 10, 0), (40, 0, 10), (60, -10, 0)], d=3)
+        tube = mtk.CurveToTube.create(
+            curve, output_type="polygon", radius=1.5, path_divisions=6, caps=False
+        )[0]
+        mode = mtk.TubeRig.MODES[0]
+        mtk.TubeRig.for_build(tube).build(
+            mode.strategy,
+            enable_stretch=True,
+            enable_squash=True,
+            enable_volume=True,
+            enable_auto_bend=mode.enable_auto_bend,
+            enable_twist=mode.enable_twist,
+        )
+        cmds.delete(curve)
+        control = cmds.ls("*_mid_CTRL", type="transform")[0]
+        if not keyed:
+            cmds.move(0, 12, 6, control, relative=True)
+            return tube
+        cmds.setKeyframe(control, attribute="translate", t=1)
+        cmds.currentTime(10)
+        cmds.move(0, 12, 6, control, relative=True)
+        cmds.setKeyframe(control, attribute="translate", t=10)
+        cmds.playbackOptions(min=1, max=10, animationStartTime=1, animationEndTime=10)
+        return tube
+
+    @staticmethod
+    def _points(mesh, frame):
+        import maya.api.OpenMaya as om
+
+        cmds.currentTime(frame)
+        shape = om.MFnMesh(om.MSelectionList().add(mesh).getDagPath(0))
+        return [tuple(p)[:3] for p in shape.getPoints(om.MSpace.kWorld)]
+
+    @staticmethod
+    def _apart(a, b):
+        """The farthest any point of *a* is from its nearest in *b*, and back."""
+        far = 0.0
+        for one, other in ((a, b), (b, a)):
+            for p in one:
+                far = max(far, min(math.dist(p, q) for q in other))
+        return far
+
+    def test_a_tube_rigs_bend_ships_on_its_joints(self):
+        """Bug: a stretchy Tube Rig's joints move by a connected
+        offsetParentMatrix, which the FBX write freezes: read back, the hose
+        stood 5.67 off its bent pose for a 6.65 move.
+        Fixed: 2026-12-13"""
+        tube = self._hose()
+        bent = self._points(tube, 10)
+        sent = [
+            top
+            for top in cmds.ls(assemblies=True)
+            if not cmds.listRelatives(top, shapes=True, type="camera")
+        ]
+        BlenderBridge()._export_fbx(
+            sent,
+            self.fbx,
+            {"INCLUDE_ANIMATION": True, "INCLUDE_MATERIALS": False, "EMBED_TEXTURES": False},
+        )
+        self.assertLess(
+            self._apart(self._points(tube, 10), bent), 1e-4, "the scene is put back"
+        )
+        cmds.file(new=True, force=True)
+        handoff_export.FbxUtils.reset_import()
+        cmds.file(self.fbx, i=True, type="FBX", ignoreVersion=True)
+        skin = cmds.ls(type="skinCluster")[0]
+        cmds.setAttr(skin + ".skinningMethod", 1)  # the manifest's (test below)
+        cmds.setAttr(skin + ".dqsSupportNonRigid", 1)
+        mesh = cmds.listRelatives(
+            cmds.skinCluster(skin, query=True, geometry=True)[0], parent=True
+        )[0]
+        self.assertLess(self._apart(self._points(mesh, 10), bent), 0.01)
+
+    def test_a_static_send_ships_the_pose_it_is_in(self):
+        """Bug: a static hand-off (Send's default) wrote a stretchy Tube Rig's
+        matrix-driven joints as they stood, their stretch compounding down the
+        chain: read back, the hose stood 75 off its bent pose for a 6.65 move
+        (the animated write bakes them first).
+        Fixed: 2026-12-13"""
+        tube = self._hose(keyed=False)
+        bent = self._points(tube, 1)
+        sent = [
+            top
+            for top in cmds.ls(assemblies=True)
+            if not cmds.listRelatives(top, shapes=True, type="camera")
+        ]
+        BlenderBridge()._export_fbx(
+            sent,
+            self.fbx,
+            {"INCLUDE_ANIMATION": False, "INCLUDE_MATERIALS": False, "EMBED_TEXTURES": False},
+        )
+        self.assertLess(
+            self._apart(self._points(tube, 1), bent), 1e-4, "the scene is put back"
+        )
+        cmds.file(new=True, force=True)
+        handoff_export.FbxUtils.reset_import()
+        cmds.file(self.fbx, i=True, type="FBX", ignoreVersion=True)
+        skin = max(
+            cmds.ls(type="skinCluster"),
+            key=lambda node: len(cmds.skinCluster(node, query=True, influence=True)),
+        )  # the hose's: the rig's curve has a skin of its own
+        cmds.setAttr(skin + ".skinningMethod", 1)
+        cmds.setAttr(skin + ".dqsSupportNonRigid", 1)
+        mesh = cmds.listRelatives(
+            cmds.skinCluster(skin, query=True, geometry=True)[0], parent=True
+        )[0]
+        self.assertLess(self._apart(self._points(mesh, 1), bent), 0.01)
+
+    def test_the_manifest_says_how_a_mesh_is_skinned(self):
+        """Bug: the FBX send's manifest had no ``skins`` section, so Blender
+        deformed a dual-quaternion skin linearly.
+        Fixed: 2026-12-13"""
+        tube = self._hose()
+        BlenderBridge()._write_manifest([tube], self.fbx)
+        with open(self.fbx + ".manifest.json", "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        self.assertEqual(manifest.get(ptk.HandoffManifest.SKINS), {tube: "dualQuaternion"})
+
+
+class TestTheSendsBakeLeavesNoTrace(MayaTkTestCase):
+    """The bake a hand-off runs for its write (``MayaExportMixin._bake_driven``)
+    is the write's scaffolding: only what the FBX write cannot sample (a
+    connected offsetParentMatrix) is baked, the scene is left as the send found
+    it whether the write succeeds or not, and the bake adds no undo step.
+    """
+
+    def setUp(self):
+        super().setUp()
+        tmp = ptk.TempArtifacts("mtk_bridge_send_bake", policy="scoped")
+        self.addCleanup(tmp.cleanup)
+        self.fbx = tmp.path(extension=".fbx")
+        cmds.playbackOptions(min=1, max=10, animationStartTime=1, animationEndTime=10)
+        driver = cmds.spaceLocator(name="bake_driver")[0]
+        cmds.setKeyframe(driver, attribute="tx", t=1, v=0.0)
+        cmds.setKeyframe(driver, attribute="tx", t=10, v=10.0)
+        self.follower = cmds.spaceLocator(name="bake_follower")[0]
+        cmds.parentConstraint(driver, self.follower)
+        self.driven = cmds.spaceLocator(name="bake_driven")[0]
+        cmds.connectAttr(
+            f"{self.follower}.worldMatrix[0]", f"{self.driven}.offsetParentMatrix"
+        )
+        cmds.currentTime(5)
+        self.sent = [driver, self.follower, self.driven]
+
+    def _send(self, animated=True):
+        BlenderBridge()._export_fbx(
+            self.sent,
+            self.fbx,
+            {
+                "INCLUDE_ANIMATION": animated,
+                "INCLUDE_MATERIALS": False,
+                "EMBED_TEXTURES": False,
+            },
+        )
+
+    def _assert_put_back(self):
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        self.assertEqual(
+            cmds.listConnections(f"{self.driven}.offsetParentMatrix", plugs=True),
+            [f"{self.follower}.worldMatrix"],
+        )
+        self.assertIsNone(cmds.listConnections(f"{self.driven}.translateX"))
+        root = cmds.animLayer(query=True, root=True)
+        self.assertEqual([l for l in cmds.ls(type="animLayer") if l != root], [])
+        self.assertEqual(SmartBake.list_sessions(), [])
+
+    @staticmethod
+    def _bakers():
+        """A patch of ``SmartBake.__init__`` and the objects each bake it saw
+        was handed."""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        init = SmartBake.__init__
+        made = []
+
+        def spy(this, *args, **kwargs):
+            made.append([str(o).split("|")[-1] for o in kwargs.get("objects") or []])
+            init(this, *args, **kwargs)
+
+        return mock.patch.object(SmartBake, "__init__", spy), made
+
+    def _undos_to_take(self, edit):
+        """Undo until *edit* is gone, the bake still undone at every step;
+        return how many undos that took."""
+        for count in range(1, 50):
+            cmds.undo()
+            self._assert_put_back()
+            if not cmds.objExists(edit):
+                return count
+        self.fail(f"{edit} outlived 49 undos")
+
+    def test_the_sends_bake_takes_no_undo_step(self):
+        """Bug: the send's bake and its restore were each an undo step, so an
+        undo after a send put the bake back (the offsetParentMatrix cut, the
+        baked curves on), and the restore left ``data_internal`` behind.
+        Fixed: 2026-12-13"""
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        for animated in (True, False):
+            with self.subTest(animated=animated):
+                steps, carriers = {}, {}
+                for bakes in (False, True):
+                    cmds.flushUndo()
+                    cmds.undoInfo(state=True)
+                    edit = cmds.polyCube(name="bake_last_edit")[0]
+                    if bakes:
+                        self._send(animated)
+                    else:  # the same send, its bake left out
+                        with mock.patch.object(
+                            handoff_export.MayaExportMixin, "_bake_driven", return_value=None
+                        ):
+                            self._send(animated)
+                    self._assert_put_back()
+                    carriers[bakes] = DataNodes.get_internal_node(create=False)
+                    steps[bakes] = self._undos_to_take(edit)
+                self.assertEqual(steps[True], steps[False], "the bake's undo steps")
+                self.assertEqual(carriers, {False: None, True: None}, "a carrier is left")
+
+    def test_a_write_that_fails_still_puts_the_scene_back(self):
+        with mock.patch.object(
+            handoff_export.FbxUtils, "export", side_effect=RuntimeError("write failed")
+        ):
+            with self.assertRaises(RuntimeError):
+                self._send(animated=True)
+        self._assert_put_back()
+
+    def test_a_send_no_matrix_drives_makes_no_bake(self):
+        """Bug: an animated send analyzed and baked every driven node, which the
+        FBX write samples itself: 3.7 s a push for 100 constrained props over
+        300 frames.
+        Fixed: 2026-12-13"""
+        cmds.disconnectAttr(
+            f"{self.follower}.worldMatrix[0]", f"{self.driven}.offsetParentMatrix"
+        )
+        # No offset either: a static write folds one in itself (``offset_fold``).
+        identity = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
+        cmds.setAttr(f"{self.driven}.offsetParentMatrix", identity, type="matrix")
+        patch, made = self._bakers()
+        for animated in (True, False):
+            with self.subTest(animated=animated), patch:
+                self._send(animated)
+                self.assertEqual(made, [])
+
+    def test_only_what_a_matrix_drives_is_baked(self):
+        """Bug: as above; the constrained node beside the matrix-driven one was
+        baked too.
+        Fixed: 2026-12-13"""
+        patch, made = self._bakers()
+        for animated in (True, False):
+            with self.subTest(animated=animated), patch:
+                del made[:]
+                self._send(animated)
+                self.assertEqual(made, [["bake_driven"]])
+                self._assert_put_back()
+
+
 class TestStaticHandoffShipsNoAnimation(MayaTkTestCase):
     """A hand-off sent with ``INCLUDE_ANIMATION`` off carries no animation:
     no take, no curve -- what blendertk's twin writes (``bake_anim`` off).
@@ -4800,6 +5079,35 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
         self.assertNotIn("ref:jnt", got)  # a joint is not a group
         self.assertNotIn("grp", got)  # the namespace survives
         self.assertNotIn("ref:cube", got)  # a mesh describes itself in the FBX
+
+    def test_both_skins_sections_name_a_method_as_pythontk_declares_it(self):
+        """The FBX send's ``skins`` section and the pull's name a skin's method
+        by the one table, ``ptk.HandoffManifest.SKINNING_METHODS``, where each
+        held a copy kept in step by a comment.
+        Fixed: 2026-12-13"""
+        table = ptk.HandoffManifest.SKINNING_METHODS
+        want = {}
+        for index, method in table.items():
+            cmds.select(clear=True)
+            root = cmds.joint(name=f"skin_root{index}")
+            cmds.joint(name=f"skin_tip{index}", position=(0, 2, 0))
+            mesh = cmds.polyCube(name=f"skinned{index}")[0]
+            skin = cmds.skinCluster(root, mesh, toSelectedBones=True)[0]
+            cmds.setAttr(f"{skin}.skinningMethod", index)
+            want[mesh] = method
+
+        namespace = self._template_namespace(
+            "_import_scene.py", "skinning_methods", "_parent_pythontk"
+        )
+        namespace["EXTRA_SYS_PATH"] = []  # this mayapy's pythontk is the parent's
+        self.assertEqual(namespace["skinning_methods"](cmds), want)
+        sent = BlenderBridge()._manifest_skins(
+            cmds.ls(list(want), long=True), lambda path: path.split("|")[-1]
+        )
+        self.assertEqual(sent, want)
+        self.assertEqual(
+            sorted(table.values()), ["classicLinear", "dualQuaternion", "weightBlended"]
+        )
 
     def test_scene_settings_copy_matches_env_utils(self):
         """Both templates' clock reader, against the in-process one, on a scene whose

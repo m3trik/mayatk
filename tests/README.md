@@ -4,7 +4,7 @@ Run mayatk's suites in a Maya of the tooling's own, and write a new one.
 
 ## Before you start
 
-- **Never a Maya a person opened** ([AGENTS.md](../../AGENTS.md)): a run uses fresh `mayapy` processes, and its GUI
+- **Never a Maya a person opened** ([AGENTS.md](../AGENTS.md)): a run uses fresh `mayapy` processes, and its GUI
   pass launches a new, hidden Maya; with `--reuse`, mayapys this tooling launched and keeps. `force_new_instance=False`
   is for mock-only tests alone.
 - **A Maya install.** `mayapy` comes from `--mayapy`, else `MAYATK_MAYAPY`, else the newest install, else `PATH`. The
@@ -43,7 +43,8 @@ headless (`--module-timeout`), is deferred to one GUI pass at the end, in a new 
 
 **The static checks**, no Maya session: `test_static_analysis.py` (pyflakes over `mayatk/`, skipped without
 pyflakes); `check_cmds_syntax.py` (every `cmds.*` and `mel.eval` command and flag against Maya's registry, needs
-`mayapy`); `check_cmds_naming.py` (naming pitfalls in `cmds` use, needs `mayapy`).
+`mayapy`; `test_cmds_syntax.py` runs it in a full run); `check_cmds_naming.py` (naming pitfalls in `cmds` use, needs
+`mayapy`).
 
 **Write a test** on a base class from `base_test.py`:
 
@@ -73,7 +74,8 @@ through `addCleanup`, the temp delete registered first so it runs last), never t
 
 - A probe launches its own Maya and is run by whoever is debugging.
 - A one-off `mayapy` script leaves through `ptk.ProcessExit.hard_exit`: `os._exit` still runs Maya's faulting DLL
-  detach, which files a crash dump and an `untitled[Recovered]` scene.
+  detach, which files a crash dump and an `untitled[Recovered]` scene. A GUI Maya's `-command` script leaves the same
+  way: after `os._exit(0)` a hidden Maya sat in its own exit until its launcher's timeout.
 - A command-port payload runs with separate globals and locals: wrap its body in one function, send it with
   `wait_for_response=True` before anything that quits Maya, and have it write a UTF-8 file rather than print.
 - A panel probe that edits widgets sandboxes first: launch with `MAYA_SKIP_USERSETUP_PY=1` and call

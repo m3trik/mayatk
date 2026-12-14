@@ -3058,10 +3058,16 @@ class TestIncludeEnvironment(MayaTkTestCase):
         # from_preset("mobile", device="GPU") built a baker on the scene's own
         # device and said nothing.
         baker = LightmapBaker.from_preset(
-            "mobile", device="CPU", include_environment=False
+            "mobile",
+            device="CPU",
+            include_environment=False,
+            record=False,
+            refuse_unlit=False,
         )
         self.assertEqual(baker.device, "CPU")
         self.assertFalse(baker.include_environment)
+        self.assertFalse(baker.record)
+        self.assertFalse(baker.refuse_unlit)
         self.assertEqual(baker.resolution, 1024)  # the tier still applies
 
     def test_an_explicit_device_wins_over_an_injected_bakers_own(self):

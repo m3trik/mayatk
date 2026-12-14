@@ -633,6 +633,22 @@ class _TextureFilesInternal:
                 map_func=lambda fn: cmds.getAttr(f"{fn}.fileTextureName"),
             )
 
+        cls._reread_file_nodes(file_nodes, log=log)
+
+        if refresh_viewport:
+            cmds.refresh(force=True)
+
+        if refresh_hypershade:
+            cmds.refreshEditorTemplates()
+            mel.eval(
+                'hypershadePanelMenuCommand("hyperShadePanel1", "refreshAllSwatches");'
+            )
+
+    @staticmethod
+    def _reread_file_nodes(file_nodes, log=False) -> list:
+        """Have each texture node read its file again from disk, its stored path kept as it was written.
+        Returns the nodes that did: one with no such plug, or a locked one, is passed over."""
+        reread = []
         for fn in file_nodes:
             try:
                 file_path = cmds.getAttr(f"{fn}.fileTextureName")
@@ -644,20 +660,13 @@ class _TextureFilesInternal:
                 cmds.setAttr(f"{fn}.fileTextureName", file_path, type="string")
                 if cmds.getAttr(f"{fn}.fileTextureName") != file_path:
                     Attributes.set_plug_literal(f"{fn}.fileTextureName", file_path)
+                reread.append(fn)
                 if log:
                     print(f"Reloaded texture: {file_path}")
             except Exception:
                 if log:
                     print(f"Skipped non-file node: {fn}")
-
-        if refresh_viewport:
-            cmds.refresh(force=True)
-
-        if refresh_hypershade:
-            cmds.refreshEditorTemplates()
-            mel.eval(
-                'hypershadePanelMenuCommand("hyperShadePanel1", "refreshAllSwatches");'
-            )
+        return reread
 
     @classmethod
     def _move_texture_files(

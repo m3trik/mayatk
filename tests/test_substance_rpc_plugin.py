@@ -955,9 +955,8 @@ class TestInstanceRecord(unittest.TestCase):
 
 
 class TestProjectSetupOps(unittest.TestCase):
-    """Resolution + high-poly ops, including the deferral that makes them
-    work on a fresh launch (dispatched while the New Project wizard is
-    still open, applied once the project exists)."""
+    """The resolution, high-poly and mesh-map ops: each sets the open project,
+    and refuses when none is open."""
 
     @classmethod
     def setUpClass(cls):
@@ -975,16 +974,6 @@ class TestProjectSetupOps(unittest.TestCase):
         from substance_rpc.ops import setup_ops
 
         self.setup_ops = setup_ops
-        # Module-level pending state, the one-shot listener flag and the
-        # recorded subscription all survive between tests; each case needs a
-        # clean slate. Leaving ``_subscription`` behind would point a later
-        # ``teardown()`` at the PREVIOUS case's fake dispatcher.
-        setup_ops._pending.update(resolution=None, high_poly=None)
-        setup_ops._listener_connected = False
-        setup_ops._subscription = None
-        self.addCleanup(
-            lambda: setup_ops._pending.update(resolution=None, high_poly=None)
-        )
 
         self.painter = _FakePainter()
         sys.modules.update(self.painter.modules)
@@ -1006,7 +995,6 @@ class TestProjectSetupOps(unittest.TestCase):
         for expected in (
             "project.set_resolution",
             "bake.set_high_poly",
-            "bake.pending_setup",
         ):
             self.assertIn(expected, ops)
 
@@ -1042,38 +1030,6 @@ class TestProjectSetupOps(unittest.TestCase):
         self.assertFalse(result["applied"])
         self.assertTrue(result["skipped"])
         self.assertEqual(self.painter.resolutions, [])
-
-    def test_resolution_defers_until_a_project_opens(self):
-        self.painter.project_open = False
-        result = self.client.invoke("project.set_resolution", size=2048)
-        self.assertFalse(result["applied"])
-        self.assertTrue(result["deferred"])
-        self.assertEqual(self.painter.resolutions, [])
-
-        self.painter.fire_project_ready()
-        self.assertEqual(
-            self.painter.resolutions,
-            [("body", (2048, 2048)), ("props", (2048, 2048))],
-        )
-
-    def test_pending_value_is_consumed_not_replayed(self):
-        # A second project must not silently inherit the first one's setup.
-        self.painter.project_open = False
-        self.client.invoke("project.set_resolution", size=1024)
-        self.painter.fire_project_ready()
-        self.painter.resolutions.clear()
-        self.painter.fire_project_ready()
-        self.assertEqual(self.painter.resolutions, [])
-
-    def test_last_write_wins_while_pending(self):
-        self.painter.project_open = False
-        self.client.invoke("project.set_resolution", size=1024)
-        self.client.invoke("project.set_resolution", size=8192)
-        self.painter.fire_project_ready()
-        self.assertEqual(
-            [size for _name, size in self.painter.resolutions],
-            [(8192, 8192), (8192, 8192)],
-        )
 
     # -- high poly ------------------------------------------------------
 
@@ -1112,34 +1068,6 @@ class TestProjectSetupOps(unittest.TestCase):
         result = self.client.invoke("bake.set_high_poly", mesh_path="")
         self.assertTrue(result["skipped"])
         self.assertEqual(self.painter.baking_writes, [])
-
-    def test_high_poly_defers_until_a_project_opens(self):
-        self.painter.project_open = False
-        path = self._high_poly_file()
-        result = self.client.invoke("bake.set_high_poly", mesh_path=path)
-        self.assertFalse(result["applied"])
-        self.assertTrue(result["deferred"])
-        self.assertEqual(self.painter.baking_writes, [])
-
-        self.painter.fire_project_ready()
-        self.assertEqual(len(self.painter.baking_writes), 2)
-
-    def test_deferral_prefers_the_edition_entered_event(self):
-        # Baking parameters only exist once the project is editable.
-        self.painter.project_open = False
-        self.client.invoke("project.set_resolution", size=512)
-        self.assertEqual(
-            [event for event, _cb in self.painter.subscriptions],
-            ["ProjectEditionEntered"],
-        )
-
-    def test_pending_setup_reports_queued_values(self):
-        self.painter.project_open = False
-        self.client.invoke("project.set_resolution", size=2048)
-        pending = self.client.invoke("bake.pending_setup")
-        self.assertEqual(pending["resolution"], 2048)
-        self.assertIsNone(pending["high_poly"])
-        self.assertTrue(pending["listener"])
 
     # -- per-texture-set mesh maps --------------------------------------
 
@@ -1252,66 +1180,29 @@ class TestProjectSetupOps(unittest.TestCase):
         result = self.client.invoke("textures.apply_mesh_maps", manifest_path="")
         self.assertTrue(result["skipped"])
 
-    def test_mesh_maps_defer_until_a_project_opens(self):
+    def test_a_setup_sent_with_no_project_open_reaches_no_project_opened_later(self):
+        """A send whose project never opens (its creation failed, or was canceled) leaves
+        nothing behind: the next project to open in that Painter is a person's own, and a
+        bridge changes theirs only by their hand."""
         self.painter.project_open = False
         manifest, _ = self._manifest({"body": {"ambient_occlusion": "AO"}})
-        result = self.client.invoke("textures.apply_mesh_maps", manifest_path=manifest)
-        self.assertTrue(result["deferred"])
-        self.assertEqual(self.painter.mesh_map_writes, [])
+        for op, argument in (
+            ("project.set_resolution", {"size": 2048}),
+            ("bake.set_high_poly", {"mesh_path": self._high_poly_file()}),
+            ("textures.apply_mesh_maps", {"manifest_path": manifest}),
+        ):
+            with self.subTest(op=op):
+                with self.assertRaises(RuntimeError) as ctx:
+                    self.client.invoke(op, **argument)
+                self.assertIn("No project is open", str(ctx.exception))
 
+        self.painter.project_open = True
         self.painter.fire_project_ready()
         self.assertEqual(
-            [name for name, _usage, _rid in self.painter.mesh_map_writes], ["body"]
+            (self.painter.resolutions, self.painter.baking_writes, self.painter.mesh_map_writes),
+            ([], [], []),
         )
-
-    def test_one_failing_knob_does_not_block_the_others(self):
-        # All three deferred knobs replay in one callback; an exception in
-        # the middle must not swallow the rest.
-        self.painter.project_open = False
-        self.client.invoke("project.set_resolution", size=1024)
-        self.client.invoke(
-            "textures.apply_mesh_maps",
-            manifest_path=self._manifest({"body": {"ambient_occlusion": "AO"}})[0],
-        )
-        self.painter.high_poly_key = "SomethingElse"  # makes high poly raise
-        self.client.invoke("bake.set_high_poly", mesh_path=self._high_poly_file())
-
-        self.painter.fire_project_ready()  # must not raise
-        self.assertTrue(self.painter.resolutions)
-        self.assertTrue(self.painter.mesh_map_writes)
-
-    # -- teardown -------------------------------------------------------
-
-    def test_teardown_unsubscribes_and_drops_pending(self):
-        # A disabled plugin must stop rewriting the next project that opens.
-        self.painter.project_open = False
-        self.client.invoke("project.set_resolution", size=2048)
-        self.setup_ops.teardown()
-
-        self.assertEqual(
-            self.painter.disconnections,
-            [("ProjectEditionEntered", self.setup_ops._on_project_ready)],
-        )
-        pending = self.client.invoke("bake.pending_setup")
-        self.assertIsNone(pending["resolution"])
-        self.assertFalse(pending["listener"])
-
-    def test_teardown_is_safe_when_nothing_was_armed(self):
-        self.setup_ops.teardown()  # must not raise
-        self.assertEqual(self.painter.disconnections, [])
-
-    def test_close_plugin_tears_the_listener_down(self):
-        # The lifecycle hook Painter calls on disable owns the cleanup --
-        # a caller shouldn't have to know setup_ops exists.
-        self.painter.project_open = False
-        self.client.invoke("bake.set_high_poly", mesh_path=self._high_poly_file())
-        self.assertTrue(self.setup_ops._listener_connected)
-
-        substance_rpc.close_plugin()
-        self.addCleanup(substance_rpc.start_server, port=self.port)
-
-        self.assertFalse(self.setup_ops._listener_connected)
-        self.assertEqual(self.setup_ops._pending["high_poly"], None)
+        self.assertEqual(self.painter.subscriptions, [])
 
 
 class TestInstallerLaunchAtStart(unittest.TestCase):
@@ -1487,7 +1378,6 @@ class TestReloadServesTheFullSurface(unittest.TestCase):
         "project.set_resolution",
         "bake.set_high_poly",
         "textures.apply_mesh_maps",
-        "bake.pending_setup",
         "mesh.reload",
         "mesh.reload_status",
         "project.info",

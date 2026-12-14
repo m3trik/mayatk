@@ -101,7 +101,7 @@ class _DecalSceneMixin:
 class TestTargetSpec(unittest.TestCase):
     """The target table and its display names travel together.
 
-    Panels (the Material Updater's Shader Type, the UV Transfer's Shader row)
+    Panels (the Material Converter's Shader Type, the UV Transfer's Shader row)
     build their combos from ``TARGETS`` and label them from ``TARGET_LABELS``,
     so a target added with no label would show up as a raw Maya node type.
     """

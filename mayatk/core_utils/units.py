@@ -54,9 +54,10 @@ class Units(ptk.HelpMixin):
     #: The meters one working unit is in the file each of Maya's writers
     #: writes, by writer (``ptk.ExportContext.register_writer_units``,
     #: registered as this module is imported; ``FbxUtils._writer_unit`` reads
-    #: them). Maya's writers write the scene's unit and say so in the file (the
-    #: FBX UnitScaleFactor, USD's metersPerUnit): a converted unit changes the
-    #: numbers, never the meters. Mirror of blendertk's.
+    #: them). A working unit's length reaches the file as its own meters: the
+    #: FBX writer writes Maya's internal unit, the centimeter, whatever the
+    #: scene works in, and says so (UnitScaleFactor; a chosen unit scales the
+    #: root nodes), and USD states its metersPerUnit. Mirror of blendertk's.
     WRITER_UNITS: dict = {
         "fbx": lambda scene, options: scene,
         "usd": lambda scene, options: scene,

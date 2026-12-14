@@ -271,13 +271,49 @@ class TestDuplicateGrid(MayaTkTestCase):
 
     Output is selected by ``mode``: ``"instance"`` / ``"copy"`` return the
     container group (str), ``"combine"`` returns a single-element list holding
-    the merged mesh. All three name the result after the source object.
+    the merged mesh. All three name the result after the source object. The
+    source is the grid's first cell: copies fill the other X*Y*Z - 1 cells.
     """
 
     @staticmethod
     def _copies(group):
         """The duplicate transforms live as children of the returned group."""
         return cmds.listRelatives(group, children=True, fullPath=True) or []
+
+    @staticmethod
+    def _center(node):
+        box = cmds.exactWorldBoundingBox(node)
+        return tuple(round((box[i] + box[i + 3]) / 2.0, 3) for i in range(3))
+
+    def test_source_is_the_first_cell_in_every_mode(self):
+        """No copy stands on the source (the Scene Exporter's overlap check stops
+        on two coincident props): instance and copy make X*Y*Z - 1 copies, none
+        at the source's place; combine merges those same copies."""
+        for mode in ("instance", "copy", "combine"):
+            cube = cmds.polyCube(name="dg_first_%s" % mode)[0]
+            cmds.move(5, 0, 0, cube)
+            result = DuplicateGrid.duplicate_grid(
+                objects=[cube], dimensions=(2, 2, 1), spacing=1, mode=mode
+            )
+            if mode == "combine":
+                self.assertEqual(cmds.polyEvaluate(result[0], face=True), 3 * 6, mode)
+                continue
+            copies = self._copies(result)
+            self.assertEqual(len(copies), 3, mode)
+            self.assertNotIn(
+                self._center(cube), [self._center(c) for c in copies], mode
+            )
+
+    def test_one_cell_grid_makes_nothing(self):
+        """A 1x1x1 grid is the source alone, in every mode: nothing is made."""
+        for mode in ("instance", "copy", "combine"):
+            cube = cmds.polyCube(name="dg_one_%s" % mode)[0]
+            before = set(cmds.ls(type="transform"))
+            result = DuplicateGrid.duplicate_grid(
+                objects=[cube], dimensions=(1, 1, 1), spacing=0, mode=mode
+            )
+            self.assertEqual(result, [], mode)
+            self.assertEqual(set(cmds.ls(type="transform")), before, mode)
 
     def test_empty_objects_returns_empty(self):
         result = DuplicateGrid.duplicate_grid(objects=[], dimensions=(2, 2, 2))
@@ -290,10 +326,10 @@ class TestDuplicateGrid(MayaTkTestCase):
                 objects=[cube], dimensions=(2, 1, 1), mode="bogus"
             )
 
-    def test_grid_one_in_each_axis(self):
+    def test_grid_two_cells_returns_group(self):
         cube = cmds.polyCube(name="dg_min")[0]
         result = DuplicateGrid.duplicate_grid(
-            objects=[cube], dimensions=(1, 1, 1), spacing=0, mode="instance"
+            objects=[cube], dimensions=(2, 1, 1), spacing=0, mode="instance"
         )
         # instance/copy return the container group name (str).
         self.assertIsInstance(result, str)
@@ -308,8 +344,8 @@ class TestDuplicateGrid(MayaTkTestCase):
             mode="instance",
         )
         copies = self._copies(result)
-        # Expect x * y * z = 12 duplicates under the group.
-        self.assertEqual(len(copies), 2 * 3 * 2)
+        # x * y * z = 12 cells, the source the first: 11 duplicates.
+        self.assertEqual(len(copies), 2 * 3 * 2 - 1)
         for d in copies:
             self.assertTrue(cmds.objExists(d))
 
@@ -342,7 +378,7 @@ class TestDuplicateGrid(MayaTkTestCase):
         self.assertTrue(cmds.objExists(cube))
 
     def test_grid_negative_dimension_creates_copies(self):
-        """Negative dims should produce the absolute number of copies
+        """Negative dims should produce the absolute number of cells
         in the opposite direction (see abs() in the loop)."""
         cube = cmds.polyCube(name="dg_neg")[0]
         result = DuplicateGrid.duplicate_grid(
@@ -351,7 +387,7 @@ class TestDuplicateGrid(MayaTkTestCase):
             spacing=1,
             mode="instance",
         )
-        self.assertEqual(len(self._copies(result)), 2 * 2 * 1)
+        self.assertEqual(len(self._copies(result)), 2 * 2 * 1 - 1)
 
     def test_grid_preserves_original(self):
         """duplicate_grid must leave the source transform untouched."""
@@ -376,7 +412,7 @@ class TestDuplicateGrid(MayaTkTestCase):
 
     def test_grid_positions_form_a_grid(self):
         """Copies land on the bbox-stepped lattice (unit cube, base 1, spacing 1
-        -> step 2)."""
+        -> step 2), the source's cell left to the source."""
         cube = cmds.polyCube(name="dg_pos")[0]  # spans -0.5..0.5
         result = DuplicateGrid.duplicate_grid(
             objects=[cube], dimensions=(2, 2, 1), spacing=1, mode="instance"
@@ -385,7 +421,7 @@ class TestDuplicateGrid(MayaTkTestCase):
             tuple(round(v, 3) for v in cmds.xform(o, q=True, ws=True, t=True)[:2])
             for o in self._copies(result)
         )
-        self.assertEqual(xy, [(0.0, 0.0), (0.0, 2.0), (2.0, 0.0), (2.0, 2.0)])
+        self.assertEqual(xy, [(0.0, 2.0), (2.0, 0.0), (2.0, 2.0)])
 
     def test_grid_per_axis_spacing(self):
         """A (sx, sy, sz) spacing tuple sets the gap per axis independently
@@ -399,7 +435,7 @@ class TestDuplicateGrid(MayaTkTestCase):
             for o in self._copies(result)
         )
         # X step = base(1) + 1 = 2 ; Y step = base(1) + 3 = 4
-        self.assertEqual(xy, [(0.0, 0.0), (0.0, 4.0), (2.0, 0.0), (2.0, 4.0)])
+        self.assertEqual(xy, [(0.0, 4.0), (2.0, 0.0), (2.0, 4.0)])
 
     def test_grid_scalar_spacing_matches_uniform_tuple(self):
         """A scalar spacing is equivalent to the same value on all three axes
@@ -416,7 +452,7 @@ class TestDuplicateGrid(MayaTkTestCase):
             round(cmds.xform(o, q=True, ws=True, t=True)[0], 3)
             for o in self._copies(result)
         )
-        self.assertEqual(xs, [-2.0, 0.0])
+        self.assertEqual(xs, [-2.0])
 
     def test_combine_returns_single_named_mesh(self):
         """combine merges every copy into one mesh named after the source."""
@@ -436,11 +472,11 @@ class TestDuplicateGrid(MayaTkTestCase):
         self.assertTrue(cmds.objExists(cube))
 
     def test_combine_single_object_does_not_crash(self):
-        """A 1x1x1 combine yields one copy — polyUnite rejects a lone input, so
+        """A 2x1x1 combine yields one copy — polyUnite rejects a lone input, so
         the lift-and-rename path must handle it."""
         cube = cmds.polyCube(name="dg_comb1")[0]
         result = DuplicateGrid.duplicate_grid(
-            objects=[cube], dimensions=(1, 1, 1), spacing=0, mode="combine"
+            objects=[cube], dimensions=(2, 1, 1), spacing=0, mode="combine"
         )
         self.assertIsInstance(result, list)
         self.assertEqual(len(result), 1)
@@ -457,7 +493,7 @@ class TestDuplicateGrid(MayaTkTestCase):
         cube = cmds.polyCube(name="dg_mix")[0]
         loc = cmds.spaceLocator(name="dg_loc")[0]
         result = DuplicateGrid.duplicate_grid(
-            objects=[cube, loc], dimensions=(1, 1, 1), spacing=0, mode="combine"
+            objects=[cube, loc], dimensions=(2, 1, 1), spacing=0, mode="combine"
         )
         self.assertIsInstance(result, list)
         self.assertEqual(len(result), 1)
@@ -481,9 +517,10 @@ class TestDuplicateGrid(MayaTkTestCase):
         self.assertEqual(len(result), 1)
         group = result[0]
         self.assertTrue(cmds.objExists(group))
-        # Fallback keeps the three copies grouped; no mesh was fabricated
-        # anywhere in the result hierarchy (not merely at the group's own level).
-        self.assertEqual(len(cmds.listRelatives(group, children=True) or []), 3)
+        # Fallback keeps the two copies grouped (the source is the first of the
+        # three cells); no mesh was fabricated anywhere in the result hierarchy
+        # (not merely at the group's own level).
+        self.assertEqual(len(cmds.listRelatives(group, children=True) or []), 2)
         self.assertFalse(
             cmds.listRelatives(group, allDescendents=True, type="mesh") or []
         )
@@ -501,7 +538,7 @@ class TestDuplicateGrid(MayaTkTestCase):
         )
         self.assertIsInstance(result, list)
         self.assertEqual(len(result), 1)
-        # The three group-copies' cubes are united into a single mesh.
+        # The two group-copies' cubes are united into a single mesh.
         self.assertEqual(
             len(cmds.listRelatives(result[0], allDescendents=True, type="mesh") or []),
             1,
@@ -803,6 +840,22 @@ class TestDuplicateGridPreviewRollback(MayaTkTestCase):
 
     def test_combine_preview_disable_keeps_source(self):
         self._assert_survives_cycle(mode="combine")
+
+    def test_preview_shows_no_copy_on_the_source(self):
+        """While the preview is on, the grid shows the source as its first cell:
+        a 3x3 preview holds eight copies, none at the source's place."""
+        cube = cmds.polyCube(name="dg_live")[0]
+        pv = self._make_preview(_DupGridPreviewOp(mode="instance"))
+        cmds.select(cube)
+        pv.enable()
+        centers = [
+            tuple(round(v, 3) for v in cmds.xform(t, q=True, ws=True, t=True))
+            for t in cmds.ls(type="transform", long=True, visible=True)
+            if cmds.listRelatives(t, shapes=True, type="mesh")
+        ]
+        self.assertEqual(len(centers), 9, centers)
+        self.assertEqual(centers.count((0.0, 0.0, 0.0)), 1, centers)
+        pv.disable()
 
     def test_refresh_keeps_source(self):
         cube = cmds.polyCube(name="dg_refresh")[0]

@@ -84,7 +84,6 @@ _DEFAULT_FBX_OPTIONS: Dict[str, Any] = {
     "FBXExportBakeComplexAnimation": False,
     "FBXExportCacheFile": False,
     "FBXExportConstraints": False,
-    "FBXExportConvertUnitString": "cm",
     "FBXExportFileVersion": "FBX202000",
     "FBXExportGenerateLog": False,
     "FBXExportHardEdges": False,
@@ -94,13 +93,12 @@ _DEFAULT_FBX_OPTIONS: Dict[str, Any] = {
     "FBXExportInstances": False,
     "FBXExportQuaternion": "euler",
     "FBXExportReferencedAssetsContent": False,
-    "FBXExportScaleFactor": 1.0,
     "FBXExportShapes": False,
     # True ships the base cage of a Smooth Mesh Preview object, as the USD
     # carrier and the Scene Exporter do; False shipped its subdivided mesh.
     "FBXExportSmoothMesh": True,
-    "FBXExportUpAxis": "y",
     "FBXExportUseSceneName": False,
+    **FbxUtils.AXIS_UNIT_OPTIONS,
 }
 
 
@@ -256,13 +254,16 @@ class SubstanceBridge(SubstanceEngine):
         fbx_options: Dict[str, Any],
     ) -> None:
         # ``FbxUtils.export`` loads the fbxmaya plugin itself; the caller's
-        # ``preset_file`` extra rides beside the merged Painter flag set.
+        # ``preset_file`` extra rides beside the merged Painter flag set, over
+        # the plug-in's factory options (what the set leaves unpinned is never
+        # the session's last export's).
         FbxUtils.export(
             file_path=path,
             objects=objects,
             preset_file=request.get("preset_file"),
             options=fbx_options,
             selection_only=True,
+            reset=True,
         )
 
     def _selected_objects(self) -> List[str]:

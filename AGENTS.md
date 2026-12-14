@@ -44,7 +44,7 @@ $MAYAPY = "C:\Program Files\Autodesk\Maya2025\bin\mayapy.exe"
 $env:PYTHONPATH = "$PWD\mayatk;$PWD\pythontk;$PWD\uitk"
 ```
 
-- **Pre-flight (no Maya)** — `ruff check . --select E9,F82` (syntax + undefined names, tests included) is green — keep it so. Bare `ruff check .` still reports legacy errors — fix only what you introduce. **Command-name check (mayapy)** — `& $MAYAPY mayatk/tests/check_cmds_syntax.py` validates every `cmds.*` / `mel.eval` name against the live registry (`--report` writes a file; append paths to scope).
+- **Pre-flight (no Maya)** — `ruff check . --select E9,F82` (syntax + undefined names, tests included) is green — keep it so. Bare `ruff check .` reports legacy errors — fix only what you introduce. **Command-name check (mayapy)** — `check_cmds_syntax.py` validates every `cmds.*` / `mel.eval` name and flag against the live registry, in an app folder of its own; `test_cmds_syntax` runs it in every full run (by hand: `& $MAYAPY mayatk/tests/check_cmds_syntax.py`; `--report` writes a file; append paths to scope).
 - **Base classes** `tests/base_test.py` → `MayaTkTestCase` (scene reset in `setUp`) / `QuickTestCase` (no reset); interactive-only tests `@skipIfBatch`. **Runner** `tests/run_tests.py` (in-session harness `tests/_suite_driver.py`). **Connection** `env_utils/maya_connection.py` (Port / Standalone / Interactive).
 
 | Test kind | How to tell | Run |
@@ -60,10 +60,5 @@ Runner notes: the console shows non-passing modules + SUMMARY + `SLOWEST MODULES
 Every tool's panel is tentacle's (`ui/tools/<tool>.ui` + one shared Slots class in `slots/tools/<tool>.py`; [CODE_STANDARD](../m3trik/docs/design/CODE_STANDARD.md) §3, §14). mayatk holds each tool's API half (its operations and record rows) and no UI: no `.ui`, no `*Slots` class. A scene call the panel makes is a method on the tool's class or its host facade (`SequencerHost`, `ManifestHost`, `BridgeHost`), named as blendertk names it. `MayaUiHandler` registers no UI source of its own; it wraps Maya's native menus and names `sb.tk`.
 
 **Host bindings**: a mayatk class keeping its own name for a shared pythontk class (`SceneDataSidecar`, `WorkspaceMap`, `CurtainMesh`, `ProbePlacement`) configures it (its host adapter, class attributes) and adds Maya-only methods; it never overrides a shared method (CODE_STANDARD §0; `check_dcc_twins.py` `HOST_BINDINGS`).
-
-## Style
-
-- PySide6 via `qtpy`; OpenMaya API 2.0.
-- Temp / debug tests: `tests/temp_tests/` (gitignored).
 
 See [CHANGELOG.md](CHANGELOG.md) for history.

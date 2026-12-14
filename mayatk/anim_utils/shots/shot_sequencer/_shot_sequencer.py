@@ -6,6 +6,7 @@ Changing one shot's duration or position ripples downstream shots.
 """
 
 import bisect
+import contextlib
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -134,6 +135,11 @@ class ShotSequencer(_ShotSequencerCore):
         """``frame -> bool`` over *obj*'s anim curves (:meth:`_any_key_at`)."""
         curves = self._anim_curves_of(obj, None)
         return lambda frame: self._any_key_at(curves, frame)
+
+    def _ledger_curves(self, obj: str, attr: Optional[str] = None) -> List[str]:
+        """The ledger's keys for *obj*'s curves: the anim curves driving
+        *attr*, or every one on *obj*."""
+        return self._anim_curves_of(obj, attr)
 
     def _animator_times_in(self, obj: str, attr: Optional[str], window) -> List[float]:
         """The animator's key times on *obj*'s (*attr*'s) curves inside *window*."""
@@ -827,6 +833,9 @@ class ShotSequencer(_ShotSequencerCore):
           frame tolerance, since a widget's drag record and a curve query
           agree only to rounding -- otherwise every key inside *window*.
 
+        A key a behavior wrote is none of them, named or not: its build
+        places it (``ShotSequencer.looks_on``).
+
         Every curve goes through :meth:`move_curve_keys`, so the whole key
         record travels, the landing zone is cleared first, and the edit
         ledger's claims ride along.  A sparse *times* set takes that
@@ -851,6 +860,7 @@ class ShotSequencer(_ShotSequencerCore):
         moved = 0
         for crv in self._anim_curves_of(obj, attr):
             present, correction = self._named_keys(crv, times, window, eps)
+            present = [t for t in present if not self.ledger.owns_authored(crv, t)]
             if not present:
                 continue
             conns = cmds.listConnections(crv, plugs=True, d=True, s=False) or []
@@ -1705,10 +1715,13 @@ class ShotSequencer(_ShotSequencerCore):
         with neither its angles nor its weights, and a drag recreates the key
         twice (lifted clear, then landed).  A step this system claims travels
         with its key: the destination is where the hold has to be released
-        from once it stops being a seam.
+        from once it stops being a seam.  A key a behavior wrote stays: its
+        build places it (``ShotSequencer.looks_on``).
         """
         import maya.cmds as cmds
 
+        if self.ledger.owns_authored(curve, old_time):
+            return
         tr = (old_time - eps, old_time + eps)
         weighted, records = self._snapshot_curve_keys(curve, tr)
         if not records:
@@ -1819,6 +1832,50 @@ class ShotSequencer(_ShotSequencerCore):
             if tids:
                 b.mark_dirty(tids)
 
+    @classmethod
+    @contextlib.contextmanager
+    def _keys_held(cls, curves, ledger, window):
+        """Keep the keys a behavior wrote (*ledger*'s ``authored`` claims) on
+        their frames through a ``scaleKey`` of *curves* over *window*.
+
+        ``scaleKey`` takes a curve's every key in a time range, so a held key
+        is lifted off its curve for the scale and put back after it, the key
+        it was (:meth:`_snapshot_curve_keys` / :meth:`_restore_curve_keys`).
+        Its claim never moves: ``_claims_follow`` carries the claims of the
+        keys it finds in the window, and a lifted key is not there.  A curve
+        with no other key in the window has nothing to scale, and is left
+        out of the scale instead: cutting a curve's last key deletes the node
+        its claims are keyed by.
+
+        Yields the curves to leave out of the scale.  ``None`` for *ledger*
+        holds nothing.
+        """
+        import maya.cmds as cmds
+
+        eps = 1e-3
+        hold = ledger.authored_in(*window) if ledger is not None else {}
+        still, lifted = set(), []
+        for crv in curves if hold else ():
+            mine = [t for t, _ in hold.get(crv, ())]
+            if not mine:
+                continue
+            times = cmds.keyframe(crv, q=True, time=window, timeChange=True) or []
+            held = [t for t in times if any(abs(t - m) <= eps for m in mine)]
+            if len(held) == len(times):
+                if held:
+                    still.add(crv)
+                continue
+            for t in held:
+                span = (t - eps, t + eps)
+                weighted, records = cls._snapshot_curve_keys(crv, span)
+                cmds.cutKey(crv, time=span, clear=True)
+                lifted.append((crv, records, weighted))
+        try:
+            yield still
+        finally:
+            for crv, records, weighted in lifted:
+                cls._restore_curve_keys(crv, records, weighted)
+
     def scale_object_keys(
         self,
         obj: str,
@@ -1830,6 +1887,10 @@ class ShotSequencer(_ShotSequencerCore):
     ) -> None:
         """Scale (and optionally shift) keyframes of *obj* from
         [old_start, old_end] into [new_start, new_end].
+
+        A key a behavior wrote stays on its frame (:meth:`_keys_held`): one
+        object's retime leaves the takes where they are, and its build places
+        it over one (``ShotSequencer.looks_on``).
 
         The shot system's claims on the keys it retimes travel with them
         (``_ShotApplyInternal._claims_follow``): a respace pin on the shot's
@@ -1848,7 +1909,8 @@ class ShotSequencer(_ShotSequencerCore):
             new_end: Desired last frame.
             _scaled: The curves a pass over several nodes already scaled
                 (:meth:`scale_shot_keys`); this node's are added to it, and
-                a curve in it is not scaled again.
+                a curve in it is not scaled again.  A shot's pass carries a
+                behavior's keys too: its takes scale with it.
         """
         import maya.cmds as cmds
         from mayatk.anim_utils._anim_utils import AnimUtils
@@ -1873,19 +1935,27 @@ class ShotSequencer(_ShotSequencerCore):
                 return  # a node sharing every curve with one already scaled
             if len(todo) < len(curves):
                 targets, curves = sorted(todo), todo  # the shared ones are done
-        with ShotApply._claims_follow(
-            self.ledger,
-            curves,
-            (old_start, old_end),
-            lambda t: new_start + (t - old_start) * ratio,
-        ):
-            with AnimUtils.exact_scale():  # GUI Maya rounds a scaled key
-                cmds.scaleKey(
-                    targets,
-                    time=(old_start, old_end),
-                    newStartTime=new_start,
-                    newEndTime=new_end,
-                )
+        window = (old_start, old_end)
+        looks = self.ledger if _scaled is None else None
+        with self._keys_held(curves, looks, window) as still:
+            if still:  # nothing on these scales
+                curves = [c for c in curves if c not in still]
+                targets = sorted(curves)
+            if not targets:
+                return
+            with ShotApply._claims_follow(
+                self.ledger,
+                curves,
+                window,
+                lambda t: new_start + (t - old_start) * ratio,
+            ):
+                with AnimUtils.exact_scale():  # GUI Maya rounds a scaled key
+                    cmds.scaleKey(
+                        targets,
+                        time=window,
+                        newStartTime=new_start,
+                        newEndTime=new_end,
+                    )
 
     # ---- system-authored edits (ledger-backed) ---------------------------
     #

@@ -572,6 +572,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         )
         stepped = self.stepped_keys(transforms, _leaf) if include_animation else {}
         undrawn = self._manifest_undrawn(transforms, _leaf) if include_hidden_state else {}
+        skins = self._manifest_skins(transforms, _leaf) if carrier != "usd" else {}
         if not include_materials:
             self._dump_manifest(
                 fbx_path,
@@ -584,6 +585,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                 lightmap,
                 stepped,
                 undrawn,
+                skins=skins,
             )
             return
 
@@ -639,7 +641,31 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             lightmap,
             stepped,
             undrawn,
+            skins=skins,
         )
+
+    def _manifest_skins(self, transforms: List[str], leaf) -> Dict[str, str]:
+        """``{name: skinning method}`` for each skinned mesh of *transforms*
+        (long names), named as ``ptk.HandoffManifest.SKINNING_METHODS`` names
+        it. FBX writes no method Blender's importer reads, so every
+        skin arrived linear; blendertk's ``MayaSceneImport`` gives a
+        dual-quaternion one its Armature modifier's Preserve Volume (a stretchy
+        Tube Rig's hose, linear, sat 0.9 off its bent pose for a 6.65 move)."""
+        import maya.cmds as cmds
+
+        table = ptk.HandoffManifest.SKINNING_METHODS
+        methods: Dict[str, str] = {}
+        for transform in transforms:
+            shapes = cmds.listRelatives(
+                transform, shapes=True, noIntermediate=True, fullPath=True, type="mesh"
+            )
+            for shape in shapes or []:
+                history = cmds.listHistory(shape, pruneDagObjects=True) or []
+                for skin in cmds.ls(history, type="skinCluster") or []:
+                    method = table.get(cmds.getAttr(f"{skin}.skinningMethod"))
+                    if method:
+                        methods[leaf(transform)] = method
+        return methods
 
     def _manifest_undrawn(self, transforms: List[str], leaf) -> Dict[str, int]:
         """``{name: 0}``: each of *transforms* (long names) the screen does not show
@@ -1277,6 +1303,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         lightmap: Optional[Dict[str, Any]] = None,
         stepped: Optional[Dict[str, Dict[str, List[float]]]] = None,
         undrawn: Optional[Dict[str, int]] = None,
+        skins: Optional[Dict[str, str]] = None,
     ) -> None:
         """Write the manifest (shared by the materials-on and materials-off
         paths) -- atomically, through ``ptk.HandoffManifest``: a send that died
@@ -1284,7 +1311,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         as a producer with nothing to say.  *scene_data* is
         ``DataNodes.transfer_sections``' sections, merged in whole; *lightmap* is
         the bake's :attr:`LIGHTMAP_SECTION`; *stepped* is the ``stepped_keys``
-        section, *undrawn* the ``visibility`` one."""
+        section, *undrawn* the ``visibility`` one, *skins* the ``skins`` one."""
         manifest_cls = ptk.HandoffManifest
         lights = lights or []
         scene_data = scene_data or {}
@@ -1297,6 +1324,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             or lightmap
             or stepped
             or undrawn
+            or skins
         ):
             return
         manifest_cls.build(
@@ -1310,6 +1338,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                 self.LIGHTMAP_SECTION: lightmap,
                 manifest_cls.STEPPED_KEYS: stepped or None,
                 manifest_cls.VISIBILITY: undrawn or None,
+                manifest_cls.SKINS: skins or None,
                 **scene_data,
             }
         ).write(fbx_path)
@@ -1324,6 +1353,7 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             + (f", scene data ({', '.join(carried)})" if carried else "")
             + (f", stepped keys on {len(stepped)} object(s)" if stepped else "")
             + (f", {len(undrawn)} object(s) hidden on screen" if undrawn else "")
+            + (f", the skinning of {len(skins)} mesh(es)" if skins else "")
             + (
                 f", {len(lightmap['exclude'])} excluded mesh(es) and "
                 f"{len(lightmap['claims'])} claimed map name(s)"

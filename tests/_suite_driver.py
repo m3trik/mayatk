@@ -344,6 +344,38 @@ def _sandbox_shots_prefs(temp_dir):
 
 
 @contextlib.contextmanager
+def _sandbox_fbx_presets():
+    """Point the FBX preset root at a throwaway folder for the run
+    (``FbxUtils.PRESET_ROOT_ENV``), and give the name back on the way out.
+
+    A Scene Exporter run with no preset chosen loads the shipped default
+    preset, which it writes when absent and a person may edit: under Maya's
+    own user app directory a test would write that file into their preset
+    folder and, once they had edited it, be shaped by their edit. An
+    environment name, so it outlives the module loop's purge of mayatk and a
+    spawned mayapy inherits it.
+    """
+    name = previous = None
+    try:
+        import pythontk as ptk
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        root = ptk.TempArtifacts("maya_fbx_presets", policy="session").dir_path()
+        name, previous = FbxUtils.PRESET_ROOT_ENV, os.environ.get(FbxUtils.PRESET_ROOT_ENV)
+        os.environ[name] = root
+        print(f"[Sandbox] fbx presets -> {root}")
+    except Exception as e:
+        print(f"[Sandbox] fbx presets override failed: {e}")
+    try:
+        yield
+    finally:
+        if name and previous is None:
+            os.environ.pop(name, None)
+        elif name:
+            os.environ[name] = previous
+
+
+@contextlib.contextmanager
 def _sandbox_workspace():
     """Run the block in a throwaway Maya project, inside the sandbox temp root,
     and reopen the project the run found on the way out.
@@ -358,19 +390,25 @@ def _sandbox_workspace():
     The way out matters as much: the in-session harness (Script Editor,
     ``MayaTestRunner().run_tests``) runs the suite inside the USER's Maya, and
     the throwaway project left open there is deleted when Maya exits -- with
-    whatever they saved into its default folders in between. ``EnvUtils`` is
-    the class bound on the way in: the module loop purges mayatk between
-    modules, and its workspace calls need nothing the purge takes.
+    whatever they saved into its default folders in between.
+
+    Both ways the project is OPENED (``workspace -openWorkspace``), never set
+    as File > Set Project sets one (``EnvUtils.set_current_workspace`` in a
+    GUI Maya): MEL ``setProject`` writes it to the person's recent-projects
+    list at once -- measured: eight runs, eight deleted ``maya_workspace_*``
+    folders there and none of their projects.
     """
     previous = None
     try:
+        import maya.cmds as cmds
         import pythontk as ptk
         from mayatk.env_utils._env_utils import EnvUtils
 
         previous = EnvUtils.workspace_root()
         root = ptk.TempArtifacts("maya_workspace", policy="session").dir_path()
         EnvUtils.create_workspace(root)
-        print(f"[Sandbox] maya workspace -> {EnvUtils.set_current_workspace(root)}")
+        cmds.workspace(root, openWorkspace=True)
+        print(f"[Sandbox] maya workspace -> {root}")
     except Exception as e:
         print(f"[Sandbox] maya workspace override failed: {e}")
     try:
@@ -378,8 +416,8 @@ def _sandbox_workspace():
     finally:
         if previous:
             try:
-                restored = EnvUtils.set_current_workspace(previous)
-                print(f"[Sandbox] maya workspace restored -> {restored}")
+                cmds.workspace(previous, openWorkspace=True)
+                print(f"[Sandbox] maya workspace restored -> {previous}")
             except Exception as e:
                 print(f"[Sandbox] maya workspace restore failed: {e}")
 
@@ -704,7 +742,8 @@ def run_suite(config):
             # real until the standing guards are carried over to it.
             sandbox.rearm()
 
-        with _sandbox_shots_prefs(config.get("temp_dir")), _sandbox_workspace():
+        prefs = _sandbox_shots_prefs(config.get("temp_dir"))
+        with prefs, _sandbox_workspace(), _sandbox_fbx_presets():
             return _run_modules(config)
 
 

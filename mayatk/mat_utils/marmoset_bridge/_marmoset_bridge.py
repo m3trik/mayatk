@@ -62,7 +62,8 @@ from mayatk.mat_utils.mat_manifest import MatManifest
 
 logger = logging.getLogger(__name__)
 
-# FBX options tuned for Marmoset Toolbag.
+# FBX options tuned for Marmoset Toolbag, in the axis and unit Painter's file
+# has: one scene reaches both bakers alike.
 _DEFAULT_FBX_OPTIONS: Dict[str, Any] = {
     "FBXExportSmoothingGroups": True,
     "FBXExportTangents": True,
@@ -73,6 +74,7 @@ _DEFAULT_FBX_OPTIONS: Dict[str, Any] = {
     "FBXExportLights": False,
     "FBXExportAnimationOnly": False,
     "FBXExportBakeComplexAnimation": False,
+    **FbxUtils.AXIS_UNIT_OPTIONS,
 }
 
 # USD options tuned for Marmoset Toolbag (the USD carrier): the shared interchange
@@ -354,7 +356,9 @@ class MarmosetBridge(ptk.HandoffBridge, _MarmosetBridgeInternal):
     def _export_model_fbx(
         self, path: str, objects: List[str], request: ptk.HandoffRequest
     ) -> None:
-        """The Toolbag-tuned flag set, plus the caller's ``fbx_options`` / ``preset_file``."""
+        """The Toolbag-tuned flag set, plus the caller's ``fbx_options`` / ``preset_file``,
+        over the plug-in's factory options: what the set leaves unpinned
+        (instancing, Smooth Mesh) was the session's last export's."""
         options = dict(_DEFAULT_FBX_OPTIONS)
         options.update(request.get("fbx_options") or {})
         FbxUtils.export(
@@ -363,6 +367,7 @@ class MarmosetBridge(ptk.HandoffBridge, _MarmosetBridgeInternal):
             preset_file=request.get("preset_file"),
             options=options,
             selection_only=True,
+            reset=True,
         )
 
     def _export_model_usd(

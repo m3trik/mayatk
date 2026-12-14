@@ -949,6 +949,142 @@ class TestMeshTransformResolution(MayaTkTestCase):
         self.assertEqual(Components.get_mesh_transforms([p1]), [p1 + leaf])
 
 
+class TestSurfaceDistances(MayaTkTestCase):
+    """``get_surface_points`` and ``get_surface_distances``: points spread
+    over one surface and how far each stands off another. What a measure
+    between two surfaces is built from (a LOD level against its LOD0)."""
+
+    def test_a_points_distance_is_to_the_closest_point_of_the_surface(self):
+        plane = cmds.polyPlane(w=20, h=20, sx=1, sy=1, name="floor")[0]
+        points = [(0, 5, 0), (3, -2, 3), (15, 0, 0), (13, 4, 10), (0, 0, 0)]
+
+        distances = Components.get_surface_distances(points, [plane])
+
+        # Over it, under it, off an edge, off an edge and up, on it.
+        self.assertEqual([round(distance, 4) for distance in distances], [5.0, 2.0, 5.0, 5.0, 0.0])
+
+    def test_the_nearest_of_several_targets_wins_and_a_group_names_its_meshes(self):
+        low = cmds.polyPlane(w=20, h=20, sx=1, sy=1, name="low")[0]
+        high = cmds.polyPlane(w=20, h=20, sx=1, sy=1, name="high")[0]
+        cmds.xform(high, translation=(0, 10, 0))
+        group = cmds.group(low, high, name="floors")
+        cmds.xform(group, translation=(0, 100, 0))
+
+        self.assertEqual(
+            [round(distance, 4) for distance in Components.get_surface_distances([(0, 103, 0), (0, 108, 0)], [group])],
+            [3.0, 2.0],
+        )
+
+    def test_no_target_mesh_gives_no_distance(self):
+        empty = cmds.group(empty=True, name="nothing")
+        self.assertEqual(Components.get_surface_distances([(0, 0, 0)], [empty]), [])
+        self.assertEqual(Components.get_surface_distances([(0, 0, 0)], [cmds.createNode("mesh")]), [])
+        self.assertEqual(Components.get_surface_distances([], [cmds.polyCube()[0]]), [])
+
+    def test_points_are_spread_over_the_surface_by_area_in_world_space(self):
+        """A big plain face holds its share of the points; a small part cut
+        fine holds only its own, however many vertices it has."""
+        big = cmds.polyPlane(w=10, h=10, sx=1, sy=1, name="big")[0]
+        fine = cmds.polyPlane(w=1, h=1, sx=20, sy=20, name="fine")[0]
+        cmds.xform(fine, translation=(50, 0, 0))
+        group = cmds.group(empty=True, name="parts")  # empty first: its pivot at the origin
+        cmds.parent(big, fine, group)
+        cmds.xform(group, translation=(0, 3, 0), scale=(2, 2, 2))
+
+        points = Components.get_surface_points([group], 4000)
+
+        self.assertEqual(len(points), 4000)
+        self.assertTrue(all(abs(y - 3.0) < 1e-4 for _, y, _ in points), "in the world, where the group sits")
+        on_fine = sum(1 for x, _, _ in points if x > 50)
+        self.assertAlmostEqual(on_fine / 4000.0, 1.0 / 101.0, delta=0.006)
+        self.assertTrue(all(-10.001 <= x <= 10.001 or 98.999 <= x <= 101.001 for x, _, _ in points))
+        self.assertEqual(points, Components.get_surface_points([group], 4000), "the same draw each time")
+
+    def test_no_mesh_gives_no_points(self):
+        self.assertEqual(Components.get_surface_points([cmds.group(empty=True)], 10), [])
+        self.assertEqual(Components.get_surface_points([cmds.createNode("mesh")], 10), [])
+
+    def test_a_surface_reads_as_on_itself_and_a_shell_around_it_as_its_gap(self):
+        ball = cmds.polySphere(radius=2, sx=60, sy=60, name="ball")[0]
+        shell = cmds.polySphere(radius=2.5, sx=60, sy=60, name="shell")[0]
+
+        on_itself = Components.get_surface_distances(Components.get_surface_points([ball], 500), [ball])
+        to_shell = Components.get_surface_distances(Components.get_surface_points([ball], 500), [shell])
+
+        self.assertLess(max(on_itself), 1e-4)
+        self.assertAlmostEqual(min(to_shell), 0.5, delta=0.02)
+        self.assertAlmostEqual(max(to_shell), 0.5, delta=0.02)
+
+
+class TestWorldTriangles(MayaTkTestCase):
+    """``get_world_triangles`` and the triangle ``get_surface_distances``
+    names: a mesh as plain arrays in the world, and which triangle of it a
+    point stands nearest (what a per-part measure is built from)."""
+
+    def test_a_mesh_reads_as_its_triangles_in_the_world(self):
+        cube = cmds.polyCube(w=2, h=2, d=2, name="box")[0]
+        cmds.xform(cube, translation=(10, 0, 0), scale=(1, 3, 1))
+
+        points, triangles, faces = Components.get_world_triangles([cube])
+
+        self.assertEqual((points.shape, triangles.shape), ((8, 3), (12, 3)))
+        self.assertEqual(faces.tolist(), [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5], "each quad is two triangles")
+        self.assertAlmostEqual(float(points[:, 0].min()), 9.0, places=4)
+        self.assertAlmostEqual(float(points[:, 1].max()), 3.0, places=4)
+
+    def test_several_meshes_read_as_one_numbered_on(self):
+        near = cmds.polyCube(name="near")[0]
+        far = cmds.polyCube(name="far")[0]
+        cmds.xform(far, translation=(5, 0, 0))
+        group = cmds.group(near, far, name="pair")
+
+        points, triangles, faces = Components.get_world_triangles([group])
+
+        self.assertEqual((len(points), len(triangles)), (16, 24))
+        self.assertEqual((int(triangles[:12].max()), int(triangles[12:].min())), (7, 8))
+        self.assertEqual((int(faces[:12].max()), int(faces[12:].min())), (5, 6))
+
+    def test_no_mesh_reads_as_no_triangles(self):
+        points, triangles, faces = Components.get_world_triangles([cmds.group(empty=True)])
+        self.assertEqual((points.shape, triangles.shape, faces.shape), ((0, 3), (0, 3), (0,)))
+
+    def test_the_triangle_each_point_is_nearest_comes_with_its_distance_when_asked(self):
+        """Quads and pole fans, under a scale that is not uniform: the
+        triangle named is the one the point lies on."""
+        import pythontk as ptk
+
+        ball = cmds.polySphere(radius=2, sx=12, sy=8, name="ball")[0]
+        cmds.xform(ball, translation=(3, 1, 0), scale=(1, 2, 1))
+        points, triangles, faces = Components.get_world_triangles([ball])
+        spread, drawn = ptk.MathUtils.sample_triangles(points, triangles, 300, faces=True)
+
+        distances, hits = Components.get_surface_distances(spread, [ball], triangles=True)
+
+        self.assertLess(max(distances), 1e-4)
+        self.assertEqual(faces[hits].tolist(), faces[drawn].tolist())
+        on_it = [
+            float(ptk.MathUtils.nearest_triangles(spread[row : row + 1], points, triangles[hit : hit + 1])[0][0])
+            for row, hit in enumerate(hits)
+        ]
+        self.assertLess(max(on_it), 1e-4, "each point lies on the triangle named for it")
+
+    def test_the_triangle_named_counts_on_through_several_targets(self):
+        low = cmds.polyPlane(w=20, h=20, sx=1, sy=1, name="low")[0]
+        high = cmds.polyPlane(w=20, h=20, sx=1, sy=1, name="high")[0]
+        cmds.xform(high, translation=(0, 10, 0))
+        group = cmds.group(low, high, name="floors")
+
+        distances, hits = Components.get_surface_distances([(1, 3, 1), (1, 8, 1)], [group], triangles=True)
+
+        self.assertEqual([round(distance, 4) for distance in distances], [3.0, 2.0])
+        self.assertIn(int(hits[0]), (0, 1))
+        self.assertIn(int(hits[1]), (2, 3))
+
+    def test_no_target_names_no_triangle(self):
+        distances, hits = Components.get_surface_distances([(0, 0, 0)], [cmds.group(empty=True)], triangles=True)
+        self.assertEqual((list(distances), list(hits)), ([], []))
+
+
 class TestStandoffDistances(MayaTkTestCase):
     """``get_standoff_distances`` -- what sizes the Marmoset bake cage.
 
@@ -973,6 +1109,23 @@ class TestStandoffDistances(MayaTkTestCase):
         self.assertEqual(list(distances), cmds.ls(slab, long=True))
         # Slab spans y 5..8 over a plane at y=0: the furthest face is at 8.
         self.assertAlmostEqual(list(distances.values())[0], 8.0, places=4)
+
+    def test_the_standoff_is_true_under_a_scale_that_is_not_uniform(self):
+        """The closest point in a mesh's own space is not the closest in the
+        world once its transform scales one axis more than another."""
+        ball = cmds.polySphere(radius=1, sx=160, sy=160, name="standoff_target")[0]
+        cmds.xform(ball, scale=(1, 3, 1))
+        probe = cmds.polyCube(w=0.001, h=0.001, d=0.001, name="standoff_source")[0]
+        cmds.xform(probe, translation=(2, 3, 0))
+        # The nearest point of the ellipse x^2 + (y / 3)^2 = 1 to (2, 3), walked.
+        expected = min(
+            math.hypot(2 - math.cos(step * math.pi / 20000), 3 - 3 * math.sin(step * math.pi / 20000))
+            for step in range(10001)
+        )
+
+        distance = Components.get_standoff_distances([probe], [ball], sample_limit=0)[cmds.ls(probe, long=True)[0]]
+
+        self.assertAlmostEqual(distance, expected, delta=0.003)
 
     def test_a_source_inside_the_target_is_measured_not_missed(self):
         """The ROOM_ENV case -- a fixture under a ceiling, inside the target's box.

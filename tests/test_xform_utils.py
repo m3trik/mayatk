@@ -2049,6 +2049,42 @@ class TestXformUtilsEdgeCases(MayaTkTestCase):
         cmds.delete(cube)
 
 
+class TestFreezeNamesItsChannels(MayaTkTestCase):
+    """Which channels a freeze covers (``makeIdentity``'s rule): none named
+    freezes the whole transform, and a named one excludes the others.
+
+    The reference for blendertk's twin, whose ``tests/test_xform_utils.py``
+    holds the same cases: a script moved between hosts gets the same freeze
+    from the same line.
+    """
+
+    CASES = (
+        ("bare", {}, (True, True, True)),
+        ("rotate alone", {"rotate": True}, (False, True, False)),
+        ("translate and scale", {"translate": True, "scale": True}, (True, False, True)),
+        ("a lone False", {"translate": False}, (False, False, False)),
+        ("all three", {"translate": True, "rotate": True, "scale": True}, (True, True, True)),
+    )
+
+    def test_a_named_channel_excludes_the_others(self):
+        for label, kwargs, want in self.CASES:
+            with self.subTest(label):
+                cube = cmds.polyCube(name="fz_named")[0]
+                cmds.setAttr(f"{cube}.translateX", 5)
+                cmds.setAttr(f"{cube}.rotateY", 30)
+                cmds.setAttr(f"{cube}.scaleX", 2)
+
+                XformUtils.freeze_transforms(cube, **kwargs)
+
+                frozen = (
+                    abs(cmds.getAttr(f"{cube}.translateX")) < 1e-6,
+                    abs(cmds.getAttr(f"{cube}.rotateY")) < 1e-6,
+                    abs(cmds.getAttr(f"{cube}.scaleX") - 1.0) < 1e-6,
+                )
+                self.assertEqual(frozen, want)
+                cmds.delete(cube)
+
+
 class TestFreezeInstanceStrategy(MayaTkTestCase):
     """freeze_transforms(instance_strategy=...) — skip / preserve / uninstance."""
 

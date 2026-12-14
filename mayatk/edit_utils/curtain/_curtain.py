@@ -224,8 +224,8 @@ class CurtainMesh(ptk.CurtainDrape):
             zero-mean wave octaves (kept subtle; the deliberate folds come from
             fullness / mid_folds).
         density: Mesh resolution in segments per world unit.
-        reduce: Percent (0–100) to decimate the result via ``polyReduce``
-            (``0`` = none).
+        reduce: Percent (0–100) of the result's triangles to remove
+            (``EditUtils.decimate``; ``0`` = none, at most 99 is removed).
         thickness: Optional shell thickness (``0`` = single-sided cloth).
         invert: Reverse face normals (flip which side the cloth faces).
         soften: Soften mesh normals on build.
@@ -295,7 +295,8 @@ class CurtainMesh(ptk.CurtainDrape):
             )
             cmds.delete(plane, constructionHistory=True)
         if self.reduce > 0:
-            EditUtils.decimate([plane], percentage=self.reduce)
+            # At most 99 percent removed: a target keeps more than none.
+            EditUtils.decimate([plane], target=max(100.0 - self.reduce, 1.0))
         if self.invert:
             cmds.polyNormal(
                 plane, normalMode=0, userNormalMode=0, constructionHistory=False

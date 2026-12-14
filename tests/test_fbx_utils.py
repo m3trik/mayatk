@@ -7,6 +7,7 @@ and the ``export`` driver.
 """
 
 import os
+import re
 import logging
 import shutil
 import struct
@@ -1015,6 +1016,144 @@ class TestFbxUtilsExportWithOptions(MayaTkTestCase):
             selection_only=True,
         )
         self.assertTrue(os.path.isfile(result))
+
+    @staticmethod
+    def _written(path):
+        """``(up axis, meters per unit, meshes)`` as *path* states them."""
+        fbx = ptk.FbxFile.load(path)
+        rows = [
+            row["props"]
+            for block in fbx.section("GlobalSettings")["children"]
+            if block["name"] == "Properties70"
+            for row in block["children"]
+        ]
+        up = next(int(p[4]) for p in rows if p[0] == b"UpAxis")
+        return up, fbx.meters_per_unit(), fbx.objects_census().get("Geometry", 0)
+
+    STICKY = {
+        "FBXExportUpAxis": "z",
+        "FBXExportConvertUnitString": "m",
+        "FBXExportInstances": True,
+    }
+
+    def _instanced_cube(self, name):
+        cube = cmds.polyCube(name=name)[0]
+        return [cube, cmds.instance(cube)[0]]
+
+    def test_a_reset_write_starts_from_the_factory_axis_and_switches(self):
+        """Export options are sticky: a write that asks for a reset starts from
+        the plug-in's factory options, then its own. Measured 2026-12-12: after
+        an export set Z up and instances, the next write was Z-up, its two
+        instances one mesh."""
+        objects = self._instanced_cube("fbx_reset_cube")
+        FbxUtils.set_fbx_options(self.STICKY)
+        kept = FbxUtils.export(os.path.join(self.tempdir, "kept.fbx"), objects=objects)
+        self.assertEqual(self._written(kept)[::2], (2, 1), "the session's last export")
+        fresh = FbxUtils.export(
+            os.path.join(self.tempdir, "fresh.fbx"), objects=objects, reset=True
+        )
+        self.assertEqual(self._written(fresh)[::2], (1, 2))
+
+    def test_a_reset_writes_options_are_set_over_the_factory_ones(self):
+        out = FbxUtils.export(
+            os.path.join(self.tempdir, "options.fbx"),
+            objects=self._instanced_cube("fbx_reset_options_cube"),
+            options={"FBXExportInstances": True},
+            reset=True,
+        )
+        self.assertEqual(self._written(out)[::2], (1, 1))
+
+    def test_a_reset_puts_back_the_unit_an_earlier_export_chose(self):
+        """Bug: the plug-in's own reset leaves the unit an earlier export
+        chose, so a write that reset still stated meters and scaled every
+        root node by 0.01 (measured 2026-12-12, Maya 2025 / FBX 2020.3.6).
+        ``reset_export`` now states the factory unit, centimeters: what the
+        plug-in's Automatic writes whatever the scene works in."""
+        objects = self._instanced_cube("fbx_reset_unit_cube")
+        FbxUtils.set_fbx_options(self.STICKY)
+        kept = FbxUtils.export(os.path.join(self.tempdir, "kept.fbx"), objects=objects)
+        self.assertEqual(self._written(kept)[1], 1.0, "the session's last export")
+        fresh = FbxUtils.export(
+            os.path.join(self.tempdir, "fresh.fbx"), objects=objects, reset=True
+        )
+        self.assertEqual(self._written(fresh), (1, 0.01, 2))
+
+    def test_a_reset_writes_centimeters_in_a_scene_that_works_in_meters(self):
+        """The factory unit is Maya's internal one, not the working unit: a
+        fresh session's file states centimeters in a meter scene, and so does
+        a reset write after an export that chose meters."""
+        cmds.currentUnit(linear="m")
+        self.addCleanup(cmds.currentUnit, linear="cm")
+        objects = self._instanced_cube("fbx_reset_meter_cube")
+        FbxUtils.set_fbx_options(self.STICKY)
+        FbxUtils.export(os.path.join(self.tempdir, "kept.fbx"), objects=objects)
+        fresh = FbxUtils.export(
+            os.path.join(self.tempdir, "fresh.fbx"), objects=objects, reset=True
+        )
+        self.assertEqual(self._written(fresh)[1], 0.01)
+
+    def test_a_reset_puts_back_the_scale_factor(self):
+        """The plug-in's reset leaves ``FBXExportScaleFactor`` too."""
+        mel.eval("FBXExportScaleFactor 10")
+        FbxUtils.reset_export()
+        self.assertEqual(mel.eval("FBXExportScaleFactor -q"), 1.0)
+
+    def _preset(self, name, unit=None):
+        """The factory preset as a file of the test's, its units Automatic or,
+        with *unit*, naming one."""
+        path = os.path.join(self.tempdir, name + ".fbxexportpreset")
+        self.assertTrue(FbxUtils.write_export_preset(path, {"Instances": False}))
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        if unit:
+            with open(path, "r", encoding="utf-8", newline="") as f:
+                text = f.read()
+            text, automatic = re.subn(
+                r'(<DynamicScaleConversion\b[^>]*\bv=")1(")', r"\g<1>0\g<2>", text
+            )
+            index = re.search(rf'enumItem_(\d+)="{unit}"', text.split("<UnitsSelector")[1])
+            text, named = re.subn(
+                r'(<UnitsSelector\b[^>]*enumSelected=")[A-Za-z]+("\s+v=")\d+(")',
+                rf"\g<1>{unit}\g<2>{index.group(1)}\g<3>",
+                text,
+            )
+            self.assertEqual((automatic, named), (1, 1))
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+        return path
+
+    def test_a_preset_load_puts_back_the_unit_where_its_units_are_automatic(self):
+        """Bug: a preset load leaves the earlier export's unit as a reset did,
+        so a run that loaded a preset still stated meters. ``load_preset``
+        states the factory unit where the preset's units are Automatic."""
+        objects = self._instanced_cube("fbx_preset_unit_cube")
+        FbxUtils.set_fbx_options(self.STICKY)
+        FbxUtils.export(os.path.join(self.tempdir, "kept.fbx"), objects=objects)
+        FbxUtils.load_preset(self._preset("automatic"))
+        out = FbxUtils.export(os.path.join(self.tempdir, "loaded.fbx"), objects=objects)
+        self.assertEqual(self._written(out)[1], 0.01)
+
+    def test_a_preset_that_names_a_unit_keeps_it(self):
+        """A preset whose units name one is the person's choice: the load
+        sets it, and nothing is stated over it."""
+        objects = self._instanced_cube("fbx_preset_meters_cube")
+        FbxUtils.load_preset(self._preset("meters", unit="Meters"))
+        out = FbxUtils.export(os.path.join(self.tempdir, "meters.fbx"), objects=objects)
+        self.assertEqual(self._written(out)[1], 1.0)
+        os.remove(out)
+
+    def test_the_stated_axis_and_unit_hold_over_a_reset(self):
+        """A writer whose reader measures in the file's units states its axis
+        and unit over the reset (``AXIS_UNIT_OPTIONS``)."""
+        objects = self._instanced_cube("fbx_axis_unit_cube")
+        FbxUtils.set_fbx_options(self.STICKY)
+        FbxUtils.export(os.path.join(self.tempdir, "kept.fbx"), objects=objects)
+        out = FbxUtils.export(
+            os.path.join(self.tempdir, "stated.fbx"),
+            objects=objects,
+            options=FbxUtils.AXIS_UNIT_OPTIONS,
+            reset=True,
+        )
+        self.assertEqual(self._written(out), (1, 0.01, 2))
 
     def test_export_with_nonexistent_preset_raises(self):
         """preset_file pointing to a missing path should raise FileNotFoundError."""
@@ -2425,7 +2564,9 @@ class TestAShotlessTakeDeclaresWhatItHolds(MayaTkTestCase):
 
     def _frames(self, path):
         fbx = ptk.FbxFile.load(path, raw_payloads=False, span_arrays=("KeyTime",))
-        frames = lambda spans: {k: tuple(round(t * 24, 3) for t in v) for k, v in spans.items()}
+        def frames(spans):
+            return {k: tuple(round(t * 24, 3) for t in v) for k, v in spans.items()}
+
         return frames(fbx.take_windows()), frames(fbx.take_spans())
 
     def _playback(self):
@@ -2462,6 +2603,72 @@ class TestAShotlessTakeDeclaresWhatItHolds(MayaTkTestCase):
         path = FbxUtils.export(os.path.join(self.out, "shots.fbx"), [self.cube])
         windows, _spans = self._frames(path)
         self.assertEqual(windows.get("ShotA"), (10.0, 40.0), "a shot's take is its own window")
+
+
+class TestWriteExportPreset(QuickTestCase):
+    """``FbxUtils.write_export_preset``: a preset of ours is the plug-in's own
+    factory preset with its switches set, written on this machine from this
+    plug-in (the plug-in has no command that saves one). Measured 2026-12-12,
+    Maya 2025 / FBX 2020.3.6: loaded over a session another writer left Z-up,
+    triangulated and ASCII with no cameras, the file put each flag read back
+    to its factory value and its own switches on."""
+
+    SWITCHES = {"Instances": True, "SmoothingGroups": True, "EmbedTexture": True}
+
+    def setUp(self):
+        super().setUp()
+        store = ptk.TempArtifacts("fbx_write_preset", policy="scoped")
+        self.addCleanup(store.cleanup)
+        self.path = os.path.join(store.dir_path(), "made", "ours.fbxexportpreset")
+        FbxUtils.reset_export()
+        self.addCleanup(FbxUtils.reset_export)
+
+    def test_the_preset_loads_to_the_factory_state_with_its_switches_on(self):
+        self.assertTrue(FbxUtils.write_export_preset(self.path, self.SWITCHES))
+        factory = {
+            flag: mel.eval(f"{flag} -q")
+            for flag in ("FBXExportCameras", "FBXExportLights", "FBXExportTriangulate")
+        }
+        for left in (
+            "FBXExportInstances -v false",
+            "FBXExportUpAxis z",
+            "FBXExportTriangulate -v true",
+            "FBXExportInAscii -v true",
+            "FBXExportCameras -v false",
+        ):
+            mel.eval(left)
+
+        FbxUtils.load_preset(self.path)
+
+        for flag in (
+            "FBXExportInstances",
+            "FBXExportSmoothingGroups",
+            "FBXExportEmbeddedTextures",
+        ):
+            self.assertTrue(mel.eval(f"{flag} -q"), flag)
+        self.assertEqual(mel.eval("FBXExportUpAxis -q"), "y")
+        self.assertFalse(mel.eval("FBXExportInAscii -q"))
+        for flag, value in factory.items():
+            self.assertEqual(mel.eval(f"{flag} -q"), value, flag)
+
+    def test_a_switch_can_be_turned_off_as_well(self):
+        self.assertTrue(FbxUtils.write_export_preset(self.path, {"Camera": False}))
+        FbxUtils.load_preset(self.path)
+        self.assertFalse(mel.eval("FBXExportCameras -q"))
+
+    def test_a_switch_the_factory_preset_does_not_state_writes_nothing(self):
+        self.assertFalse(
+            FbxUtils.write_export_preset(self.path, {"NoSuchSwitch": True})
+        )
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_the_presets_folder_is_the_plug_in_versions_export_one(self):
+        """Where the plug-in's own editor lists a version's export presets,
+        under ``FBX/Presets`` of Maya's user app directory."""
+        version = cmds.pluginInfo("fbxmaya", query=True, version=True)
+        self.assertEqual(
+            FbxUtils.export_preset_subdir(), os.path.join(version, "export")
+        )
 
 
 class TestNonInheritingWrite(MayaTkTestCase):

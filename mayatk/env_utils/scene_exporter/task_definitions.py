@@ -423,8 +423,8 @@ class _TaskDefinitionsMixin:
                     bullets=[
                         "<b>As Authored</b> (default) — send textures exactly "
                         "as the scene references them; converts nothing.",
-                        "A template — materials are rebuilt through the Map "
-                        "Updater, and a paired check fails the export if any "
+                        "A template — materials are rebuilt through the Material "
+                        "Converter, and a paired check fails the export if any "
                         "mask map still does not match.",
                     ],
                     notes=[
