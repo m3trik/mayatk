@@ -266,10 +266,10 @@ class ToolbagHelpers(_ToolbagHelpersInternal):
         if found:
             names = ", ".join(repr(m.name) for m in found)
             ToolbagHelpers.log(
-                f"  SKIP  '{name}' -- {names} answer it alike; none is wired."
+                f"  SKIP  '{name}': {names} answer it alike; none is wired."
             )
         elif verbose:
-            ToolbagHelpers.log(f"  SKIP  '{name}' -- no matching Toolbag material.")
+            ToolbagHelpers.log(f"  SKIP  '{name}': no matching Toolbag material.")
         return None
 
     @staticmethod
@@ -330,7 +330,7 @@ class ToolbagHelpers(_ToolbagHelpersInternal):
                     f"[toolbag_helpers] Manifest empty or missing at: {manifest_path}"
                 )
                 ToolbagHelpers.log(
-                    "[toolbag_helpers] Nothing to wire -- check the sending "
+                    "[toolbag_helpers] Nothing to wire: check the sending "
                     "bridge's MatManifest.build()."
                 )
             return 0
@@ -417,7 +417,7 @@ class ToolbagHelpers(_ToolbagHelpersInternal):
                     if verbose:
                         ToolbagHelpers.log(
                             f"    ! {slot_key}: subroutine '{module_attr}' exposes "
-                            f"no fields -- variant may be disabled."
+                            f"no fields; variant may be disabled."
                         )
                     continue
 

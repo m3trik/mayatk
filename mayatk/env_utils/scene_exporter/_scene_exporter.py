@@ -1538,7 +1538,7 @@ class SceneExporter(ptk.SceneExporterBase):
         # Collected, not logged per setting: every log record is its own
         # paragraph in the output panel, so a line per option rendered this
         # ~18-entry dump as 18 blank-line-separated sections. One grouped
-        # record instead — the same shape the Material Updater's "Run
+        # record instead — the same shape the Material Converter's "Run
         # Settings" block uses. Errors stay individual records: they're the
         # actionable lines and must not inherit the group's muted color.
         lines = []

@@ -375,7 +375,7 @@ class UvUtils(ptk.HelpMixin):
         return (u_min, v_min, u_max, v_max)
 
     @staticmethod
-    def get_uv_triangles(shape: str, uv_set: Optional[str] = None):
+    def get_uv_triangles(shape: str, uv_set: Optional[str] = None, faces=None):
         """``(N, 3, 2)`` array of *shape*'s UV-space triangles for *uv_set*.
 
         The raw geometry of a UV layout -- every polygon fan-triangulated over
@@ -396,6 +396,8 @@ class UvUtils(ptk.HelpMixin):
         Parameters:
             shape: Mesh shape, or a transform (its shape is resolved).
             uv_set: UV set name. The mesh's current set when omitted.
+            faces: Polygon indices: only their triangles (part of a layout).
+                Every polygon when omitted.
 
         Returns:
             ``(N, 3, 2)`` float array of ``(u, v)`` corners; ``(0, 3, 2)`` when
@@ -415,7 +417,9 @@ class UvUtils(ptk.HelpMixin):
         counts, uv_ids = mesh.getAssignedUVs(name)
         if not len(uv_ids):
             return empty
-        offsets, _faces = UvUtils._fan_offsets(counts)
+        offsets, of_face = UvUtils._fan_offsets(counts)
+        if faces is not None:
+            offsets = offsets[np.isin(of_face, np.asarray(list(faces), dtype=np.int64))]
         if not len(offsets):
             return empty
 
@@ -423,6 +427,109 @@ class UvUtils(ptk.HelpMixin):
             [np.asarray(us, dtype=float), np.asarray(vs, dtype=float)], axis=1
         )
         return uvs[np.asarray(uv_ids, dtype=np.int64)[offsets]]
+
+    #: A file node's placement, each attribute at the value that reads its map one to one.
+    _PLAIN_PLACEMENT = {
+        "repeatU": 1.0, "repeatV": 1.0, "offsetU": 0.0, "offsetV": 0.0, "rotateUV": 0.0,
+        "coverageU": 1.0, "coverageV": 1.0, "translateFrameU": 0.0, "translateFrameV": 0.0,
+        "rotateFrame": 0.0, "mirrorU": 0.0, "mirrorV": 0.0, "stagger": 0.0,
+    }  # fmt: skip
+
+    @classmethod
+    def get_texture_footprint(cls, path: str, faces: Optional[Sequence[str]] = None) -> tuple:
+        """The part of the map at *path* that *faces* read, as UV triangles: what a change to the map limited
+        to a mesh, or to some of its faces, may touch (the Color Swap's *Limit to Selection*;
+        ``ptk.ImgUtils.uv_region_mask`` makes its mask).
+
+        Each face is read in the UV set its file node is linked to (the mesh's first set where none is).
+
+        Parameters:
+            path: The texture file, an absolute path (matched as ``TexturePathEditor.readers`` matches).
+            faces: Faces, meshes, their transforms or groups of them; points or edges stand for the faces
+                they hold whole (what Blender counts as a selected face). The selection when omitted.
+
+        Returns:
+            ``(part, rest)``: ``(N, 3, 2)`` float arrays of ``(u, v)`` corners (:meth:`get_uv_triangles`):
+            the triangles of the faces among *faces* that read the map, and of every other face that reads it.
+            Both empty where no node reads it.
+
+        Raises:
+            ValueError: a node reads the map through a placement that repeats or offsets it, or as a tiled
+                (UDIM) set: a texel is then read from more than one place in the layout, and the faces' UVs no
+                longer say which texels are theirs. Twin of blendertk's.
+        """
+        import numpy as np
+        from mayatk.mat_utils.texture_path_editor import TexturePathEditor
+
+        if faces is None:
+            faces = cmds.ls(selection=True, long=True) or []
+        held = cmds.polyListComponentConversion(faces, toFace=True, internal=True) if faces else None
+        picked = cls._faces_by_shape(held or [])
+        part, rest = [np.zeros((0, 3, 2), dtype=float)], [np.zeros((0, 3, 2), dtype=float)]
+        for node in TexturePathEditor().readers(path):
+            cls._require_plain_placement(node)
+            linked = {}
+            for plug in cmds.uvLink(query=True, texture=node) or []:
+                for shape in cmds.ls(plug.split(".", 1)[0], long=True) or []:
+                    linked[shape] = cmds.getAttr(plug)
+            groups = cmds.ls(cmds.listHistory(node, future=True, pruneDagObjects=True) or [], type="shadingEngine")
+            members = [m for g in groups or [] for m in cmds.ls(cmds.sets(g, query=True) or [], long=True) or []]
+            for shape, reading in cls._faces_by_shape(members).items():
+                uv_set = linked.get(shape) or (cmds.polyUVSet(shape, query=True, allUVSets=True) or [None])[0]
+                ids = np.arange(int(cmds.polyEvaluate(shape, face=True))) if reading is None else np.array(sorted(reading))
+                chosen = picked.get(shape, ())
+                mine = ids if chosen is None else np.intersect1d(ids, np.array(sorted(chosen), dtype=ids.dtype))
+                others = np.setdiff1d(ids, mine)
+                if len(mine):
+                    part.append(cls.get_uv_triangles(shape, uv_set, faces=mine))
+                if len(others):
+                    rest.append(cls.get_uv_triangles(shape, uv_set, faces=others))
+        return np.concatenate(part), np.concatenate(rest)
+
+    @classmethod
+    def _require_plain_placement(cls, node) -> None:
+        """Raise ``ValueError`` where file *node* does not read its map one to one
+        (:meth:`get_texture_footprint`)."""
+        if cmds.attributeQuery("uvTilingMode", node=node, exists=True) and cmds.getAttr(f"{node}.uvTilingMode"):
+            raise ValueError("The map is a tiled (UDIM) set: no one part to limit to.")
+        places = cmds.listConnections(f"{node}.uvCoord", source=True, destination=False, type="place2dTexture")
+        for place in set(places or []):
+            for attr, plain in cls._PLAIN_PLACEMENT.items():
+                if abs(float(cmds.getAttr(f"{place}.{attr}")) - plain) > 1e-6:
+                    raise ValueError("The map is placed with a repeat or an offset.")
+
+    @staticmethod
+    def _faces_by_shape(items) -> dict:
+        """``{mesh shape's full path: its face indices, or None for all of it}`` of *items*: meshes, their
+        transforms, face components (what a selection or a shading group holds)."""
+        import maya.api.OpenMaya as om
+
+        out = {}
+        selection = om.MSelectionList()
+        for item in items:
+            try:
+                selection.add(str(item))
+            except RuntimeError:  # gone, or a name two nodes share
+                continue
+        for index in range(selection.length()):
+            try:
+                dag, component = selection.getComponent(index)
+                if dag.hasFn(om.MFn.kTransform):
+                    dag.extendToShape()
+            except (RuntimeError, TypeError):  # no DAG object, or a transform with no one shape
+                continue
+            if not dag.hasFn(om.MFn.kMesh):
+                continue
+            name = dag.fullPathName()
+            if component.isNull():
+                out[name] = None
+            elif component.hasFn(om.MFn.kMeshPolygonComponent) and out.get(name, ()) is not None:
+                faces = om.MFnSingleIndexedComponent(component)
+                if faces.isComplete:
+                    out[name] = None
+                else:
+                    out.setdefault(name, set()).update(faces.getElements())
+        return out
 
     @staticmethod
     def get_uv_world_triangles(shape: str, uv_set: Optional[str] = None):

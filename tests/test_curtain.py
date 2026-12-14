@@ -221,6 +221,21 @@ class CurtainBuildTest(MayaTkTestCase):
             cmds.polyEvaluate(reduced, face=True), cmds.polyEvaluate(full, face=True)
         )
 
+    def test_reduce_of_100_removes_99_percent(self):
+        """Bug: ``reduce=100`` asked ``decimate`` to keep 0 percent, which it
+        refuses, so the build raised; it removed at most 99 percent before.
+        Fixed: 2026-12-13"""
+        full = CurtainMesh(self.rail, density=10).build()
+        most = CurtainMesh(self.rail, density=10, reduce=100.0).build()
+        nearly = CurtainMesh(self.rail, density=10, reduce=99.0).build()
+        self.assertLess(
+            cmds.polyEvaluate(most, triangle=True), cmds.polyEvaluate(full, triangle=True)
+        )
+        self.assertEqual(
+            cmds.polyEvaluate(most, triangle=True),
+            cmds.polyEvaluate(nearly, triangle=True),
+        )
+
     @staticmethod
     def _z_range(transform):
         bb = cmds.exactWorldBoundingBox(transform)

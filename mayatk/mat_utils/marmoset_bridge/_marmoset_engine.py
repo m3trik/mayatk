@@ -481,7 +481,7 @@ class MarmosetEngine(ptk.Deliverer, ptk.LoggingMixin):
             if on
         )
         self.logger.info(
-            f"Auto Maps: baking {', '.join(enabled)} — from the source "
+            f"Auto Maps: baking {', '.join(enabled)}, from the source "
             f"materials' wired textures; the per-map toggles are not read "
             f"(pass AUTO_MAPS=False to choose the roster by hand)."
         )
@@ -613,7 +613,7 @@ class MarmosetEngine(ptk.Deliverer, ptk.LoggingMixin):
             raise
         except Exception as e:
             hint = (
-                " -- it ran hidden, so a dialog it may have opened waited unseen "
+                ". It ran hidden, so a dialog it may have opened waited unseen "
                 "(Show App Window, or MarmosetEngine.ROUNDTRIP_HIDDEN = False, shows it)."
                 if self._roundtrip_hides(show_window)
                 and isinstance(e, subprocess.TimeoutExpired)
@@ -755,7 +755,7 @@ class MarmosetEngine(ptk.Deliverer, ptk.LoggingMixin):
         # than hand-written <a> markup so the href escaping stays in one place.
         folder_link = self.logger.log_link(output_dir, "open", path=output_dir)
         self.logger.log_group(
-            f"Roundtrip generated {len(outputs)} map file(s) — {folder_link}",
+            f"Roundtrip generated {len(outputs)} map file(s): {folder_link}",
             [
                 self.logger.log_link(os.path.basename(p), "open", path=p)
                 for p in outputs

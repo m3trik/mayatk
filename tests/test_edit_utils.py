@@ -1330,7 +1330,7 @@ class TestEditUtils(MayaTkTestCase):
     def test_decimate_reduces_faces(self):
         sphere = cmds.polySphere(subdivisionsX=40, subdivisionsY=40, ch=False)[0]
         before = cmds.polyEvaluate(sphere, face=True)
-        result = EditUtils.decimate([sphere], percentage=50.0)
+        result = EditUtils.decimate([sphere], target=50.0)
         self.assertEqual(result, [sphere])
         self.assertLess(cmds.polyEvaluate(sphere, face=True), before)
         # delete_history (default) removes the polyReduce node.
@@ -1342,7 +1342,7 @@ class TestEditUtils(MayaTkTestCase):
         sphere = cmds.polySphere(subdivisionsX=40, subdivisionsY=40, ch=False)[0]
         cube = cmds.polyCube(sx=20, sy=20, sz=20, ch=False)[0]
         before = {o: cmds.polyEvaluate(o, face=True) for o in (sphere, cube)}
-        result = EditUtils.decimate([sphere, cube], percentage=50.0)
+        result = EditUtils.decimate([sphere, cube], target=50.0)
         self.assertEqual(result, [sphere, cube])
         for o in (sphere, cube):
             self.assertLess(cmds.polyEvaluate(o, face=True), before[o])
@@ -1366,26 +1366,171 @@ class TestEditUtils(MayaTkTestCase):
         sphere = cmds.polySphere(subdivisionsX=20, subdivisionsY=20, ch=False)[0]
         curve = cmds.curve(degree=1, point=[(0, 0, 0), (1, 0, 0)])
         before = cmds.polyEvaluate(sphere, face=True)
-        self.assertEqual(EditUtils.decimate([curve, sphere], percentage=50.0), [sphere])
+        self.assertEqual(EditUtils.decimate([curve, sphere], target=50.0), [sphere])
         self.assertLess(cmds.polyEvaluate(sphere, face=True), before)
-        self.assertEqual(EditUtils.decimate([curve], percentage=50.0), [])
+        self.assertEqual(EditUtils.decimate([curve], target=50.0), [])
 
     def test_decimate_descends_groups_to_their_meshes(self):
         sphere = cmds.polySphere(subdivisionsX=20, subdivisionsY=20, ch=False)[0]
         cube = cmds.polyCube(sx=10, sy=10, sz=10, ch=False)[0]
         grp = cmds.group(sphere, cube, name="decimate_grp")
         before = {o: cmds.polyEvaluate(o, face=True) for o in (sphere, cube)}
-        result = EditUtils.decimate([grp], percentage=50.0)
+        result = EditUtils.decimate([grp], target=50.0)
         self.assertEqual(sorted(result), sorted([sphere, cube]))
         for o in (sphere, cube):
             self.assertLess(cmds.polyEvaluate(o, face=True), before[o])
 
-    def test_decimate_zero_percent_leaves_mesh_untouched(self):
+    def test_decimate_all_of_it_leaves_mesh_untouched(self):
         sphere = cmds.polySphere(subdivisionsX=12, subdivisionsY=12, ch=False)[0]
         before = cmds.polyEvaluate(sphere, face=True)
-        EditUtils.decimate([sphere], percentage=0.0)
+        EditUtils.decimate([sphere], target=100.0)
         self.assertEqual(cmds.polyEvaluate(sphere, face=True), before)
         self.assertNotIn("polyReduce", str(cmds.listHistory(sphere) or []))
+
+    # ---- a target and a max deviation (``ptk.MeshReduction``) ------------------
+
+    @staticmethod
+    def _triangles(mesh):
+        return cmds.polyEvaluate(mesh, triangle=True)
+
+    def _strays(self, mesh, reference):
+        """How far *mesh* strays from *reference*, a percent of its size."""
+        from mayatk.core_utils.components import Components
+
+        return Components.get_surface_deviation(mesh, reference)
+
+    def test_decimate_target_is_the_percent_of_triangles_kept(self):
+        sphere = cmds.polySphere(subdivisionsX=40, subdivisionsY=40, ch=False)[0]
+        before = self._triangles(sphere)
+        EditUtils.decimate([sphere], target=25.0)
+        self.assertAlmostEqual(self._triangles(sphere), before * 0.25, delta=before * 0.03)
+
+    def test_decimate_target_as_a_triangle_count(self):
+        sphere = cmds.polySphere(subdivisionsX=40, subdivisionsY=40, ch=False)[0]
+        EditUtils.decimate([sphere], target=400, unit="triangles")
+        self.assertAlmostEqual(self._triangles(sphere), 400, delta=40)
+
+    def test_decimate_percentage_still_names_the_share_removed(self):
+        """The retired keyword: 75 percent removed is a quarter kept."""
+        import warnings
+
+        sphere = cmds.polySphere(subdivisionsX=40, subdivisionsY=40, ch=False)[0]
+        before = self._triangles(sphere)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            EditUtils.decimate([sphere], percentage=75.0)
+        self.assertAlmostEqual(self._triangles(sphere), before * 0.25, delta=before * 0.03)
+        self.assertTrue(any("percentage" in str(w.message) for w in caught), [str(w.message) for w in caught])
+
+    def test_decimate_without_quads_is_the_reducer_lod_levels_use(self):
+        """Quads not kept: the mesh is reduced as triangles, to the count."""
+        sphere = cmds.polySphere(subdivisionsX=40, subdivisionsY=40, ch=False)[0]
+        before = self._triangles(sphere)
+        EditUtils.decimate([sphere], target=25.0, preserve_quads=False)
+        after = self._triangles(sphere)
+        self.assertAlmostEqual(after, before * 0.25, delta=before * 0.03)
+        self.assertEqual(cmds.polyEvaluate(sphere, face=True), after, "every face a triangle")
+        self.assertNotIn("polyReduce", str(cmds.listHistory(sphere) or []))
+
+    def test_decimate_held_to_a_deviation_stops_where_the_shape_would_break(self):
+        """Five percent of a sphere strays far past a fifth of a percent of
+        its size: the mesh is reduced to the lightest count that holds, and
+        the sentence says so."""
+        for quads in (False, True):
+            with self.subTest(preserve_quads=quads):
+                sphere = cmds.polySphere(subdivisionsX=40, subdivisionsY=40, ch=False)[0]
+                pristine = cmds.duplicate(sphere)[0]
+                before, said = self._triangles(sphere), []
+                result = EditUtils.decimate(
+                    [sphere], target=5.0, deviation=0.2, preserve_quads=quads, note=said.append
+                )
+                after = self._triangles(sphere)
+                self.assertEqual(result, [sphere])
+                self.assertLess(after, before)
+                self.assertGreater(after, before * 0.05 * 1.5, "heavier than the count asked")
+                self.assertLessEqual(self._strays(sphere, pristine), 0.2 + 0.02)
+                self.assertEqual(len(said), 1, said)
+                self.assertIn("fewer strays past 0.2% of its size", said[0])
+                cmds.delete(sphere, pristine)
+
+    def test_decimate_to_the_lightest_within_a_deviation(self):
+        """No target: the fewest triangles that stay within the deviation."""
+        sphere = cmds.polySphere(subdivisionsX=40, subdivisionsY=40, ch=False)[0]
+        pristine = cmds.duplicate(sphere)[0]
+        before, said = self._triangles(sphere), []
+        EditUtils.decimate([sphere], target=None, deviation=1.0, preserve_quads=False, note=said.append)
+        after = self._triangles(sphere)
+        self.assertLess(after, before * 0.5, "a sphere of 3,120 triangles holds one percent with far fewer")
+        self.assertLessEqual(self._strays(sphere, pristine), 1.0 + 0.05)
+        self.assertEqual(said, [])
+        # A tighter limit keeps more.
+        tight = cmds.duplicate(pristine)[0]
+        EditUtils.decimate([tight], target=None, deviation=0.1, preserve_quads=False, note=said.append)
+        self.assertGreater(self._triangles(tight), after)
+
+    def test_decimate_held_leaves_the_scene_as_it_found_it(self):
+        """Its trials are gone, the selection stands, and one undo puts the
+        mesh back."""
+        sphere = cmds.polySphere(subdivisionsX=30, subdivisionsY=30, ch=False)[0]
+        other = cmds.polyCube(ch=False)[0]
+        before = self._triangles(sphere)
+        nodes = set(cmds.ls(dagObjects=True, long=True))
+        cmds.select(other, replace=True)
+        EditUtils.decimate([sphere], target=None, deviation=1.0, note=lambda sentence: None)
+        self.assertEqual(set(cmds.ls(dagObjects=True, long=True)), nodes)
+        self.assertEqual(cmds.ls(selection=True), [other])
+        self.assertLess(self._triangles(sphere), before)
+        cmds.undo()
+        self.assertEqual(self._triangles(sphere), before)
+
+    def test_decimate_held_reads_each_mesh_alone(self):
+        """A mesh that holds another is measured without it (its trials
+        carry no children): it comes out as it does alone, and the mesh it
+        holds is reduced as a mesh of its own."""
+        asked = dict(target=None, deviation=1.0, preserve_quads=False, note=lambda sentence: None)
+        lone = cmds.polySphere(subdivisionsX=30, subdivisionsY=30, ch=False)[0]
+        EditUtils.decimate([lone], **asked)
+        sphere = cmds.polySphere(subdivisionsX=30, subdivisionsY=30, ch=False)[0]
+        child = cmds.parent(cmds.polyCube(sx=4, sy=4, sz=4, ch=False)[0], sphere)[0]
+        cmds.move(5, 0, 0, child)
+        self.assertEqual(sorted(EditUtils.decimate([sphere], **asked)), sorted([sphere, child]))
+        (shape,) = cmds.listRelatives(sphere, shapes=True, fullPath=True)
+        self.assertEqual(self._triangles(shape), self._triangles(lone))
+        self.assertLess(self._triangles(child), 192)
+
+    def test_decimate_asks_for_a_target_or_a_deviation(self):
+        sphere = cmds.polySphere(subdivisionsX=12, subdivisionsY=12, ch=False)[0]
+        before = self._triangles(sphere)
+        for wrong in (
+            {"target": None},
+            {"target": 0},
+            {"target": 50, "unit": "vertices"},
+            {"target": 2, "unit": "triangles"},
+            {"deviation": 0},
+        ):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                EditUtils.decimate([sphere], **wrong)
+        self.assertEqual(self._triangles(sphere), before)
+
+    def test_decimate_faces_take_a_percent_and_no_deviation(self):
+        """A face region is reduced by a percent of itself, as it was; a
+        count or a max deviation is asked of a whole mesh."""
+        sphere = cmds.polySphere(subdivisionsX=30, subdivisionsY=30, ch=False)[0]
+        before = self._triangles(sphere)
+        faces = [f"{sphere}.f[0:299]"]
+        for wrong in ({"deviation": 1.0}, {"target": 200, "unit": "triangles"}, {"target": None, "deviation": 1.0}):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError) as caught:
+                EditUtils.decimate(faces, **wrong)
+            self.assertIn("whole mesh", str(caught.exception))
+        self.assertEqual(self._triangles(sphere), before)
+
+    def test_decimate_says_when_a_mesh_is_as_light_as_asked(self):
+        cube = cmds.polyCube(ch=False)[0]
+        said = []
+        self.assertEqual(EditUtils.decimate([cube], target=500, unit="triangles", note=said.append), [cube])
+        self.assertEqual(self._triangles(cube), 12)
+        self.assertEqual(len(said), 1)
+        self.assertIn("its 12 triangles are no more than the 500 asked", said[0])
 
     def test_dissolve_coplanar_strips_flat_regions_losslessly(self):
         # A subdivided cube is all coplanar quads per side + 90 deg cube edges:
@@ -1449,7 +1594,7 @@ class TestEditUtils(MayaTkTestCase):
         before = cmds.polyEvaluate(sphere, face=True)
         faces = self._upper_faces(sphere)
         lower_before = self._vertex_positions(sphere, lambda p: p[1] < -0.05)
-        result = EditUtils.decimate(faces, percentage=50.0)
+        result = EditUtils.decimate(faces, target=50.0)
         self.assertEqual(result, [sphere])
         after = cmds.polyEvaluate(sphere, face=True)
         self.assertLess(after, before)
@@ -1465,7 +1610,7 @@ class TestEditUtils(MayaTkTestCase):
         before = cmds.polyEvaluate(sphere, face=True)
         faces = self._upper_faces(sphere)
         cmds.select(faces)
-        result = EditUtils.decimate(percentage=50.0)
+        result = EditUtils.decimate(target=50.0)
         self.assertEqual(result, [sphere])
         after = cmds.polyEvaluate(sphere, face=True)
         self.assertLess(after, before)
@@ -1484,7 +1629,7 @@ class TestEditUtils(MayaTkTestCase):
                 comps = cmds.polyListComponentConversion(
                     self._upper_faces(sphere), **{to_flag: True}
                 )
-                self.assertEqual(EditUtils.decimate(comps, percentage=50.0), [sphere])
+                self.assertEqual(EditUtils.decimate(comps, target=50.0), [sphere])
                 after = cmds.polyEvaluate(sphere, face=True)
                 self.assertLess(after, before)
                 self.assertGreater(after, before // 2 - 40)
@@ -1496,7 +1641,7 @@ class TestEditUtils(MayaTkTestCase):
         cube = cmds.polyCube(sx=10, sy=10, sz=10, ch=False)[0]
         shape = cmds.listRelatives(cube, shapes=True)[0]
         before = cmds.polyEvaluate(cube, face=True)
-        result = EditUtils.decimate([f"{shape}.f[0:99]"], percentage=50.0)
+        result = EditUtils.decimate([f"{shape}.f[0:99]"], target=50.0)
         self.assertEqual([r.split("|")[-1] for r in result], [cube])
         self.assertLess(cmds.polyEvaluate(cube, face=True), before)
         self.assertNotIn("polyReduce", str(cmds.listHistory(cube) or []))
@@ -1508,7 +1653,7 @@ class TestEditUtils(MayaTkTestCase):
         cube = cmds.polyCube(sx=20, sy=20, sz=20, ch=False)[0]
         before = {o: cmds.polyEvaluate(o, face=True) for o in (sphere, cube)}
         faces = self._upper_faces(sphere)
-        result = EditUtils.decimate([cube] + faces, percentage=50.0)
+        result = EditUtils.decimate([cube] + faces, target=50.0)
         self.assertEqual(sorted(result), sorted([cube, sphere]))
         for o in (sphere, cube):
             self.assertLess(cmds.polyEvaluate(o, face=True), before[o])

@@ -1706,7 +1706,7 @@ class TestClassifyLogLine(unittest.TestCase):
 
     def test_helper_skip_classified_as_warning(self):
         self.assertLevel(
-            "warning", "  SKIP  'OrphanMat' -- no matching Toolbag material."
+            "warning", "  SKIP  'OrphanMat': no matching Toolbag material."
         )
 
     def test_helper_empty_manifest_classified_as_warning(self):
@@ -1718,7 +1718,7 @@ class TestClassifyLogLine(unittest.TestCase):
         )
         self.assertLevel(
             "warning",
-            "[toolbag_helpers] Nothing to wire -- check the sending bridge's MatManifest.build().",
+            "[toolbag_helpers] Nothing to wire: check the sending bridge's MatManifest.build().",
         )
 
     def test_helper_no_sky_classified_as_warning(self):
@@ -1765,7 +1765,7 @@ class TestDispatchLogLines(unittest.TestCase):
         logger = unittest.mock.MagicMock()
         lines = [
             "[toolbag_helpers] Scene contains 1 material(s).",  # info
-            "  SKIP  'X' -- no matching Toolbag material.",  # warning
+            "  SKIP  'X': no matching Toolbag material.",  # warning
             "    ! roughness: MatField not found",  # error
             "opening image data/gui/control/foo.tga",  # suppressed
             "    + baseColor -> 'Albedo Map' = file.png",  # info

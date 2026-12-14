@@ -4,7 +4,7 @@ import math
 import random
 from collections import defaultdict
 from contextlib import contextmanager
-from typing import Union, List, Dict, Set, Tuple, Optional
+from typing import Union, List, Dict, Sequence, Set, Tuple, Optional
 
 try:
     import maya.cmds as cmds
@@ -533,6 +533,173 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
         """
         return [x for x, _ in _ComponentsInternal._mesh_transform_shapes(objects)]
 
+    @staticmethod
+    def get_surface_points(objects, count: int, seed: int = 0) -> List[Tuple[float, float, float]]:
+        """World-space points spread evenly over the surface of the meshes in
+        *objects* (descendants included), by area
+        (``ptk.MathUtils.sample_triangles``). A measure of a surface is taken
+        from these: its vertices would weigh a region by how finely it is
+        cut, and say nothing of the middle of a large face.
+
+        Parameters:
+            objects: Meshes / groups. Non-mesh nodes are skipped.
+            count: How many points, over all the meshes together.
+            seed: The draw's seed: the same meshes give the same points.
+
+        Returns:
+            The points; none when there is no mesh, no area, or a vertex
+            that is no finite number.
+        """
+        points, triangles, _faces = Components.get_world_triangles(objects)
+        if not len(points):
+            return []
+        spread = ptk.MathUtils.sample_triangles(points, triangles, count, seed)
+        return [tuple(point) for point in spread.tolist()]
+
+    @staticmethod
+    def get_world_triangles(objects):
+        """The meshes in *objects* (descendants included) as triangles in the
+        world, joined as one: plain arrays for a measure numpy makes (a
+        mesh's parts, ``ptk.MeshReduction.broken_parts``).
+
+        Parameters:
+            objects: Meshes / groups. Non-mesh nodes are skipped.
+
+        Returns:
+            ``(points, triangles, faces)`` as numpy arrays: every vertex in
+            world space ``(n, 3)``, each triangle's three vertices ``(m, 3)``
+            (in the order ``MFnMesh.getTriangles`` gives them, the one
+            :meth:`get_surface_distances` names a triangle by) and the face
+            each triangle is of ``(m,)``. A later mesh's vertices and faces
+            are numbered on from the one before. Empty arrays for no mesh.
+        """
+        import numpy as np
+
+        points, triangles, faces, vertex_offset, face_offset = [], [], [], 0, 0
+        for _, shape in _ComponentsInternal._mesh_transform_shapes(objects):
+            fn = _ComponentsInternal._mesh_fn(shape)
+            if fn is None:
+                continue
+            world = np.array(fn.getPoints(om.MSpace.kWorld), dtype=float).reshape(-1, 4)[:, :3]
+            counts, corners = fn.getTriangles()
+            counts = np.array(counts, dtype=np.int64)
+            points.append(world)
+            triangles.append(np.array(corners, dtype=np.int64).reshape(-1, 3) + vertex_offset)
+            faces.append(np.repeat(np.arange(len(counts), dtype=np.int64), counts) + face_offset)
+            vertex_offset += len(world)
+            face_offset += len(counts)
+        if not points:
+            return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64), np.zeros(0, dtype=np.int64)
+        return np.concatenate(points), np.concatenate(triangles), np.concatenate(faces)
+
+    @staticmethod
+    def get_surface_distances(points, target, triangles: bool = False):
+        """How far each of *points* (world space) is from the closest point
+        of *target*'s surface.
+
+        Exact in the world under any transform: ``MMeshIntersector`` holds
+        the mesh where it stands, where ``MFnMesh.getClosestPoint`` searches
+        the mesh's own space and reads up to a quarter off once a scale is
+        not uniform (measured against every triangle).
+
+        Parameters:
+            points: World-space points, ``(x, y, z)`` each.
+            target: The mesh(es) to measure to (descendants included); the
+                nearest one wins, so several behave as one shell.
+            triangles: Also name the triangle each point is nearest, as its
+                row in :meth:`get_world_triangles` of *target* (-1 for a
+                point that is no number).
+
+        Returns:
+            One distance a point, in world units, in order; with
+            *triangles*, ``(distances, triangles)``. Empty when *target*
+            holds no mesh.
+        """
+        import numpy as np
+
+        finders, first = [], 0
+        for _, shape in _ComponentsInternal._mesh_transform_shapes(target):
+            fn = _ComponentsInternal._mesh_fn(shape)
+            if fn is None:  # a placeholder mesh node: no geometry to stand off
+                continue
+            path = _ComponentsInternal._mesh_dag_path(shape)
+            matrix = path.inclusiveMatrix()
+            finder = om.MMeshIntersector()
+            finder.create(path.node(), matrix)
+            starts = None
+            if triangles:  # where each face's triangles begin, among every target's
+                counts = np.array(fn.getTriangles()[0], dtype=np.int64)
+                starts = first + np.cumsum(counts) - counts
+                first += int(counts.sum())
+            finders.append((finder, matrix, starts))
+        if not finders or not len(points):
+            return ([], []) if triangles else []
+        world = np.array(points, dtype=float)  # (x, y, z) each; a fourth number (a point's w) is not read
+        world = world.reshape(len(world), -1)[:, :3]
+        rows = world.tolist()
+        nearest = np.full(len(rows), math.inf)
+        named = np.full(len(rows), -1, dtype=np.int64)
+        for finder, matrix, starts in finders:
+            # The search is one call a point; the arithmetic on its hits is
+            # done together after (measured: a third off 20,000 points).
+            closest, hits, found, where = finder.getClosestPoint, [], [], []
+            for row, (x, y, z) in enumerate(rows):
+                hit = closest(om.MPoint(x, y, z))
+                if hit is not None:  # None: a point that is no number
+                    spot = hit.point
+                    hits.append((spot.x, spot.y, spot.z))
+                    found.append(row)
+                    if triangles:
+                        where.append((hit.face, hit.triangle))
+            if hits:
+                # The hits come back in the mesh's own space: a row vector by its matrix.
+                placed = np.array(matrix, dtype=float).reshape(4, 4)
+                there = np.array(hits, dtype=float) @ placed[:3, :3] + placed[3, :3]
+                found = np.array(found, dtype=np.int64)
+                distances = np.linalg.norm(there - world[found], axis=1)
+                closer = distances < nearest[found]
+                nearest[found[closer]] = distances[closer]
+                if triangles:
+                    where = np.array(where, dtype=np.int64)[closer]
+                    named[found[closer]] = starts[where[:, 0]] + where[:, 1]
+        return (nearest.tolist(), named.tolist()) if triangles else nearest.tolist()
+
+    @staticmethod
+    def get_surface_deviation(
+        mesh: str,
+        reference: str,
+        *,
+        reference_points: Optional[Sequence[Sequence[float]]] = None,
+        samples: Optional[int] = None,
+    ) -> Optional[float]:
+        """How far *mesh*'s surface strays from *reference*'s, as a percent
+        of *reference*'s size (``ptk.MeshReduction.deviation``: the "max
+        deviation" a reduction is held to): points spread over each surface,
+        measured to the other, in the world. None when *reference* has no
+        size. Twin of blendertk's.
+
+        Parameters:
+            mesh: The mesh measured (a reduction of *reference*).
+            reference: The mesh it is held to. A transform is read with what
+                it holds; name its shape to read the mesh alone.
+            reference_points: *reference*'s spread of points
+                (:meth:`get_surface_points` of *samples*), from a caller
+                that measures many meshes against it; spread here when
+                ``None``.
+            samples: Points spread over each surface;
+                ``ptk.MeshReduction.DEVIATION_SAMPLES`` when ``None``.
+        """
+        count = samples or ptk.MeshReduction.DEVIATION_SAMPLES
+        spread = Components.get_surface_points([mesh], count)
+        # A mesh with no surface to spread points over holds no shape: it is
+        # not measured to (a vertex that is no number is no mesh to search).
+        outward = Components.get_surface_distances(spread, [reference]) if spread else []
+        if spread and reference_points is None:
+            reference_points = Components.get_surface_points([reference], count)
+        inward = Components.get_surface_distances(reference_points, [mesh]) if spread else []
+        box = cmds.exactWorldBoundingBox(reference)
+        return ptk.MeshReduction.deviation(outward, inward, (box[:3], box[3:]))
+
     @classmethod
     def get_standoff_distances(
         cls, objects, target, sample_limit: Optional[int] = None
@@ -542,7 +709,8 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
         For every mesh under *objects* (descendants included), returns the
         GREATEST world-space distance from any of its sampled points to the
         closest point on the nearest *target* mesh -- "how far out would a
-        surface have to travel from the target to enclose this mesh".
+        surface have to travel from the target to enclose this mesh"
+        (:meth:`get_surface_distances`, the furthest).
 
         A bounding box cannot answer that: a mesh standing off an INTERIOR
         surface (a light fixture under a ceiling, a door inset in its opening)
@@ -561,43 +729,25 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
             ``{mesh transform (full path): distance}`` in world units, one
             entry per measurable mesh. Empty when either side has no mesh.
         """
-        sources = _ComponentsInternal._mesh_transform_shapes(objects)
-        target_fns = []
-        for _, shape in _ComponentsInternal._mesh_transform_shapes(target):
-            fn = _ComponentsInternal._mesh_fn(shape)
-            if fn is not None:
-                target_fns.append(fn)
-        if not (sources and target_fns):
-            return {}
-
         limit = cls.STANDOFF_SAMPLES if sample_limit is None else int(sample_limit)
-
-        distances: Dict[str, float] = {}
-        for source, shape in sources:
+        sampled: Dict[str, list] = {}
+        for source, shape in _ComponentsInternal._mesh_transform_shapes(objects):
             source_fn = _ComponentsInternal._mesh_fn(shape)
-            if source_fn is None:
-                continue
-            points = source_fn.getPoints(om.MSpace.kWorld)
+            points = source_fn.getPoints(om.MSpace.kWorld) if source_fn is not None else ()
             count = len(points)
             if not count:
                 continue
             step = 1 if limit <= 0 or count <= limit else -(-count // limit)
-            worst = 0.0
-            for i in range(0, count, step):
-                point = points[i]
-                # Nearest target surface for this point; the FURTHEST such
-                # distance over the mesh is what the cage has to clear.
-                worst = max(
-                    worst,
-                    min(
-                        (
-                            target_fn.getClosestPoint(point, om.MSpace.kWorld)[0]
-                            - point
-                        ).length()
-                        for target_fn in target_fns
-                    ),
-                )
-            distances[source] = worst
+            sampled[source] = [points[i] for i in range(0, count, step)]
+        # One pass over every source's points: the target is prepared once.
+        reach = cls.get_surface_distances([p for points in sampled.values() for p in points], target)
+        if not reach:  # no source point, or no target mesh
+            return {}
+        distances, start = {}, 0
+        for source, points in sampled.items():
+            # The FURTHEST such distance over a mesh is what the cage has to clear.
+            distances[source] = max(reach[start : start + len(points)])
+            start += len(points)
         return distances
 
     @staticmethod

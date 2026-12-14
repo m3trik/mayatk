@@ -669,8 +669,19 @@ class CamUtils(ptk.HelpMixin):
             flag: cmds.colorManagementPrefs(query=True, outputTarget="renderer", **{flag: True})
             for flag in ("outputTransformEnabled", "outputUseViewTransform")
         }
+        # Once two cameras are renderable Maya names a render by its camera
+        # (``<camera>/<name>``): the absolute name below becomes one under the
+        # project's images folder, so no image is written and a folder is left
+        # in the project. The other cameras sit out this one render.
+        others = [
+            other
+            for other in cmds.ls(type="camera", long=True) or []
+            if other != shape and cmds.getAttr(f"{other}.renderable")
+        ]
         cmds.undoInfo(stateWithoutFlush=False)  # a read: nothing to undo
         try:
+            for other in others:
+                cmds.setAttr(f"{other}.renderable", False)
             if source is not None:
                 owner = cmds.listRelatives(source, parent=True, fullPath=True)[0]
                 cmds.xform(
@@ -725,6 +736,7 @@ class CamUtils(ptk.HelpMixin):
                 lambda a=attr, v=value: cmds.setAttr(f"{shape}.{a}", v)
                 for attr, value in lens.items()
             ]
+            restores += [lambda c=other: cmds.setAttr(f"{c}.renderable", True) for other in others]
             restores += [
                 lambda: (
                     cmds.select(selection, replace=True)

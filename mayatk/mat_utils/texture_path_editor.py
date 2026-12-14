@@ -1056,10 +1056,15 @@ class TexturePathEditor:
         takes the source's place (the Color Swap's *Use the Result in the Scene*). All or none: a node that refuses
         (:meth:`set_texture_path`) puts back the ones already changed, and its error is raised. Returns how many
         nodes changed. ``filePathEditor -repath`` moves a path to another folder and keeps its file name; this
-        swaps one file for another. Twin of blendertk's."""
-        key = os.path.normcase(os.path.normpath(os.path.abspath(old)))
-        same = lambda path: bool(path) and os.path.normcase(os.path.normpath(path)) == key  # noqa: E731
-        reading = [n for n in self.file_nodes() if same(self.resolve_path(self.stored_path(n), n)[1])]
+        swaps one file for another.
+
+        Where *new* is *old* itself (a result written over its source) nothing is repointed: each node reads the
+        file again, its stored path as it was written, and the undo queue takes no step (undoing one would bring
+        nothing back); the count is the nodes that read it again. Twin of blendertk's."""
+        reading = self.readers(old)
+        if FileUtils.is_same_file(old, new):
+            with CoreUtils.undo_disabled():
+                return len(MatUtils._reread_file_nodes(reading))
         was = {}
         with CoreUtils.undo_chunk("Use Texture"):
             try:
@@ -1072,6 +1077,13 @@ class TexturePathEditor:
                         self.set_texture_path(node, path)
                 raise
         return len(reading)
+
+    def readers(self, path: str) -> list:
+        """The file nodes that read the file at *path* (an absolute path, matched as each stored path resolves).
+        Twin of blendertk's."""
+        key = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+        same = lambda stored: bool(stored) and os.path.normcase(os.path.normpath(stored)) == key  # noqa: E731
+        return [n for n in self.file_nodes() if same(self.resolve_path(self.stored_path(n), n)[1])]
 
     def is_file_rename(self, stored: str, typed: str, file_node=None) -> bool:
         """Whether a typed path renames *stored*'s file rather than repointing.

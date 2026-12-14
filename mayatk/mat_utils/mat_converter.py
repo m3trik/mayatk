@@ -20,8 +20,9 @@ from mayatk.mat_utils._mat_utils import MatUtils
 from mayatk.env_utils._env_utils import EnvUtils
 
 
-class MatUpdater(ptk.LoggingMixin):
-    """Updates existing materials with processed textures."""
+class MatConverter(ptk.LoggingMixin):
+    """Converts scene materials to a target workflow: their maps packed or
+    unpacked to its layout, each material rewired to the result."""
 
     #: Everything this tool knows about a material node type, in ONE place:
     #: ``connect`` is the :class:`GameShader` method that wires a map in,
@@ -87,7 +88,7 @@ class MatUpdater(ptk.LoggingMixin):
 
     @classmethod
     @CoreUtils.undoable
-    def update_materials(
+    def convert_materials(
         cls,
         materials: List[Any] = None,
         config: Union[str, Dict[str, Any]] = None,
@@ -795,7 +796,7 @@ class MatUpdater(ptk.LoggingMixin):
 
     @staticmethod
     def shader_type_choices() -> List[Tuple[str, str]]:
-        """The retype targets ``update_materials(shader_type=...)`` takes.
+        """The retype targets ``convert_materials(shader_type=...)`` takes.
 
         Returns:
             ``(label, shader_type)`` pairs in :attr:`ShaderConverter.TARGETS`
@@ -824,11 +825,11 @@ class MatUpdater(ptk.LoggingMixin):
 
         The materials on the selected geometry (groups descend) and any
         material node selected directly (Hypershade, Outliner), kept to the
-        types the run can act on. The Material Updater panel's *Selected
+        types the run can act on. The Material Converter panel's *Selected
         Objects* scope. Twin of blendertk's.
 
         Parameters:
-            shader_type: The run's retype target (see :meth:`update_materials`).
+            shader_type: The run's retype target (see :meth:`convert_materials`).
                 With one, the legacy types the converter reads count too: the
                 retype is what brings them into the run.
 
@@ -878,7 +879,7 @@ class MatUpdater(ptk.LoggingMixin):
         """The scene materials whose file nodes read any of *paths*, kept to the
         types the run can act on (see :meth:`selected_materials`).
 
-        The Material Updater panel's *Browse...* scope. Twin of blendertk's.
+        The Material Converter panel's *Browse...* scope. Twin of blendertk's.
         """
         if not paths:
             return []

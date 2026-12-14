@@ -1,9 +1,9 @@
 # !/usr/bin/python
 # coding=utf-8
 """
-Test Suite for MaterialUpdater Diagnostics
+Test Suite for MatConverter Diagnostics
 
-Tests specifically for the logging and error reporting logic in MaterialUpdater.
+Tests specifically for the logging and error reporting logic in MatConverter.
 """
 
 import logging
@@ -13,17 +13,17 @@ from unittest.mock import patch
 import maya.cmds as cmds
 import pythontk as ptk
 from base_test import MayaTkTestCase
-from mayatk.mat_utils.mat_updater import MatUpdater
+from mayatk.mat_utils.mat_converter import MatConverter
 
 
-class TestMatUpdaterDiagnostics(MayaTkTestCase):
-    """Tests for MatUpdater diagnostic logging."""
+class TestMatConverterDiagnostics(MayaTkTestCase):
+    """Tests for MatConverter diagnostic logging."""
 
     def setUp(self):
         super().setUp()
-        self.updater = MatUpdater()
+        self.converter = MatConverter()
 
-    @patch("mayatk.mat_utils.mat_updater.MatUpdater.logger")
+    @patch("mayatk.mat_utils.mat_converter.MatConverter.logger")
     def test_no_file_nodes_warning(self, mock_logger):
         """Test warning when a material has no file nodes connected."""
         # Create a material with no connections
@@ -34,7 +34,7 @@ class TestMatUpdaterDiagnostics(MayaTkTestCase):
         # so the assertion below can match the material name.
         mock_logger.log_link.side_effect = lambda text, *a, **kw: text
 
-        self.updater.update_materials(materials=[mat], verbose=False)
+        self.converter.convert_materials(materials=[mat], verbose=False)
 
         # The logger embeds an HTML <a> link around the material name, so
         # match on the prefix and material short name independently.
@@ -56,7 +56,7 @@ class TestMatUpdaterDiagnostics(MayaTkTestCase):
             f"All info messages: {all_msgs}",
         )
 
-    @patch("mayatk.mat_utils.mat_updater.MatUpdater.logger")
+    @patch("mayatk.mat_utils.mat_converter.MatConverter.logger")
     def test_invalid_paths_warning(self, mock_logger):
         """Test warning when file nodes exist but paths cannot be resolved."""
         # Create a material
@@ -76,8 +76,8 @@ class TestMatUpdaterDiagnostics(MayaTkTestCase):
         if cmds.attributeQuery("baseColor", node=str(mat), exists=True):
             cmds.connectAttr(f"{file_node}.outColor", f"{mat}.baseColor")
 
-        # Run updater
-        self.updater.update_materials(materials=[mat], verbose=False)
+        # Run converter
+        self.converter.convert_materials(materials=[mat], verbose=False)
 
         # The logger wraps the material name in an HTML link, so check the
         # message prefix, the material short name, and the suffix separately.
@@ -105,7 +105,7 @@ class TestMatUpdaterDiagnostics(MayaTkTestCase):
         )
 
     def _run_with_texture(self, mat_name, verbose):
-        """Run the updater over one material carrying a real texture path."""
+        """Run the converter over one material carrying a real texture path."""
         tmp = os.path.join(os.environ["TEMP"], f"matupd_diag_{mat_name}")
         os.makedirs(tmp, exist_ok=True)
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -118,19 +118,19 @@ class TestMatUpdaterDiagnostics(MayaTkTestCase):
         cmds.setAttr(f"{fn}.fileTextureName", tex, type="string")
         cmds.connectAttr(f"{fn}.outColor", f"{mat}.baseColor")
 
-        with patch("mayatk.mat_utils.mat_updater.MatUpdater.logger") as mock_logger:
+        with patch("mayatk.mat_utils.mat_converter.MatConverter.logger") as mock_logger:
             mock_logger.log_link.side_effect = lambda text, *a, **kw: text
             # The gate reads the live level; the mock has to answer it.
             mock_logger.isEnabledFor.side_effect = lambda lvl: (
                 lvl >= (logging.INFO if verbose else logging.WARNING)
             )
-            self.updater.update_materials(materials=[mat], verbose=verbose)
+            self.converter.convert_materials(materials=[mat], verbose=verbose)
         return mock_logger
 
     def test_non_verbose_run_emits_no_raw_report_blocks(self):
         """``log_box``/``log_group`` write through ``log_raw``, which bypasses
         level filtering — so a non-verbose run has to gate them itself. Both
-        DCCs' Scene Exporter calls update_materials as a task with the default
+        DCCs' Scene Exporter calls convert_materials as a task with the default
         verbose=False, and would otherwise get the whole report in its log."""
         mock_logger = self._run_with_texture("quiet_mat", verbose=False)
 
@@ -177,7 +177,7 @@ class TestMatUpdaterDiagnostics(MayaTkTestCase):
         # which would load mtoa into this mayapy process and leak the plugin into
         # every module chunked after it (that leak has already broken one suite).
         mat = cmds.shadingNode("lambert", asShader=True, name="unwireable")
-        self.assertNotIn(cmds.nodeType(mat), MatUpdater.CONNECTORS)
+        self.assertNotIn(cmds.nodeType(mat), MatConverter.CONNECTORS)
 
         # A path that DOES resolve to a map type, so the inventory is non-empty
         # -- with an empty one the old code returned {} anyway and this would
@@ -188,9 +188,9 @@ class TestMatUpdaterDiagnostics(MayaTkTestCase):
             "fixture must resolve to a map type or the test proves nothing",
         )
 
-        with patch("mayatk.mat_utils.mat_updater.MatUpdater.logger") as mock_logger:
+        with patch("mayatk.mat_utils.mat_converter.MatConverter.logger") as mock_logger:
             mock_logger.log_link.side_effect = lambda text, *a, **kw: text
-            connected = MatUpdater.update_network(mat, paths, {})
+            connected = MatConverter.update_network(mat, paths, {})
 
         self.assertEqual(connected, {})
         self.assertTrue(
@@ -204,11 +204,11 @@ class TestMatUpdaterDiagnostics(MayaTkTestCase):
 
     def test_supported_types_are_derived_from_the_connectors(self):
         """The advertised list cannot drift from what can actually be wired."""
-        self.assertEqual(tuple(MatUpdater.CONNECTORS), MatUpdater.SUPPORTED_MAT_TYPES)
+        self.assertEqual(tuple(MatConverter.CONNECTORS), MatConverter.SUPPORTED_MAT_TYPES)
         # Nor can the scope filter the panel's Selected / Browse scopes run
         # through: no parallel copy there either.
         self.assertEqual(
-            MatUpdater._acceptable_types(), tuple(sorted(MatUpdater.SUPPORTED_MAT_TYPES))
+            MatConverter._acceptable_types(), tuple(sorted(MatConverter.SUPPORTED_MAT_TYPES))
         )
 
     def test_a_slot_the_graph_lacks_is_not_reported_as_connected(self):
@@ -219,13 +219,13 @@ class TestMatUpdaterDiagnostics(MayaTkTestCase):
         """
         mat = cmds.shadingNode("standardSurface", asShader=True, name="slotless_mat")
 
-        with patch("mayatk.mat_utils.mat_updater.MatUpdater.logger") as mock_logger:
+        with patch("mayatk.mat_utils.mat_converter.MatConverter.logger") as mock_logger:
             mock_logger.log_link.side_effect = lambda text, *a, **kw: text
             with patch(
-                "mayatk.mat_utils.mat_updater.GameShader.connect_standard_surface_nodes",
+                "mayatk.mat_utils.mat_converter.GameShader.connect_standard_surface_nodes",
                 return_value=False,
             ):
-                connected = MatUpdater.update_network(
+                connected = MatConverter.update_network(
                     mat, ["/nonexistent/thing_BaseColor.png"], {}
                 )
 
@@ -253,8 +253,8 @@ class TestMatUpdaterDiagnostics(MayaTkTestCase):
         cmds.setAttr(f"{fn}.fileTextureName", tex, type="string")
         cmds.connectAttr(f"{fn}.outColor", f"{mat}.color")
 
-        with patch("mayatk.mat_utils.mat_updater.MatUpdater.logger"):
-            results = MatUpdater.update_materials(materials=[mat], verbose=False)
+        with patch("mayatk.mat_utils.mat_converter.MatConverter.logger"):
+            results = MatConverter.convert_materials(materials=[mat], verbose=False)
 
         self.assertEqual(results, {})
         mock_prep.assert_not_called()

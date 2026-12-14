@@ -7347,18 +7347,18 @@ class TestTexturePathPipeline(MayaTkTestCase):
         self.assertEqual(msgs, [])
 
     def test_convert_textures_updates_export_materials_to_the_template(self):
-        """The task half: delegates to MatUpdater with the template as config,
+        """The task half: delegates to MatConverter with the template as config,
         scoped to the export materials, and invalidates the material caches so
-        the post-conversion check reads fresh state. Patched at MatUpdater --
+        the post-conversion check reads fresh state. Patched at MatConverter --
         the conversion engine has its own suite; this pins the delegation, the
         no-template no-op, and the cache invalidation."""
-        from mayatk.mat_utils import mat_updater
+        from mayatk.mat_utils import mat_converter
 
         self._textured_shader("sourceimages/probe_ct.png", name="probeCtMat")
         self.tm.objects = [self.cube_long]
-        with patch.object(mat_updater.MatUpdater, "update_materials") as updater:
+        with patch.object(mat_converter.MatConverter, "convert_materials") as converter:
             self.tm.convert_textures(None)
-            updater.assert_not_called()  # 'As Authored' must not touch anything
+            converter.assert_not_called()  # 'As Authored' must not touch anything
 
             self.assertTrue(self.tm._get_all_materials())  # prime the cache
             self.assertIsNotNone(self.tm._cached_materials)
@@ -7366,8 +7366,8 @@ class TestTexturePathPipeline(MayaTkTestCase):
                 texture_write_back=True
             )  # in-place migration
             self.tm.convert_textures("glTF 2.0")
-            updater.assert_called_once()
-            kwargs = updater.call_args.kwargs
+            converter.assert_called_once()
+            kwargs = converter.call_args.kwargs
             self.assertEqual(kwargs.get("config"), "glTF 2.0")
             self.assertTrue(kwargs.get("materials"), "export materials must be passed")
             self.assertNotIn(
@@ -7381,7 +7381,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
         )
 
     def test_convert_textures_stages_and_restores_the_network_by_default(self):
-        """Texture Output at "Export Copies": the Map Updater runs in COPY mode
+        """Texture Output at "Export Copies": the Material Converter runs in COPY mode
         into this run's staging dir (sources never moved), and the deferred
         restore reverses the rewrite verbatim -- the file node the conversion
         added is gone, the original connection is back, and a temp staging
@@ -7389,7 +7389,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
 
         Added: 2026-08-16
         """
-        from mayatk.mat_utils import mat_updater
+        from mayatk.mat_utils import mat_converter
 
         tex = os.path.join(self.ws_src, "probe_stage.png").replace("\\", "/")
         with open(tex, "w") as f:
@@ -7426,7 +7426,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
             return {}
 
         with patch.object(
-            mat_updater.MatUpdater, "update_materials", side_effect=_fake_rewire
+            mat_converter.MatConverter, "convert_materials", side_effect=_fake_rewire
         ):
             self.tm.convert_textures("glTF 2.0")
 
@@ -7450,15 +7450,15 @@ class TestTexturePathPipeline(MayaTkTestCase):
         self.assertFalse(os.path.exists(staging), "temp staging must be removed")
 
     def test_convert_textures_failure_defers_to_the_check(self):
-        """A MatUpdater exception must not abort the export pipeline.
+        """A MatConverter exception must not abort the export pipeline.
 
         TaskFactory re-raises task exceptions, so unguarded, one unreadable
         texture kills the whole export with a traceback -- while the designed
         failure path is the paired check, which validates the actual post-task
         state and fails cleanly with the residuals named. The guard is what
-        makes the check's own message ("see the Map Updater log above") true.
+        makes the check's own message ("see the Material Converter log above") true.
         """
-        from mayatk.mat_utils import mat_updater
+        from mayatk.mat_utils import mat_converter
 
         self._textured_shader("sourceimages/probe_cf.png", name="probeCfMat")
         self.tm.objects = [self.cube_long]
@@ -7477,7 +7477,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
             raise RuntimeError("unreadable texture")
 
         with patch.object(
-            mat_updater.MatUpdater, "update_materials", side_effect=_half_done_then_boom
+            mat_converter.MatConverter, "convert_materials", side_effect=_half_done_then_boom
         ):
             self.tm.convert_textures("glTF 2.0")  # must not raise
         self.assertIsNone(
@@ -7503,7 +7503,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
         Added: 2026-09-13
         """
         import re
-        from mayatk.mat_utils import mat_updater
+        from mayatk.mat_utils import mat_converter
 
         tex = os.path.join(self.ws_src, "pipe_big.png")
         with open(tex, "wb") as f:
@@ -7544,7 +7544,7 @@ class TestTexturePathPipeline(MayaTkTestCase):
         # of the assertion; running it twice is a no-op).
         self.addCleanup(self.tm.run_deferred_restores)
         with patch.object(
-            mat_updater.MatUpdater, "update_materials", side_effect=_fake_rewire
+            mat_converter.MatConverter, "convert_materials", side_effect=_fake_rewire
         ):
             self.tm.convert_textures("glTF 2.0")
         self.assertNotEqual(seen["new"], file_node)

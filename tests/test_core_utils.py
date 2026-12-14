@@ -934,6 +934,33 @@ class TestSelectionLeadAndModes(MayaTkTestCase):
         self._fresh()
         self.assertEqual(CoreUtils.selected_objects(objectsOnly=True), [])
 
+    def test_select_replaces_the_selection_with_what_exists(self):
+        self._fresh(self.crv)
+        self.assertEqual(CoreUtils.select([self.a, "noSuchNode", None, self.b]), [f"|{self.a}", f"|{self.b}"])
+        self.assertEqual(cmds.ls(selection=True), [self.a, self.b])
+
+    def test_select_with_nothing_that_exists_clears_the_selection(self):
+        self._fresh(self.a)
+        self.assertEqual(CoreUtils.select(["noSuchNode"]), [])
+        self.assertEqual(cmds.ls(selection=True), [])
+        self._fresh(self.a)
+        self.assertEqual(CoreUtils.select([]), [])  # never the whole scene (cmds.ls of [])
+        self.assertEqual(cmds.ls(selection=True), [])
+
+    def test_select_adds_and_removes(self):
+        self._fresh(self.a)
+        CoreUtils.select([self.b], mode="add")
+        self.assertEqual(cmds.ls(selection=True), [self.a, self.b])
+        CoreUtils.select([self.a, "noSuchNode"], mode="remove")
+        self.assertEqual(cmds.ls(selection=True), [self.b])
+        CoreUtils.select([], mode="add")  # nothing to add: the selection stays
+        self.assertEqual(cmds.ls(selection=True), [self.b])
+
+    def test_select_takes_components_and_refuses_an_unknown_mode(self):
+        self.assertEqual(CoreUtils.select([f"{self.a}.f[0:1]"]), [f"|{self.a}.f[0:1]"])
+        with self.assertRaises(ValueError):
+            CoreUtils.select([self.a], mode="toggle")
+
     def test_active_object_is_the_last_selected(self):
         self.assertIsNone(CoreUtils.active_object())
         self._fresh(self.a, self.b)

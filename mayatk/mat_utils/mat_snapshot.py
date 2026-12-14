@@ -29,7 +29,7 @@ The exact-wiring counterpart, for a rewire that must be undone verbatim
 (the Scene Exporter's staged texture conversion)::
 
     snap = MatSnapshot.capture_network(materials)
-    MatUpdater.update_materials(materials, config=...)   # rewires the graph
+    MatConverter.convert_materials(materials, config=...)   # rewires the graph
     MatSnapshot.restore_network(snap)                     # puts it back
 
 Both pairs also come as scopes — the restore runs from a ``finally`` (a
@@ -42,7 +42,7 @@ frame (an export that reads the mutation)::
         cmds.shaderfx(sfxnode="myStingrayMat", loadGraph="Standard_Transparent.sfx")
 
     with MatSnapshot.network_scope(materials):
-        MatUpdater.update_materials(materials, config=...)
+        MatConverter.convert_materials(materials, config=...)
 """
 
 import contextlib
@@ -492,7 +492,7 @@ class MatSnapshot(_MatSnapshotInternal):
     def network_scope(cls, materials):
         """Scope form of :meth:`capture_network` / :meth:`restore_network`.
 
-        For a graph *rewrite* (the Map Updater): the exact upstream wiring of
+        For a graph *rewrite* (the Material Converter): the exact upstream wiring of
         *materials* is put back on exit, whatever the body did.
         """
         snapshot = cls.capture_network(materials)

@@ -4,7 +4,7 @@ from pythontk.core_utils.module_resolver import bootstrap_package
 
 
 __package__ = "mayatk"
-__version__ = "0.39.3"
+__version__ = "0.40.0"
 
 """Dynamic Attribute Resolver for Module-based Packages
 
@@ -197,7 +197,7 @@ DEFAULT_INCLUDE = {
     "mat_utils.render_opacity.render_effects": "RenderEffects",
     "mat_utils.render_opacity.attribute_mode": "OpacityAttributeMode",
     "mat_utils.image_to_plane._image_to_plane": "ImageToPlane",
-    "mat_utils.mat_updater": "MatUpdater",
+    "mat_utils.mat_converter": "MatConverter",
     # Texture Path Editor's engine (its panel is tentacle's shared tool).
     "mat_utils.texture_path_editor": "TexturePathEditor",
     # ``shader_templates`` is a PACKAGE whose ``__init__`` is docstring-only, so the
@@ -549,7 +549,7 @@ MOVED_NAMES = {
         "0.30.0",
     ),
     "MatUpdaterSlots": (
-        "tentacle.slots.tools.mat_updater.MatUpdaterSlots",
+        "tentacle.slots.tools.mat_converter.MatConverterSlots",
         "0.30.0",
     ),
     "HdrManagerSlots": (
@@ -932,6 +932,9 @@ MOVED_NAMES = {
         "removed: an export keeps the scene's working unit (pythontk.ExportProfile.RETIRED_UNITS_ROW)",
         "0.39.0",
     ),
+    # The Material Updater is the Material Converter (2026-12-12): it converts a
+    # scene's materials to a target workflow's layout; "update" said none of it.
+    "MatUpdater": ("mayatk.MatConverter (update_materials is convert_materials)", "0.40.0"),
 }
 
 bootstrap_package(

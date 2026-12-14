@@ -498,6 +498,8 @@ class MayaExportMixin:
     ) -> None:
         """The write :meth:`_export_fbx` brackets, once the plug-in's options
         state what this send carries."""
+        from mayatk.node_utils.data_nodes import DataNodes
+
         # The context states what THIS write does, read off the settings
         # :meth:`_export_fbx` established and nothing below changes: the
         # Animation include group is sticky session state, and read before the
@@ -528,7 +530,11 @@ class MayaExportMixin:
             # through its loop leaves a partial split armed while the count that
             # would trigger the cleanup was never assigned.
             wants_animation = self._includes_animation(params)
+            baked = None
+            # A carrier the bake's session record makes is the send's to remove.
+            had_internal = DataNodes.get_internal_node(create=False) is not None
             try:
+                baked = self._bake_driven(transforms, animated=wants_animation)
                 if wants_animation:
                     # Realize the shots the scene DECLARES as named AnimStacks, so
                     # an animated hand-off whose far side plays takes carries
@@ -594,6 +600,8 @@ class MayaExportMixin:
                     # file, as it leaves the Scene Exporter's.
                     FbxUtils.drop_undeclared_takes(fbx_path, logger=self.logger)
             finally:
+                if baked is not None:
+                    self._unbake(baked, drop_carrier=not had_internal)
                 if wants_animation:
                     # Take splits and the bake-complex range they set are STICKY
                     # global exporter state: left armed they leak into every later
@@ -612,6 +620,107 @@ class MayaExportMixin:
                     cmds.select(existing, replace=True)
                 else:
                     cmds.select(clear=True)
+
+    def _bake_driven(self, transforms: List[str], animated: bool = True):
+        """Bake onto their own plugs the channels of *transforms* and their
+        descendants that the FBX write cannot sample, the nodes a connected
+        ``offsetParentMatrix`` places: over the range an *animated* write
+        samples, else at the frame a static one is written at. Returns the
+        bake's ``SmartBake`` result for :meth:`_unbake`, or None when nothing
+        needs it.
+
+        The write samples whatever drives a node's t/r/s plugs (measured, an
+        animated write with no bake: a constraint, an expression, an IK chain
+        and a blend shape weight a set-driven key drives each read back exact),
+        but not what reaches a node any other way: a connected
+        ``offsetParentMatrix`` with a constraint or IK upstream is sampled once
+        (a stretchy Tube Rig's joints: its animated hose shipped straight), and
+        a stretching chain's local compounds its parents' scale (a static send
+        of the same bent hose read back 75 off its pose). Only those nodes are
+        baked, as the Scene Exporter's Smart Bake task bakes: on an override
+        layer, every driver kept, a sheared chain world-fitted, all of it
+        restored after the write. A send no matrix drives is not analyzed.
+
+        The bake is the write's scaffolding: it and its restore run outside
+        the undo queue, so no undo after a send puts the bake back (each was an
+        undo step, and undoing the restore re-applied the bake).
+        """
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        nodes = list(transforms) + (
+            cmds.listRelatives(transforms, allDescendents=True, fullPath=True) or []
+        )
+        driven = [
+            node
+            for node in cmds.ls(nodes, type="transform", long=True) or []
+            if any(
+                cmds.listConnections(f"{node}.{attr}", source=True, destination=False)
+                for attr in SmartBake.MATRIX_ATTRS
+            )
+        ]
+        if not driven:
+            return None
+        baker = SmartBake(
+            objects=driven,
+            sample_by=1,
+            preserve_outside_keys=True,
+            optimize_keys=False,
+            bake_blend_shapes=False,
+            use_override_layer=True,
+            delete_inputs=False,
+        )
+        with CoreUtils.undo_disabled():
+            analysis = baker.analyze()
+            if not any(entry.requires_bake for entry in analysis.values()):
+                return None
+            now = int(round(cmds.currentTime(query=True)))
+            result = baker.bake(analysis, time_range=None if animated else (now, now))
+        self.logger.info(
+            f"{'Animation' if animated else 'Pose'}: {result.baked_count} driven "
+            "object(s) baked for the write."
+        )
+        return result
+
+    def _unbake(self, result, drop_carrier: bool = False) -> None:
+        """Put back what :meth:`_bake_driven` baked (its session's restore),
+        outside the undo queue as the bake ran; with *drop_carrier* (the send
+        found no ``data_internal``), the one the bake's session record made is
+        deleted once it holds nothing. Never raises: a restore that fails is
+        warned, with the session to restore by hand."""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        if not result.session_id:
+            return
+        with CoreUtils.undo_disabled():
+            try:
+                restored = SmartBake.restore(result.session_id)
+            except Exception:  # noqa: BLE001 -- the send is written; say what is left
+                restored = None
+            if restored is None or not restored.success:
+                self.logger.warning(
+                    f"The send's bake was not put back: run "
+                    f"SmartBake.restore('{result.session_id}') to restore the scene."
+                )
+            elif drop_carrier:
+                self._drop_empty_internal_carrier()
+
+    @staticmethod
+    def _drop_empty_internal_carrier() -> None:
+        """Delete ``data_internal`` when it holds no value: what a send's bake
+        leaves of a carrier it made only for its session record, cleared by the
+        restore. Called only for a carrier the send made
+        (``DataNodes.discard_if_empty`` keeps a scene's private carrier by
+        contract)."""
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        node = DataNodes.get_internal_node(create=False)
+        values = DataNodes.values(ptk.Scope.PRIVATE).values()
+        if node is None or any(value not in ("", None) for value in values):
+            return
+        cmds.lockNode(node, lock=False, lockName=False)
+        cmds.delete(node)
 
     def _usd_options(
         self, params: Dict[str, Any], transforms: Optional[List[str]] = None

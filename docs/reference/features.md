@@ -112,7 +112,7 @@ A tool's name links to its guide; each guide covers both hosts. Signatures are r
 | Selection | both | Select by type, angle, similarity, island or edge path, inverted or constrained; Blender remembers pick order, which it doesn't on its own |
 | [Naming](https://github.com/m3trik/tentacle/blob/main/docs/tools/naming.md) | both | Finds, renames and suffixes objects with wildcards, case and character fixes, type and location suffixes |
 | Primitives | both | Primitives by category, sized and placed from the selection |
-| LOD groups | both | Reads, groups, generates and conforms LODs to the `_LOD0`...`_LODn` names Unity reads |
+| [LOD groups](https://github.com/m3trik/tentacle/blob/main/docs/tools/lod_groups.md) | both | Reads, groups, generates (each level to a percent or a triangle count, held to a max deviation, its broken parts left out), rebuilds, adds and removes levels, and conforms LODs to the `_LOD0`...`_LODn` names Unity reads; lists a scene's groups and sets their switch heights |
 | Convert, delete, symmetry | both | The Convert menu's conversions, delete by what the selection is, modeling symmetry read and set |
 | Hotkey macros | both | Viewport, edit, selection and animation toggles bound from a string spec |
 | Curves on meshes | both | Maya: a curve from edges; Blender: a curve point hooked to an object |
@@ -161,7 +161,7 @@ A tool's name links to its guide; each guide covers both hosts. Signatures are r
 | [Game Shader](https://github.com/m3trik/tentacle/blob/main/docs/tools/game_shader.md) | both | A PBR network built from a texture set by map type: StingrayPBS, Standard Surface or OpenPBR in Maya, Principled in Blender, per engine profile |
 | [Emissive groups](https://github.com/m3trik/tentacle/blob/main/docs/tools/emissive_groups.md) | both | Keyable glow for a group of faces, which wear a copy of their material made for the group, the base untouched |
 | [Render effects](https://github.com/m3trik/tentacle/blob/main/docs/tools/render_effects.md) | both | Keyable opacity and highlight per object, carried to the engines, the authored material never duplicated |
-| [Material Updater](https://github.com/m3trik/tentacle/blob/main/docs/tools/mat_updater.md) | both | A material's textures reprocessed (format, size, optimization) and the materials rewired to the results |
+| [Material Converter](https://github.com/m3trik/tentacle/blob/main/docs/tools/mat_converter.md) | both | Scene materials converted to a target workflow (Unity, Unreal, glTF, ...): their maps packed or unpacked to its layout, each material rewired |
 | [Texture Path Editor](https://github.com/m3trik/tentacle/blob/main/docs/tools/texture_path_editor.md) | both | Every texture with its path: relocate, respell, find and copy, rename, fix lightmap paths, each one undo step |
 | Texture paths | both | Project-relative or absolute paths, staged textures, renamed files (followed by undo in Blender), color spaces set per map type |
 | [Shader templates](https://github.com/m3trik/tentacle/blob/main/docs/tools/shader_templates.md) | both | A material's network saved as a named template and rebuilt |

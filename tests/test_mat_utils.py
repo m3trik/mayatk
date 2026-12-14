@@ -152,7 +152,7 @@ class TestMatUtils(MayaTkTestCase):
 
         Reported against a production module scene whose meshes sit three
         transforms deep (``|STATIC|SOURCE|WALLS|WALL_A``): selecting any group
-        in the Outliner resolved zero materials, so the Material Updater
+        in the Outliner resolved zero materials, so the Material Converter
         reported "No supported materials found in the selection".
         """
         cmds.sets(self.sphere, edit=True, forceElement=self.sg1)

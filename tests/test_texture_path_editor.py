@@ -927,6 +927,44 @@ class TestRepoint(MayaTkTestCase):
         for node in (free, locked):
             self.assertTrue(self._reads(node, source), node)
 
+    def test_a_result_written_over_its_source_is_read_again_and_nothing_else_changes(self):
+        """The Color Swap's result saved over its source: there is nothing to repoint. Each reader reads the file
+        again, its stored path as it was written (an absolute one stays absolute), and the undo queue takes no
+        step: undoing one would bring nothing back."""
+        from PIL import Image
+
+        was = cmds.undoInfo(query=True, state=True)
+        cmds.undoInfo(state=True)
+        self.addCleanup(cmds.undoInfo, state=was)
+        source = os.path.join(self.si_dir, "tools_BaseColor.png")
+        Image.new("RGB", (4, 4), (255, 0, 0)).save(source)
+        written = source.replace("\\", "/")
+        absolute = self._file("tex_ow_abs", written)
+        relative = self._file("tex_ow_rel", "sourceimages/tools_BaseColor.png")
+
+        def color(node):
+            return [round(c) for c in cmds.colorAtPoint(node, output="RGB", u=0.5, v=0.5)]
+
+        self.assertEqual(color(absolute), [1, 0, 0])
+        Image.new("RGB", (4, 4), (0, 0, 255)).save(source)
+        self.assertEqual(color(absolute), [1, 0, 0], "Maya reads a file once: still the old pixels")
+        cmds.select(absolute)  # the step a person's undo should reach
+        last = cmds.undoInfo(query=True, undoName=True)
+
+        self.assertEqual(self.editor.repoint(source, source), 2)
+        self.assertEqual(color(absolute), [0, 0, 1], "read again")
+        self.assertEqual(cmds.getAttr(f"{absolute}.fileTextureName"), written)
+        self.assertEqual(cmds.getAttr(f"{relative}.fileTextureName"), "sourceimages/tools_BaseColor.png")
+        self.assertEqual(cmds.undoInfo(query=True, undoName=True), last, "no undo step")
+
+    def test_a_locked_reader_of_a_source_written_over_is_not_counted(self):
+        """The count is what a caller says changed in the scene: a node that cannot be written did not read the
+        file again."""
+        source, _result, (_free, locked) = self._readers(("tex_ow_a", "tex_ow_z"))
+        cmds.setAttr(f"{locked}.fileTextureName", lock=True)
+        self.addCleanup(cmds.setAttr, f"{locked}.fileTextureName", lock=False)
+        self.assertEqual(self.editor.repoint(source, source), 1)
+
 
 class TestMakePathsAbsolute(MayaTkTestCase):
     """Behavioral tests for make_paths_absolute (inverse of Normalize Paths)."""

@@ -1,7 +1,8 @@
 # !/usr/bin/python
 # coding=utf-8
+import logging
 import math
-from typing import Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 try:
     import maya.cmds as cmds
@@ -23,9 +24,88 @@ from mayatk.mat_utils._mat_utils import MatUtils
 from mayatk.xform_utils._xform_utils import XformUtils
 from mayatk.edit_utils.naming._naming import Naming
 
+logger = logging.getLogger(__name__)
+
 
 class _EditUtilsInternal(object):
     """Internal helpers for EditUtils."""
+
+    @staticmethod
+    def _reduce_triangles(mesh: str, count: int, keep: Dict[str, bool], history: bool) -> None:
+        """*mesh* reduced in place to about *count* triangles, as triangles:
+        the reducer that holds a shape closest (``polyReduce`` version 0 on
+        a triangulated mesh, its open borders held: measured against version
+        1 with its keep flags, it strays a third to a sixth as far at the
+        same count, reaches every count and takes a tenth of the time).
+        Non-manifold geometry is repaired first: the reducer stops at it."""
+        if cmds.polyInfo(mesh, nonManifoldVertices=True) or cmds.polyInfo(mesh, nonManifoldEdges=True):
+            with CoreUtils.preserved_selection():
+                cmds.select(mesh, replace=True)
+                # Mesh > Cleanup's repair of non-manifold geometry and lamina faces: what
+                # MeshDiagnostics.clean_geometry(repair=True, nonmanifold=2, lamina=True) spells, written
+                # here because diagnostics sits above edit_utils (it imports EditUtils).
+                mel.eval('polyCleanupArgList 4 {"0","1","0","0","0","0","0","0","0","1e-05","0","1e-05","0","1e-05","0","2","1","0"}')
+        cmds.polyTriangulate(mesh, constructionHistory=history)
+        total = cmds.polyEvaluate(mesh, triangle=True)
+        if isinstance(total, int) and 0 < count < total:
+            cmds.polyReduce(
+                mesh,
+                version=0,
+                percentage=100.0 * (1.0 - float(count) / total),
+                triangulate=True,
+                keepBorder=keep["borders"],
+                keepHardEdge=keep["hard_edges"],
+                keepMapBorder=keep["uv_borders"],
+                keepQuadsWeight=0.0,
+                replaceOriginal=True,
+                constructionHistory=history,
+            )
+            if cmds.polyEvaluate(mesh, triangle=True) != cmds.polyEvaluate(mesh, face=True):
+                cmds.polyTriangulate(mesh, constructionHistory=history)
+
+    @staticmethod
+    def _reduce_quads(
+        mesh, keep: Dict[str, bool], history: bool, symmetry: bool, tolerance: float, **amount
+    ) -> None:
+        """*mesh* (a transform, or faces of one) reduced in place by Maya's
+        own reducer (``polyReduce`` version 1), which keeps quads, a
+        symmetry and a face region's border: to *amount*, a
+        ``triangleCount`` for a whole mesh or a ``percentage`` removed for
+        faces."""
+        if "triangleCount" in amount:
+            amount["termination"] = 2
+        cmds.polyReduce(
+            mesh,
+            version=1,
+            keepBorder=keep["borders"],
+            keepFaceGroupBorder=keep["borders"],
+            keepHardEdge=keep["hard_edges"],
+            keepCreaseEdge=keep["hard_edges"],
+            keepMapBorder=keep["uv_borders"],
+            keepColorBorder=keep["uv_borders"],
+            keepQuadsWeight=1.0 if keep["quads"] else 0.0,
+            preserveTopology=True,
+            useVirtualSymmetry=1 if symmetry else 0,
+            symmetryTolerance=tolerance,
+            replaceOriginal=True,
+            cachingReduce=True,
+            constructionHistory=history,
+            **amount,
+        )
+
+    @staticmethod
+    def _reduce_trial(mesh: str) -> str:
+        """A copy of *mesh* alone (what it holds left out), standing where
+        it stands, at the scene's root (never beside it: a ``lodGroup``
+        takes a new child as a level): a trial to reduce and measure, for
+        its caller to delete."""
+        copy = cmds.ls(cmds.duplicate(mesh, name="reduceTrial", renameChildren=True)[0], long=True)[0]
+        held = cmds.listRelatives(copy, children=True, type="transform", fullPath=True)
+        if held:
+            cmds.delete(held)
+        if cmds.listRelatives(copy, parent=True):
+            copy = cmds.ls(cmds.parent(copy, world=True)[0], long=True)[0]
+        return copy
 
     @staticmethod
     def _mesh_command(objects, command: str, whole_as_faces: bool = False) -> List[str]:
@@ -1554,7 +1634,8 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
     #: hard edges and UV borders alike.
     DECIMATE_OPTIONS = {
         "reduce": (
-            "percentage",
+            "target",
+            "deviation",
             "preserve_borders",
             "preserve_hard_edges",
             "preserve_uv_borders",
@@ -1646,9 +1727,20 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
 
     @staticmethod
     @CoreUtils.undoable
+    @ptk.Deprecation.parameter(
+        "percentage",
+        new="target",
+        transform=lambda removed: 100.0 - max(0.0, min(99.0, float(removed))),
+        remove_in="0.42.0",
+        since="2026-12-13",
+        reason="A target states what is kept, as a LOD level's does: 100 less the percent removed.",
+    )
     def decimate(
         objects=None,
-        percentage: float = 50.0,
+        *,
+        target: Optional[float] = 50.0,
+        unit: str = "percent",
+        deviation: Optional[float] = None,
         preserve_borders: bool = True,
         preserve_hard_edges: bool = True,
         preserve_uv_borders: bool = True,
@@ -1656,63 +1748,158 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         symmetry: bool = False,
         symmetry_tolerance: float = 0.01,
         delete_history: bool = True,
+        note: Optional[Callable[[str], Any]] = None,
     ) -> List[str]:
-        """Decimate (``polyReduce``) meshes toward a target reduction percentage.
+        """Reduce meshes to a target, held to a max deviation from their
+        shape: the one Reduce procedure (the Subdivision panel's Reduce and
+        Decimate, each LOD level ``LodUtils`` makes, the Curtain generator).
 
-        A reusable wrapper over ``polyReduce`` with the boundary-preserving
-        defaults you almost always want — keep open borders, hard/crease edges,
-        UV/color borders, and bias toward quads — exposed as plain flags. Shared
-        by the Subdivision panel's Decimate button and the procedural Curtain
-        generator.
+        Stated as every reduction here is (``ptk.MeshReduction``): how
+        light (*target*) and how true (*deviation*). A mesh whose target
+        would stray past the deviation is reduced to the lightest count that
+        holds instead; with no target, to the lightest within the deviation.
+        Each mesh that came out other than as asked is said in one sentence.
 
-        Accepts whole meshes and/or components: handed faces, only those faces
-        are reduced (the rest of the mesh, including the region's border, is
-        held fixed); verts / edges / UVs reduce the faces they touch — Maya's
-        own Reduce-on-components behavior. Both forms mix freely in one call.
+        Two reducers, by what is kept. With *preserve_quads* or *symmetry*,
+        or for a face region, Maya's own (``polyReduce`` version 1). Else
+        the mesh is reduced as triangles by the reducer that holds a shape
+        closest, the one LOD levels are made with.
+
+        Accepts whole meshes and/or components: handed faces, only those
+        faces are reduced, by a percent of themselves (the rest of the mesh,
+        including the region's border, is held fixed); verts / edges / UVs
+        reduce the faces they touch. A triangle count and a max deviation
+        are asked of whole meshes. One undo step; the selection is kept.
+        Twin of blendertk's.
 
         Parameters:
             objects: Mesh transforms and/or poly components (uses the selection
                 when ``None``).
-            percentage: Percent of faces to remove (``0``–``99``; clamped).
+            target: What is kept, in *unit*: a percent of each mesh's
+                triangles (100: left as it is) or a triangle count. ``None``:
+                the lightest that stays within *deviation*.
+            unit: ``"percent"`` or ``"triangles"``
+                (``ptk.MeshReduction.TARGET_UNITS``).
+            deviation: The max deviation held to: how far the reduced
+                surface may stray from the mesh's, as a percent of the
+                mesh's size (``Components.get_surface_deviation``).
+                ``None``: not held, and not measured.
             preserve_borders: Hold open mesh + face-group borders fixed.
             preserve_hard_edges: Hold hard and crease edges.
             preserve_uv_borders: Hold UV (map) and color borders.
-            preserve_quads: Bias the solver toward keeping quads.
+            preserve_quads: Keep quads (Maya's reducer). Off: triangles,
+                closest to the shape.
             symmetry: Reduce symmetrically (virtual symmetry about X).
             symmetry_tolerance: Tolerance for the symmetry plane.
             delete_history: Delete construction history afterward.
+            note: Where each sentence goes; the log when ``None``.
 
         Returns:
-            The decimated mesh transforms (owners, for components).
+            The mesh transforms (owners, for components), reduced or not.
+
+        Raises:
+            ValueError: Before anything changes, saying what was asked
+                wrong: no target and no deviation, either out of range, or a
+                count or a deviation asked of a face region.
         """
         targets = _EditUtilsInternal._mesh_targets(objects, "f")
         objects = list(targets)
         if not objects:
             return []
-        pct = max(0.0, min(99.0, float(percentage)))
-        if pct <= 0.0:  # nothing to remove — skip the no-op polyReduce node
-            return objects
-        # polyReduce rejects multi-object selections ("Doesn't work with multiple
-        # objects selected"), so reduce each mesh independently.
-        for obj, faces in targets.items():
-            cmds.polyReduce(
-                faces or obj,
-                version=1,
-                percentage=pct,
-                keepBorder=preserve_borders,
-                keepFaceGroupBorder=preserve_borders,
-                keepHardEdge=preserve_hard_edges,
-                keepCreaseEdge=preserve_hard_edges,
-                keepMapBorder=preserve_uv_borders,
-                keepColorBorder=preserve_uv_borders,
-                keepQuadsWeight=1.0 if preserve_quads else 0.0,
-                preserveTopology=True,
-                useVirtualSymmetry=1 if symmetry else 0,
-                symmetryTolerance=symmetry_tolerance,
-                replaceOriginal=True,
-                cachingReduce=True,
-                constructionHistory=not delete_history,
+        limit = ptk.MeshReduction.check_limit(deviation)
+        whole = target is not None and unit == "percent" and isinstance(target, (int, float)) and target >= 100.0
+        if target is None and limit is None:
+            raise ValueError("State a target or a max deviation; none given.")
+        if target is not None and not whole:
+            ptk.MeshReduction.check_target(target, unit)
+        else:
+            ptk.MeshReduction.check_unit(unit)
+        if any(faces for faces in targets.values()) and (target is None or unit != "percent" or limit is not None):
+            raise ValueError(
+                "Selected faces are reduced by a percent of themselves: "
+                "a triangle count or a max deviation is asked of a whole mesh."
             )
+        if whole:  # all of it kept: nothing to remove
+            return objects
+        say = note or logger.warning
+        keep = {
+            "borders": preserve_borders,
+            "hard_edges": preserve_hard_edges,
+            "uv_borders": preserve_uv_borders,
+            "quads": preserve_quads,
+        }
+        history = not delete_history
+        as_triangles = not (preserve_quads or symmetry)
+
+        def reduce_to(mesh: str, count: int) -> str:
+            if as_triangles:
+                _EditUtilsInternal._reduce_triangles(mesh, count, keep, history)
+            else:
+                _EditUtilsInternal._reduce_quads(
+                    mesh, keep, history, symmetry, symmetry_tolerance, triangleCount=int(count)
+                )
+            return mesh
+
+        def triangles_of(mesh: str) -> Optional[int]:
+            count = cmds.polyEvaluate(mesh, triangle=True)
+            return count if isinstance(count, int) else None
+
+        with CoreUtils.preserved_selection():
+            # polyReduce rejects multi-object selections ("Doesn't work with multiple
+            # objects selected"), so reduce each mesh independently.
+            for obj, faces in targets.items():
+                if faces:
+                    _EditUtilsInternal._reduce_quads(
+                        faces, keep, history, symmetry, symmetry_tolerance, percentage=100.0 - float(target)
+                    )
+                    continue
+                shape = cmds.listRelatives(obj, shapes=True, type="mesh", noIntermediate=True, fullPath=True)[0]
+                total = triangles_of(shape) or 0
+                count = ptk.MeshReduction.count(total, target, unit) if target is not None else None
+                name = obj.rsplit("|", 1)[-1]
+                if limit is None:  # made in place: nothing to measure, nothing to discard
+                    ptk.MeshReduction.reduce(
+                        name,
+                        total,
+                        make=lambda asked, obj=obj: reduce_to(obj, asked),
+                        measure=lambda _made, shape=shape: (triangles_of(shape), None),
+                        discard=lambda _made: None,
+                        count=count,
+                        note=say,
+                    )
+                    continue
+                # Held: trials on copies, measured against the mesh as it
+                # stands; the count that holds is then made in place.
+                asked: Dict[str, int] = {}
+                spread = Components.get_surface_points([shape], ptk.MeshReduction.DEVIATION_SAMPLES)
+
+                def make(count: int, obj=obj) -> str:
+                    trial = reduce_to(_EditUtilsInternal._reduce_trial(obj), count)
+                    asked[trial] = count
+                    return trial
+
+                def measure(trial: str, shape=shape, spread=spread):
+                    strays = Components.get_surface_deviation(trial, shape, reference_points=spread)
+                    return triangles_of(trial), strays
+
+                trials: List[str] = []
+                try:
+                    fit = ptk.MeshReduction.reduce(
+                        name,
+                        total,
+                        make=lambda count: trials.append(make(count)) or trials[-1],
+                        measure=measure,
+                        discard=cmds.delete,
+                        count=count,
+                        limit=limit,
+                        note=say,
+                    )
+                finally:  # the one that held, and any a failure left standing
+                    stranded = [trial for trial in trials if cmds.objExists(trial)]
+                    if stranded:
+                        cmds.delete(stranded)
+                if fit.made is not None:
+                    reduce_to(obj, asked[fit.made])
         if delete_history:
             NodeUtils.delete_history(objects)
         return objects

@@ -4,7 +4,7 @@
 Unit tests for MatUtils.resolve_path and the node_type filter of
 MatUtils.get_scene_mats.
 
-These are the entry points that mayatk.MatUpdater relies on for every file
+These are the entry points that mayatk.MatConverter relies on for every file
 node and for material discovery. They had no direct coverage prior to this
 suite.
 """
@@ -239,7 +239,7 @@ class ResolvePathTest(MayaTkTestCase):
 
 
 class GetSceneMatsNodeTypeTest(MayaTkTestCase):
-    """Lock down the node_type filter used by mat_updater to discover supported mats."""
+    """Lock down the node_type filter used by mat_converter to discover supported mats."""
 
     def setUp(self):
         super().setUp()

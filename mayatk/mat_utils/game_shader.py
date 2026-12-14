@@ -1073,7 +1073,7 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
         Which side wins is `ptk.MapFactory.filter_redundant_maps`' call: the
         registry's `replaces` / `config_key` / `channels` /
         `packed_precedence` rules are the single source of truth, so this and
-        Mat Updater can't drift apart. When
+        Material Converter can't drift apart. When
         dropping a packed map would lose a channel no loose map covers, the
         filter extracts that channel to a real file first — those recovered
         maps join the kept list and get wired like any other texture. Same-type
@@ -1164,7 +1164,7 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
 
         The single owner of that decision, shared by BOTH routes into a
         material: a fresh build (`_create_single_network`) and a rewire of an
-        existing one (`MatUpdater.update_network`). It was the build's alone,
+        existing one (`MatConverter.update_network`). It was the build's alone,
         and the update path paid for it -- a set the factory had split into a
         `Base_Color` + a standalone `Opacity` (any preset with
         `albedo_transparency` off) reached the connectors with the opacity in a

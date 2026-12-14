@@ -163,7 +163,28 @@ class RackBuilderGeometryTest(MayaTkTestCase):
         RackBuilder(self._spec()).build()
         self.assertTrue(cmds.objExists(pre), "pre-existing node must survive")
 
+    @staticmethod
+    def _level_faces(mesh):
+        """World heights of *mesh*'s faces that face straight up or down: the
+        rail's top and bottom, and each square hole's two walls."""
+        import maya.api.OpenMaya as om
+
+        path = om.MSelectionList().add(mesh).getDagPath(0)
+        fn = om.MFnMesh(path)
+        heights = []
+        for face in range(fn.numPolygons):
+            if abs(fn.getPolygonNormal(face, om.MSpace.kWorld).y) > 0.999:
+                points = [
+                    fn.getPoint(v, om.MSpace.kWorld) for v in fn.getPolygonVertices(face)
+                ]
+                heights.append(sum(p.y for p in points) / len(points))
+        return sorted(heights)
+
     def test_punch_holes_groups_the_boolean_result(self):
+        """Bug: Duplicate Grid made the source the grid's first cell, not part of
+        the result, so each punched rail was cut 5 holes of its 6 and the seed
+        aperture was left in the scene.
+        Fixed: 2026-12-13"""
         # punch_holes replaces each rail with a polyCBoolOp result ({rail}_punched);
         # ch=False CONSUMES the input rail, so the builder must group that result,
         # not the now-deleted input. Regression guard for the ignored-return-value
@@ -182,12 +203,16 @@ class RackBuilderGeometryTest(MayaTkTestCase):
         self.assertEqual(
             len(punched), 2, f"both punched rails must be grouped: {children}"
         )
-        # The boolean must have actually cut holes (a plain box is 6 faces); this
-        # also guards the hole column being positioned across the rail, not off it.
+        # Every hole of the column is cut, the first half the 0.5-in gap above the
+        # base: each hole has a wall facing up and one facing down, beside the
+        # rail's own top and bottom (at the default cm scale).
+        holes = 2 * len(EIA310.HOLE_PITCH_MM)
+        first_wall = (EIA310.HOLE_PITCH_MM[0] - EIA310.HOLE_SIZE_MM) / 2.0 / 10.0
         for r in punched:
-            self.assertGreater(
-                cmds.polyEvaluate(r, face=True), 6, f"{r} has no cut holes"
-            )
+            levels = self._level_faces(r)
+            self.assertEqual(len(levels), 2 * holes + 2, f"{r}: {levels}")
+            self.assertAlmostEqual(levels[1], first_wall, places=4)
+        self.assertEqual(cmds.ls("*_holeSeed*"), [], "the seed aperture is left")
 
     def test_from_dict_classmethod_validates(self):
         with self.assertRaises(Exception):
