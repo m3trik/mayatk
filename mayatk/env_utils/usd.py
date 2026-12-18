@@ -28,7 +28,7 @@ import re
 import math
 import logging
 import contextlib
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 try:
     import maya.cmds as cmds
@@ -418,14 +418,23 @@ class UsdUtils(ptk.HelpMixin):
     @staticmethod
     def _skinned_roots(nodes: Optional[List[str]], opts: Dict[str, Any], rigid: Iterable[str] = ()) -> List[str]:
         """The roots of the scene among those *nodes* stand under (None: all)
-        that are a joint (but those of *rigid*, written as transforms) or a
-        skinned mesh, with *opts* writing skeletons:
-        mayaUsd makes a prim above a skin its ``SkelRoot`` and refuses the
-        whole export where there is none ("is a root prim, so it has no
-        ancestors"), which a ``rootPrim`` of the type ``xform`` gives it
-        (measured on 0.30; of the default type, the command fails)."""
-        if "none" in (opts.get("exportSkels", "none"), opts.get("exportSkin", "none")):
+        that are a joint (but those of *rigid*, written as transforms), a
+        skinned mesh or one with blend shapes, with *opts* writing them:
+        mayaUsd makes a prim above a skin, or above blend shapes, its
+        ``SkelRoot`` and refuses the whole export where there is none ("is a
+        root prim, so it has no ancestors"), which a ``rootPrim`` of the type
+        ``xform`` gives it (measured on 0.30; of the default type, the command
+        fails)."""
+        if opts.get("exportSkels", "none") == "none":  # nor blend shapes, which are a skeleton's
             return []
+        deformers = [
+            kind
+            for kind, written in (
+                ("skinCluster", opts.get("exportSkin", "none") != "none"),
+                ("blendShape", opts.get("exportBlendShapes", False)),
+            )
+            if written
+        ]
         roots = cmds.ls(assemblies=True, long=True) or []
         if nodes is not None:
             written = {"|" + node.split("|", 2)[1] for node in nodes if node.startswith("|")}
@@ -434,7 +443,7 @@ class UsdUtils(ptk.HelpMixin):
         def skinned(root: str) -> bool:
             shapes = cmds.listRelatives(root, shapes=True, type="mesh", noIntermediate=True, fullPath=True)
             history = cmds.listHistory(shapes, pruneDagObjects=True) if shapes else None
-            return bool(history and cmds.ls(history, type="skinCluster"))
+            return bool(history and deformers and cmds.ls(history, type=deformers))
 
         return [
             root for root in roots if (cmds.nodeType(root) == "joint" and root not in rigid) or skinned(root)
@@ -1800,6 +1809,44 @@ class UsdUtils(ptk.HelpMixin):
         first = lines[0] if lines else type(error).__name__
         return first.split(" : ", 1)[-1].strip("'")
 
+    @staticmethod
+    def _overlay(usd_path: str, name: str, prims: Iterable[str], edit: Callable[[Any], Any]) -> str:
+        """A temporary layer over the one at *usd_path*, in which *edit* was
+        called with an override of each of *prims*; its path. The file itself is
+        never written, and the overlay stays small whatever it lies over."""
+        from pxr import Sdf, Usd
+
+        # "session", not "scoped": mayaUsd CACHES the layer, so the consumer reads
+        # it for as long as Maya runs, and there is no `with` here to close --
+        # scoped would have meant "never deleted deterministically" under a
+        # label that says otherwise. atexit is the only safe deterministic point.
+        overlay = ptk.TempArtifacts(name, policy="session").path(".usda")
+        layer = Sdf.Layer.CreateNew(overlay)
+        # ABSOLUTE: a sublayer path resolves against the layer holding it, and
+        # that layer lives in the temp dir, not the caller's working directory.
+        layer.subLayerPaths.append(os.path.abspath(str(usd_path)).replace("\\", "/"))
+        stage = Usd.Stage.Open(layer)
+        for prim_path in prims:
+            edit(stage.OverridePrim(prim_path))
+        layer.Save()
+        return overlay
+
+    #: The light types mayaUsd's import makes no node of, what hangs under one
+    #: moved up to its parent (measured, 0.30).
+    _UNREAD_LIGHTS = ("DiskLight", "CylinderLight")
+
+    @classmethod
+    def _light_safe_source(cls, usd_path: str, stated: Dict[str, Dict[str, Any]]) -> str:
+        """*usd_path*, or an overlay of it in which each light of *stated* that
+        the import would leave out (:attr:`_UNREAD_LIGHTS`) is a plain transform,
+        for :meth:`_build_lights` to make the light."""
+        unread = [p for p, s in stated.items() if s["type"] in cls._UNREAD_LIGHTS]
+        if not unread:
+            return usd_path
+        return cls._overlay(
+            usd_path, "mtk_usd_light_overlay", unread, lambda prim: prim.SetTypeName("Xform")
+        )
+
     @classmethod
     def dq_safe_source(cls, usd_path: str) -> Tuple[str, Dict[str, str]]:
         """``(path safe to hand mayaUsd, {prim path: real skinning method})``.
@@ -1834,25 +1881,14 @@ class UsdUtils(ptk.HelpMixin):
         risky = cls._crashing_prims(methods)
         if not risky:
             return usd_path, methods
-        from pxr import Sdf, Usd, UsdSkel
+        from pxr import UsdSkel
 
-        # "session", not "scoped": mayaUsd CACHES the layer, so the consumer reads
-        # it for as long as Maya runs, and there is no `with` here to close --
-        # scoped would have meant "never deleted deterministically" under a
-        # label that says otherwise. atexit is the only safe deterministic point.
-        overlay = ptk.TempArtifacts("mtk_usd_dq_overlay", policy="session").path(
-            ".usda"
+        overlay = cls._overlay(
+            usd_path,
+            "mtk_usd_dq_overlay",
+            risky,
+            lambda prim: UsdSkel.BindingAPI(prim).CreateSkinningMethodAttr().Set("classicLinear"),
         )
-        layer = Sdf.Layer.CreateNew(overlay)
-        # ABSOLUTE: a sublayer path resolves against the layer holding it, and
-        # that layer lives in the temp dir, not the caller's working directory.
-        layer.subLayerPaths.append(os.path.abspath(str(usd_path)).replace("\\", "/"))
-        stage = Usd.Stage.Open(layer)
-        for prim_path in risky:
-            UsdSkel.BindingAPI(
-                stage.OverridePrim(prim_path)
-            ).CreateSkinningMethodAttr().Set("classicLinear")
-        layer.Save()
         logger.info(
             f"{len(risky)} dual-quaternion skin(s) neutralized for the import "
             "(Maya's USD import can crash on them); the method is restored afterwards."
@@ -1919,6 +1955,77 @@ class UsdUtils(ptk.HelpMixin):
         if applied:
             logger.info(f"Skinning method restored on {applied} skinCluster(s).")
         return applied
+
+    @staticmethod
+    def _arrived_lights(
+        nodes: List[str], stated: Dict[str, Dict[str, Any]], prefix: str
+    ) -> List[Tuple[Any, Dict[str, Any]]]:
+        """``[(node handle, statement)]``: the transform among the imported
+        *nodes* of each light *stated* (``ptk.UsdLightPass.statements``), for
+        :meth:`_build_lights`. Matched by path, as
+        :meth:`apply_skinning_methods`; a root the scene held already is
+        *prefix* before its name. A light with no node of its own is named in
+        one warning."""
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        if not stated:
+            return []
+        arrived = {
+            tuple(p.rsplit(":", 1)[-1] for p in node.split("|") if p): node
+            for node in cmds.ls(nodes or [], type="transform", long=True) or []
+        }
+        pairs, missing = [], []
+        for path, statement in stated.items():
+            root, *rest = [p for p in path.split("/") if p]
+            hits = [arrived[(root, *rest)]] if (root, *rest) in arrived else [
+                node
+                for parts, node in arrived.items()
+                if list(parts[1:]) == rest
+                and CoreUtils.is_clash_variant(parts[0], f"{prefix}_{root}")
+            ]
+            if len(hits) == 1:
+                pairs.append((CoreUtils.node_handles(hits)[0], statement))
+            else:
+                missing.append(path)
+        if missing:
+            logger.warning(
+                f"{len(missing)} light(s) left as mayaUsd read them, no one node "
+                f"standing for each: {', '.join(missing)}"
+            )
+        return pairs
+
+    @staticmethod
+    def _build_lights(pairs: List[Tuple[Any, Dict[str, Any]]], nodes: List[str], named: str) -> List[str]:
+        """Make each node of *pairs* (:meth:`_arrived_lights`) the light its prim
+        states (``LightStatements.build``), what the builds report logged once
+        for the file *named*; return *nodes*, the import's, as they are now, the
+        light shapes it built included. After the conform: a plate's size is its
+        transform's world scale. mayaUsd reads a light its own way (measured on
+        0.30: on a meter stage an intensity 10,000 times low, an area's size and
+        a sun's angle its own defaults)."""
+        from mayatk.core_utils._core_utils import CoreUtils
+        from mayatk.light_utils.light_statements import LightStatements
+
+        if not pairs:
+            return nodes
+        handles = CoreUtils.node_handles(nodes)
+        built, notices = [], []
+        for node, (_handle, statement) in zip(
+            CoreUtils.resolve_handles([h for h, _s in pairs], drop_dead=False), pairs
+        ):
+            if not node:
+                continue
+            try:
+                node, said = LightStatements.build(node, statement)
+            except Exception as error:  # one light never costs the import
+                said = [f"The light {node} was left as imported: {error}"]
+            built.append(node)
+            notices += said
+        if notices:
+            logger.info(f"The lights of {named}:\n  " + "\n  ".join(notices))
+        nodes = CoreUtils.resolve_handles(handles)
+        shapes = cmds.listRelatives(built, shapes=True, fullPath=True) or []
+        return nodes + [s for s in shapes if s not in nodes]
 
     @staticmethod
     def _hide_shapes(nodes: List[str], usd_path: str) -> List[str]:
@@ -2235,7 +2342,8 @@ class UsdUtils(ptk.HelpMixin):
         (:meth:`_package_texture_options`). A mesh with blend shapes keeps
         them and gets no joint (``ptk.UsdJoints.blend_shapes_alone``), and an
         object written as a ``SkelRoot`` over it comes in as one transform
-        (:meth:`_fold_skel_roots`). Then what a reader says of the
+        (:meth:`_fold_skel_roots`). Each light is the one its prim states
+        (:meth:`_build_lights`). Then what a reader says of the
         file (``ptk.UsdDelivery.report``), as :meth:`FbxUtils.import_scene`
         says it: each record its note names and it lacks, or records with no
         note, a warning; a plain stage at DEBUG.
@@ -2316,7 +2424,13 @@ class UsdUtils(ptk.HelpMixin):
         shaped = (ptk.UsdJoints.blend_shapes_alone(usd_path) or usd_path).replace("\\", "/")
         # An object with children is two prims there, its data under it: read as one.
         joined = ptk.UsdObjects.joined(shaped, hidden=True)
-        source, skin_methods = cls.dq_safe_source((joined or shaped).replace("\\", "/"))
+        readable = (joined or shaped).replace("\\", "/")
+        stated = ptk.UsdLightPass.statements(readable)
+        source, skin_methods = cls.dq_safe_source(cls._light_safe_source(readable, stated))
+
+        # What Maya puts before a name the scene holds already: the file's own, where
+        # it would take the name of the copy the import reads.
+        prefix = re.sub(r"\W", "_", os.path.splitext(os.path.basename(file_path))[0])
 
         from mayatk.core_utils._core_utils import CoreUtils
 
@@ -2336,6 +2450,7 @@ class UsdUtils(ptk.HelpMixin):
                         i=True,
                         returnNewNodes=return_new_nodes,
                         ignoreVersion=True,
+                        renamingPrefix=prefix,
                         **read,
                     )
             finally:
@@ -2370,6 +2485,7 @@ class UsdUtils(ptk.HelpMixin):
                     "skins bind classicLinear."
                 )
             cls.apply_skinning_methods(new_nodes, skin_methods)
+            lights = cls._arrived_lights(new_nodes, stated, prefix)
             if joined:
                 cls._hide_shapes(new_nodes, shaped)
             # An object written as a SkelRoot over its mesh (blend shapes) stays two
@@ -2388,4 +2504,4 @@ class UsdUtils(ptk.HelpMixin):
                 )
                 if group:
                     new_nodes = CoreUtils.resolve_handles(handles) + [group]
-            return new_nodes
+            return cls._build_lights(lights, new_nodes, os.path.basename(file_path))

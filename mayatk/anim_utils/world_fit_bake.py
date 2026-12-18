@@ -3,13 +3,12 @@
 """World-fitted transform bake: reparent nodes under a chosen target and key the
 translate / rotate / scale that reproduce their sampled WORLD matrices.
 
-The one primitive behind four callers: the Scene Exporter's
+The one primitive behind three callers: the Scene Exporter's
 ``flatten_sheared_chains`` (a deliverable export, with a staged restore),
 ``SmartBake``'s sheared matrix drives (a bake, reversed by its session) -- both
-through the reversible :meth:`WorldFitBake.flatten` -- ``SmartBake.fold_offsets``
-(every FBX write re-anchors a node that ignores its parent, in place, for the
-write only) and ``SkinUtils.flatten_influences`` (a conversion scene, where each
-skin needs one skeleton). FBX and USD store an animated node as translate / rotate / scale, so a
+through the reversible :meth:`WorldFitBake.flatten` -- and
+``SmartBake.fold_offsets`` (every FBX write re-anchors a node that ignores its
+parent, in place, for the write only). FBX and USD store an animated node as translate / rotate / scale, so a
 parent-relative matrix that shears has no representation and the residual
 compounds down a chain; relative to a similarity ancestor every orthogonal world
 matrix decomposes to TRS exactly.
@@ -99,7 +98,6 @@ class WorldFitBake:
     def sample_locals(
         plan: Sequence[Tuple[str, str, str, bool]],
         frames: Sequence[float],
-        orient: Optional[Dict[str, Sequence[float]]] = None,
         residuals: Optional[Dict[Tuple[str, str], float]] = None,
     ) -> Dict[Tuple[str, str], List[List[float]]]:
         """``{(node, target): [[tx..sz] per frame]}`` from the UNTOUCHED scene.
@@ -109,16 +107,6 @@ class WorldFitBake:
         solver computes the joints' locals from the chain's parent structure, so
         any post-reparent evaluation answers a different rig. Rotations are unwound
         against the previous frame so the keyed euler curves stay continuous.
-
-        *orient* turns a node's FRAME without moving it: ``{node: 16 row-major
-        floats}``, pre-multiplied onto its world matrix so the keys describe
-        ``R * world`` -- the node's axes relabeled, its position and the shape of
-        its motion untouched. Only a caller that also re-bases whatever reads the
-        node's world matrix may use it (``SkinUtils.flatten_influences`` moves each
-        skinCluster's ``bindPreMatrix`` by ``R^-1``); an AXIS-ALIGNED rotation
-        keeps the result TRS-exact, since it permutes a diagonal scale where an
-        arbitrary one would shear it. A target in it is read in its turned frame:
-        what hangs on a node being turned is fitted to it.
 
         *residuals*, when given, receives ``{(node, target): worst shear}`` --
         the shear each fitted local still carries, which its TRS keys cannot:
@@ -136,7 +124,6 @@ class WorldFitBake:
         out: Dict[Tuple[str, str], List[List[float]]] = {
             (p, t): [] for p, _, t, _ in plan
         }
-        turns = {node: om2.MMatrix(m) for node, m in (orient or {}).items()}
         prev_euler: Dict[str, List[float]] = {}
         orders: Dict[str, int] = {}
         for path, _, _, _ in plan:
@@ -156,18 +143,9 @@ class WorldFitBake:
             for frame in frames:
                 ptk.CancelScope.check()  # Esc on a panel's armed scope
                 cmds.currentTime(frame)
-                inverses = {
-                    t: (turns[t] * dag_paths[t].inclusiveMatrix()).inverse()
-                    if t in turns
-                    else dag_paths[t].inclusiveMatrixInverse()
-                    for t in targets
-                }
+                inverses = {t: dag_paths[t].inclusiveMatrixInverse() for t in targets}
                 for path, _, target, _ in plan:
-                    world = dag_paths[path].inclusiveMatrix()
-                    turn = turns.get(path)
-                    if turn is not None:
-                        world = turn * world
-                    local = world * inverses[target]
+                    local = dag_paths[path].inclusiveMatrix() * inverses[target]
                     key = (path, target)
                     previous = held.get(key)
                     if previous is not None and local == previous:  # exact compare

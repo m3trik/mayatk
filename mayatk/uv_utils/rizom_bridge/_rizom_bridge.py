@@ -751,13 +751,11 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
                 # A scratch write: the session's export preparers stand down, so
                 # no producer stamps ``data_export`` into the user's scene.
                 with FbxUtils.scratch_export():
-                    cmds.file(
+                    CoreUtils.export_selected(
                         AppLauncher.ansi_safe_path(
                             self.export_path
                         ),  # see _import_objects
-                        exportSelected=True,
-                        type="FBX export",
-                        force=True,
+                        "FBX export",
                     )
                 self.logger.debug("FBX export completed successfully")
             except Exception as e:
@@ -1910,11 +1908,9 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
 
         try:
             with FbxUtils.scratch_export():  # not a deliverable: no preparers
-                cmds.file(
+                CoreUtils.export_selected(
                     AppLauncher.ansi_safe_path(export_path),  # see _import_objects
-                    exportSelected=True,
-                    type="FBX export",
-                    force=True,
+                    "FBX export",
                 )
             self.logger.debug("FBX export completed successfully")
         except Exception as e:

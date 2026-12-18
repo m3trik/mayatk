@@ -271,6 +271,13 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
     ENVIRONMENT_LIGHT_TYPES = ("aiSkyDomeLight",)
 
     @classmethod
+    def light_types(cls) -> List[str]:
+        """The node types that cover every light of this session, for a filter that
+        takes types (mayaUsd's ``filterTypes``): Maya's are all a ``light``; Arnold's,
+        locators, are named where mtoa is loaded (a type no plug-in registers warns)."""
+        return ["light", *(cls.ARNOLD_LIGHT_TYPES if Plugins.is_loaded("mtoa") else ())]
+
+    @classmethod
     def environment_lights(cls) -> List[str]:
         """Every environment (image-based) light SHAPE in the scene.
 
@@ -396,6 +403,22 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
         return default
 
     @classmethod
+    def exposed_intensity(cls, shape: str) -> float:
+        """The light *shape*'s ``intensity`` with its exposure stops folded in
+        (``ptk.LightStatement.level``): the one reading of a live light's level.
+
+        Arnold carries a separate exposure in stops, where its users put most of their
+        range, so reading intensity alone can be off by orders of magnitude (exposure 5
+        is 32x). It goes under ``aiExposure`` on Maya's own lights, where mtoa adds it,
+        and on Arnold's (measured, mtoa on Maya 2025: the only spelling an
+        ``aiSkyDomeLight`` has); the names are probed in ``ptk.MaLightTable.EXPOSURE``'s
+        order rather than keyed off the node type, so any other light that adopts
+        the convention is read.
+        """
+        stops = cls._light_value(shape, ptk.MaLightTable.EXPOSURE, 0.0)
+        return ptk.LightStatement.level(cmds.getAttr(f"{shape}.intensity"), stops)
+
+    @classmethod
     def specular_lights(
         cls,
         shapes: Optional[Sequence[str]] = None,
@@ -487,8 +510,7 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
             ):
                 continue
             specular = float(cls._light_value(shape, ("aiSpecular", "specular"), 1.0))
-            exposure = float(cls._light_value(shape, ("aiExposure", "exposure"), 0.0))
-            power = float(cmds.getAttr(f"{shape}.intensity")) * 2.0**exposure * specular
+            power = cls.exposed_intensity(shape) * specular
             if power <= 0.0:
                 continue
             transform = cmds.listRelatives(shape, parent=True, fullPath=True)[0]

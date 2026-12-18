@@ -225,12 +225,8 @@ class TestHighPolyExport(MayaTkTestCase):
         self.assertFalse(any(self.high in node for node in visible))
 
 
-class TestHandoffLocations(MayaTkTestCase):
-    """Where a send with a blank Output Dir puts things: the mesh Painter's
-    project is built from (and a reimport overwrites) in the scene project's
-    ``cache/substance``; the manifest and staged copies in temp scratch --
-    never the scene folder, and never a temp mesh recorded on the scene.
-    Added: 2026-10-13"""
+class _ProjectScene(MayaTkTestCase):
+    """A scene named in a project of its own."""
 
     def setUp(self):
         super().setUp()
@@ -255,6 +251,100 @@ class TestHandoffLocations(MayaTkTestCase):
 
         shutil.rmtree(self.root, ignore_errors=True)
         super().tearDown()
+
+
+class TestSentMeshFollowsTheScene(_ProjectScene):
+    """The record of the last sent mesh through what Maya itself does to a
+    scene: its first save, a rename, a move, a Save As, an undo."""
+
+    def _scene(self, *parts):
+        return os.path.join(self.root, *parts).replace("\\", "/")
+
+    def _save(self, *parts):
+        cmds.file(rename=self._scene(*parts))
+        cmds.file(save=True, type="mayaAscii")
+
+    def _send(self):
+        mesh = self._scene("cache", "substance", "shot.fbx")
+        SubstanceBridge._record_export_path(mesh)
+        return mesh
+
+    def _assert_own(self, mesh):
+        self.assertIsNone(self.bridge.recorded_mesh_conflict())
+        self.assertEqual(
+            os.path.normcase(os.path.normpath(SubstanceBridge._recorded_export_path() or "")),
+            os.path.normcase(os.path.normpath(mesh)),
+        )
+
+    def test_a_scene_sent_unsaved_owns_its_mesh_once_saved(self):
+        cmds.file(new=True, force=True)
+        mesh = self._send()
+        self._assert_own(mesh)
+        self._save("scenes", "shot.ma")
+        self._assert_own(mesh)
+        cmds.file(self._scene("scenes", "shot.ma"), open=True, force=True)
+        self._assert_own(mesh)
+
+    def test_a_renamed_scene_owns_its_mesh(self):
+        self._save("scenes", "shot.ma")
+        mesh = self._send()
+        self._save("scenes", "shot.ma")
+        cmds.file(new=True, force=True)
+        os.rename(self._scene("scenes", "shot.ma"), self._scene("scenes", "renamed.ma"))
+        cmds.file(self._scene("scenes", "renamed.ma"), open=True, force=True)
+        self._assert_own(mesh)
+
+    def test_a_moved_project_takes_its_mesh_along(self):
+        import shutil
+
+        self._save("scenes", "shot.ma")
+        self._send()
+        self._save("scenes", "shot.ma")
+        cmds.file(new=True, force=True)
+        moved = self.root + "_moved"
+        os.rename(self.root, moved)
+        self.root = moved  # removed with the test
+        self.addCleanup(shutil.rmtree, moved, True)
+        cmds.file(self._scene("scenes", "shot.ma"), open=True, force=True)
+        self._assert_own(self._scene("cache", "substance", "shot.fbx"))
+
+    def test_a_save_as_copy_is_told_whose_mesh_it_names(self):
+        self._save("scenes", "shot.ma")
+        self._send()
+        self._save("scenes", "shot.ma")
+        self._save("scenes", "copy.ma")
+        self.assertEqual(
+            os.path.normcase(self.bridge.recorded_mesh_conflict() or ""),
+            os.path.normcase(self._scene("scenes", "shot.ma")),
+        )
+
+    def test_an_undo_leaves_the_record(self):
+        """The mesh is in Painter whatever is undone here."""
+        cmds.undoInfo(state=True)
+        cmds.polyCube(name="made_before_the_send")
+        mesh = self._send()
+        cmds.undo()
+        self.assertFalse(cmds.objExists("made_before_the_send"), "the undo took the edit")
+        self._assert_own(mesh)
+
+    def test_a_scene_from_before_the_record_is_read_then_moved_over(self):
+        self._save("scenes", "shot.ma")
+        mesh = self._scene("cache", "substance", "shot.fbx")
+        cmds.fileInfo(SubstanceBridge.EXPORT_RECORD_KEY, mesh)
+        cmds.fileInfo(SubstanceBridge.EXPORT_SCENE_KEY, self._scene("scenes", "shot.ma"))
+        self._assert_own(mesh)
+        self._send()
+        self._assert_own(mesh)
+        for key in (SubstanceBridge.EXPORT_RECORD_KEY, SubstanceBridge.EXPORT_SCENE_KEY):
+            self.assertFalse(cmds.fileInfo(key, query=True), key)
+
+
+class TestHandoffLocations(_ProjectScene):
+    """Where a send with a blank Output Dir puts things: the mesh Painter's
+    project is built from (and a reimport overwrites) in the scene project's
+    ``cache/substance``; the manifest and staged copies in temp scratch --
+    never the scene folder, and never a temp mesh recorded on the scene.
+    Added: 2026-10-13"""
 
     def _produce(self, output_name="shot"):
         extras = {"painter_exe": None, "target": PAINTER_AUTO}

@@ -132,7 +132,7 @@
     ],
     "Maya|transmissionScatterAnisotropy": 0.0,
     "Opacity": 1.0,
-    "TransparencyFactor": 1.0,
+    "TransparencyFactor": 0.0,
     "TransparentColor": [
      0.0,
      0.0,

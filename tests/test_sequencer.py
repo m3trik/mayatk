@@ -609,7 +609,7 @@ class TestSequencerMaya(unittest.TestCase):
         the seam scan -- including ones with no key in the pre-gap shot at all.
         The seam rule ("last key before the next shot's start") then picked
         that curve's FIRST key and stepped its out-tangent, freezing the next
-        shot's own animation.  Production case: ``FAILED_CMPT_LOC`` belongs to
+        shot's own animation.  Production case: ``PART_LOC`` belongs to
         "Step 2.1" (33-65) through its opacity fade while its translate curves
         start at 66 and run to 172; frame 83 read -16.8 instead of -11.5.
         Fixed: 2026-09-03
@@ -5881,7 +5881,7 @@ class TestDirectionalTrim(unittest.TestCase):
         """A flat, stepped key sitting exactly on the bound, with the same
         pose on both sides, holds nothing -- it is what a bound sample becomes
         once an earlier edit released its claim.  Reported 2026-09-06 ("why
-        can't I trim step 4.2-3?"): four channels of ITA_DA2_CFG_B_LOC held
+        can't I trim step 4.2-3?"): four channels of SIDE_B_LOC held
         such a key at 1312 while their motion ended at 1297, and every trim
         was a no-op.  The bound passes it and it is cut, so nothing lands
         around it afterwards."""

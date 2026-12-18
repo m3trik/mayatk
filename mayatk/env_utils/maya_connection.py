@@ -7,6 +7,7 @@ Provides utilities to connect to Maya either via command port or standalone mode
 Supports both interactive Maya sessions and batch testing.
 """
 
+import html
 import os
 import socket
 import sys
@@ -173,14 +174,13 @@ class MayaConnection:
             if app is None:
                 app = QtWidgets.QApplication([])
 
-            result = QtWidgets.QMessageBox.warning(
-                None,
-                "Connect to Existing Maya Session?",
-                msg,
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                QtWidgets.QMessageBox.No,  # default to No — safer
-            )
-            return result == QtWidgets.QMessageBox.Yes
+            from uitk import MessageBox
+
+            box = MessageBox(location="center")
+            box.setStandardButtons("Connect", "Cancel")
+            box.set_default_button("Cancel")  # Enter and Esc alike: the safe answer
+            box.setText(f"<b>Connect to Existing Maya Session?</b><br>{html.escape(msg)}")
+            return box.exec_() == "Connect"
         except Exception:
             # Fallback: console prompt
             try:

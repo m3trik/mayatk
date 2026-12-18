@@ -10,7 +10,7 @@ the Texture Affix, the mesh-map filter) and the result it hands back. It is a
 scene hooks (the *DCC hooks* section of the class); each DCC's
 ``SubstanceBridge`` subclasses it and supplies only those -- the mesh writers,
 the selection, the material manifest, the textures assigned to the selection,
-the bake-source export, and where the scene keeps the path of its last export.
+the bake-source export, and the store the scene keeps its last sent mesh in.
 A host-free caller (the standalone Substance Scripts app) names a mesh file instead
 (``send(..., mesh=path)``) and needs none of them.
 
@@ -55,10 +55,10 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 import pythontk as ptk
-from pythontk import StrUtils
+from pythontk import FileUtils, StrUtils
 
 from .connection import APP, SubstanceConnection
 from .substance_rpc.client import PainterRpcClient
@@ -165,14 +165,32 @@ class SubstanceEngine(ptk.HandoffBridge):
     #: kwargs), so the DCC subclass sets it; read-only here.
     DEFAULT_FBX_OPTIONS: Optional[Dict[str, Any]] = None
 
-    #: Scene key holding the last exported mesh path (saved with the scene, so
-    #: an Update Mesh from a later session still finds it).
-    EXPORT_RECORD_KEY = "substance_bridge_last_fbx"
-
-    #: Scene key holding the scene file that sent that mesh, beside it: a Save As
+    #: The mesh the last send wrote and the scene file that sent it, saved with
+    #: the scene so an Update Mesh from a later session still finds it. A Save As
     #: copies both, so the copy can tell its record is another scene's
-    #: (:meth:`recorded_mesh_conflict`). The bare path keeps its own key, which
-    #: an older install reads as before; a record without this key predates it.
+    #: (:meth:`recorded_mesh_conflict`). Declared a path and a writer stamp, so
+    #: the scene's store keeps both true through a first save, a rename and a
+    #: project move (``ptk.SceneStoreBase.records``).
+    SENT_MESH = ptk.RecordSpec(
+        "substance_sent_mesh",
+        ptk.Scope.PRIVATE,
+        1,
+        owner="Substance bridge",
+        description=(
+            "the mesh last sent to Painter ('mesh') and the scene file that sent "
+            "it ('scene')"
+        ),
+        envelope=False,
+        merge=ptk.SceneRecords.Merge.OWN,
+        paths=("mesh", "scene"),
+        stamps=("scene",),
+    )
+    #: What the scene's store keeps for this tool (``ptk.SceneStoreBase.OWNERS``).
+    RECORDS = (SENT_MESH,)
+
+    #: The plain scene keys that held those two facts before :attr:`SENT_MESH`:
+    #: read while a scene has no record, dropped by its next send.
+    EXPORT_RECORD_KEY = "substance_bridge_last_fbx"
     EXPORT_SCENE_KEY = "substance_bridge_last_fbx_scene"
 
     #: Said when an Update Mesh would overwrite a mesh another scene sent.
@@ -375,15 +393,16 @@ class SubstanceEngine(ptk.HandoffBridge):
         another scene's Painter project is built from (a Save As copies the
         record). ``""`` for a record that names no scene (written before
         :attr:`EXPORT_SCENE_KEY`); None when nothing is recorded, or this scene
-        sent it (both unsaved counts as this one).
+        sent it, under whatever name it had then
+        (``ptk.SceneStoreBase.written_here``).
         """
-        if not self._recorded_export_path():
+        sent = self._sent_mesh()
+        if not sent:
             return None
-        sender = self._recorded_export_scene()
-        here = self._scene_path() or ""
-        if sender is not None and (sender == here or (sender and here and PainterRpcClient._same_file(sender, here))):
+        store, sender = self._scene_store(), sent["scene"]
+        if store.written_here(sender):
             return None
-        return sender or ""
+        return FileUtils.resolve_portable_path(sender or "", store.project_root())
 
     # -- Public API -------------------------------------------------------
 
@@ -1560,6 +1579,56 @@ class SubstanceEngine(ptk.HandoffBridge):
         (:meth:`ptk.TempArtifacts.contains`)."""
         return ptk.TempArtifacts.contains(path)
 
+    # -- The sent mesh, kept with the scene ---------------------------------
+
+    @classmethod
+    def _sent_mesh(cls) -> Dict[str, Optional[str]]:
+        """The scene's :attr:`SENT_MESH`: ``mesh`` an absolute path, ``scene``
+        the sender's writer stamp (``None`` in a record from before one was
+        kept). ``{}`` when nothing was sent, or there is no scene to ask."""
+        try:
+            store = cls._scene_store()
+            if store is None:
+                return {}
+            held = cls.SENT_MESH.load(store)
+            if isinstance(held, Mapping) and held.get("mesh"):
+                mesh, sender = held["mesh"], held.get("scene")
+            else:
+                mesh = cls._old_scene_value(cls.EXPORT_RECORD_KEY)
+                sender = cls._old_scene_value(cls.EXPORT_SCENE_KEY)
+            if not mesh:
+                return {}
+            return {"mesh": FileUtils.resolve_portable_path(mesh, store.project_root()), "scene": sender}
+        except Exception as e:  # noqa: BLE001 -- a scene that cannot be read holds none
+            logger.debug("The scene's last sent mesh could not be read: %s", e)
+            return {}
+
+    @classmethod
+    def _recorded_export_path(cls) -> Optional[str]:
+        """The mesh path the last send recorded on the scene, or ``None``."""
+        return cls._sent_mesh().get("mesh")
+
+    @classmethod
+    def _record_export_path(cls, fbx_path: str) -> None:
+        """Keep *fbx_path* with the scene, and the scene file that sent it
+        (:attr:`SENT_MESH`). Never raises: the mesh is sent either way, so a
+        scene that cannot hold the record is a warning."""
+        try:
+            store = cls._scene_store()
+            if store is None:
+                return
+            cls.SENT_MESH.save(
+                store,
+                {
+                    "mesh": FileUtils.portable_path(fbx_path, store.project_root()),
+                    "scene": store.writer_stamp(),
+                },
+            )
+            for key in (cls.EXPORT_RECORD_KEY, cls.EXPORT_SCENE_KEY):
+                cls._drop_old_scene_value(key)
+        except Exception as e:  # noqa: BLE001 -- recording is best-effort
+            logger.warning("The scene did not keep which mesh was sent (Update Mesh will not find it): %s", e)
+
     # -- DCC hooks (the scene I/O a subclass supplies) --------------------
 
     def _scene_workspace(self) -> Optional["ptk.Workspace"]:
@@ -1629,19 +1698,18 @@ class SubstanceEngine(ptk.HandoffBridge):
         """The open scene's file, ``""`` while unsaved (and in this base)."""
         return ""
 
-    @classmethod
-    def _recorded_export_path(cls) -> Optional[str]:
-        """The mesh path the last send recorded on the scene, or ``None``."""
-        raise NotImplementedError
-
-    @classmethod
-    def _record_export_path(cls, fbx_path: str) -> None:
-        """Persist *fbx_path* on the scene, and the scene file that sent it
-        (:attr:`EXPORT_SCENE_KEY`; best-effort; never raises)."""
-        raise NotImplementedError
-
-    @classmethod
-    def _recorded_export_scene(cls) -> Optional[str]:
-        """The scene file the recorded mesh was sent from (``""`` while it was
-        unsaved), or None when the record names none."""
+    @staticmethod
+    def _scene_store() -> Any:
+        """The scene's record store (a ``ptk.SceneStoreBase``), or ``None`` with
+        no scene (and in this base)."""
         return None
+
+    @staticmethod
+    def _old_scene_value(key: str) -> Optional[str]:
+        """The text a scene holds under *key*, one of the plain keys from before
+        :attr:`SENT_MESH`; ``None`` for none (and in this base)."""
+        return None
+
+    @staticmethod
+    def _drop_old_scene_value(key: str) -> None:
+        """Remove what :meth:`_old_scene_value` reads under *key*."""

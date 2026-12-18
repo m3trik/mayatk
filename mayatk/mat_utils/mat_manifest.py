@@ -127,78 +127,13 @@ class MatManifest(ptk.HelpMixin):
         }
 
     Slot keys match the field names defined in
-    :class:`~mayatk.mat_utils.shader_attribute_map.ShaderAttrs`, plus ``bump``
+    ``ptk.MaShaders.SHADER_ATTRS``, plus ``bump``
     for a height map behind a ``bump2d`` in bump mode.
     """
 
-    #: Maya's node types in the walk's terms (``ptk.MaterialWalk.graph``):
-    #: what each is, and its plugs by the walk's names. Plain data, so a script
-    #: that runs where mayatk is not installed carries a copy of it, held
-    #: equal under test. A file's alpha is its gray value where the node
-    #: derives it from luminance, and its ``outTransparency`` the inverse of
-    #: that; a ``bump2d`` is a normal map in either tangent mode, else a bump;
-    #: a ``blendColors`` is its one image's map, and so is a ``multiplyDivide``
-    #: that multiplies (or Arnold's ``aiMultiply``), but into the base color:
-    #: there the image Maya reads as
-    #: data (a file node in ``Raw``) is the occlusion a surface shader has no
-    #: input for, and what the multiply's other input holds is the color under
-    #: it (its ``values``); a shader reads a plain scalar map from its red, and an
-    #: input of its own that it lists with no channel is no map of the material.
-    #: A StingrayPBS whose ``use_opacity_map`` is 1 reads its opacity off the
-    #: color map's alpha: its color slot then holds both channels.
-    #: A shader's ``values`` are the attributes that hold what a reading states
-    #: of it beside its maps, read and set by this one row.
-    NODE_TABLE: Dict[str, Dict[str, Any]] = {
-        "file": {
-            "kind": "image",
-            "outputs": {
-                "outColor": "rgb",
-                "outColorR": "r",
-                "outColorG": "g",
-                "outColorB": "b",
-                "outAlpha": _ALPHA,
-                "outTransparency": {
-                    "by": "alphaIsLuminance",
-                    "when": {"True": {"name": "rgb", "invert": True}},
-                    "else": {"name": "a", "invert": True},
-                },
-            },
-            "data": {"by": "colorspace", "when": {"Raw": True}},
-        },
-        "reverse": {"kind": "invert", "inputs": {"input": "in"}, "outputs": {"output": "out"}},
-        "bump2d": {
-            "kind": {"by": "bumpInterp", "when": {"1": "normal_map", "2": "normal_map"}, "else": "bump"},
-            "inputs": {"bumpValue": "in", "normalCamera": "normal"},
-            "outputs": {"outNormal": "out"},
-        },
-        "aiNormalMap": {"kind": "normal_map", "inputs": {"input": "in"}, "outputs": {"outValue": "out"}},
-        "blendColors": {
-            "kind": "mix",
-            "inputs": {"color1": "a", "color2": "b", "blender": "factor"},
-            "outputs": {"output": "out"},
-        },
-        "multiplyDivide": {
-            "kind": {"by": "operation", "when": {"1": "multiply"}},
-            "inputs": {"input1": "a", "input2": "b"},
-            "outputs": {"output": "out"},
-            "values": {"input1": "a", "input2": "b"},
-        },
-        "aiMultiply": {
-            "kind": "multiply",
-            "inputs": {"input1": "a", "input2": "b"},
-            "outputs": {"outColor": "out"},
-            "values": {"input1": "a", "input2": "b"},
-        },
-        **{
-            node_type: {"kind": "pass", "inputs": {taken: "in"}, "outputs": {given: "out" for given in gives}}
-            for node_type, (taken, gives) in _PASS_NODES.items()
-        },
-        **_shader_rows(),
-    }
-
-    #: What the table's choices follow and its shaders' values are read from:
-    #: the attributes a listing states of a node.
-    _ASKED: Tuple[str, ...] = ptk.MaterialWalk.asks(NODE_TABLE)
+    #: What each node of a shading network gives, the table a ``.ma`` read without Maya uses too.
+    NODE_TABLE = ptk.MaMaterials.NODE_TABLE
+    _ASKED = ptk.MaMaterials.ASKED
 
     @classmethod
     def build(cls, objects: List) -> Dict[str, Any]:

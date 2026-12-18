@@ -621,8 +621,8 @@ class ShotSequencer(_ShotSequencerCore):
         becomes -- the system's own pin, disowned by an earlier edit and
         indistinguishable from the animator's key from then on -- and it
         pinned "Step 4.2-3" [975, 1312] to 1312 on four channels of
-        ``ITA_DA2_CFG_B_LOC`` while their motion ended at 1297 (reported
-        2026-09-06: "why can't I trim step 4.2-3?"; the ``ITA_DA2_CFG_A_LOC``
+        ``SIDE_B_LOC`` while their motion ended at 1297 (reported
+        2026-09-06: "why can't I trim step 4.2-3?"; the ``SIDE_A_LOC``
         twins still carried their claim at 1312).  It holds no bound, and
         :meth:`_cut_passed_bound_keys` removes it once a bound has moved past
         it, so nothing lands around it later.
@@ -1988,7 +1988,7 @@ class ShotSequencer(_ShotSequencerCore):
         runs on into the NEXT shot.  There is nothing for such a curve to hold
         across the gap (it has no pre-gap value), and its first key is the
         next shot's lead-in, not this shot's overhang.  Measured on the
-        production assembly: ``FAILED_CMPT_LOC`` is a member of "Step 2.1"
+        production assembly: ``PART_LOC`` is a member of "Step 2.1"
         (33-65) through its opacity fade, while its translate/rotate curves
         start in the gap and run on into it -- the seam rule picked that
         first key on each of them and stepped its out-tangent, freezing

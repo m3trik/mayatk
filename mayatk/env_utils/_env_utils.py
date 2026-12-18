@@ -413,6 +413,16 @@ class EnvUtils(ptk.HelpMixin):
         except Exception as error:
             print(error)
 
+    #: What a Maya of our own with no window is started with, over the environment, to skip
+    #: what it never needs: ``userSetup.py``, which on a pipeline machine can start a whole
+    #: toolkit, and the analytics, which go to the network. Mirror of the blendertk side's.
+    HEADLESS_ENV = {
+        "MAYA_SKIP_USERSETUP_PY": "1",
+        "MAYA_DISABLE_CIP": "1",
+        "MAYA_DISABLE_CER": "1",
+        "MAYA_DISABLE_CLIC_IPM": "1",
+    }
+
     @staticmethod
     def python_executable() -> Optional[str]:
         """This Maya's own interpreter (``bin/mayapy``): the one pip must drive to
@@ -703,8 +713,6 @@ class EnvUtils(ptk.HelpMixin):
         Returns:
             list[str]: Maya scene file paths or names.
         """
-        import re
-
         root_dir = root_dir or str(cmds.workspace(q=True, rd=True))
         if not os.path.isdir(root_dir):
             return []
@@ -717,8 +725,7 @@ class EnvUtils(ptk.HelpMixin):
         )
 
         if omit_autosave:
-            autosave_regex = re.compile(r".+\.\d{4}\.(ma|mb)$")
-            files = [f for f in files if not autosave_regex.match(os.path.basename(f))]
+            files = [f for f in files if not ptk.Workspace.is_backup(f)]
 
         return [ptk.format_path(f) for f in files]
 
@@ -1293,16 +1300,16 @@ class EnvUtils(ptk.HelpMixin):
     ) -> None:
         """Export the Maya scene as an FBX file with flexible MEL command options.
 
-        Every node ships where Maya draws it, as through
-        :meth:`FbxUtils.export`: the write runs :meth:`FbxUtils.offsets_folded`.
+        The options below over :meth:`FbxUtils.export`, the one write every Maya FBX
+        takes: every node ships where Maya draws it, and the written file takes the
+        same repairs.
 
         Parameters:
             file_path (str): The path where the FBX file will be saved. If None, uses the current scene name.
-            selection_only (bool): If True, only the current selection is exported
-                (``FBXExport -s``). Defaults to False (entire scene).
+            selection_only (bool): If True, only the current selection is exported.
+                Defaults to False (entire scene).
             **fbx_options: Additional FBX export options as MEL commands (e.g., FBXExportIncludeChildren=True).
         """
-        Plugins.load("fbxmaya")  # its MEL commands below exist only once it is loaded
         # Set comprehensive default FBX export options
         default_options = {
             "FBXExportCameras": False,  # Export cameras
@@ -1346,17 +1353,6 @@ class EnvUtils(ptk.HelpMixin):
         # Update default options with user-specified options
         default_options.update(fbx_options)
 
-        # Apply the FBX export options with the correct syntax
-        for option, value in default_options.items():
-            if isinstance(value, bool) or isinstance(value, int):
-                # Use the -v flag for boolean and integer values
-                value_str = (
-                    "true" if value is True else "false" if value is False else value
-                )
-                mel.eval(f"{option} -v {value_str}")
-            else:
-                mel.eval(f"{option} {value}")
-
         # Determine the file path if not provided
         if not file_path:
             # saved_scene_path, not cmds.file(sceneName=True): batch reports an
@@ -1369,24 +1365,9 @@ class EnvUtils(ptk.HelpMixin):
                 )
             file_path = os.path.splitext(scene_name)[0] + ".fbx"
 
-        flag_s = " -s" if selection_only else ""
-        # MEL treats backslashes in a string as escapes (a Windows path like
-        # C:\Users\... becomes \U, \d, ... and the command errors), so feed
-        # the FBXExport string forward-slashes only. Maya reads them fine on
-        # Windows. Callers that build paths via os.path.join hit this.
-        mel_path = file_path.replace("\\", "/")
-        # Write from the workspace root when embedding media (the default
-        # here) — the fbxmaya plugin locates textures against the process
-        # CWD, never the workspace; see FbxUtils.embed_media_write_cwd. And
-        # through the fold every FBX write runs (FbxUtils.offsets_folded): the
-        # offsets the plug-in would drop, and the nodes that ignore their
-        # parent, shipped where Maya draws them -- put back after the write.
         from mayatk.env_utils.fbx_utils import FbxUtils
 
-        roots = None if selection_only else cmds.ls(assemblies=True, long=True) or []
-        with FbxUtils.embed_media_write_cwd(), FbxUtils.offsets_folded(roots):
-            mel.eval(f'FBXExport -f "{mel_path}"{flag_s}')
-        print(f"Scene successfully exported as FBX to {mel_path}")
+        FbxUtils.export(file_path, options=default_options, selection_only=selection_only)
 
     @staticmethod
     def export_scene_as_obj(
@@ -1462,21 +1443,26 @@ class EnvUtils(ptk.HelpMixin):
         return file_path
 
     @staticmethod
-    def open_scene(path: str) -> bool:
+    def open_scene(path: str, **options) -> bool:
         """Open *path* in place of the current scene, its unsaved changes discarded
-        (``file -open -force``). Twin of blendertk's ``EnvUtils.open_scene``.
+        (``file -open -force``, with *options* of ``cmds.file``). Twin of blendertk's
+        ``EnvUtils.open_scene``.
 
         Returns:
-            (bool): True when it opened; False when *path* is no file or Maya refused
-                it (the reason warned).
+            (bool): True when it opened, with what Maya complained of warned (a
+                missing renderer, an unknown node: it raises for a scene that
+                loaded); False when *path* is no file or Maya refused it.
         """
         if not (path and os.path.isfile(path)):
             return False
         try:
-            cmds.file(path, open=True, force=True)
+            cmds.file(path, open=True, force=True, **options)
         except RuntimeError as error:
-            cmds.warning(f"EnvUtils.open_scene: could not open {path}: {error}")
-            return False
+            opened = cmds.file(query=True, sceneName=True) or ""
+            if os.path.normcase(os.path.abspath(opened)) != os.path.normcase(os.path.abspath(path)):
+                cmds.warning(f"EnvUtils.open_scene: could not open {path}: {error}")
+                return False
+            cmds.warning(f"EnvUtils.open_scene: {path} opened with errors: {error}")
         return True
 
     @staticmethod
@@ -1497,13 +1483,71 @@ class EnvUtils(ptk.HelpMixin):
         """The engine CLASS that pulls a file into this scene through the other DCC:
         ``BlenderSceneImport`` here. Twin of blendertk's (its ``MayaSceneImport``).
 
-        Its ``import_scene(src, via=...)`` converts a .blend in a fresh headless
-        Blender, imports a USD natively and a glTF through pythontk's glTF -> FBX
-        (never Blender); ``SCENE_EXTENSIONS`` are the scene files it converts.
+        Its ``import_scene(src)`` reads a .blend through Blender's Python (an installed
+        Blender with no window, else the ``bpy`` module) as a ``.ma``, an .fbx and a USD as
+        they are, and converts a glTF to a ``.ma`` (``ptk.MeshConvert.gltf_to_ma``, no Blender);
+        ``SCENE_EXTENSIONS`` are the scene files it converts.
         """
         from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
 
         return BlenderSceneImport
+
+    @staticmethod
+    def scene_import():
+        """The engine CLASS that reads a file Maya reads itself, an ``.fbx`` or a USD:
+        ``SceneImport``. Twin of blendertk's, which reads a glTF too: its
+        ``reads(path)`` says whether a file is its own or
+        :meth:`foreign_scene_import`'s."""
+        from mayatk.env_utils.scene_import import SceneImport
+
+        return SceneImport
+
+    @classmethod
+    def import_scene_file(cls, path: str) -> List[str]:
+        """Import another of Maya's own scenes, a ``.ma`` or a ``.mb``, into the open
+        one; return the transforms that came. Twin of blendertk's (a ``.blend`` there).
+
+        Into the root namespace: each node keeps its name, a clash is numbered, and a
+        file the scene references stays a reference. The clock and the panel layout it
+        would open with are left out. Maya empties the undo queue on an import, and
+        nothing of this is put on it.
+
+        Raises:
+            FileNotFoundError: No file at *path*.
+            ValueError: *path* is not one of Maya's scenes (:attr:`SCENE_SAVE_TYPES`).
+            RuntimeError: Maya read nothing of it.
+        """
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        file_type = cls._scene_file_type(path)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"No such scene: {path}")
+        before = set(cmds.ls(long=True))
+        with CoreUtils.undo_disabled():
+            try:
+                cmds.file(
+                    path,
+                    i=True,
+                    type=file_type,
+                    ignoreVersion=True,
+                    namespace=":",
+                    mergeNamespacesOnClash=True,
+                    preserveReferences=True,
+                )
+            except RuntimeError as error:
+                # Maya raises for a scene that loaded too: a missing renderer, an unknown node.
+                if not set(cmds.ls(long=True)) - before:
+                    raise
+                cmds.warning(f"EnvUtils.import_scene_file: {path} came in with errors: {error}")
+            new = [node for node in cmds.ls(long=True) if node not in before]
+            config = [
+                node
+                for node in cmds.ls(new, type="script") or []
+                if node.startswith(("sceneConfigurationScriptNode", "uiConfigurationScriptNode"))
+            ]
+            if config:
+                cmds.delete(config)
+        return cmds.ls([n for n in new if n not in config], type="transform") or []
 
     #: Maya's own import / export commands by the name a panel lists them under:
     #: the MEL each runs, the plug-in it loads first (its failure an error unless
@@ -1637,6 +1681,7 @@ class EnvUtils(ptk.HelpMixin):
         "obj": "_write_scene_obj",
         "glb": "_write_scene_glb",
         "usd": "_write_scene_usd",
+        "ma": "_write_scene_ma",
     }
 
     @classmethod
@@ -1649,7 +1694,9 @@ class EnvUtils(ptk.HelpMixin):
         include_cameras: bool = False,
         include_lights: bool = False,
         include_skins: bool = False,
+        include_animation: bool = True,
         include_tangents: bool = True,
+        include_materials: bool = True,
         embed_textures: bool = True,
         progress=None,
     ) -> str:
@@ -1660,19 +1707,24 @@ class EnvUtils(ptk.HelpMixin):
 
         Maya has no glTF writer, so a GLB is an FBX converted by FBX2glTF
         (:meth:`_write_scene_glb`); a USD is the interchange export
-        (``UsdUtils.DELIVERABLE_EXPORT_OPTIONS``), sampled only where it moves.
+        (``UsdUtils.DELIVERABLE_EXPORT_OPTIONS``), sampled only where it moves; a
+        ``.ma`` / ``.mb`` is Maya's own file of what is written, whole: the options
+        under *selection_only* do not apply to it. Blend shapes ride every format
+        that states them.
 
         Parameters:
-            file_path (str): The file to write.
-            file_format (str): ``"fbx"``, ``"obj"``, ``"glb"`` or ``"usd"``
+            file_path (str): The file to write, in a folder made where there is none.
+            file_format (str): ``"fbx"``, ``"obj"``, ``"glb"``, ``"usd"`` or ``"ma"``
                 (:attr:`SCENE_WRITERS`).
             selection_only (bool): Write the selection, not the whole scene.
-            include_cameras (bool): Cameras ride the FBX (a GLB through it).
-            include_lights (bool): Lights ride the FBX (a GLB through it).
-            include_skins (bool): Skinning rides the FBX; a USD's skeletons.
-            include_tangents (bool): Per-vertex tangents and binormals (FBX).
-            embed_textures (bool): Embed the maps in an FBX; an OBJ writes its
-                ``.mtl``.
+            include_cameras (bool): Cameras (FBX, GLB, USD).
+            include_lights (bool): Lights (FBX, GLB, USD).
+            include_skins (bool): Skinning (FBX, GLB, USD).
+            include_animation (bool): What moves (FBX, GLB, USD); what a constraint, an
+                expression or IK moves is baked over the scene's range.
+            include_tangents (bool): Per-vertex tangents and binormals (FBX, GLB).
+            include_materials (bool): The ``.mtl`` beside an OBJ, with its maps.
+            embed_textures (bool): Embed the maps in an FBX (a GLB always holds its own).
             progress (callable): ``progress(text=...)`` paints a status before a
                 slow leg (the GLB conversion).
 
@@ -1680,7 +1732,8 @@ class EnvUtils(ptk.HelpMixin):
             (str): *file_path*.
 
         Raises:
-            ValueError: An unknown *file_format*; the writer's own errors otherwise.
+            ValueError: An unknown *file_format*, or a scene file written over the
+                open scene; the writer's own errors otherwise.
         """
         writer = cls.SCENE_WRITERS.get(file_format)
         if writer is None:
@@ -1693,32 +1746,63 @@ class EnvUtils(ptk.HelpMixin):
             "include_cameras": include_cameras,
             "include_lights": include_lights,
             "include_skins": include_skins,
+            "include_animation": include_animation,
             "include_tangents": include_tangents,
+            "include_materials": include_materials,
             "embed_textures": embed_textures,
         }
+        os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
         getattr(cls, writer)(
             file_path, options, progress or (lambda *args, **kwargs: None)
         )
         return file_path
 
+    @staticmethod
+    def _moving_range(options):
+        """The frames what *options* write moves over, or None where it holds still or
+        the animation is not asked for (``UsdUtils.sampling_frame_range``)."""
+        from mayatk.env_utils.usd import UsdUtils
+
+        if not options["include_animation"]:
+            return None
+        return UsdUtils.sampling_frame_range(
+            cmds.ls(selection=True, long=True) if options["selection_only"] else None
+        )
+
     @classmethod
     def _write_scene_fbx(cls, file_path, options, progress):
         """Export Scene's FBX: :meth:`export_scene_as_fbx` with its options;
         each light it writes then its statement (``FbxUtils.state_lights``),
-        as the Scene Exporter's FBX states it. Twin of blendertk's."""
-        cls.export_scene_as_fbx(
-            file_path=file_path,
-            selection_only=options["selection_only"],
-            FBXExportCameras=options["include_cameras"],
-            FBXExportLights=options["include_lights"],
-            FBXExportSkins=options["include_skins"],
-            FBXExportTangents=options["include_tangents"],
-            FBXExportEmbeddedTextures=options["embed_textures"],
-        )
-        if options["include_lights"]:
-            from mayatk.env_utils.fbx_utils import FbxUtils
+        as the Scene Exporter's FBX states it. Twin of blendertk's.
 
-            scope = cmds.ls(selection=True, long=True) if options["selection_only"] else None
+        The animation is the plug-in's Include switch, put back after the write: it
+        outlives the call, and off it would empty the session's next export."""
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        scope = cmds.ls(selection=True, long=True) if options["selection_only"] else None
+        moving = cls._moving_range(options)
+        bake = {"FBXExportBakeComplexAnimation": moving is not None}
+        if moving:
+            bake.update(
+                FBXExportBakeComplexStart=int(moving[0]), FBXExportBakeComplexEnd=int(moving[1])
+            )
+        animated = FbxUtils.animation_export_enabled()
+        FbxUtils.set_animation_export(options["include_animation"])
+        try:
+            cls.export_scene_as_fbx(
+                file_path=file_path,
+                selection_only=options["selection_only"],
+                FBXExportCameras=options["include_cameras"],
+                FBXExportLights=options["include_lights"],
+                FBXExportSkins=options["include_skins"],
+                FBXExportShapes=True,
+                FBXExportTangents=options["include_tangents"],
+                FBXExportEmbeddedTextures=options["embed_textures"],
+                **bake,
+            )
+        finally:
+            FbxUtils.set_animation_export(animated)
+        if options["include_lights"]:
             FbxUtils.state_lights(file_path, scope)
 
     @classmethod
@@ -1727,23 +1811,37 @@ class EnvUtils(ptk.HelpMixin):
         cls.export_scene_as_obj(
             file_path=file_path,
             selection_only=options["selection_only"],
-            materials=options["embed_textures"],
+            materials=options["include_materials"],
         )
 
     @classmethod
     def _write_scene_usd(cls, file_path, options, progress):
         """Export Scene's USD: the interchange set of the Scene Exporter's USD format,
-        under one root prim (``UsdUtils.single_root``). The skin toggle maps to the
-        skeleton flags; the rest have no USD equivalent (a layer references its
-        textures; cameras and lights are prims like any)."""
+        under one root prim (``UsdUtils.single_root``). A layer references its
+        textures, and states no tangents.
+
+        A camera or a light left out leaves its transform, as it does in an FBX, so
+        what hangs under it stays (``filterTypes``; ``excludeExportTypes`` drops both)."""
         from mayatk.env_utils.usd import UsdUtils
 
         usd_options = dict(UsdUtils.DELIVERABLE_EXPORT_OPTIONS)
         if not options["include_skins"]:
-            usd_options.update(exportSkels="none", exportSkin="none")
-        frame_range = UsdUtils.sampling_frame_range(
-            cmds.ls(selection=True, long=True) if options["selection_only"] else None
-        )
+            usd_options["exportSkin"] = "none"
+            # Blend shapes are a skeleton's in USD: mayaUsd refuses the export without.
+            shaped = cmds.ls(type="blendShape")
+            if shaped and options["selection_only"]:
+                meshes = cmds.ls(selection=True, dag=True, type="mesh", long=True)
+                shaped = meshes and cmds.ls(cmds.listHistory(meshes), type="blendShape")
+            if not shaped:
+                usd_options.update(exportSkels="none", exportBlendShapes=False)
+        left_out = [] if options["include_cameras"] else ["camera"]
+        if not options["include_lights"]:
+            from mayatk.light_utils._light_utils import LightUtils
+
+            left_out.extend(LightUtils.light_types())
+        if left_out:
+            usd_options["filterTypes"] = left_out
+        frame_range = cls._moving_range(options)
         if frame_range:
             usd_options["frameRange"] = frame_range
         UsdUtils.export(
@@ -1752,6 +1850,56 @@ class EnvUtils(ptk.HelpMixin):
             selection_only=options["selection_only"],
             single_root=True,  # a deliverable: whole through a reference
         )
+
+    @classmethod
+    def _scene_file_type(cls, path: str) -> str:
+        """``cmds.file``'s name for the Maya scene at *path*, by its extension
+        (:attr:`SCENE_SAVE_TYPES`).
+
+        Raises:
+            ValueError: *path* is not a ``.ma`` or a ``.mb``.
+        """
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in cls.SCENE_SAVE_TYPES:
+            raise ValueError(
+                f"{os.path.basename(path)} is not a Maya scene: expected "
+                f"{' or '.join(cls.SCENE_SAVE_TYPES)}."
+            )
+        return cls.SCENE_SAVE_TYPES[ext]
+
+    @classmethod
+    def _write_scene_ma(cls, file_path, options, progress):
+        """Export Scene's Maya scene, a ``.ma`` or a ``.mb`` by its extension: Maya's own
+        file of the scene, its references kept, or of the selection, what it reads with
+        it. The open scene is left as it was, and no export hook stages into it.
+
+        Written over the open scene it would replace it on disk, a selection's with
+        all the rest gone, so that is refused."""
+        from mayatk.core_utils._core_utils import CoreUtils
+        from mayatk.env_utils.fbx_utils import FbxUtils
+        from mayatk.env_utils.ma_saving import MaSaving
+
+        file_type = cls._scene_file_type(file_path)
+        opened = cls.saved_scene_path()
+        if opened and ptk.FileUtils.is_same_file(opened, file_path):
+            raise ValueError(
+                f"{os.path.basename(file_path)} is the open scene: export it under "
+                "another name, or save the scene."
+            )
+        if options["selection_only"] and not cmds.ls(selection=True):
+            raise RuntimeError("Nothing selected to export.")
+        selected = options["selection_only"]
+        with MaSaving.beside(), FbxUtils.scratch_export():
+            if file_type == "mayaAscii":
+                write = MaSaving.write_selection if selected else MaSaving.write_scene
+                for left_out in write(file_path):
+                    cmds.warning(left_out)
+            elif selected:
+                CoreUtils.export_selected(file_path, file_type)
+            else:
+                cmds.file(
+                    file_path, force=True, type=file_type, exportAll=True, preserveReferences=True
+                )
 
     @classmethod
     def _write_scene_glb(cls, file_path, options, progress):
@@ -1880,10 +2028,7 @@ class EnvUtils(ptk.HelpMixin):
         Returns:
             bool: True if the file matches autosave pattern, False otherwise
         """
-        import re
-
-        autosave_regex = re.compile(r".+\.\d{4}\.(ma|mb)$")
-        return bool(autosave_regex.match(filename))
+        return ptk.Workspace.is_backup(filename)
 
     @staticmethod
     def save_scene_backup(

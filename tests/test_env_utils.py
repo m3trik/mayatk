@@ -1070,26 +1070,23 @@ class TestReferenceScene(MayaTkTestCase):
 
     def setUp(self):
         super().setUp()
+        import pythontk as ptk
+
         from mayatk.env_utils.usd import UsdUtils
 
         UsdUtils.load_plugin()
-        self.paths = []
+        # Off the synced drive: USD saves by renaming, which a sync client
+        # holding the new file refuses.
+        self.store = ptk.TempArtifacts("mtk_reference_scene_test", policy="scoped")
+        self.out = self.store.dir_path()
 
     def tearDown(self):
         cmds.file(new=True, force=True)  # release the layers before deleting
-        for path in self.paths:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        self.store.cleanup()
         super().tearDown()
 
     def _path(self, name):
-        path = self.temp_path(name)
-        if os.path.exists(path):  # a killed run's leftover
-            os.remove(path)
-        self.paths.append(path)
-        return path
+        return os.path.join(self.out, name)
 
     def test_a_usd_layer_references_with_its_animation(self):
         path = self._path("_reference_scene_keyed.usda")
@@ -1440,6 +1437,11 @@ class TestForeignScene(MayaTkTestCase):
         self.assertIs(EnvUtils.foreign_scene_import(), BlenderSceneImport)
         self.assertEqual(BlenderSceneImport.SCENE_EXTENSIONS, (".blend",))
 
+    def test_the_reader_of_the_files_maya_reads_itself(self):
+        from mayatk.env_utils.scene_import import SceneImport
+
+        self.assertIs(EnvUtils.scene_import(), SceneImport)
+
 
 class TestExportScene(MayaTkTestCase):
     """``export_scene``: Export Scene's writer, one route per format."""
@@ -1620,6 +1622,184 @@ class TestExportScene(MayaTkTestCase):
             EnvUtils.export_scene(self.out, "glb", selection_only=True, **self.OPTIONS)
         self.assertEqual(sorted(selected_at_write), sorted([cube, carrier]))
         self.assertEqual(cmds.ls(selection=True), [cube])
+
+    # ---- what the quick writers carry. Added: 2026-12-17
+    def _fbx(self, name, **options):
+        """The census and the curves of an FBX :meth:`export_scene` writes of the selection."""
+        out = os.path.join(self.store.dir_path(), f"{name}.fbx")
+        EnvUtils.export_scene(out, "fbx", selection_only=True, embed_textures=False, **options)
+        read = self.ptk.FbxFile.load(out, raw_payloads=False)
+        curves = {key[:2] for take in read.take_curves().values() for key in take}
+        return read.objects_census(), curves
+
+    def _keyed_and_driven(self):
+        keyed = cmds.polyCube(name="keyed")[0]
+        cmds.setKeyframe(keyed, attribute="translateX", time=1, value=0)
+        cmds.setKeyframe(keyed, attribute="translateX", time=20, value=5)
+        driven = cmds.polyCube(name="driven")[0]
+        cmds.parentConstraint(keyed, driven)
+        cmds.playbackOptions(animationStartTime=1, min=1, max=20, animationEndTime=20)
+        return keyed, driven
+
+    def test_an_fbx_plays_what_a_constraint_moves_and_none_of_it_when_asked(self):
+        """The write never baked, so a driven object shipped still, with no word of it."""
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        _keyed, driven = self._keyed_and_driven()
+        cmds.select(driven)
+        _census, curves = self._fbx("driven")
+        self.assertIn(("driven", "Lcl Translation"), curves)
+        census, curves = self._fbx("still", include_animation=False)
+        self.assertEqual(curves, set())
+        self.assertNotIn("AnimationCurve", census)
+        self.assertTrue(
+            FbxUtils.animation_export_enabled(), "the session's own setting is put back"
+        )
+
+    def test_an_fbx_carries_the_blend_shapes(self):
+        """They were switched off, with no option that said so."""
+        target = cmds.polyCube(name="shape_target")[0]
+        cmds.move(0, 2, 0, f"{target}.vtx[0]", relative=True)
+        base = cmds.polyCube(name="shaped")[0]
+        cmds.blendShape(target, base, name="shapes")
+        cmds.select(base)
+        census, _curves = self._fbx("shaped")
+        self.assertGreater(census.get("Deformer", 0), 0, census)
+
+    def _usd_types(self, name, **options):
+        from pxr import Usd
+
+        out = os.path.join(self.store.dir_path(), f"{name}.usda")
+        EnvUtils.export_scene(out, "usd", **options)
+        stage = Usd.Stage.Open(out)
+        return {str(p.GetPath()).rsplit("/", 1)[-1]: str(p.GetTypeName()) for p in stage.Traverse()}, stage
+
+    def test_a_usd_takes_the_camera_light_and_animation_toggles(self):
+        """It took none of them: cameras, lights and samples shipped either way."""
+        self._keyed_and_driven()
+        cmds.rename(cmds.camera()[0], "shot_cam")
+        light = cmds.directionalLight(name="sunShape")
+        sun = cmds.listRelatives(light, parent=True)[0]
+        under = cmds.parent(cmds.polyCube(name="under_the_sun")[0], sun)[0]
+        types, stage = self._usd_types("bare", include_animation=False)
+        self.assertEqual((types["shot_cam"], types[sun]), ("Xform", "Xform"))
+        self.assertNotIn("DistantLight", types.values())
+        self.assertIn(under, types, "what hangs under a light stays")
+        self.assertFalse(stage.HasAuthoredTimeCodeRange())
+        types, stage = self._usd_types("full", include_cameras=True, include_lights=True)
+        self.assertEqual(types["shot_cam"], "Camera")
+        self.assertIn("DistantLight", types.values())
+        self.assertEqual((stage.GetStartTimeCode(), stage.GetEndTimeCode()), (1.0, 20.0))
+        # With skins off too, on a mesh at the scene's root: mayaUsd refused the export.
+        target = cmds.polyCube(name="target")[0]
+        cmds.move(0, 2, 0, f"{target}.vtx[0]", relative=True)
+        cmds.blendShape(target, cmds.polyCube(name="shaped")[0])
+        types, stage = self._usd_types("shaped")
+        self.assertIn("BlendShape", types.values())
+
+    def test_a_usd_without_skins_has_no_skeleton_for_a_shape_it_does_not_hold(self):
+        """Any blend shape in the scene kept the skeleton of a selection that has none."""
+        target = cmds.polyCube(name="target")[0]
+        cmds.blendShape(target, cmds.polyCube(name="shaped")[0])
+        cmds.select(clear=True)
+        joints = [cmds.joint(name="hip"), cmds.joint(name="knee", position=(0, 1, 0))]
+        group = cmds.group(cmds.polyCube(name="leg")[0], joints[0], name="rig")
+        cmds.skinCluster(*joints, "leg", toSelectedBones=True)
+        cmds.select(group)
+        types, _stage = self._usd_types("rig", selection_only=True, include_skins=True)
+        self.assertIn("Skeleton", types.values())
+        types, _stage = self._usd_types("bare", selection_only=True, include_skins=False)
+        self.assertIn("leg", types)
+        self.assertNotIn("Skeleton", types.values())
+
+    # ---- Maya's own file. Added: 2026-12-17
+    def test_a_maya_scene_is_written_whole_or_as_selected(self):
+        cube = cmds.polyCube(name="scene_a")[0]
+        cmds.polyCube(name="scene_b")
+        cmds.file(modified=False)
+        for ext, start in ((".ma", b"//Maya ASCII"), (".mb", b"FOR")):
+            for selection_only, held in ((False, ["scene_a", "scene_b"]), (True, ["scene_a"])):
+                with self.subTest(ext=ext, selection_only=selection_only):
+                    cmds.select(cube)
+                    cmds.file(modified=False)
+                    out = os.path.join(self.store.dir_path(), f"own_{int(selection_only)}{ext}")
+                    self.assertEqual(
+                        EnvUtils.export_scene(out, "ma", selection_only=selection_only), out
+                    )
+                    with open(out, "rb") as handle:
+                        self.assertTrue(handle.read(16).startswith(start))
+                    self.assertEqual(cmds.ls(selection=True), [cube])
+                    self.assertFalse(cmds.file(query=True, modified=True), "the scene is as it was")
+                    names = cmds.file(out, reference=True, namespace="look", returnNewNodes=True)
+                    self.assertEqual(
+                        sorted(n.rsplit(":", 1)[-1] for n in cmds.ls(names, type="transform")), held
+                    )
+                    cmds.file(out, removeReference=True)
+
+    def test_a_maya_scene_written_leaves_a_selected_set_selected(self):
+        """Selected again by name, a set gave the selection its members instead."""
+        cmds.sets(cmds.polyCube(name="scene_a")[0], name="picked")
+        for selection_only in (False, True):
+            with self.subTest(selection_only=selection_only):
+                cmds.select("picked", replace=True, noExpand=True)
+                out = os.path.join(self.store.dir_path(), f"set_{int(selection_only)}.ma")
+                EnvUtils.export_scene(out, "ma", selection_only=selection_only)
+                self.assertEqual(cmds.ls(selection=True), ["picked"])
+
+    def test_a_maya_scene_is_written_into_a_folder_made_for_it(self):
+        cmds.polyCube(name="scene_a")
+        out = os.path.join(self.store.dir_path(), "not", "yet", "there.ma")
+        EnvUtils.export_scene(out, "ma")
+        self.assertTrue(os.path.isfile(out))
+
+    def test_a_maya_scene_is_never_written_over_the_open_one(self):
+        """A selection's file over the scene it was taken from would be all that is left."""
+        out = os.path.join(self.store.dir_path(), "open.ma")
+        cube = cmds.polyCube(name="kept")[0]
+        cmds.file(rename=out)
+        cmds.file(save=True, type="mayaAscii")
+        self.addCleanup(cmds.file, new=True, force=True)
+        before = os.path.getmtime(out)
+        cmds.select(cube)
+        with self.assertRaisesRegex(ValueError, "open scene"):
+            EnvUtils.export_scene(out, "ma", selection_only=True)
+        self.assertEqual(os.path.getmtime(out), before)
+        with self.assertRaisesRegex(ValueError, r"\.ma"):
+            EnvUtils.export_scene(out + ".txt", "ma")
+
+    def test_nothing_of_a_maya_scene_that_came_in_is_there_to_undo(self):
+        """Maya empties the undo queue on an import, and what tidies after it was then the
+        one step in it: an undo brought back the nodes it had removed."""
+        cmds.polyCube(name="crate")
+        source = os.path.join(self.store.dir_path(), "props.ma")
+        cmds.file(rename=source)
+        cmds.file(save=True, type="mayaAscii")
+        cmds.file(new=True, force=True)
+        cmds.undoInfo(state=True)
+        EnvUtils.import_scene_file(source)
+        self.assertTrue(cmds.undoInfo(query=True, undoQueueEmpty=True))
+        self.assertTrue(cmds.undoInfo(query=True, state=True), "recording goes on")
+
+    def test_a_maya_scene_comes_in_under_its_own_names(self):
+        """Into the root namespace, a clash numbered, the open scene's clock kept."""
+        cmds.polyCube(name="crate")
+        cmds.polyCube(name="lid")
+        cmds.playbackOptions(animationStartTime=5, min=5, max=50, animationEndTime=50)
+        source = os.path.join(self.store.dir_path(), "props.ma")
+        cmds.file(rename=source)
+        cmds.file(save=True, type="mayaAscii")
+        cmds.file(new=True, force=True)
+        cmds.polyCube(name="crate")
+        clock = cmds.playbackOptions(query=True, animationEndTime=True)
+        namespaces = set(cmds.namespaceInfo(listOnlyNamespaces=True) or [])
+        self.assertEqual(sorted(EnvUtils.import_scene_file(source)), ["crate1", "lid"])
+        self.assertEqual(set(cmds.namespaceInfo(listOnlyNamespaces=True) or []), namespaces)
+        self.assertEqual(cmds.playbackOptions(query=True, animationEndTime=True), clock)
+        self.assertEqual(cmds.ls("*ConfigurationScriptNode*", type="script"), [])
+        with self.assertRaises(ValueError):
+            EnvUtils.import_scene_file(os.path.join(self.store.dir_path(), "props.blend"))
+        with self.assertRaises(FileNotFoundError):
+            EnvUtils.import_scene_file(os.path.join(self.store.dir_path(), "gone.ma"))
 
 
 if __name__ == "__main__":

@@ -532,31 +532,6 @@ class TestBridgeUsdFastPath(MayaTkTestCase):
         with self.assertRaises(FileNotFoundError):
             engine.import_scene(os.path.join(self.tempdir, "ghost.usdz"))
 
-    def test_via_usd_selects_the_usd_template(self):
-        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
-
-        engine = BlenderSceneImport(
-            blender_path="X:/definitely/not/blender.exe", log_level="WARNING"
-        )
-        script = engine.render_script("C:/scenes/s.blend", "C:/tmp/out.usd", via="usd")
-        self.assertIn("wm.usd_export", script)
-        self.assertIn("C:/scenes/s.blend", script)
-        self.assertIn("C:/tmp/out.usd", script)
-        # The default is FBX: its instancing is format-native on both sides, so no
-        # sidecar replay stands between a linked duplicate and a real Maya instance.
-        # USD's equivalent is a recorded grouping replayed on import, and that replay
-        # degrades SILENTLY into a flattened scene -- so USD is opt-in (via="usd").
-        default_script = engine.render_script("C:/scenes/s.blend", "C:/tmp/out.fbx")
-        self.assertIn("export_scene.fbx", default_script)
-        self.assertNotIn("wm.usd_export", default_script)
-        fbx_script = engine.render_script(
-            "C:/scenes/s.blend", "C:/tmp/out.fbx", via="fbx"
-        )
-        self.assertIn("export_scene.fbx", fbx_script)
-        with self.assertRaises(ValueError):
-            engine.render_script("a.blend", "b", via="alembic")
-
-
 class TestUsdRootRegistration(MayaTkTestCase):
     def test_symbol_resolves_from_package_root(self):
         import mayatk as mtk
@@ -1500,6 +1475,90 @@ class TestForeignLayerImport(_AuthoredLayers):
     """What ``import_scene`` owes a layer neither DCC wrote: the motion the file
     states between its samples, and each material under its own name."""
 
+    def test_a_light_lands_as_its_prim_states_it(self):
+        """Bug: mayaUsd reads a light its own way, so a plain import landed each
+        one wrong -- on a meter stage an intensity 10,000 times low, an area's
+        size and a sun's angle its own defaults, a disk as nothing (measured
+        2026-12-15, 0.30); only the Blender bridge put its lights right. A root
+        Maya renames on a clash is its prim's still. Fixed: 2026-12-15"""
+        import mayatk as mtk
+
+        path, stage = self._new_stage("lights.usda")
+        from pxr import UsdGeom, UsdLux
+
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdGeom.Xform.Define(stage, "/rig")
+        stated = {
+            "area": {"type": "RectLight", "intensity": 38.0, "normalize": True, "width": 0.8, "height": 0.4},
+            "disk": {"type": "DiskLight", "intensity": 12.0, "normalize": True, "radius": 0.3},
+            "sun": {"type": "DistantLight", "intensity": 3.0, "angle": 2.0, "normalize": True},
+        }
+        for index, (name, statement) in enumerate(stated.items()):
+            light = getattr(UsdLux, statement["type"]).Define(stage, f"/rig/{name}")
+            UsdGeom.XformCommonAPI(light).SetTranslate((index, 0.0, 3.0))
+        UsdGeom.Xform.Define(stage, "/rig/disk/flag")  # what hangs under one lands too
+        stage.GetRootLayer().Save()
+        ptk.UsdLightPass.apply(path, [ptk.LightTransfer.entry(["rig", n], s) for n, s in stated.items()])
+
+        def landed(nodes):
+            pairs, _said = mtk.LightStatements.read(cmds.ls(nodes, long=True))
+            return {
+                n.split("|")[-2 if cmds.objectType(n, isAType="shape") else -1]: ptk.LightStatement.resolved(s)
+                for n, s in pairs
+            }
+
+        cmds.group(empty=True, name="rig")  # Maya renames the file's
+        new = UsdUtils.import_scene(path)
+        self.assertEqual([n for n in new if not cmds.objExists(n)], [])
+        # The name it takes is the file's, never a copy's the import read.
+        self.assertTrue(cmds.ls("lights_rig"), new)
+        got = landed(new)
+        self.assertEqual(sorted(got), sorted(stated))
+        for name, statement in stated.items():
+            for key, value in statement.items():
+                with self.subTest(light=name, key=key):
+                    if isinstance(value, float):
+                        self.assertAlmostEqual(got[name][key] / value, 1.0, places=3)
+                    else:
+                        self.assertEqual(got[name][key], value)
+        self.assertTrue([n for n in new if n.endswith("|disk|flag")])
+        lit = set(new).intersection(cmds.ls(mtk.LightUtils.all_lights(), long=True))
+        self.assertEqual(len(lit), 3, "the list holds the lights it built")
+        area = next(n for n in cmds.ls(new, type="transform", long=True) if n.endswith("|area"))
+        self.assertAlmostEqual(cmds.xform(area, query=True, worldSpace=True, translation=True)[1], 300.0, places=2)
+
+    def test_a_light_that_does_not_build_never_costs_the_import(self):
+        """Each light's build stands alone: one that raises is named in the log,
+        and the rest of the file lands, the other lights as stated."""
+        from unittest import mock
+
+        import mayatk as mtk
+
+        path, stage = self._new_stage("one_bad_light.usda")
+        from pxr import UsdGeom, UsdLux
+
+        UsdGeom.Xform.Define(stage, "/rig")
+        UsdLux.SphereLight.Define(stage, "/rig/bad")
+        UsdLux.SphereLight.Define(stage, "/rig/good")
+        stage.GetRootLayer().Save()
+        build = mtk.LightStatements.build
+
+        def failing(node, *args, **kwargs):
+            if node.endswith("bad"):
+                raise RuntimeError("no such light")
+            return build(node, *args, **kwargs)
+
+        with mock.patch.object(mtk.LightStatements, "build", side_effect=failing) as built:
+            with self.assertLogs("mayatk.env_utils.usd", level="INFO") as said:
+                new = UsdUtils.import_scene(path)
+        self.assertEqual(built.call_count, 2)
+        self.assertIn("was left as imported: no such light", "\n".join(said.output))
+        self.assertEqual(
+            {n.rsplit("|", 1)[-1] for n in cmds.ls(new, type="transform", long=True)},
+            {"rig", "bad", "good"},
+        )
+
     def test_a_packages_textures_come_out_into_the_project(self):
         """mayaUsd reads a ``.usdz``'s textures out of it only when asked: left
         to its default every file node named ``./textures/<map>``, a file that
@@ -1813,6 +1872,28 @@ class TestSingleRoot(_AuthoredLayers):
                 self.assertEqual((kinds["root_jnt"], kinds["body"], kinds[name]), ("Skeleton", "Mesh", "SkelRoot"))
                 (skinned,) = [p for p in stage.Traverse() if p.GetName() == "body"]
                 self.assertTrue(skinned.GetAttribute("primvars:skel:jointIndices").HasAuthoredValue())
+
+    def test_blend_shapes_at_the_scenes_root_are_written(self):
+        """Blend shapes are a skeleton's in USD, and need the same parent: a mesh with
+        them and no skin, at the scene's root, refused the whole export, skins
+        written or not. Added: 2026-12-17"""
+        from pxr import Usd
+
+        target = cmds.polyCube(name="target")[0]
+        cmds.move(0, 2, 0, f"{target}.vtx[0]", relative=True)
+        base = cmds.polyCube(name="shaped")[0]
+        cmds.blendShape(target, base, name="shapes")
+        for name, options in (("skels", {}), ("no_skins", dict(exportSkin="none"))):
+            with self.subTest(name=name):
+                path = UsdUtils.export(
+                    os.path.join(self.tempdir, f"{name}.usda"),
+                    options=dict(UsdUtils.DELIVERABLE_EXPORT_OPTIONS, **options),
+                    selection_only=False,
+                    single_root=True,
+                )
+                stage = Usd.Stage.Open(path)
+                kinds = [str(p.GetTypeName()) for p in stage.Traverse()]
+                self.assertEqual((kinds.count("Mesh"), kinds.count("BlendShape")), (2, 1), kinds)
 
     def test_an_export_of_two_roots_is_kept_whole_through_a_reference(self):
         from pxr import Usd

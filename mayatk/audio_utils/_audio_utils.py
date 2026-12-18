@@ -18,7 +18,6 @@ Companion modules provide orthogonal concerns:
 import logging
 import os
 import re
-import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, FrozenSet, List, Optional, Tuple
@@ -460,50 +459,9 @@ class AudioUtils(ptk.HelpMixin):
         ``_maya_audio_cache`` / ``_audio_cache`` folder beside the source (an
         older scene's).  Returns ``(0.0, file_path)`` when no readable audio is
         found.  Read once per file as it is on disk
-        (``pythontk.AudioUtils.memo_duration``: a replaced file reads again).
+        (``pythontk.AudioUtils.clip_frames``: a replaced file reads again).
         """
-        return _PtkAudioUtils.memo_duration(
-            file_path, fps, AudioUtils._read_duration_frames
-        )
-
-    @staticmethod
-    def _read_duration_frames(file_path: str, fps: float) -> Tuple[float, str]:
-        """:meth:`audio_duration_frames`' reading, every time."""
-        p = Path(file_path)
-        wav_path = file_path
-        if p.suffix.lower() not in (".wav", ".aif", ".aiff"):
-            cached = None
-            for cache_dir in (
-                *(Path(folder) for folder in AudioUtils._cache_dirs_for(file_path)),
-                *(p.parent / name for name in LEGACY_CACHE_DIR_NAMES),
-            ):
-                exact = cache_dir / (p.stem + ".wav")
-                if exact.exists():
-                    cached = exact
-                elif cache_dir.exists():
-                    candidates = sorted(cache_dir.glob(f"{p.stem}_*.wav"))
-                    if len(candidates) > 1:
-                        logger.warning(
-                            "Multiple cache hits for %s: %s — using first",
-                            p.stem,
-                            [c.name for c in candidates],
-                        )
-                    if candidates:
-                        cached = candidates[0]
-                if cached:
-                    break
-            if cached:
-                wav_path = str(cached)
-            else:
-                return 0.0, file_path
-
-        try:
-            with wave.open(wav_path, "rb") as wf:
-                dur_secs = wf.getnframes() / wf.getframerate()
-                return dur_secs * fps, wav_path
-        except Exception:
-            logger.debug("Cannot read WAV for duration: %s", wav_path)
-            return 0.0, file_path
+        return _PtkAudioUtils.clip_frames(file_path, fps, AudioUtils._cache_dirs_for(file_path))
 
     # ------------------------------------------------------------------
     # Events — attr creation / existence
@@ -630,21 +588,7 @@ class AudioUtils(ptk.HelpMixin):
         Returns:
             ``[(start, stop_or_None), ...]`` as floats.
         """
-        events: List[Tuple[float, Optional[float]]] = []
-        pending_start: Optional[float] = None
-        for frame, val in pairs:
-            is_on = int(round(val)) >= 1
-            if is_on:
-                if pending_start is not None:
-                    events.append((pending_start, None))
-                pending_start = float(frame)
-            else:
-                if pending_start is not None:
-                    events.append((pending_start, float(frame)))
-                    pending_start = None
-        if pending_start is not None:
-            events.append((pending_start, None))
-        return events
+        return _PtkAudioUtils.spans(pairs)
 
     @classmethod
     def read_events(

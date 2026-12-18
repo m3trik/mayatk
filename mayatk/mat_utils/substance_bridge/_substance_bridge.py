@@ -8,7 +8,7 @@ The Maya half of the split, mirroring :mod:`mayatk.mat_utils.marmoset_bridge`:
   :class:`._substance_engine.SubstanceEngine` that supplies only the scene I/O
   the engine's produce step is written against: the FBX / USD writers, the
   selection, the material manifest, the textures assigned to the selection, the
-  bake-source export and the scene ``fileInfo`` record of the last export.
+  bake-source export and the store the scene keeps its last sent mesh in.
 * :mod:`_substance_engine` -- ``SubstanceEngine``, the DCC-free Painter half:
   script header parsing, finding the Painter a script runs in (by its instance
   record, or a launch), texture staging. Vendored
@@ -29,6 +29,7 @@ except ImportError:
 
 import pythontk as ptk
 
+from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.env_utils.fbx_utils import FbxUtils
 from mayatk.env_utils.usd import UsdUtils
 from mayatk.mat_utils.mat_manifest import MatManifest
@@ -287,36 +288,30 @@ class SubstanceBridge(SubstanceEngine):
 
         return DataNodes.scene_workspace()
 
-    @classmethod
-    def _recorded_export_path(cls) -> Optional[str]:
-        """Return the FBX path recorded by the last export, or ``None``."""
-        try:
-            values = cmds.fileInfo(cls.EXPORT_RECORD_KEY, query=True)
-        except Exception:  # noqa: BLE001 -- no Maya / no scene
-            return None
-        if not values or not values[0]:
-            return None
-        return values[0].replace("\\", "/")
+    @staticmethod
+    def _scene_store():
+        """Where the scene keeps its last sent mesh. Mirror of blendertk's."""
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        return DataNodes
 
     @classmethod
     def _record_export_path(cls, fbx_path: str) -> None:
-        """Persist *fbx_path* in the scene's fileInfo (forward slashes), and the
-        scene file that sent it (:attr:`EXPORT_SCENE_KEY`)."""
-        try:
-            cmds.fileInfo(cls.EXPORT_RECORD_KEY, fbx_path.replace("\\", "/"))
-            cmds.fileInfo(cls.EXPORT_SCENE_KEY, (cls._scene_path() or "").replace("\\", "/"))
-        except Exception as e:  # noqa: BLE001 -- recording is best-effort
-            logger.debug("Could not record export path in fileInfo: %s", e)
+        """Outside the undo queue: undoing an edit made before a send does not
+        take the mesh back from Painter, so the scene still names it."""
+        with CoreUtils.undo_disabled():
+            super()._record_export_path(fbx_path)
 
-    @classmethod
-    def _recorded_export_scene(cls) -> Optional[str]:
-        """The scene file the recorded mesh was sent from (``""`` while it was
-        unsaved), or ``None`` when the record names none."""
-        try:
-            values = cmds.fileInfo(cls.EXPORT_SCENE_KEY, query=True)
-        except Exception:  # noqa: BLE001 -- no Maya / no scene
-            return None
-        return values[0].replace("\\", "/") if values else None
+    @staticmethod
+    def _old_scene_value(key: str) -> Optional[str]:
+        """*key* of the scene's ``fileInfo``."""
+        values = cmds.fileInfo(key, query=True)
+        return values[0] if values else None
+
+    @staticmethod
+    def _drop_old_scene_value(key: str) -> None:
+        if cmds.fileInfo(key, query=True):
+            cmds.fileInfo(remove=key)
 
     @classmethod
     def source_model_path_for(cls, fbx_path: str) -> str:

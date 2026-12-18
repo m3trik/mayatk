@@ -1003,6 +1003,142 @@ class TestNamingEdgeCases(MayaTkTestCase):
         found, _searched = Naming.select_by_name("(?:box)", regex=True)
         self.assertEqual(sorted(found), ["|box", "|ns:box"])
 
+    # -- A namespace Find names is part of the name Rename edits ---------------
+
+    def test_a_blank_rename_strips_the_namespace_the_filter_names(self):
+        """Regression (2026-12-15): 'ns:*' found the nodes and an empty Rename
+        answered "No objects matched 'ns:*'": Find compared the namespace, Rename
+        only the leaf."""
+        cmds.namespace(add="elise_mid_0006")
+        rig = cmds.group(em=True, n="elise_mid_0006:rig")
+        body = cmds.polyCube(n="elise_mid_0006:body")[0]
+        body = cmds.parent(body, rig)[0]
+        mat = cmds.shadingNode("lambert", asShader=True, n="elise_mid_0006:skin")
+        other = cmds.group(em=True, n="prop__a_")
+        uids = [_uuid(n) for n in (rig, body, mat)]
+        targets = cmds.ls(uids + [_uuid(other)], long=True)
+        dry = Naming.rename(targets, "", "elise_mid_0006:*", dry_run=True)
+        self.assertEqual(dry[:3], ["rig", "body", "skin"])
+        self.assertTrue(cmds.objExists("elise_mid_0006:rig"))
+        with _Captured() as log:
+            Naming.rename(targets, "", "elise_mid_0006:*")
+        self.assertEqual(cmds.ls(uids, long=True), ["|rig", "|rig|body", "skin"])
+        self.assertEqual(
+            cmds.listRelatives("|rig|body", shapes=True), ["bodyShape"]
+        )
+        self.assertTrue(cmds.objExists("|prop__a_"), "outside the filter")
+        self.assertEqual(log.lines("No objects matched"), [])
+        self.assertTrue(log.lines("elise_mid_0006:body"), "the report names it")
+
+    def test_the_pattern_edits_the_name_with_its_namespace(self):
+        """The pattern acts on the whole 'ns:name': what it keeps keeps its
+        namespace, and a ':' it writes moves the node (a new one is made)."""
+        cmds.namespace(add="a")
+        cmds.namespace(add="b")
+        for to, fltr, want in (
+            ("**_v2", "a:*", "|a:box_v2"),
+            ("*crate*", "a:box", "|crate"),
+            ("*:crate*", "*:box", "|a:crate"),
+            ("b:*", "a:*", "|b:box"),
+            ("fresh:*", "a:*", "|fresh:box"),
+        ):
+            with self.subTest(to=to, fltr=fltr):
+                uid = _uuid(cmds.group(em=True, n="a:box"))
+                dry = Naming.rename([uid], to, fltr, dry_run=True)
+                Naming.rename([uid], to, fltr)
+                self.assertEqual(cmds.ls(uid, long=True), [want])
+                self.assertEqual(dry, [want.lstrip("|")])
+                cmds.delete(cmds.ls(uid, long=True))
+        uid = _uuid(cmds.group(em=True, n="a:box"))
+        Naming.rename([uid], r"*\1*", r"^\w+:(b)", regex=True)
+        self.assertEqual(cmds.ls(uid, long=True), ["|box"])
+
+    def test_a_name_taken_where_the_node_lands_is_numbered_there(self):
+        """The numbering reads the namespace a node moves to, live and previewed."""
+        cmds.namespace(add="ns")
+        cmds.group(em=True, n="box")
+        cmds.group(em=True, n="ns:crate")
+        uids = [_uuid(cmds.group(em=True, n=n)) for n in ("ns:box", "ns:box1", "ns:lid")]
+        dry = Naming.rename(uids, "", "ns:*", dry_run=True)
+        with _Captured() as log:
+            Naming.rename(uids, "", "ns:*")
+        live = [p.lstrip("|") for p in cmds.ls(uids, long=True)]
+        self.assertEqual(dry, live)
+        self.assertEqual(len(set(live)), 3)
+        self.assertEqual(live[2], "lid")
+        self.assertFalse([n for n in live if ":" in n], live)
+        self.assertEqual(log.lines("instead of"), [])
+        self.assertTrue(cmds.objExists("ns:crate"), "outside the batch")
+
+    def test_every_shape_leaves_the_namespace_with_its_transform(self):
+        """A production scene (2026-12-15): Maya takes along only the shapes
+        named after a transform, so 13 meshes kept the stripped namespace."""
+        cmds.namespace(add="ns")
+        cmds.namespace(add="other")
+        body = cmds.polyCube(n="ns:body")[0]
+        shape = cmds.listRelatives(body, shapes=True, fullPath=True)[0]
+        shape = _uuid(cmds.rename(shape, "ns:polySurfaceShape5"))
+        odd = cmds.polyCube(n="ns:odd")[0]
+        kept = cmds.listRelatives(odd, shapes=True, fullPath=True)[0]
+        kept = _uuid(cmds.rename(kept, "other:oddShape"))
+        uids = [_uuid(body), _uuid(odd)]
+        Naming.rename(uids, "", "ns:*")
+        self.assertEqual(cmds.ls(uids, long=True), ["|body", "|odd"])
+        self.assertEqual(cmds.ls(shape), ["polySurfaceShape5"])
+        self.assertEqual(cmds.ls(kept), ["other:oddShape"], "not the namespace left")
+
+    def test_stripping_the_whole_name_leaves_the_node(self):
+        cmds.namespace(add="ns")
+        uid = _uuid(cmds.group(em=True, n="ns:box"))
+        with _Captured() as log:
+            Naming.rename([uid], "", "ns:box")
+        self.assertEqual(cmds.ls(uid, long=True), ["|ns:box"])
+        self.assertTrue(log.lines("no letters or digits left"))
+
+    def test_blank_fields_rename_nothing(self):
+        """Regression (2026-12-15): an empty Rename over an empty Find still
+        tidied every name in scope ('a__b_' -> 'a_b'): only what a pattern
+        changed has residue to collapse."""
+        uid = _uuid(cmds.group(em=True, n="a__b_"))
+        Naming.rename([uid], "", "")
+        self.assertEqual(cmds.ls(uid, long=True), ["|a__b_"])
+        Naming.rename([uid], "", "a*")
+        self.assertEqual(cmds.ls(uid, long=True), ["|_b"])
+
+    def test_the_no_match_warning_ends_at_the_pattern(self):
+        """A period after the pattern read as part of it."""
+        node = cmds.group(em=True, n="box")
+        with _Captured() as log:
+            Naming.rename([node], "", "ns:*")
+        self.assertEqual(
+            [t[t.index("No objects") :].strip() for t in log.lines("No objects matched")],
+            ["No objects matched 'ns:*'"],
+        )
+
+    def test_find_selects_a_set_itself_never_its_members(self):
+        """Regression (2026-12-15, a production scene): Maya's select reads a set
+        as its members, so Find left a shading group's faces selected and the
+        Rename that followed raised on them."""
+        cmds.namespace(add="ns")
+        box = cmds.polyCube(n="ns:box")[0]
+        sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, n="ns:paintSG")
+        cmds.sets(f"{box}.f[0:2]", edit=True, forceElement=sg)
+        uids = [_uuid(box), _uuid(sg)]
+        found, _searched = Naming.select_by_name("ns:*")
+        self.assertEqual(cmds.ls(selection=True, long=True), found)
+        self.assertEqual(Naming.scope_objects(), uids)
+        Naming.rename(Naming.scope_objects(), "", "ns:*")
+        self.assertEqual(cmds.ls(uids, long=True), ["|box", "paintSG"])
+
+    def test_a_selected_component_stands_for_its_object(self):
+        """Regression (2026-12-15): faces in the selection made a scope no
+        operation could read."""
+        box = cmds.polyCube(n="box")[0]
+        cmds.select(f"{box}.f[1:2]", f"{box}.vtx[0]")
+        self.assertEqual(Naming.scope_objects(), [_uuid(box)])
+        Naming.rename(Naming.scope_objects(), "**_v2")
+        self.assertTrue(cmds.objExists("|box_v2"))
+
     def test_locators_only_finds_every_instance(self):
         loc = cmds.spaceLocator(n="aim")[0]
         inst = cmds.instance(loc, n="aimInst")[0]

@@ -11,10 +11,12 @@ Maya for FBX export and is covered separately by the Maya test suite.
 """
 
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pythontk as ptk
 
@@ -1140,111 +1142,167 @@ class TestReimportSupportFields(unittest.TestCase):
         self.assertTrue(meta["REUSE_RECORDED_EXPORT"])
 
 
-class TestExportPathRecording(unittest.TestCase):
-    """_record_export_path / _recorded_export_path round-trip through the
-    scene's fileInfo -- the mechanism that lets reimport overwrite the
-    exact file Painter's project points at, across Maya sessions.
+class _SentMeshCase(unittest.TestCase):
+    """A bridge on an in-memory scene store, its scene files real: whose mesh a
+    record names is told by which of them are still on disk."""
 
-    ``cmds`` is faked on the *bridge module's* namespace only (create=True
-    -- the venv has no maya), never on the maya package itself.
-    """
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="sent_mesh_")
+        self.addCleanup(shutil.rmtree, self.root, True)
 
-    def _fake_cmds(self, store):
-        class FakeCmds:
+        class Store(ptk.SceneStoreBase):
+            OWNERS = {SubstanceBridge.SENT_MESH.key: (SubstanceBridge.__module__, "SubstanceBridge")}
+            held, path, root = {}, "", self.root
+
+            @classmethod
+            def read(cls, scope, key):
+                return cls.held.get((scope, key)) or None
+
+            @classmethod
+            def write(cls, scope, key, text):
+                cls.held[(scope, key)] = text
+                return "data"
+
+            @classmethod
+            def scene_path(cls):
+                return cls.path
+
             @staticmethod
-            def fileInfo(key, value=None, query=False):
-                if query:
-                    return [store[key]] if key in store else []
-                store[key] = value
+            def project_root_of(scene_path):
+                return Store.root if scene_path else None
 
-        return FakeCmds()
+        self.store = Store
+        #: The plain scene keys of a scene sent from before the record.
+        self.old = {}
+        for name, value in (
+            ("_scene_store", lambda: self.store),
+            ("_old_scene_value", self.old.get),
+            ("_drop_old_scene_value", lambda key: self.old.pop(key, None)),
+        ):
+            patcher = mock.patch.object(SubstanceBridge, name, staticmethod(value))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.bridge = SubstanceBridge()
+        self.bridge.logger.setLevel("CRITICAL")
 
-    def _patched(self, store):
-        from unittest.mock import patch
-        from mayatk.mat_utils.substance_bridge import _substance_bridge as sb
+    def scene(self, name, open_it=True):
+        """A scene file on disk, opened unless told otherwise."""
+        path = os.path.join(self.root, name).replace("\\", "/")
+        with open(path, "w"):
+            pass
+        if open_it:
+            self.store.path = path
+        return path
 
-        return patch.object(sb, "cmds", self._fake_cmds(store), create=True)
+    def mesh(self, name="a.fbx"):
+        return f"{self.root}/cache/{name}".replace("\\", "/")
 
-    def test_round_trip_normalizes_backslashes(self):
-        store = {}
-        with self._patched(store):
-            SubstanceBridge._record_export_path("C:\\tmp\\scene.fbx")
-            self.assertEqual(
-                SubstanceBridge._recorded_export_path(), "C:/tmp/scene.fbx"
-            )
-        # Stored under the documented key, forward-slashed at write time.
-        self.assertEqual(store[SubstanceBridge.EXPORT_RECORD_KEY], "C:/tmp/scene.fbx")
+    def save_as(self, name):
+        """The scene saved to *name* as a host's save hook has it."""
+        before, target = self.store.path, f"{self.root}/{name}".replace("\\", "/")
+        self.store.respell_for_write(
+            target, self.store.project_root(), first_save=not before, saved_from=before
+        )
+        return self.scene(name)
+
+
+class TestExportPathRecording(_SentMeshCase):
+    """The last sent mesh, kept with the scene: what lets an Update Mesh of a
+    later session overwrite the file Painter's project is built from."""
+
+    def test_round_trip_is_spelled_from_the_project(self):
+        self.scene("a.ma")
+        SubstanceBridge._record_export_path(self.mesh().replace("/", "\\"))
+        self.assertEqual(SubstanceBridge._recorded_export_path(), self.mesh())
+        self.assertEqual(
+            SubstanceBridge.SENT_MESH.load(self.store), {"mesh": "cache/a.fbx", "scene": "a.ma"}
+        )
 
     def test_no_record_returns_none(self):
-        with self._patched({}):
-            self.assertIsNone(SubstanceBridge._recorded_export_path())
-
-    def test_helpers_survive_missing_maya(self):
-        # Both helpers must degrade to a no-op rather than raise when the
-        # module-level ``from maya import cmds`` failed (recording is
-        # best-effort by contract). The absence is staged explicitly: the
-        # ambient environment can't be relied on to supply it -- conftest
-        # injects a MagicMock ``maya.cmds`` under plain pytest, and mayapy
-        # has the real thing, so neither run ever reaches this path on its
-        # own. Asserting against the ambient state made the case pass only
-        # when it happened to run before anything touched the name.
-        from mayatk.mat_utils.substance_bridge import _substance_bridge as sb
-
-        missing = object()
-        original = getattr(sb, "cmds", missing)
-        if original is not missing:
-            del sb.cmds
-            self.addCleanup(setattr, sb, "cmds", original)
-
         self.assertIsNone(SubstanceBridge._recorded_export_path())
-        SubstanceBridge._record_export_path("C:/tmp/x.fbx")  # must not raise
 
-    def test_the_record_keeps_the_scene_that_sent_the_mesh(self):
-        """Measured 2026-11-25 on a production pair: a scene made by Save As
-        kept the other's bare-path record, so its Update Mesh overwrote the mesh
-        the other scene's Painter project is built from. The bare path stays
-        under its key (an older install reads it as before), the scene beside."""
-        from unittest.mock import patch
+    def test_a_scene_with_no_store_or_a_failing_one_never_raises(self):
+        for store in (None, mock.Mock(read=mock.Mock(side_effect=RuntimeError("no scene")))):
+            with mock.patch.object(SubstanceBridge, "_scene_store", staticmethod(lambda s=store: s)):
+                self.assertIsNone(SubstanceBridge._recorded_export_path())
+                SubstanceBridge._record_export_path("C:/tmp/x.fbx")  # must not raise
+                self.assertIsNone(self.bridge.recorded_mesh_conflict())
 
-        store = {}
-        with self._patched(store), patch.object(SubstanceBridge, "_scene_path", staticmethod(lambda: "C:/p/a_v001.ma")):
-            SubstanceBridge._record_export_path("C:/cache/a.fbx")
-            self.assertEqual(SubstanceBridge._recorded_export_scene(), "C:/p/a_v001.ma")
-        self.assertEqual(store[SubstanceBridge.EXPORT_RECORD_KEY], "C:/cache/a.fbx")
-        with self._patched({SubstanceBridge.EXPORT_RECORD_KEY: "C:/cache/a.fbx"}):
-            self.assertIsNone(SubstanceBridge._recorded_export_scene(), "an older record names no scene")
+    def test_an_older_scenes_keys_are_read_until_the_next_send(self):
+        here = self.scene("a.ma")
+        self.old.update({SubstanceBridge.EXPORT_RECORD_KEY: self.mesh(), SubstanceBridge.EXPORT_SCENE_KEY: here})
+        self.assertEqual(SubstanceBridge._recorded_export_path(), self.mesh())
+        self.assertIsNone(self.bridge.recorded_mesh_conflict())
+        SubstanceBridge._record_export_path(self.mesh("b.fbx"))
+        self.assertEqual(SubstanceBridge._recorded_export_path(), self.mesh("b.fbx"))
+        self.assertEqual(self.old, {}, "one place holds it")
 
 
-class TestRecordedMeshConflict(unittest.TestCase):
+class TestRecordedMeshConflict(_SentMeshCase):
     """``recorded_mesh_conflict``: whose recorded mesh an Update Mesh would
     overwrite, and the refusal a send gets unless the update is confirmed
     (the maintainer's call, 2026-11-27: the panel asks; no panel, no update)."""
 
-    def _bridge(self, recorded="C:/cache/a.fbx", sender="C:/p/a_v001.ma", here="C:/p/a_v001.ma"):
-        from unittest import mock
-
-        bridge = SubstanceBridge()
-        bridge.logger.setLevel("CRITICAL")
-        for name, value in (("_recorded_export_path", recorded), ("_recorded_export_scene", sender), ("_scene_path", here)):
-            patcher = mock.patch.object(SubstanceBridge, name, staticmethod(lambda v=value: v))
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        return bridge
-
     def test_the_scene_that_sent_it_or_none_recorded_is_no_conflict(self):
-        self.assertIsNone(self._bridge().recorded_mesh_conflict())
-        self.assertIsNone(self._bridge(here="c:\\p\\A_V001.ma").recorded_mesh_conflict())
-        self.assertIsNone(self._bridge(recorded=None, sender=None).recorded_mesh_conflict())
-        self.assertIsNone(self._bridge(sender="", here="").recorded_mesh_conflict(), "sent while unsaved, still unsaved")
+        self.assertIsNone(self.bridge.recorded_mesh_conflict())
+        SubstanceBridge._record_export_path(self.mesh())
+        self.assertIsNone(self.bridge.recorded_mesh_conflict(), "sent while unsaved, still unsaved")
+        self.scene("a.ma")
+        SubstanceBridge._record_export_path(self.mesh())
+        self.assertIsNone(self.bridge.recorded_mesh_conflict())
 
-    def test_another_scene_or_an_older_record_is_named(self):
-        self.assertEqual(self._bridge(here="C:/p/b_v001.ma").recorded_mesh_conflict(), "C:/p/a_v001.ma")
-        self.assertEqual(self._bridge(sender=None).recorded_mesh_conflict(), "", "an older record: asked once")
+    def test_a_scene_sent_before_its_first_save_is_still_its_own(self):
+        """Measured 2026-12-15: the sender stayed "" for good, so the scene's
+        own Update Mesh was refused as another scene's once it was saved."""
+        SubstanceBridge._record_export_path(self.mesh())
+        self.save_as("a.ma")
+        self.assertIsNone(self.bridge.recorded_mesh_conflict())
+        self.assertEqual(SubstanceBridge._recorded_export_path(), self.mesh())
+
+    def test_a_renamed_scene_is_still_its_own(self):
+        was = self.scene("a.ma")
+        SubstanceBridge._record_export_path(self.mesh())
+        os.remove(was)
+        self.scene("renamed.ma")
+        self.assertIsNone(self.bridge.recorded_mesh_conflict())
+
+    def test_a_moved_project_keeps_its_mesh(self):
+        self.scene("a.ma")
+        SubstanceBridge._record_export_path(self.mesh())
+        was, self.root = self.root, self.root + "_moved"
+        os.rename(was, self.root)
+        self.store.root, self.store.path = self.root, os.path.join(self.root, "a.ma")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.assertIsNone(self.bridge.recorded_mesh_conflict())
+        self.assertEqual(SubstanceBridge._recorded_export_path(), self.mesh())
+
+    def test_a_save_as_copy_is_told_whose_it_is(self):
+        """Measured 2026-11-25 on a production pair: a scene made by Save As
+        kept the other's record, so its Update Mesh overwrote the mesh the
+        other scene's Painter project is built from."""
+        source = self.scene("a_v001.ma")
+        SubstanceBridge._record_export_path(self.mesh())
+        self.save_as("a_v002.ma")
+        self.assertEqual(self.bridge.recorded_mesh_conflict(), source)
+
+    def test_an_older_record_is_held_to_the_same_rule(self):
+        source = self.scene("a_v001.ma")
+        self.old.update({SubstanceBridge.EXPORT_RECORD_KEY: self.mesh(), SubstanceBridge.EXPORT_SCENE_KEY: source})
+        self.scene("a_v002.ma")
+        self.assertEqual(self.bridge.recorded_mesh_conflict(), source)
+        os.remove(source)
+        self.assertIsNone(self.bridge.recorded_mesh_conflict(), "the scene was renamed")
+        del self.old[SubstanceBridge.EXPORT_SCENE_KEY]
+        self.assertEqual(self.bridge.recorded_mesh_conflict(), "", "it names no scene: asked once")
+
+    def _sent_from_another_scene(self):
+        self.scene("a_v001.ma")
+        SubstanceBridge._record_export_path(self.mesh())
+        self.save_as("b_v001.ma")
+        return self.bridge
 
     def test_an_unconfirmed_update_from_another_scene_exports_nothing(self):
-        from unittest import mock
-
-        bridge = self._bridge(here="C:/p/b_v001.ma")
+        bridge = self._sent_from_another_scene()
         request = mock.MagicMock()
         request.extras = {"_meta": {"REUSE_RECORDED_EXPORT": True, "WORKS_ON": "mesh"}, "_template_path": mock.MagicMock()}
         request.get.side_effect = lambda key, default=None: {"adopt_recorded_mesh": False}.get(key, default)
@@ -1256,9 +1314,7 @@ class TestRecordedMeshConflict(unittest.TestCase):
         """The panel's Update answer rides ``send(adopt_recorded_mesh=True)``. A
         keyword ``send`` does not name falls into its catch-all, is dropped with
         a warning, and the send is refused again (found in review)."""
-        from unittest import mock
-
-        bridge = self._bridge(here="C:/p/b_v001.ma")
+        bridge = self._sent_from_another_scene()
         with mock.patch.object(bridge, "_run") as run, mock.patch.object(bridge.logger, "warning") as warned:
             bridge.send(objects=["box"], template="update_mesh", adopt_recorded_mesh=True)
         request = run.call_args.args[1]

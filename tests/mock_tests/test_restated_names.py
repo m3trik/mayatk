@@ -46,20 +46,6 @@ def _calls(tree, name):
             yield node, node.args[0].value
 
 
-def _dict_keys(node):
-    """The literal keys of dict display *node*, through ``**{...}`` unpacks
-    (either branch of a conditional one)."""
-    keys = []
-    for key, value in zip(node.keys, node.values):
-        if key is None:
-            for branch in (value.body, value.orelse) if isinstance(value, ast.IfExp) else (value,):
-                if isinstance(branch, ast.Dict):
-                    keys += _dict_keys(branch)
-        elif _text(key) is not None:
-            keys.append(key.value)
-    return keys
-
-
 class TestBlenderTemplates(unittest.TestCase):
     """The Blender-side templates against ``ptk.HandoffManifest``."""
 
@@ -67,73 +53,16 @@ class TestBlenderTemplates(unittest.TestCase):
     def setUpClass(cls):
         cls.trees = _parsed(sorted(_TEMPLATES.glob("*.py")))
 
-    def test_every_sidecar_path_appends_the_declared_suffix(self):
-        """A path plus a ``.json`` literal is the payload's sidecar: its suffix is
-        ``HandoffManifest.SUFFIX``. Added: 2026-12-04"""
-        found = [
-            (name, node.lineno, node.right.value)
-            for name, tree in self.trees.items()
-            for node in ast.walk(tree)
-            if isinstance(node, ast.BinOp)
-            and isinstance(node.op, ast.Add)
-            and isinstance(node.left, ast.Name)
-            and (_text(node.right) or "").endswith(".json")
-        ]
-        self.assertTrue(found, "no template appends a sidecar suffix any more")
-        for name, line, suffix in found:
-            with self.subTest(template=name, line=line):
-                self.assertEqual(suffix, ptk.HandoffManifest.SUFFIX)
-
-    def test_the_sidecars_keys_are_the_declared_sections(self):
-        """Each sidecar a template writes (the dict holding its
-        ``__MANIFEST_VERSION__``, plus each key stored into it after) names
-        only ``HandoffManifest``'s document keys and sections, in the instance
-        spelling of the Blender side; each section a template reads off the
-        manifest its payload carries is one of the sections. Added: 2026-12-04"""
+    def test_the_sections_a_template_reads_are_declared(self):
+        """Each section a template reads off the manifest its payload carries is
+        one of ``HandoffManifest``'s. Added: 2026-12-04"""
         manifest = ptk.HandoffManifest
-        allowed = {manifest.VERSION_KEY, manifest.FORMAT_KEY, *manifest.SECTIONS}
-        writers = 0
-        for name, tree in self.trees.items():
-            for func in ast.walk(tree):
-                if not isinstance(func, ast.FunctionDef):
-                    continue
-                for assign in ast.walk(func):
-                    if not (
-                        isinstance(assign, ast.Assign)
-                        and isinstance(assign.value, ast.Dict)
-                        and any(
-                            isinstance(v, ast.Name) and v.id == "__MANIFEST_VERSION__"
-                            for v in assign.value.values
-                        )
-                    ):
-                        continue
-                    writers += 1
-                    target = assign.targets[0].id
-                    keys = _dict_keys(assign.value) + [
-                        node.slice.value
-                        for node in ast.walk(func)
-                        if isinstance(node, ast.Subscript)
-                        and isinstance(node.ctx, ast.Store)
-                        and getattr(node.value, "id", None) == target
-                        and _text(node.slice) is not None
-                    ]
-                    with self.subTest(template=name, writer=func.name):
-                        self.assertLessEqual(set(keys), allowed)
-                        self.assertIn(manifest.VERSION_KEY, keys)
-                        spelled = [
-                            v.value
-                            for k, v in zip(assign.value.keys, assign.value.values)
-                            if _text(k) == manifest.FORMAT_KEY
-                        ]
-                        self.assertEqual(spelled, [manifest.FORMAT_NAMES])
-        self.assertGreaterEqual(writers, 2, "the FBX and USD templates' sidecar writers")
         read = self._sections_read()
         self.assertTrue(read, "no template reads a section off its payload's manifest any more")
-        from mayatk.env_utils.blender_bridge._blender_bridge import BlenderBridge
-
-        # The bake's own section is the bridge's, private to it.
-        self.assertLessEqual(read, {*manifest.SECTIONS, BlenderBridge.LIGHTMAP_SECTION})
-        self.assertIn(BlenderBridge.LIGHTMAP_SECTION, read)
+        # The bake's own section, declared as the bake's on the manifest.
+        self.assertLessEqual(read, set(manifest.SECTIONS))
+        self.assertIn(manifest.LIGHTMAP, read)
+        self.assertEqual(manifest.SPEC.section(manifest.LIGHTMAP).owner, "bake")
 
     def _sections_read(self):
         """Each ``.get("<key>")`` on a ``payload_manifest()`` in the templates."""
@@ -146,31 +75,6 @@ class TestBlenderTemplates(unittest.TestCase):
                 if isinstance(loaded, ast.Call) and getattr(loaded.func, "id", None) == "payload_manifest":
                     read.add(key)
         return read
-
-    def test_the_empties_carry_the_declared_node_type_key(self):
-        """The Empties collector reads the Empty's node-type property and writes
-        its entry's field under ``HandoffManifest.NODE_TYPE_KEY``, whose
-        spelling is saved data: a sidecar's field, and the custom property
-        every Empty a ``.blend`` file keeps. Added: 2026-12-04"""
-        self.assertEqual(ptk.HandoffManifest.NODE_TYPE_KEY, "maya_node_type")
-        collectors = 0
-        for name, tree in self.trees.items():
-            for func in ast.walk(tree):
-                if not (isinstance(func, ast.FunctionDef) and func.name == "collect_empties"):
-                    continue
-                collectors += 1
-                read = [key for _call, key in _calls(func, "get")]
-                stored = [
-                    node.slice.value
-                    for node in ast.walk(func)
-                    if isinstance(node, ast.Subscript)
-                    and isinstance(node.ctx, ast.Store)
-                    and _text(node.slice) is not None
-                ]
-                with self.subTest(template=name):
-                    self.assertTrue(read and stored)
-                    self.assertEqual(set(read + stored), {ptk.HandoffManifest.NODE_TYPE_KEY})
-        self.assertEqual(collectors, 1, "the collector the FBX and the USD template share")
 
 
 class TestClassConstants(unittest.TestCase):

@@ -694,6 +694,21 @@ class TestBrokenParts(MayaTkTestCase):
             )
             self.assertEqual(_tris(template), 13)
 
+    def test_each_level_is_held_to_its_own_part_deviation(self):
+        """One value per level: LOD1 is finished with the first, LOD2 with
+        the second (``ptk.LodChain.goals`` carries each beside its target)."""
+        sphere = cmds.polySphere(name="ball", sx=40, sy=40)[0]
+        with mock.patch.object(mtk.LodUtils, "drop_broken_parts", return_value=(0, 0)) as dropped:
+            (group,) = mtk.LodUtils.generate([sphere], targets=[50, 25], deviation=None, part_deviation=[4.0, 16.0])
+        self.assertEqual(len(cmds.listRelatives(group, children=True)), 3)
+        self.assertEqual([call.kwargs["part_deviation"] for call in dropped.call_args_list], [4.0, 16.0])
+
+    def test_a_part_deviation_list_out_of_step_with_the_levels_is_refused(self):
+        sphere = cmds.polySphere(name="ball", sx=40, sy=40)[0]
+        with self.assertRaisesRegex(ValueError, "2 part deviations for 3 levels"):
+            mtk.LodUtils.generate([sphere], targets=[50, 25, 12], part_deviation=[4.0, 16.0])
+        self.assertEqual(cmds.ls(sphere, long=True), ["|ball"], "nothing is changed")
+
     def test_a_rebuild_drops_them_too(self):
         lod0, template = self._lod0(), self._level("template")
         with self._fake_reducer(template):
@@ -1092,6 +1107,12 @@ class TestAddLevels(MayaTkTestCase):
             mtk.LodUtils.add_levels(light, 1)
         self.assertEqual(len(self._levels(group)), 2)
         self.assertEqual(len(self._levels(light)), 2)
+
+    def test_the_added_levels_take_the_last_part_deviation(self):
+        group = self._group()
+        with mock.patch.object(mtk.LodUtils, "drop_broken_parts", return_value=(0, 0)) as dropped:
+            mtk.LodUtils.add_levels(group, 1, deviation=None, part_deviation=[4.0, 16.0])
+        self.assertEqual([call.kwargs["part_deviation"] for call in dropped.call_args_list], [16.0])
 
     def test_adding_is_one_undo_step(self):
         group = self._group()

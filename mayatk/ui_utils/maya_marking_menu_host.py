@@ -38,7 +38,7 @@ class MayaMarkingMenuHost(PureMarkingMenuHost):
     shortcut_window_name = "MayaWindow"
 
     #: The shortcut editors whose builds carry Maya's hotkey-collision checker.
-    COLLISION_CHECKED_EDITORS = ("shortcut_editor", "global_shortcuts")
+    COLLISION_CHECKED_EDITORS = ("shortcut_editor", "marking_menu_shortcuts")
 
     @property
     def ui_handler(self):

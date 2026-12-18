@@ -2300,8 +2300,8 @@ class SceneAnalyzer(ptk.LoggingMixin):
     def _display_names(paths: Iterable[str]) -> Dict[str, str]:
         """The shortest trailing ``|`` segments that tell *paths* apart.
 
-        ``WIRE_LOOM_B`` alone when it is the only one listed;
-        ``ITA_DA2_CFG_A_LOC|WIRE_LOOMS|WIRE_LOOM_B`` style only as deep as it
+        ``HOSE_B`` alone when it is the only one listed;
+        ``SIDE_A_LOC|HOSES|HOSE_B`` style only as deep as it
         takes to separate two rows that share a leaf.
         """
         paths = list(dict.fromkeys(paths))

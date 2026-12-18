@@ -126,13 +126,11 @@ class TestExportTransfer(_TransferCase):
         self.assertEqual(fbx["store"]["shots"][0]["objects"], ["ref:xfer_cube"])
         self.assertEqual(list(fbx["ledger"]["keys"]), ["ref:xfer_cube"])
 
-        from mayatk.env_utils.blender_bridge._blender_bridge import BlenderBridge
-
-        usd = ShotStore.export_transfer(
-            spell=BlenderBridge._manifest_spelling("usd"), objects=[cube]
+        spelled = ShotStore.export_transfer(
+            spell=lambda node: node.split("|")[-1].replace(":", "_"), objects=[cube]
         )
-        self.assertEqual(usd["store"]["shots"][0]["objects"], ["ref_xfer_cube"])
-        self.assertEqual(list(usd["ledger"]["keys"]), ["ref_xfer_cube"])
+        self.assertEqual(spelled["store"]["shots"][0]["objects"], ["ref_xfer_cube"])
+        self.assertEqual(list(spelled["ledger"]["keys"]), ["ref_xfer_cube"])
 
         # Scoped to a node the shot never held: the shot still travels, empty.
         outside = ShotStore.export_transfer(objects=[stayed])
@@ -242,11 +240,9 @@ class TestChannelsAndAudioTransfer(_TransferCase):
             self.assertEqual([(e.start, e.stop) for e in events], [(10.0, 30.0)])
             self.assertEqual(AudioUtils.list_tracks(), ["footstep"])
             self.assertIsNotNone(AudioUtils.find_dg_node_for_track("footstep"))
-        # The second apply merges the shot again; the arrival is numbered, as
-        # the store refuses two shots one clip name (ShotTransfer.merge).
-        self.assertEqual(
-            [s.name for s in ShotStore.active().shots], ["Intro", "Intro_2"]
-        )
+        # The second apply brings the shot already here: it lands as itself
+        # (ShotTransfer.merge, _same_shot), never a numbered second copy.
+        self.assertEqual([s.name for s in ShotStore.active().shots], ["Intro"])
 
 
 class TestApplyTransfer(_TransferCase):

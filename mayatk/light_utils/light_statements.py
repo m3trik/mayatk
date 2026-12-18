@@ -44,64 +44,12 @@ from mayatk.core_utils.plugins._plugins import Plugins
 from mayatk.core_utils.units import Units
 
 
-class _LightStatementsInternal(object):
-    """Maya's spelling of each control, behind :class:`LightStatements`."""
+class _LightStatementsInternal(ptk.MaLightTable):
+    """Maya's spelling of each control, behind :class:`LightStatements`. The tables
+    (which light is which, what a statement cannot hold, the names a control goes
+    under) are ``ptk.MaLightTable``'s, the one statement of them: the reader of a
+    Maya file answers from the same."""
 
-    #: The factor table's host.
-    HOST = "maya"
-    #: The color space the statement's color is in.
-    REC709 = "scene-linear Rec.709-sRGB"
-    #: Centimeters in a meter: Arnold renders in Maya's internal unit.
-    CM = 100.0
-    #: Lights the statement does not hold yet, and why (a refusal of the
-    #: factor table's is its own, :meth:`pythontk.LightFactors.refusal`).
-    UNSTATED: Dict[str, str] = {
-        "aiSkyDomeLight": "a sky dome, which the light statement does not hold yet "
-        "(a route that lights a world carries it as its world)",
-        "aiMeshLight": "a mesh light, which the light statement does not hold",
-        "aiLightPortal": "a light portal, which lights nothing itself",
-        "ambientLight": "an ambient light, which UsdLux has no light for",
-        "volumeLight": "a volume light, which UsdLux has no light for",
-    }
-    #: Maya's own controls a statement carries in ``attrs["maya"]`` where they
-    #: differ from the node's default: the decay Arnold ignores, the spot's
-    #: edge (pending the proof), and Arnold's sampling and visibility.
-    MAYA_ATTRS: Tuple[str, ...] = (
-        "decayRate",
-        "penumbraAngle",
-        "dropoff",
-        "aiSamples",
-        "aiVolumeSamples",
-        "aiVolume",
-        "aiIndirect",
-        "aiMaxBounces",
-        "aiShadowDensity",
-        "aiShadowColor",
-        "aiCamera",
-        "aiTransmission",
-        "aiSss",
-        "aiSpread",
-        "aiRoundness",
-        "aiSoftEdge",
-        "aiResolution",
-        "aiAov",
-    )
-    #: ``attrs["maya"]`` key naming the node type where the statement's type
-    #: has more than one Maya light (an ``aiAreaLight`` quad states a RectLight).
-    NODE_TYPE = "nodeType"
-    #: What each statement type builds by default.
-    BUILDS: Dict[str, str] = {
-        "SphereLight": "pointLight",
-        "RectLight": "areaLight",
-        "DiskLight": "aiAreaLight",
-        "DistantLight": "directionalLight",
-    }
-    #: An ``aiAreaLight``'s shape (``aiTranslator``) by the type it states.
-    AI_AREA_SHAPES: Dict[str, str] = {
-        "RectLight": "quad",
-        "DiskLight": "disk",
-        "CylinderLight": "cylinder",
-    }
     #: How far apart a disk's X and Y radii may be before it is an ellipse.
     _ROUND = 1e-4
 
@@ -292,7 +240,7 @@ class _LightStatementsInternal(object):
         statement: Dict[str, Any] = {
             "type": conv.type,
             "intensity": conv.intensity,
-            "exposure": float(cls._get(shape, ("aiExposure", "exposure"), 0.0)),
+            "exposure": float(cls._get(shape, cls.EXPOSURE, 0.0)),
             "normalize": conv.normalize,
         }
         statement["color"] = cls._read_color(shape, name, kelvin, space, notices)
@@ -615,7 +563,7 @@ class _LightStatementsInternal(object):
 
             cmds.setAttr(f"{shape}.intensity", conv.intensity)
             cmds.setAttr(f"{shape}.color", *color, type="double3")
-            put(("aiExposure", "exposure"), float(resolved["exposure"]))
+            put(cls.EXPOSURE, float(resolved["exposure"]))
             put(("aiNormalize", "normalize"), bool(conv.normalize))
             put(("aiUseColorTemperature",), kelvin is not None)
             if kelvin is not None:

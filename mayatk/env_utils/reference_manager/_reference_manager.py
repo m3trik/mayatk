@@ -1,11 +1,11 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Reference Manager engine — Maya file references, assemblies and workspaces.
+"""Reference Manager engine — Maya file references and workspaces.
 
 :class:`ReferenceManager` (over :class:`~mayatk.env_utils.workspace_manager.WorkspaceManager`)
 lists, adds, removes and converts scene references, and owns the scene-file
 operations a browser runs (open / close / save / rename / delete; foreign rows baked
-through the blender_bridge); :class:`AssemblyManager` handles assembly definitions.
+through the blender_bridge).
 Its panel is tentacle's shared Reference Manager (``slots/tools/reference_manager.py``),
 which composes one and passes its progress, bake and report collaborators in;
 blendertk's ``ReferenceManager`` mirrors it over linked libraries.
@@ -20,7 +20,6 @@ except ImportError:
     pass
 import pythontk as ptk
 from mayatk.core_utils._core_utils import CoreUtils
-from mayatk.core_utils.plugins._plugins import Plugins
 
 # From this package:
 from mayatk.env_utils._env_utils import EnvUtils
@@ -100,91 +99,6 @@ class _FileRef:
         cmds.file(referenceNode=self._ref_node, importReference=True)
         if removeNamespace and ns:
             _ReferenceManagerInternal._merge_namespace_into_root(ns)
-
-
-class AssemblyManager:
-    @classmethod
-    def current_references(cls):
-        """Get the current scene references.
-
-        Returns:
-            list: A list of _FileRef objects representing the current scene references.
-        """
-        return _ReferenceManagerInternal._list_file_refs()
-
-    @classmethod
-    def create_assembly_definition(cls, namespace: str, file_path: str) -> str:
-        """Create an assembly definition for the given file path.
-
-        Parameters:
-            namespace (str): The namespace to be used for the assembly.
-            file_path (str): The file path of the scene to create the assembly from.
-
-        Returns:
-            str: The name of the created representation, or None if the creation failed.
-        """
-        return cls._create_definition(namespace, file_path)[1]
-
-    @classmethod
-    def _create_definition(cls, namespace: str, file_path: str):
-        """``(assembly_node, representation)``, or ``(None, None)`` with a warning.
-
-        The node is the name Maya actually gave it: ``<namespace>_assembly``
-        when free, suffixed when that name is taken.
-        """
-        if not os.path.exists(file_path):
-            cmds.warning(f"File does not exist: {file_path}")
-            return None, None
-        try:
-            Plugins.load("sceneAssembly")  # mayapy never autoloads it
-            assembly_node = cmds.assembly(
-                name=f"{namespace}_assembly", type="assemblyDefinition"
-            )
-            cmds.assembly(
-                assembly_node, edit=True, createRepresentation="Scene", input=file_path
-            )
-            representations = cmds.assembly(
-                assembly_node, query=True, listRepresentations=True
-            )
-        except Exception:
-            representations = None
-        if not representations:
-            cmds.warning(f"Failed to create assembly definition for {file_path}")
-            return None, None
-        return assembly_node, representations[0]
-
-    @classmethod
-    def set_active_representation(
-        cls, assembly_node: str, representation_name: str
-    ) -> bool:
-        """Set the active representation for an assembly.
-
-        Parameters:
-            assembly_node (str): The name of the assembly node.
-            representation_name (str): The name of the representation to set as active.
-
-        Returns:
-            bool: True if the representation was successfully set as active, False otherwise.
-        """
-        try:
-            cmds.assembly(assembly_node, edit=True, active=representation_name)
-            return True
-        except Exception:
-            cmds.warning(f"Failed to set active representation for {assembly_node}")
-            return False
-
-    @classmethod
-    def convert_references_to_assemblies(cls):
-        """Convert all current references to assembly definitions and references.
-
-        Iterates through all current references, creates an assembly definition for each,
-        sets the active representation, and optionally removes the original reference after conversion.
-        """
-        # Each helper warns on its own failure; the reference stays when either fails.
-        for ref in cls.current_references():
-            node, rep_name = cls._create_definition(ref.namespace, ref.path)
-            if rep_name and cls.set_active_representation(node, rep_name):
-                ref.remove()
 
 
 class _ReferenceManagerInternal(object):
@@ -581,8 +495,8 @@ class ReferenceManager(
             gap = None if baked else self._read_fbx_takes(file_path)
             if baked or gap is not None:
                 self.logger.info(
-                    f"{os.path.basename(file_path)} ({gap or 'baked before'}): no "
-                    "one take reads it whole, so the reference reads a baked .ma."
+                    f"{os.path.basename(file_path)} ({gap or 'converted before'}): no "
+                    "one take reads it whole, so the reference reads a .ma made of it."
                 )
                 target = self._bake_for_reference(file_path)
                 if not target:
@@ -737,8 +651,9 @@ class ReferenceManager(
                     )
                     if version not in unfollowed:
                         self.logger.info(
-                            f"{os.path.basename(source)} changed since its "
-                            "reference was baked: baking it again."
+                            f"{os.path.basename(source)}, or the code that "
+                            "converts it, changed since its reference was made: "
+                            "converting it again."
                         )
                         baked = self._bake_for_reference(source)
                         if baked:
@@ -791,7 +706,7 @@ class ReferenceManager(
         try:
             return self.bake_scene(file_path, project=project)
         except Exception as e:  # noqa: BLE001 — reported; the reference is not made
-            cmds.warning(f"Could not bake {file_path} for a reference: {e}")
+            cmds.warning(f"Could not convert {file_path} for a reference: {e}")
             return None
 
     # What an unlink does with the imported reference's namespace.
@@ -1421,7 +1336,7 @@ class ReferenceManager(
                 scratch = _scratch_twins().create(file_path, baked)
             except OSError as e:
                 raise OSError(
-                    f"the working copy of its bake could not be written ({e})"
+                    f"its working copy could not be written ({e})"
                 ) from e
             file_path = scratch
 

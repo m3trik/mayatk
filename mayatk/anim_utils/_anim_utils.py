@@ -651,6 +651,7 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         stats: Optional[dict] = None,
         max_error: Optional[float] = None,
         on_delete: Optional[Callable[[str, List[float]], Any]] = None,
+        baked_only: bool = False,
     ) -> List[str]:
         """Reduce baked curves to their shape-defining keys and refit the tangents.
 
@@ -695,6 +696,9 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
             on_delete: ``on_delete(curve, frames)`` hears the frames of the
                 tweens removed, per curve -- what the shot system releases its
                 claims on.
+            baked_only: Reduce only the curves keyed on every frame (a
+                bake's samples: ``ptk.MathUtils.keyed_every_frame``); an
+                author's keys stay as they were set. Twin of blendertk's.
 
         Returns:
             The curves that were reduced.
@@ -707,7 +711,60 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
             stats=stats,
             max_error=max_error,
             on_delete=on_delete,
+            baked_only=baked_only,
         )
+
+    @classmethod
+    def thin_baked_keys(
+        cls,
+        objects: List[str],
+        level: str,
+        max_error: Dict[str, float],
+        logger: Any = None,
+    ) -> None:
+        """Thin the baked keys of *objects* at *level*, an :attr:`OPTIMIZE_LEVELS` key.
+
+        What an import does to the per-frame keys a file brings. Only a curve keyed
+        on every frame is a bake: an author's keys stay as they were set
+        (``baked_only``).
+
+        Parameters:
+            objects: The nodes whose curves are thinned (not their descendants).
+            level: The level; ``"extremes"`` holds each curve's shape within
+                *max_error*.
+            max_error: The largest deviation an ``"extremes"`` reduction may leave,
+                by curve type (``animCurveTL`` in centimeters, ``animCurveTA`` in
+                radians, ``animCurveTU`` a factor), whatever the scene's units.
+            logger: Told how many keys went.
+        """
+        import maya.api.OpenMaya as om
+        import maya.cmds as cmds
+
+        options = cls.resolve_optimize_level(level)
+        if options.get("value_tolerance", 0.0) >= 0:
+            cls.optimize_keys(objects, quiet=True, recursive=False, baked_only=True, **options)
+            return
+        shown = {  # a key's value is in the scene's units
+            "animCurveTL": om.MDistance(1.0, om.MDistance.kCentimeters).asUnits(om.MDistance.uiUnit()),
+            "animCurveTA": om.MAngle(1.0, om.MAngle.kRadians).asUnits(om.MAngle.uiUnit()),
+        }
+        curves = cls.objects_to_curves(objects)
+        before = int(cmds.keyframe(curves, query=True, keyframeCount=True) or 0) if curves else 0
+        for kind, error in max_error.items():
+            of_kind = cmds.ls(curves, type=kind) if curves else []
+            if of_kind:
+                bound = error * shown.get(kind, 1.0)
+                cls.reduce_to_extremes(
+                    of_kind,
+                    value_tolerance=bound,
+                    max_error=bound,
+                    recursive=False,
+                    quiet=True,
+                    baked_only=True,
+                )
+        if before and logger is not None:
+            after = int(cmds.keyframe(curves, query=True, keyframeCount=True) or 0)
+            logger.info(f"Reduced baked keys: {before} -> {after} on {len(curves)} curve(s).")
 
     @classmethod
     @CoreUtils.undoable
@@ -725,6 +782,7 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
         through_blends: bool = True,
         on_delete: Optional[Callable[[str, Optional[List[float]]], Any]] = None,
+        baked_only: bool = False,
     ) -> List[str]:
         """Optimize animation keys for the given objects by removing static curves,
         redundant flat keys, and simplifying curves.
@@ -758,6 +816,11 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
                 the keys every pass deleted, per curve; ``frames`` is ``None``
                 for a static curve deleted whole -- what the shot system
                 releases its claims on.
+            baked_only (bool): Touch only the curves keyed on every frame (a
+                bake's samples, its still frames dropped or not:
+                ``ptk.MathUtils.keyed_every_frame``); an author's keys stay as
+                they were set, a held or flat curve included -- what an import
+                thins after a bake. Twin of blendertk's.
 
         Tangents: surviving keys of any curve that lost keys are frozen from
         ``auto`` to ``fixed`` (FBX reinterprets ``auto`` on sparse curves).  A
@@ -780,6 +843,7 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
             progress_callback=progress_callback,
             through_blends=through_blends,
             on_delete=on_delete,
+            baked_only=baked_only,
         )
 
     @staticmethod
@@ -881,6 +945,28 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
             is the node name, ``label`` the plug it drives.
         """
         return AnimUtils._get_key_curves(curves=curves)
+
+    @staticmethod
+    def set_key_curves(curves: Dict[str, "ptk.KeyCurve"]) -> List[str]:
+        """Make each host-free :class:`pythontk.KeyCurve` the whole of its
+        animation curve (the writing half of :meth:`get_key_curves`).
+
+        Each key at its time and value, its handles as fixed tangents of the
+        same direction (and, on a curve whose handles do not all sit a third
+        of their span out, the same length: a weighted curve); ``linear``
+        spans take linear tangents and ``step`` / ``stepnext`` ones those
+        out-tangents. Keys the curve does not have are removed, broken and
+        infinity are the curve's.
+
+        Parameters:
+            curves: ``{animCurve: KeyCurve}``, the curve in the scene's frames
+                and display units (degrees for a rotation).
+
+        Returns:
+            The animation curves left as they were: their curve has no key,
+            or a span drawn through samples (an eased one from Blender).
+        """
+        return AnimUtils._set_key_curves(curves=curves)
 
     @staticmethod
     def get_keyframe_times(

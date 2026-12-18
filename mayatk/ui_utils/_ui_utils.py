@@ -723,7 +723,7 @@ class UiUtils:
             return False
 
         if action == "select":
-            cmds.select(nodes, replace=True)
+            cmds.select(nodes, replace=True, noExpand=True)  # a set, not its members
         elif action == "reveal":
             UiUtils.reveal_in_outliner(nodes)
         else:

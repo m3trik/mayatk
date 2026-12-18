@@ -159,6 +159,20 @@ class TestLogLinks(MayaTkTestCase):
         self.assertEqual(sorted(cmds.ls(selection=True, long=True)), sorted([a, b]))
         self.assertIn("|gone", logger.warning.call_args.args[0])
 
+    def test_a_select_link_to_a_set_selects_the_set(self):
+        """Regression (2026-12-15): a shading group's link selected the faces
+        it holds, not the node the link names."""
+        import pythontk as ptk
+        from qtpy import QtCore
+
+        cube = cmds.polyCube(name="linkC")[0]
+        sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name="linkSG")
+        cmds.sets(f"{cube}.f[0:2]", edit=True, forceElement=sg)
+        link = ptk.LoggingMixin.log_link("linkSG", "select", node=sg)
+        href = link.split('href="', 1)[1].split('"', 1)[0].replace("&amp;", "&")
+        self.assertTrue(mtk.UiUtils.dispatch_log_link(QtCore.QUrl(href)))
+        self.assertEqual(cmds.ls(selection=True), [sg])
+
 
 class TestToolRegistry(MayaTkTestCase):
     """UiUtils.get_tool_types / set_tool / current_tool -- the mirror of

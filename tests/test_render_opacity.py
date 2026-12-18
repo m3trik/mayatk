@@ -1413,6 +1413,22 @@ class TestChannelTableJoin(unittest.TestCase):
             for leaf in "RGB":
                 self.assertIn(f"{attr}{leaf}", HIGHLIGHT.attrs)
 
+    def test_a_saved_scene_is_read_for_every_channel(self):
+        """A scene's text is read with no Maya (``ptk.MaReading``), by a list of its own: a
+        channel it does not name crosses to Blender only where it is keyed."""
+        from mayatk.mat_utils.render_opacity.channels import CHANNELS
+
+        node = cmds.createNode("transform", name="lamp")
+        wanted = sorted(attr for spec in CHANNELS.values() for attr in spec.attrs)
+        for attr in wanted:
+            cmds.addAttr(node, longName=attr, attributeType="double", keyable=True, defaultValue=0.25)
+        with ptk.TempArtifacts("mtk_render_channels", policy="scoped") as temp:
+            path = temp.path(extension=".ma").replace("\\", "/")
+            cmds.file(rename=path)
+            cmds.file(save=True, type="mayaAscii", force=True)
+            shots = ptk.MaReading(path).manifest()[ptk.HandoffManifest.SHOTS]
+        self.assertEqual(sorted(shots[ptk.ShotTransfer.CHANNELS_KEY]["lamp"]), wanted)
+
     def test_a_name_or_a_spec_resolves_to_its_spec(self):
         """``ChannelSpec.resolve``, the one door every engine method takes its
         channel through (was the module-level ``spec_for``)."""

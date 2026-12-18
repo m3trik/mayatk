@@ -472,6 +472,7 @@ class _CurveOptimizeInternal:
         stats,
         max_error,
         on_delete=None,
+        baked_only=False,
     ):
         """Body of :meth:`AnimUtils.reduce_to_extremes`."""
         import maya.api.OpenMaya as om2
@@ -482,6 +483,8 @@ class _CurveOptimizeInternal:
         curves = cls.objects_to_curves(
             cls._resolve_keyed_objects(objects), recursive=recursive
         )
+        if baked_only:
+            curves = cls._baked_curves(curves)
 
         step_types = {"step", "stepnext"}
         reduced: List[str] = []
@@ -623,6 +626,25 @@ class _CurveOptimizeInternal:
             )
         return reduced
 
+    #: The curves a frame drives: only these can be a bake's samples.
+    _TIME_CURVE_TYPES = ("animCurveTL", "animCurveTA", "animCurveTU", "animCurveTT")
+
+    @classmethod
+    def _baked_curves(cls, curves: Sequence[str]) -> List[str]:
+        """The curves of *curves* keyed on every frame, a bake's samples
+        (``ptk.MathUtils.keyed_every_frame``), in their order: what a
+        ``baked_only`` pass touches."""
+        timed = set(cmds.ls(list(curves), type=cls._TIME_CURVE_TYPES) or []) if curves else set()
+        out = []
+        for curve in curves:
+            if curve not in timed:
+                continue
+            times = cmds.keyframe(curve, query=True, timeChange=True) or []
+            values = cmds.keyframe(curve, query=True, valueChange=True) or []
+            if ptk.MathUtils.keyed_every_frame(times, values):
+                out.append(curve)
+        return out
+
     @classmethod
     def _optimize_keys(
         cls,
@@ -637,6 +659,7 @@ class _CurveOptimizeInternal:
         progress_callback,
         through_blends,
         on_delete=None,
+        baked_only=False,
     ):
         """Body of :meth:`AnimUtils.optimize_keys`."""
         # Guard: Maya's lazy initialization (triggered on first use)
@@ -666,6 +689,8 @@ class _CurveOptimizeInternal:
         anim_curves = cls.objects_to_curves(
             targets, recursive=recursive, through_blends=through_blends
         )
+        if baked_only:
+            anim_curves = cls._baked_curves(anim_curves)
 
         curves_before_count = len(anim_curves)
         # For ``stats`` alone, so counted only when asked for -- and off the

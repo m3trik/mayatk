@@ -1507,6 +1507,7 @@ class TestEditUtils(MayaTkTestCase):
             {"target": 50, "unit": "vertices"},
             {"target": 2, "unit": "triangles"},
             {"deviation": 0},
+            {"symmetry": "w"},
         ):
             with self.subTest(wrong=wrong), self.assertRaises(ValueError):
                 EditUtils.decimate([sphere], **wrong)
@@ -1531,6 +1532,112 @@ class TestEditUtils(MayaTkTestCase):
         self.assertEqual(self._triangles(cube), 12)
         self.assertEqual(len(said), 1)
         self.assertIn("its 12 triangles are no more than the 500 asked", said[0])
+
+    # ---- a symmetry about an object axis ---------------------------------------
+
+    @staticmethod
+    def _points(mesh):
+        selection = om.MSelectionList()
+        selection.add(mesh)
+        return om.MFnMesh(selection.getDagPath(0)), selection
+
+    @classmethod
+    def _mirrored_mesh(cls, axis: int, seed: int = 1) -> str:
+        """A 24 x 24 sphere whose every point is moved at random, each move
+        mirrored across the plane normal to *axis* (0, 1, 2): a mesh
+        symmetric about that object axis alone, whose reduction stays
+        symmetric only when it is asked to. Its poles lie on the next axis:
+        about its pole axis, Maya reduces a sphere's rings evenly unasked."""
+        import random
+
+        poles = [0, 0, 0]
+        poles[(axis + 1) % 3] = 1
+        sphere = cmds.polySphere(subdivisionsX=24, subdivisionsY=24, axis=poles, ch=False)[0]
+        mesh, _selection = cls._points(sphere)
+        points = [(p.x, p.y, p.z) for p in mesh.getPoints(om.MSpace.kObject)]
+        index = {tuple(round(c, 4) for c in p): i for i, p in enumerate(points)}
+        rng = random.Random(seed)
+        moved = list(points)
+        for i, point in enumerate(points):
+            if point[axis] < -1e-5:
+                continue  # moved as its twin's mirror
+            step = [rng.uniform(-0.12, 0.12) for _ in range(3)]
+            if abs(point[axis]) <= 1e-5:
+                step[axis] = 0.0  # on the plane: stays on it
+            moved[i] = tuple(c + s for c, s in zip(point, step))
+            if point[axis] > 1e-5:
+                twin = list(point)
+                twin[axis] = -twin[axis]
+                step[axis] = -step[axis]
+                moved[index[tuple(round(c, 4) for c in twin)]] = tuple(c + s for c, s in zip(twin, step))
+        mesh.setPoints([om.MPoint(*p) for p in moved], om.MSpace.kObject)
+        return sphere
+
+    @classmethod
+    def _mirrored_share(cls, mesh: str, axis: int, tolerance: float = 0.01) -> float:
+        """The share of *mesh*'s points (object space) with a point at their
+        mirror across the plane normal to *axis*."""
+        fn, _selection = cls._points(mesh)
+        points = [(p.x, p.y, p.z) for p in fn.getPoints(om.MSpace.kObject)]
+        cell = lambda p: tuple(round(c / tolerance) for c in p)
+        cells = {cell(p) for p in points}
+        near = [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+
+        def mirrored(point):
+            twin = list(point)
+            twin[axis] = -twin[axis]
+            at = cell(twin)
+            return any(tuple(a + b for a, b in zip(at, step)) in cells for step in near)
+
+        return sum(mirrored(p) for p in points) / len(points)
+
+    def test_decimate_holds_a_symmetry_about_each_object_axis(self):
+        """Each axis is the object's own: a mesh symmetric about one object
+        axis stays so when it is turned and moved in the world, quads kept
+        or not. Maya's quad mode ignores a symmetry, so quads are kept just
+        under it when one is asked."""
+        for axis, name in enumerate("xyz"):
+            for quads in (True, False):
+                with self.subTest(axis=name, preserve_quads=quads):
+                    held, loose = self._mirrored_mesh(axis), self._mirrored_mesh(axis)
+                    for mesh in (held, loose):
+                        cmds.xform(mesh, rotation=(10, 20, 30), translation=(3, 2, 1), worldSpace=True)
+                    EditUtils.decimate([held], target=40.0, symmetry=name, preserve_quads=quads)
+                    EditUtils.decimate([loose], target=40.0, preserve_quads=quads)
+                    share = self._mirrored_share(held, axis)
+                    self.assertGreater(share, 0.93)
+                    self.assertGreater(share, self._mirrored_share(loose, axis))
+                    cmds.delete(held, loose)
+
+    def test_decimate_symmetry_is_a_plane_through_the_object_origin(self):
+        """Maya's reducer is given the plane (its Plane mode), never left to
+        find one (Automatic); with quads kept, just under its quad mode."""
+        for symmetry, mode, plane, quads in (
+            ("y", 2, [0.0, 1.0, 0.0, 0.0], 0.99),
+            ("Z", 2, [0.0, 0.0, 1.0, 0.0], 0.99),
+            (None, 0, None, 1.0),
+        ):
+            with self.subTest(symmetry=symmetry):
+                sphere = cmds.polySphere(subdivisionsX=20, subdivisionsY=20, ch=False)[0]
+                EditUtils.decimate([sphere], target=50.0, symmetry=symmetry, delete_history=False)
+                (node,) = cmds.ls(cmds.listHistory(sphere), type="polyReduce")
+                self.assertEqual(cmds.getAttr(f"{node}.useVirtualSymmetry"), mode)
+                if plane:
+                    self.assertEqual([cmds.getAttr(f"{node}.symmetryPlane{c}") for c in "XYZW"], plane)
+                self.assertAlmostEqual(cmds.getAttr(f"{node}.keepQuadsWeight"), quads, places=5)
+                cmds.delete(sphere)
+
+    def test_decimate_symmetry_true_is_the_former_switch_about_x(self):
+        import warnings
+
+        sphere = cmds.polySphere(subdivisionsX=20, subdivisionsY=20, ch=False)[0]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            EditUtils.decimate([sphere], target=50.0, symmetry=True, delete_history=False)
+        (node,) = cmds.ls(cmds.listHistory(sphere), type="polyReduce")
+        self.assertEqual(cmds.getAttr(f"{node}.useVirtualSymmetry"), 2)
+        self.assertEqual(cmds.getAttr(f"{node}.symmetryPlaneX"), 1.0)
+        self.assertTrue(any("symmetry" in str(w.message) for w in caught), [str(w.message) for w in caught])
 
     def test_dissolve_coplanar_strips_flat_regions_losslessly(self):
         # A subdivided cube is all coplanar quads per side + 90 deg cube edges:
