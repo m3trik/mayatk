@@ -1,13 +1,15 @@
 # !/usr/bin/python
 # coding=utf-8
+import os
 from pathlib import Path
-from typing import Union, Optional, Dict, List, Any
+from typing import Any, ClassVar, Dict, List, Optional, Tuple, Union
 import pythontk as ptk
 try:
     import maya.cmds as cmds
 except Exception:
     cmds = None
 
+from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.env_utils.fbx_utils import FbxUtils
 
 
@@ -296,6 +298,41 @@ class MayaImporter:
             self.logger.error(f"Failed to import Maya file for analysis: {e}")
             return None
 
+class BlenderImporter(MayaImporter):
+    """Handles Blender scenes (``.blend``): each is converted to a ``.ma``, as the Reference
+    Manager converts one, and that is imported."""
+
+    #: ``{(the file, its time, its size): its .ma}``: converted once for as long as the file
+    #: stays as it is, so a compare and the pull after it share one.
+    _converted: ClassVar[Dict[Tuple[str, int, int], str]] = {}
+
+    def is_supported_file(self, file_path: Union[str, Path]) -> bool:
+        """Check if the file is a Blender scene."""
+        return Path(file_path).suffix.lower() == ".blend"
+
+    def import_with_namespace(self, source_file: Path, *args, **kwargs) -> Optional[Dict]:
+        """Convert *source_file* (a dry run does not) and import it, as :class:`MayaImporter`."""
+        source = source_file if self.dry_run else self._as_maya(source_file)
+        return super().import_with_namespace(source, *args, **kwargs)
+
+    def import_for_analysis(self, source_file: Path, namespace: str) -> Optional[List[Any]]:
+        """Convert *source_file* and import it for analysis, as :class:`MayaImporter`."""
+        return super().import_for_analysis(self._as_maya(source_file), namespace)
+
+    def _as_maya(self, source_file: Path) -> Path:
+        """The ``.ma`` of the ``.blend`` at *source_file*. Raises what the conversion raises."""
+        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
+
+        stat = source_file.stat()
+        key = (str(source_file.resolve()), stat.st_mtime_ns, stat.st_size)
+        made = self._converted.get(key)
+        if not (made and os.path.isfile(made)):
+            self.logger.info(f"Converting {source_file.name} to a Maya scene")
+            made = ptk.TempArtifacts("mtk_hier_ref").path(extension=".ma")  # swept by age
+            BlenderSceneImport().convert_file(str(source_file), made)
+            self._converted[key] = made
+        return Path(made)
+
 
 class CameraTracker(ptk.LoggingMixin):
     """Tracks cameras before and after import operations for proper cleanup."""
@@ -468,6 +505,7 @@ class NamespaceSandbox(ptk.LoggingMixin, _NamespaceSandboxInternal):
     Uses specialized importers for different file types:
     - MayaImporter: Handles .ma/.mb files
     - FBXImporter: Handles .fbx files
+    - BlenderImporter: Handles .blend files
     """
 
     # Constants
@@ -489,6 +527,7 @@ class NamespaceSandbox(ptk.LoggingMixin, _NamespaceSandboxInternal):
         # Initialize specialized importers
         self._maya_importer = MayaImporter(self.logger, dry_run)
         self._fbx_importer = FBXImporter(self.logger, dry_run)
+        self._blender_importer = BlenderImporter(self.logger, dry_run)
 
     # =============================================================================
     # PUBLIC API METHODS
@@ -505,6 +544,7 @@ class NamespaceSandbox(ptk.LoggingMixin, _NamespaceSandboxInternal):
         Automatically detects file type and uses appropriate importer:
         - .ma/.mb files → MayaImporter
         - .fbx files → FBXImporter
+        - .blend files → BlenderImporter
 
         Returns:
             Dictionary with namespace and imported transform nodes if successful, None otherwise
@@ -613,22 +653,18 @@ class NamespaceSandbox(ptk.LoggingMixin, _NamespaceSandboxInternal):
 
     def _get_importer_for_file(self, file_path: Union[str, Path]):
         """Get the appropriate importer for the given file type."""
-        if self._fbx_importer.is_supported_file(file_path):
-            return self._fbx_importer
-        elif self._maya_importer.is_supported_file(file_path):
-            return self._maya_importer
-        else:
-            return None
+        importers = (self._fbx_importer, self._maya_importer, self._blender_importer)
+        return next((one for one in importers if one.is_supported_file(file_path)), None)
 
     @classmethod
     def get_supported_formats(cls) -> List[str]:
-        """Extensions (``.ma``, ``.mb``, ``.fbx``) the importers accept.
+        """Extensions (``.ma``, ``.mb``, ``.fbx``, ``.blend``) the importers accept.
 
         The one place a UI should ask before offering a file: the hierarchy-sync
         reference browser builds its dialog filter from this list, so a format
         added here shows up there without a second, drifting copy.
         """
-        return [".ma", ".mb", ".fbx"]
+        return [".ma", ".mb", ".fbx", ".blend"]
 
     def _track_namespace(self, namespace: str) -> None:
         """Track a namespace for cleanup."""
@@ -1054,12 +1090,9 @@ class NamespaceSandbox(ptk.LoggingMixin, _NamespaceSandboxInternal):
                 return temp_file
 
             cmds.select(objects_to_export)
-            cmds.file(
-                str(temp_file),
-                exportSelected=True,
-                type="mayaAscii",
-                force=True,
-            )
+            # Its history, channels and shaders carried as a fresh session's
+            # export carries them, never as the session's last one left them.
+            CoreUtils.export_selected(str(temp_file), "mayaAscii")
 
             self.logger.info(
                 f"Exported {len(objects_to_export)} objects to temporary file"

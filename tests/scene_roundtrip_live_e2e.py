@@ -113,7 +113,7 @@ SRC, DST = sys.argv[sys.argv.index("--") + 1:][:2]
 from blendertk import MayaSceneImport
 try:
     got = MayaSceneImport(log_level="INFO").bake_scene(
-        SRC, via=__VIA__, use_cache=False, project=__PROJECT__
+        SRC, use_cache=False, project=__PROJECT__
     )
     shutil.copy2(got, DST)
     print("===HOP OK===", flush=True)
@@ -141,7 +141,7 @@ ptk.Workspace.create(_project)
 cmds.workspace(_project, openWorkspace=True)
 try:
     got = BlenderSceneImport(log_level="INFO").bake_scene(
-        SRC, via=__VIA__, use_cache=False, project=__PROJECT__
+        SRC, use_cache=False, project=__PROJECT__
     )
     shutil.copy2(got, DST)
     print("===HOP OK===", flush=True)
@@ -260,11 +260,10 @@ _CENSUS_MA = (
 import maya.standalone
 maya.standalone.initialize(name="python")
 import maya.cmds as cmds
-from mayatk.env_utils.blender_bridge._scene_import import (
-    BlenderSceneImport as _BSI,
-    _IMPORT_UTILITY_NODE_TYPES as _UTILITY_TYPES,
-)
-_is_wired = _BSI._is_wired
+from mayatk.env_utils.fbx_utils import FbxUtils as _FbxReader
+from mayatk.node_utils._node_utils import NodeUtils as _NodeUtils
+_UTILITY_TYPES = _FbxReader._IMPORT_UTILITY_NODE_TYPES
+_is_wired = _NodeUtils.drives
 SRC, OUT = sys.argv[1], sys.argv[2]
 cmds.file(SRC, open=True, force=True, ignoreVersion=True, prompt=False)
 meshes = cmds.ls(type="mesh", long=True, noIntermediate=True) or []
@@ -680,10 +679,10 @@ def _misplaced(source, got):
     return sorted(off, reverse=True)
 
 
-def _write(text, work, name, via="fbx"):
+def _write(text, work, name):
     """Render a child script into *work*, substituting the tokens it declares.
 
-    ``__ROOTS__``, ``__VIA__`` and ``__PROJECT__``, by textual replacement rather
+    ``__ROOTS__`` and ``__PROJECT__``, by textual replacement rather
     than ``format``: these scripts are full of ``{}`` dict literals (see the module
     note above). A bake is a project file, never a temp one, so each run is its own
     project: ``<work>/project``, which holds every hop's bake and goes with the run.
@@ -694,7 +693,6 @@ def _write(text, work, name, via="fbx"):
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(
             text.replace("__ROOTS__", repr(_ROOTS))
-            .replace("__VIA__", repr(via))
             .replace("__PROJECT__", repr(project))
         )
     return path
@@ -756,14 +754,6 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--scene", help="A .ma/.mb to round-trip (default: generated)")
     parser.add_argument("--hops", type=int, default=4)
-    parser.add_argument(
-        "--via",
-        choices=("fbx", "usd"),
-        default="fbx",
-        help="The carrier BOTH legs use. The routes are independent engines with "
-        "their own manifest sections, so a fixed point on one says nothing about "
-        "the other.",
-    )
     parser.add_argument("--keep", action="store_true", help="Keep the artifacts")
     parser.add_argument("--timeout", type=float, default=3600.0, help="Per hop")
     opts = parser.parse_args(argv)
@@ -775,8 +765,8 @@ def main(argv=None):
     ok, src_census, censuses = True, {}, {}
     try:
         scripts = {
-            "to_blend": _write(_HOP_TO_BLEND, work, "_hop_to_blend.py", opts.via),
-            "to_ma": _write(_HOP_TO_MA, work, "_hop_to_ma.py", opts.via),
+            "to_blend": _write(_HOP_TO_BLEND, work, "_hop_to_blend.py"),
+            "to_ma": _write(_HOP_TO_MA, work, "_hop_to_ma.py"),
             "census_blend": _write(_CENSUS_BLEND, work, "_census_blend.py"),
             "census_ma": _write(_CENSUS_MA, work, "_census_ma.py"),
             "fixture": _write(_FIXTURE, work, "_fixture.py"),
@@ -908,8 +898,8 @@ def main(argv=None):
                     _whole(got["clock"]) == _whole(src_census["clock"]),
                     f"{got['clock'][:2]} vs source {src_census['clock'][:2]}",
                 )
-        # The first hop is lossy by design, but never of a mesh's skin: both carriers
-        # hold a skeleton and its weights whatever the rig mode drops around them.
+        # The first hop is lossy by design, but never of a mesh's skin: an FBX
+        # holds a skeleton and its weights whatever the rig mode drops around them.
         if src_census and censuses.get(2):
             ok &= check(
                 "hop 2: every skinned mesh of the source is still skinned",
@@ -957,10 +947,7 @@ def main(argv=None):
         lines.append(traceback.format_exc())
         ok = False
     finally:
-        # The carrier is half of what a result means: the routes are independent
-        # engines with their own manifest sections, so a report that does not name
-        # the one it measured is a report about nothing in particular.
-        lines.append(f"     carrier: {opts.via}, {opts.hops} hop(s)")
+        lines.append(f"     {opts.hops} hop(s)")
         counts = [f"hop {n}: {censuses[n].get('anim_curves')}" for n in sorted(censuses) if n % 2 == 0 and censuses[n]]
         lines.append(f"     curves: source {(src_census or {}).get('anim_curves')}, {', '.join(counts)}")
         if opts.keep:

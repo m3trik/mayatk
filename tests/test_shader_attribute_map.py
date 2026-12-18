@@ -12,15 +12,13 @@ import unittest
 
 import maya.cmds as cmds
 
-from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap, ShaderAttrs
+from mayatk.mat_utils.shader_attribute_map import ShaderAttributeMap
 
 from base_test import MayaTkTestCase, QuickTestCase
 
 
 class TestLogicalChannels(QuickTestCase):
     def test_returns_the_core_channels_then_the_openpbr_lobes(self):
-        from mayatk.mat_utils.shader_attribute_map import LOBE_CHANNELS
-
         channels = ShaderAttributeMap.logical_channels()
         self.assertEqual(
             channels[:8],
@@ -35,31 +33,25 @@ class TestLogicalChannels(QuickTestCase):
                 "ambientOcclusion",
             ),
         )
-        self.assertEqual(channels[8:], LOBE_CHANNELS)
+        self.assertEqual(channels[8:], ShaderAttributeMap.LOBE_CHANNELS)
 
     def test_the_lobes_are_the_shared_vocabulary(self):
         """Every lobe channel is one pythontk names, so a map type wires the same
         input here as on blendertk's Principled table."""
         import pythontk as ptk
 
-        from mayatk.mat_utils.shader_attribute_map import LOBE_CHANNELS
-
         shared = set(ptk.MapRegistry.LOBE_TYPE_CHANNELS.values()) - {"specular"}
-        self.assertEqual(set(LOBE_CHANNELS), shared)
+        self.assertEqual(set(ShaderAttributeMap.LOBE_CHANNELS), shared)
 
     def test_openpbr_declares_every_lobe(self):
-        from mayatk.mat_utils.shader_attribute_map import LOBE_CHANNELS
-
-        for channel in LOBE_CHANNELS:
+        for channel in ShaderAttributeMap.LOBE_CHANNELS:
             self.assertIsNotNone(
                 ShaderAttributeMap.get_attr("openPBRSurface", channel), channel
             )
 
     def test_the_classic_shaders_declare_no_lobe(self):
-        from mayatk.mat_utils.shader_attribute_map import LOBE_CHANNELS
-
         for shader_type in ("lambert", "blinn", "phong", "StingrayPBS"):
-            for channel in LOBE_CHANNELS:
+            for channel in ShaderAttributeMap.LOBE_CHANNELS:
                 self.assertIsNone(
                     ShaderAttributeMap.get_attr(shader_type, channel),
                     f"{shader_type}.{channel}",
@@ -155,7 +147,7 @@ class TestAddShaderType(QuickTestCase):
         ShaderAttributeMap.SHADER_ATTRS.pop("__test_shader__", None)
 
     def test_add_then_get_attr_works(self):
-        attrs = ShaderAttrs(
+        attrs = ShaderAttributeMap.Attrs(
             baseColor=("my_base", "outColor"),
             emission=None,
             specular=None,

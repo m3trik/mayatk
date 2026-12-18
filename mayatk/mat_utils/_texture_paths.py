@@ -91,12 +91,6 @@ class _TexturePathsInternal:
     #: glob)``: the one table, :attr:`pythontk.TiledPath.TOKENS` (the
     #: vocabulary both DCC packages and ``ptk.MapFactory`` read). Kept under
     #: this name for the callers below.
-    #:
-    #: ONE sanctioned copy of these globs exists, in the blender_bridge worker
-    #: templates (``_import_scene.py`` / ``_import_scene_usd.py``
-    #: ``_TILE_TOKENS``): those exec inside Blender against whatever pythontk
-    #: it has installed. They carry ``<UDIM>``/``<UVTILE>`` only, and the
-    #: values agree with this table -- change one, check the other.
     _PATH_TOKENS: Dict[str, Tuple[Optional[str], str]] = ptk.TiledPath.TOKENS
 
     _PATH_TOKEN_RE = ptk.TiledPath.TOKEN_RE
@@ -452,14 +446,14 @@ class _TexturePathsInternal:
     @staticmethod
     def _is_bundled_texture(path):
         """Body of :meth:`MatUtils.is_bundled_texture`."""
-        install = EnvUtils.get_env_info("install_path")
-        if not (install and path):
+        if not path:
             return False
         try:
+            install = EnvUtils.get_env_info("install_path")
             return os.path.normcase(os.path.abspath(path)).startswith(
                 os.path.normcase(os.path.abspath(install)) + os.sep
             )
-        except (TypeError, ValueError):  # unresolvable path — not ours to claim
+        except (TypeError, ValueError):  # no install known, or an unresolvable path: not ours to claim
             return False
 
     @classmethod

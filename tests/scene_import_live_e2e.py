@@ -132,11 +132,9 @@ missing.name = "e2e_missing"
 missing.data.materials.append(mat_gone)
 
 # e2e_linked_*: Blender LINKED DUPLICATES (objects sharing one mesh datablock).
-# The USD export is flat, so without the sidecar rebuild these land in Maya as
-# N independent shapes -- the FBX route preserves sharing natively, so USD has
-# to match it to be a usable alternative (production-blocking; reported
-# 2026-08-02 in the mirror direction). Every other trap here is single-object
-# and cannot catch it.
+# They must land in Maya as instances of ONE shape (production-blocking;
+# reported 2026-08-02 in the mirror direction). Every other trap here is
+# single-object and cannot catch it.
 bpy.ops.mesh.primitive_cube_add(location=(0, 4, 0))
 linked_base = bpy.context.active_object
 linked_base.name = "e2e_linked_base"
@@ -211,12 +209,11 @@ try:
     eng.logger.addHandler(_Capture())
 
     t0 = time.time()
-    # via="fbx": this leg pins the FBX-route traps (manifest rebuild via the
-    # GameShader engine) -- this is the default route. USD has its own leg below.
+    # The traps of the manifest rebuild via the GameShader engine.
     # shader_type is pinned to standard_surface: the checks below read its plugs,
     # and the engine default (stingray) builds real StingrayPBS wherever shaderFX
     # loads -- which mayapy does here.
-    imported = eng.import_scene(blend, via="fbx", shader_type="standard_surface")
+    imported = eng.import_scene(blend, shader_type="standard_surface")
     first_duration = time.time() - t0
 
     def find(prefix, nodes):
@@ -349,7 +346,7 @@ try:
     cmds.file(new=True, force=True)
     records.clear()
     t0 = time.time()
-    eng.import_scene(blend, via="fbx", shader_type="standard_surface")
+    eng.import_scene(blend, shader_type="standard_surface")
     second_duration = time.time() - t0
     # A cache MISS logs "Converting ..." through eng.logger; a hit converts
     # nothing. (The old pin on pythontk's "Cache hit" message broke when that
@@ -365,112 +362,11 @@ try:
         f"first={first_duration:.1f}s second={second_duration:.1f}s",
     )
 
-    # ---- via="usd" route: the SAME .blend through the USD intermediate ------
-    # A/B against the FBX legs above. The native UsdPreviewSurface import is
-    # the baseline; the FBX route's texture manifest rides the USD too and is
-    # replayed on top, so the UNLINKED/packed images (norm_a / ms_a) that the
-    # USD exporter cannot express must arrive exactly as on the FBX legs
-    # (the 2026-08-22 fix: a production pull landed every material with
-    # normal=None, and packed maps were the documented "route trade-off").
-    def descendant_sgs(prefix, nodes):
-        """Shading engines bound anywhere under *prefix* (any nesting depth)."""
-        tfs = find(prefix, nodes)
-        if not tfs:
-            return set()
-        shapes = (
-            cmds.listRelatives(tfs[0], allDescendents=True, fullPath=True, type="mesh")
-            or []
-        )
-        return {
-            sg
-            for shape in shapes
-            for sg in (cmds.listConnections(shape, type="shadingEngine") or [])
-        }
-
-    def sg_history_file(prefix, nodes, tex_suffix):
-        """True when *prefix*'s shading network reads a file ending *tex_suffix*."""
-        for sg in descendant_sgs(prefix, nodes):
-            for node in cmds.listHistory(sg) or []:
-                if cmds.nodeType(node) == "file":
-                    path = cmds.getAttr(f"{node}.fileTextureName") or ""
-                    if path.replace("\\", "/").endswith(tex_suffix):
-                        return True
-        return False
-
-    cmds.file(new=True, force=True)
-    records.clear()
-    imported_usd = eng.import_scene(
-        blend, via="usd", use_cache=False, shader_type="standard_surface"
-    )
-    check(
-        "USD route: all four objects imported",
-        all(
-            find(p, imported_usd)
-            for p in ("e2e_cube", "e2e_sphere", "e2e_cone", "e2e_missing")
-        ),
-        imported_usd,
-    )
-    check(
-        "USD route: shared Base_Color arrives",
-        sg_history_file("e2e_sphere", imported_usd, "e2e_shared_Base_Color.png"),
-    )
-    check(
-        "USD route: matA Base_Color arrives",
-        sg_history_file("e2e_cube", imported_usd, "e2e_matA_Base_Color.png"),
-    )
-    # The manifest replay: what USD cannot carry arrives like on the FBX legs.
-    mat_a_u = [
-        n for n in cmds.ls(type="standardSurface") or [] if n.startswith("e2e_matA_001")
-    ]
-    check(
-        "USD route: dotted-name material rebuilt as standardSurface",
-        len(mat_a_u) == 1,
-        mat_a_u,
-    )
-    if mat_a_u:
-        metal_u = (
-            cmds.listConnections(
-                f"{mat_a_u[0]}.metalness", source=True, destination=False
-            )
-            or []
-        )
-        rough_u = (
-            cmds.listConnections(
-                f"{mat_a_u[0]}.specularRoughness", source=True, destination=False
-            )
-            or []
-        )
-        check(
-            "USD route: packed Metallic_Smoothness wired (manifest replay)",
-            bool(metal_u) and bool(rough_u),
-            f"metal={metal_u} rough={rough_u}",
-        )
-        normal_u = (
-            cmds.listConnections(
-                f"{mat_a_u[0]}.normalCamera", source=True, destination=False
-            )
-            or []
-        )
-        check(
-            "USD route: matA normal chain connected (manifest replay)",
-            bool(normal_u),
-            normal_u,
-        )
-    check(
-        "USD route: no usdPreviewSurface shader survives the import",
-        not cmds.ls(type="usdPreviewSurface"),
-        cmds.ls(type="usdPreviewSurface"),
-    )
-    cube_u_sgs = descendant_sgs("e2e_cube", imported_usd)
-    check(
-        "USD route: two-material cube keeps both bindings (GeomSubsets)",
-        len(cube_u_sgs) >= 2,
-        cube_u_sgs,
-    )
-
     # --- instancing regression (mirror of the 2026-08-02 report) --------------
     # Blender linked duplicates must arrive as real Maya instances: ONE shape
-    # carried by several transforms. A flat USD alone would give N shapes.
+    # carried by several transforms.
+    cmds.file(new=True, force=True)
+    eng.import_scene(blend, shader_type="standard_surface")
     linked_tfs = [
         t
         for t in (cmds.ls(type="transform", long=True) or [])
@@ -484,12 +380,12 @@ try:
             # key on the node name so the set collapses for real instances.
             linked_shapes.add(s.rsplit("|", 1)[-1])
     check(
-        "USD route: all three linked duplicates imported",
+        "all three linked duplicates imported",
         len(linked_tfs) == 3,
         f"{sorted(t.rsplit('|', 1)[-1] for t in linked_tfs)}",
     )
     check(
-        "USD route: linked duplicates share ONE shape (real Maya instances)",
+        "linked duplicates share ONE shape (real Maya instances)",
         len(linked_tfs) == 3 and len(linked_shapes) == 1,
         f"transforms={len(linked_tfs)} shapes={sorted(linked_shapes)}",
     )
@@ -500,7 +396,7 @@ try:
         if len(cmds.listRelatives(s, allParents=True) or []) > 1
     ]
     check(
-        "USD route: the shared shape is multi-parented (instObjGroups path)",
+        "the shared shape is multi-parented (instObjGroups path)",
         bool(multi_parented),
         f"{multi_parented}",
     )

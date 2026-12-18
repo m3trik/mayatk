@@ -30,6 +30,24 @@ logger = logging.getLogger(__name__)
 class _EditUtilsInternal(object):
     """Internal helpers for EditUtils."""
 
+    #: The quad weight Maya's reducer keeps quads at when a symmetry is
+    #: asked. At 1.0 it runs its quad mode, which ignores a symmetry (its
+    #: Attribute Editor disables Symmetry there); 0.99 is as strong a bias
+    #: toward quads as still reduces symmetrically (measured on Maya 2025:
+    #: 0.9999 is quad mode again, and 0.999 comes out as 0.99 does).
+    _QUADS_WITH_SYMMETRY = 0.99
+
+    #: ``decimate``'s former symmetry switch: an object axis now.
+    _former_symmetry = staticmethod(
+        ptk.Deprecation.values(
+            {True: "x", False: None},
+            what="EditUtils.decimate symmetry",
+            remove_in="0.42.0",
+            since="2026-12-14",
+            reason="A symmetry is the object axis it is held about: 'x', 'y', 'z' or None.",
+        )
+    )
+
     @staticmethod
     def _reduce_triangles(mesh: str, count: int, keep: Dict[str, bool], history: bool) -> None:
         """*mesh* reduced in place to about *count* triangles, as triangles:
@@ -65,15 +83,20 @@ class _EditUtilsInternal(object):
 
     @staticmethod
     def _reduce_quads(
-        mesh, keep: Dict[str, bool], history: bool, symmetry: bool, tolerance: float, **amount
+        mesh, keep: Dict[str, bool], history: bool, symmetry: Optional[str], tolerance: float, **amount
     ) -> None:
         """*mesh* (a transform, or faces of one) reduced in place by Maya's
-        own reducer (``polyReduce`` version 1), which keeps quads, a
-        symmetry and a face region's border: to *amount*, a
-        ``triangleCount`` for a whole mesh or a ``percentage`` removed for
-        faces."""
+        own reducer (``polyReduce`` version 1), which keeps quads, a face
+        region's border and a symmetry about *symmetry*, an object axis
+        (its Plane mode, the plane through the object's origin normal to
+        that axis): to *amount*, a ``triangleCount`` for a whole mesh or a
+        ``percentage`` removed for faces."""
         if "triangleCount" in amount:
             amount["termination"] = 2
+        if symmetry:
+            normal = [float(axis == symmetry) for axis in ptk.MeshReduction.SYMMETRY_AXES]
+            amount.update(symmetryPlaneX=normal[0], symmetryPlaneY=normal[1], symmetryPlaneZ=normal[2], symmetryPlaneW=0.0)
+        quads = (_EditUtilsInternal._QUADS_WITH_SYMMETRY if symmetry else 1.0) if keep["quads"] else 0.0
         cmds.polyReduce(
             mesh,
             version=1,
@@ -83,9 +106,9 @@ class _EditUtilsInternal(object):
             keepCreaseEdge=keep["hard_edges"],
             keepMapBorder=keep["uv_borders"],
             keepColorBorder=keep["uv_borders"],
-            keepQuadsWeight=1.0 if keep["quads"] else 0.0,
+            keepQuadsWeight=quads,
             preserveTopology=True,
-            useVirtualSymmetry=1 if symmetry else 0,
+            useVirtualSymmetry=2 if symmetry else 0,
             symmetryTolerance=tolerance,
             replaceOriginal=True,
             cachingReduce=True,
@@ -1745,7 +1768,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         preserve_hard_edges: bool = True,
         preserve_uv_borders: bool = True,
         preserve_quads: bool = True,
-        symmetry: bool = False,
+        symmetry: Optional[str] = None,
         symmetry_tolerance: float = 0.01,
         delete_history: bool = True,
         note: Optional[Callable[[str], Any]] = None,
@@ -1789,8 +1812,15 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
             preserve_uv_borders: Hold UV (map) and color borders.
             preserve_quads: Keep quads (Maya's reducer). Off: triangles,
                 closest to the shape.
-            symmetry: Reduce symmetrically (virtual symmetry about X).
-            symmetry_tolerance: Tolerance for the symmetry plane.
+            symmetry: The object axis the reduction is held symmetric
+                about (``ptk.MeshReduction.SYMMETRY_AXES``): ``"x"``
+                mirrors across the plane through the object's origin that
+                its Y and Z axes span. ``None``: not held. Quads are kept
+                less strictly with one: Maya's quad mode ignores a
+                symmetry, so they are kept just under it. ``True`` (the
+                former switch) is ``"x"``, with a deprecation notice.
+            symmetry_tolerance: How far from its exact mirror a vertex may
+                lie and still count as its twin.
             delete_history: Delete construction history afterward.
             note: Where each sentence goes; the log when ``None``.
 
@@ -1799,14 +1829,16 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
 
         Raises:
             ValueError: Before anything changes, saying what was asked
-                wrong: no target and no deviation, either out of range, or a
-                count or a deviation asked of a face region.
+                wrong: no target and no deviation, either out of range, a
+                symmetry that is no object axis, or a count or a deviation
+                asked of a face region.
         """
         targets = _EditUtilsInternal._mesh_targets(objects, "f")
         objects = list(targets)
         if not objects:
             return []
         limit = ptk.MeshReduction.check_limit(deviation)
+        symmetry = ptk.MeshReduction.check_symmetry(_EditUtilsInternal._former_symmetry(symmetry))
         whole = target is not None and unit == "percent" and isinstance(target, (int, float)) and target >= 100.0
         if target is None and limit is None:
             raise ValueError("State a target or a max deviation; none given.")

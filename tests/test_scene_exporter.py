@@ -5896,14 +5896,14 @@ class TestExcludeRigHelpersOption(MayaTkTestCase):
     that drove nothing a skin references and held no mesh -- half its
     animation data, each node baked again by FBX2glTF at every frame. The row
     is a post-write mode (like Verify The Written File): the census names the
-    rig's apparatus in the scene (``RigGraphExtractor.machinery``) and
+    rig's apparatus in the scene (``RigCensus.machinery``) and
     ``FbxUtils.drop_rig_apparatus`` removes it from the written file, before
     the GLB conversion reads it.
     """
 
     def setUp(self):
         super().setUp()
-        from test_rig_graph_extract import _apparatus_scene
+        from test_rig_census import _apparatus_scene
 
         try:
             if not cmds.pluginInfo("fbxmaya", q=True, loaded=True):

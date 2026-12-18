@@ -17,6 +17,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 import logging
 
 import maya.cmds as cmds
@@ -82,6 +83,61 @@ class TestFbxImporterLeavesTheKeyStashAlone(QuickTestCase):
             self.assertIs(call.kwargs.get("stash"), False)
             self.assertIs(call.kwargs.get("logger"), _LOG)
 
+class TestABlenderSceneAsAReference(MayaTkTestCase):
+    """A ``.blend`` is compared with the open scene as any other reference is: converted as
+    the Reference Manager converts one, once for as long as the file stays as it is, and
+    imported under a namespace of its own."""
+
+    def setUp(self):
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.blend = os.path.join(folder.name, "master.blend")
+        with open(self.blend, "wb") as fh:
+            fh.write(b"BLENDER")
+        self.converted = []
+
+        def convert_file(_importer, src, out, **_options):
+            self.converted.append(src)
+            with open(out, "w") as fh:
+                fh.write(
+                    '//Maya ASCII 2025 scene\nrequires maya "2025";\n'
+                    'createNode transform -n "Grp";\ncreateNode transform -n "Kid" -p "Grp";\n'
+                )
+            return out
+
+        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
+
+        patched = mock.patch.object(BlenderSceneImport, "convert_file", convert_file)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def test_it_lands_in_a_namespace_beside_its_like(self):
+        cmds.createNode("transform", name="Kid", parent=cmds.createNode("transform", name="Grp"))
+        sandbox = NamespaceSandbox(dry_run=False)
+        self.addCleanup(sandbox.cleanup_all_namespaces)
+        landed = sandbox.import_with_namespace(self.blend)
+        self.assertEqual(sorted(n.rsplit("|", 1)[-1].split(":")[-1] for n in landed["transforms"]), ["Grp", "Kid"])
+        self.assertTrue(all(":" in n for n in landed["transforms"]))
+        self.assertTrue(cmds.objExists("|Grp|Kid"))
+
+    def test_converted_once_until_the_file_changes(self):
+        for _ in range(2):  # the compare, then a pull, each in a sandbox of its own
+            sandbox = NamespaceSandbox(dry_run=False)
+            self.assertTrue(sandbox.import_with_namespace(self.blend))
+            sandbox.cleanup_all_namespaces()
+        self.assertEqual(len(self.converted), 1)
+        with open(self.blend, "ab") as fh:
+            fh.write(b" changed")
+        sandbox = NamespaceSandbox(dry_run=False)
+        self.assertTrue(sandbox.import_with_namespace(self.blend))
+        sandbox.cleanup_all_namespaces()
+        self.assertEqual(len(self.converted), 2)
+
+    def test_a_dry_run_converts_nothing(self):
+        self.assertEqual(NamespaceSandbox(dry_run=True).import_with_namespace(self.blend)["transforms"], [])
+        self.assertEqual(self.converted, [])
+
 
 class TestCameraTracker(MayaTkTestCase):
     """CameraTracker — diffs camera state across import boundaries."""
@@ -114,7 +170,7 @@ class TestCameraTracker(MayaTkTestCase):
         self.tracker.capture_pre_import_state()
         cmds.namespace(add="my_ns")
         cmds.namespace(set="my_ns")
-        cam = cmds.camera()[0]
+        cmds.camera()
         cmds.namespace(set=":")
 
         self.tracker.capture_post_import_state()
@@ -138,7 +194,7 @@ class TestNamespaceSandboxBasics(QuickTestCase):
 
     def test_supported_formats(self):
         sb = NamespaceSandbox()
-        self.assertEqual(sb.get_supported_formats(), [".ma", ".mb", ".fbx"])
+        self.assertEqual(sb.get_supported_formats(), [".ma", ".mb", ".fbx", ".blend"])
 
     def test_track_namespace_appends(self):
         sb = NamespaceSandbox()
@@ -220,7 +276,7 @@ class TestFindObjectsInNamespace(MayaTkTestCase):
     def test_finds_exact_match(self):
         cmds.namespace(add="find_ns")
         cmds.namespace(set="find_ns")
-        cube = cmds.polyCube(name="find_cube")[0]
+        cmds.polyCube(name="find_cube")
         cmds.namespace(set=":")
 
         sb = NamespaceSandbox(fuzzy_matching=False)

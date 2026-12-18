@@ -21,7 +21,7 @@ maya.cmds`` is deferred so the engine surface still resolves headlessly; ``FbxUt
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional
 
 try:
     import maya.cmds as cmds
@@ -57,28 +57,6 @@ class MayaExportMixin:
     #: target's outliner, and it should not pay for a channel it never reads.
     include_data_export: bool = False
 
-    #: ``FbxUtils.STAGERS`` names this bridge's write runs.  A stager mutates
-    #: the scene for the write and undoes it after; it produces no record.
-    #: None by default: what a stager stages serves one consumer.
-    #:
-    #: Which RECORDS a hand-off refreshes is not a bridge decision any more:
-    #: the export bracket runs with a HANDOFF context, which refreshes exactly
-    #: the ``ptk.SceneRecords.Kind.DERIVED`` records (the visibility tracks read the curves
-    #: themselves, which an artist edits between one push and the next) and
-    #: leaves the authored ones alone -- a producer with nothing to publish
-    #: clears its record, and a bridge that merely ships the carrier is not the
-    #: authority on a bake the scene's markers no longer describe (measured: a
-    #: full refresh wiped a lightmap manifest and previewed the asset unlit).
-    export_stagers: Tuple[str, ...] = ()
-
-    #: Embed the textures in the FBX when the request does not say: the
-    #: ``EMBED_TEXTURES`` param wins whenever it is given. On where the file
-    #: travels alone (the WebXR preview's GLB). A DCC hand-off opts out
-    #: (``BlenderBridge``): both scenes are on one machine, so the receiving scene's
-    #: materials name the sending scene's own files. Mirror of blendertk's flag of the
-    #: same name.
-    embed_textures: bool = True
-
     #: Whether this bridge plays a send that carries no animation on a take
     #: of its own (the WebXR page plays such a file as one clip): its context
     #: then states that take, the playback range (``ExportContext.take_window``),
@@ -86,25 +64,6 @@ class MayaExportMixin:
     #: ``render_effects``) state their cues and curves as an animated send's
     #: do. Off by default: a receiver that plays no clip has no take.
     plays_still_take: bool = False
-
-    #: Whether an animated write splits the scene's declared shots into one
-    #: FBX take each (:meth:`FbxUtils.apply_takes_from_node`). On where the far
-    #: side plays the FBX's takes: the WebXR preview's GLB carries one clip
-    #: per take (Unity's sends write through the Scene Exporter, which splits
-    #: its own). A DCC hand-off turns it OFF (``BlenderBridge``): every importer
-    #: plays ONE take (Maya's the last, Blender's the first stack per object),
-    #: the receiver lands the shots from the manifest's ``shots`` section, and
-    #: the split only costs -- it bounds the whole take by the shots' union
-    #: range, so a key outside every shot never ships. Unsplit, the write is
-    #: one take over the scene's animation range. Mirror of blendertk's flag
-    #: of the same name.
-    split_takes: bool = True
-
-    #: Whether an animated hand-off's take split resamples every curve
-    #: (:meth:`FbxUtils.apply_takes`), making each take an exact slice of the
-    #: animation. On: the FBX's takes ARE what every far side plays -- the
-    #: WebXR preview's GLB is converted from them, one animation per take. Moot without :attr:`split_takes`.
-    resample_takes: bool = True
 
     #: Drop the baked rig's apparatus from the FBX payload after the write
     #: (:meth:`FbxUtils.drop_rig_apparatus` -- what the Scene Exporter's
@@ -114,21 +73,6 @@ class MayaExportMixin:
     #: DCC hand-off may rebuild the rig from those very nodes, and a bake or
     #: texturing target never receives animation to begin with.
     drop_rig_apparatus: bool = False
-
-    #: Export the scene's animation (and split its declared takes) when the
-    #: request does not say: the ``INCLUDE_ANIMATION`` param wins whenever it
-    #: is given. A bridge whose consumer plays the FBX's takes and whose panel
-    #: offers no animation knob opts in. Off by default, where every DCC hand-off panel
-    #: carries the knob. Mirror of blendertk's flag of the same name.
-    include_animation: bool = False
-
-    def _export_stagers(self) -> Tuple[str, ...]:
-        """:attr:`export_stagers` as a tuple: the stagers this bridge runs.
-
-        Records refresh by kind under a HANDOFF context, so a bridge names only
-        stagers here.
-        """
-        return tuple(self.export_stagers)
 
     def _handoff_context(
         self,
@@ -162,8 +106,8 @@ class MayaExportMixin:
 
     def _includes_animation(self, params: Dict[str, Any]) -> bool:
         """Whether this send carries animation: ``INCLUDE_ANIMATION`` when
-        *params* gives it, else :attr:`include_animation`."""
-        return bool(params.get("INCLUDE_ANIMATION", self.include_animation))
+        *params* gives it."""
+        return bool(params.get("INCLUDE_ANIMATION"))
 
     def lightmap_search_dirs(self) -> List[str]:
         """Where Maya's map files live now (:class:`pythontk.PreviewBridge` hook).
@@ -288,7 +232,7 @@ class MayaExportMixin:
 
     def _produce(self, objects, request) -> Payload:
         """Export the selection to a temp payload in the request's carrier."""
-        path = self._make_payload_path(self.payload_extension(request))
+        path = request.get("payload_path") or self._make_payload_path(self.payload_extension(request))
         self._export_payload(objects, path, request.params)
         return Payload(primary=path)
 
@@ -316,7 +260,23 @@ class MayaExportMixin:
         its key edits to a shot (mirror of blendertk's).
         """
         with ptk.ShotStore.transient_edit():
+            transforms = self._settled(transforms)
             self._payload_writers()[self.carrier_of(path)](transforms, path, params)
+
+    @staticmethod
+    def _settled(transforms: List[str]) -> List[str]:
+        """*transforms* once the scene's records are settled
+        (``DataNodes.migrate``), without the ones that removed: a carrier an
+        import left beside the scene's own.
+
+        The write's own bracket settles them too, but with its list already
+        made, and an export fails on a name that is gone.
+        """
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        held = {t for t in transforms if cmds.objExists(t)}
+        DataNodes.migrate()
+        return [t for t in transforms if t not in held or cmds.objExists(t)]
 
     def _data_export_carrier(self) -> List[str]:
         """Every ``data_export`` carrier this bridge ships, else ``[]``.
@@ -338,8 +298,8 @@ class MayaExportMixin:
         from mayatk.node_utils.data_nodes import DataNodes
 
         # The DERIVED records were made current by the export bracket the
-        # writer opened around this call with a HANDOFF context (see
-        # :attr:`export_stagers` for why a hand-off refreshes only those).
+        # writer opened around this call with a HANDOFF context, which refreshes
+        # those alone: a hand-off is no authority on the rest.
         #
         # EVERY carrier, not the canonical one: an assembly's referenced modules
         # each publish onto their own ``NS:data_export``, and shipping only the
@@ -370,9 +330,8 @@ class MayaExportMixin:
             # its bake will not match. blendertk's twin has always set
             # ``use_tspace``.
             "FBXExportTangents": True,
-            "FBXExportEmbeddedTextures": bool(
-                params.get("EMBED_TEXTURES", self.embed_textures)
-            ),
+            # On unless the request says: the file travels alone (the WebXR preview's GLB).
+            "FBXExportEmbeddedTextures": bool(params.get("EMBED_TEXTURES", True)),
             "FBXExportTriangulate": bool(params.get("TRIANGULATE", False)),
             "FBXExportAnimationOnly": False,
             "FBXExportCameras": False,
@@ -386,8 +345,8 @@ class MayaExportMixin:
 
     def _write_plan(self, params: Dict[str, Any]) -> "FbxUtils.WritePlan":
         """This send's :meth:`FbxUtils.write_plan`: an animated hand-off bakes --
-        over the union of the declared shots it splits (:attr:`split_takes`),
-        else over the scene's animation range -- and a static one does not.
+        over the union of the declared shots it splits, else over the scene's
+        animation range -- and a static one does not.
 
         Decided before the bracket opens, from the takes the scene's shots
         hold (``FbxUtils.declared_takes``); the write
@@ -400,13 +359,11 @@ class MayaExportMixin:
             return FbxUtils.write_plan(
                 bakes=False, reason="the hand-off carries no animation"
             )
-        takes = (
-            FbxUtils.takes_span(FbxUtils.declared_takes()) if self.split_takes else None
-        )
+        takes = FbxUtils.takes_span(FbxUtils.declared_takes())
         if takes:
             return FbxUtils.write_plan(
                 takes=takes,
-                resample_all=self.resample_takes,
+                resample_all=True,  # each take an exact slice, for a side that plays the takes
                 reason="the hand-off splits the declared takes",
             )
         return FbxUtils.write_plan(
@@ -427,7 +384,7 @@ class MayaExportMixin:
         :attr:`include_data_export`) joins the export set.
         """
         # Inside the export bracket, like the Scene Exporter: the stagers
-        # (:attr:`export_stagers`) prepare on entry and the DERIVED records are
+        # prepare on entry and the DERIVED records are
         # published with a HANDOFF context scoped to what this sends
         # (:meth:`_handoff_context`); the stagers finish on exit, AFTER the
         # file exists -- so the deliverable carries the staged scene and the
@@ -507,10 +464,7 @@ class MayaExportMixin:
         # an animated send ship no ``animation`` record (no rate for its GLB).
         # Mirror of blendertk's hand-off, which states its writer's options.
         animated = FbxUtils.animation_export_enabled()
-        with FbxUtils.export_prepared(
-            self._handoff_context(transforms, animated=animated),
-            stagers=self._export_stagers(),
-        ):
+        with FbxUtils.export_prepared(self._handoff_context(transforms, animated=animated)):
             options = self._fbx_options(params)
             carrier = self._data_export_carrier()
             # What the USER had selected, captured before the export selects anything.
@@ -555,15 +509,7 @@ class MayaExportMixin:
                     # rather than running the producers, so a preview push stays
                     # free of scene side effects. Idempotent alongside the hook --
                     # ``apply_takes`` clears prior take state first.
-                    #
-                    # Only where the far side plays the takes (:attr:`split_takes`):
-                    # a DCC hand-off ships one whole take, and ``apply_takes([])``
-                    # still clears a split some earlier write left armed.
-                    takes = (
-                        FbxUtils.apply_takes_from_node(resample=self.resample_takes)
-                        if self.split_takes
-                        else FbxUtils.apply_takes(())
-                    )
+                    takes = FbxUtils.apply_takes_from_node(resample=True)
                     if takes:
                         self.logger.info(
                             f"Animation: realized {takes} declared take(s)."
@@ -727,8 +673,8 @@ class MayaExportMixin:
     ) -> Dict[str, Any]:
         """``cmds.mayaUSDExport`` flags derived from the bridge params.
 
-        :attr:`UsdUtils.INTERCHANGE_EXPORT_OPTIONS` (the pull route's live-verified
-        set, reasons documented there), not a new guess.
+        :attr:`UsdUtils.INTERCHANGE_EXPORT_OPTIONS` (the set measured for another
+        app to read, reasons documented there), not a new guess.
 
         Params map where USD has a native answer and are reported where it has
         none: ``INCLUDE_MATERIALS`` off is ``shadingMode='none'``; ``INCLUDE_LIGHTS``, where the send says it is off,
@@ -750,13 +696,9 @@ class MayaExportMixin:
             ),
         )
         if not bool(params.get("INCLUDE_LIGHTS", True)):
-            from mayatk.core_utils.plugins._plugins import Plugins
             from mayatk.light_utils._light_utils import LightUtils
 
-            # Maya's lights are a ``light``; Arnold's, locators, are named
-            # where they exist (mayaUsd warns of a type it does not know).
-            arnold = LightUtils.ARNOLD_LIGHT_TYPES if Plugins.is_loaded("mtoa") else ()
-            options["filterTypes"] = ["light", *arnold]
+            options["filterTypes"] = LightUtils.light_types()
         if self._includes_animation(params):
             frame_range = UsdUtils.sampling_frame_range(transforms)
             if frame_range:
@@ -791,7 +733,7 @@ class MayaExportMixin:
         )  # full paths, like the parents
         roots = tuple(f"{t}|" for t in exported)
         instanced: Dict[str, List[str]] = {}
-        for shape, parents in self._instanced_shapes(transforms).items():
+        for shape, parents in self.instanced_shapes(transforms).items():
             inside = [p for p in parents if p in exported or p.startswith(roots)]
             if len(inside) > 1:
                 instanced[shape] = inside
@@ -811,10 +753,7 @@ class MayaExportMixin:
                 f"USD carrier: instancing is flattened for this hand-off ({detail})."
             )
 
-        with FbxUtils.export_prepared(
-            self._handoff_context(transforms, writer="usd"),
-            stagers=self._export_stagers(),
-        ):
+        with FbxUtils.export_prepared(self._handoff_context(transforms, writer="usd")):
             options = self._usd_options(params, transforms)
             prior = cmds.ls(selection=True, long=True) or []
 
@@ -835,7 +774,7 @@ class MayaExportMixin:
                     cmds.select(clear=True)
 
     @staticmethod
-    def _instanced_shapes(transforms: List[str]) -> Dict[str, List[str]]:
+    def instanced_shapes(transforms: List[str]) -> Dict[str, List[str]]:
         """``{shape: [instance transform, ...]}`` for shapes anywhere under
         *transforms* worn more than once -- deduped by the shape's instance GROUP,
         not its path (an instanced shape has one full DAG path PER instance, so
@@ -863,124 +802,6 @@ class MayaExportMixin:
                     continue
                 seen.add(key)
                 out[shape] = parents
-        return out
-
-    #: A transform channel's family: the far side's axis conversion may mix the
-    #: channels of one family, never two, so a step frame is carried per family.
-    _STEP_FAMILIES = {
-        family + axis: family
-        for family in ("translate", "rotate", "scale")
-        for axis in "XYZ"
-    }
-
-    @staticmethod
-    def stepped_keys(
-        nodes: Optional[List[str]] = None, spell: Optional[Callable] = None
-    ) -> Dict[str, Dict[str, List[float]]]:
-        """The hand-off manifest's ``stepped_keys`` (``ptk.HandoffManifest.
-        STEPPED_KEYS``): ``{node: {channel: [frames]}}``, the keys whose out
-        tangent is ``step``.
-
-        FBX carries the key, but Blender's importer makes every key LINEAR, so a
-        Maya hold arrived as a ramp to the next key (a production scene's
-        SCREWDRIVER steps at 12 and holds to 731; pulled, it moved the whole
-        way).  blendertk's ``MayaSceneImport`` makes the listed keys CONSTANT
-        again.  *channel* is a transform family (``translate`` / ``rotate`` /
-        ``scale``) -- a frame listed only where every animated channel of the
-        family keys it with a step -- or a custom attribute's name.  Shared by the
-        Blender bridge's send and the pull's conversion template.
-
-        Parameters:
-            nodes: The transforms to read (long names); ``None`` -- every one
-                in the scene.
-            spell: How the far side names a node (default: its leaf).
-
-        Returns:
-            The section, ``{}`` when no listed curve steps.
-        """
-        spell = spell or (lambda name: str(name).split("|")[-1])
-        kinds = ("animCurveTL", "animCurveTA", "animCurveTU")
-        if nodes is None:
-            wanted, curves = None, cmds.ls(type=kinds) or []
-        else:
-            # The nodes' own curves, not every curve in the scene.
-            wanted = set(cmds.ls(nodes, long=True) or [])
-            if not wanted:
-                return {}
-            driving = cmds.listConnections(
-                sorted(wanted),
-                source=True,
-                destination=False,
-                type="animCurve",
-                skipConversionNodes=True,
-            )
-            curves = cmds.ls(sorted(set(driving or [])), type=kinds) if driving else []
-        # node -> channel -> {attr: (keyed frames, stepped frames)}
-        found: Dict[str, Dict[str, Dict[str, tuple]]] = {}
-        for crv in curves or []:
-            tangents = cmds.keyTangent(crv, query=True, outTangentType=True) or []
-            if "step" not in tangents:
-                continue
-            times = cmds.keyframe(crv, query=True, timeChange=True) or []
-            steps = {t for t, tan in zip(times, tangents) if tan == "step"}
-            plugs = (
-                cmds.listConnections(
-                    crv + ".output",
-                    source=False,
-                    destination=True,
-                    plugs=True,
-                    skipConversionNodes=True,
-                )
-                or []
-            )
-            for plug in plugs:
-                node = plug.split(".", 1)[0]
-                if not cmds.objectType(node, isAType="transform"):
-                    continue
-                if wanted is not None and not (
-                    set(cmds.ls(node, long=True) or []) & wanted
-                ):
-                    continue
-                try:
-                    attr = cmds.attributeName(plug, long=True)
-                except Exception:  # an element plug: not a channel
-                    continue
-                channel = MayaExportMixin._STEP_FAMILIES.get(attr, attr)
-                found.setdefault(node, {}).setdefault(channel, {})[attr] = (
-                    set(times),
-                    steps,
-                )
-        out: Dict[str, Dict[str, List[float]]] = {}
-        for node, channels in found.items():
-            for channel, curves in channels.items():
-                # The family's channels that step nowhere still veto a frame
-                # they key without a step: Blender steps the whole family.
-                for attr, family in MayaExportMixin._STEP_FAMILIES.items():
-                    if family != channel or attr in curves:
-                        continue
-                    for crv in (
-                        cmds.listConnections(
-                            f"{node}.{attr}",
-                            source=True,
-                            destination=False,
-                            type="animCurve",
-                            skipConversionNodes=True,
-                        )
-                        or []
-                    ):
-                        keyed = cmds.keyframe(crv, query=True, timeChange=True)
-                        curves[attr] = (set(keyed or []), set())
-                # Blender's importer keys every transform curve of an object
-                # at the union of their times, so a family frame is listed
-                # only where EVERY animated channel of it (more than one key)
-                # keys it with a step: a sibling moving through it unkeyed
-                # would get a key there, made CONSTANT, and hold where Maya
-                # ramps.  Not listed, a step plays as the ramp it was before
-                # the manifest carried steps (BACKLOG 2026-10-12).
-                animated = [steps for keyed, steps in curves.values() if len(keyed) > 1]
-                frames = sorted(set.intersection(*animated)) if animated else []
-                if frames:
-                    out.setdefault(spell(node), {})[channel] = frames
         return out
 
 

@@ -78,6 +78,7 @@ A tool's name links to its guide; each guide covers both hosts. Signatures are r
 | Undo-silent scaffolding | Maya | Temporary work run without landing on the undo stack or flushing it |
 | Rename-proof references | Maya | Nodes held across a namespace merge, an import or a clash rename |
 | Plug-in loading | Maya | A plug-in loaded by name, without Maya's untrusted-plugin prompt |
+| Selection export | Maya | The selection written with its history, channels, constraints, expressions and shaders, whatever an earlier export left those session-wide flags at (one write without history otherwise drops every later FBX's skins) |
 | MASH bridge | Maya | A MASH network built on objects, an instancer baked to geometry |
 | Maya API access, bounding box | Maya | MFnMesh sets, array conversion, command parameters, MEL globals, meshes matched by geometry; a plain bounding-box value |
 | Blender context | Blender | A window or 3D-view context so operators run from a Qt slot, objects unhidden for an operator that refuses them, slot-aware curves, unused data purged |
@@ -123,7 +124,7 @@ A tool's name links to its guide; each guide covers both hosts. Signatures are r
 | Feature | Hosts | What it does |
 |---|---|---|
 | [Scene Exporter](https://github.com/m3trik/tentacle/blob/main/docs/tools/scene_exporter.md) | both | Exports through tasks and checks: a failed check stops the run before a file is written, what a target needs is changed for the file only and put back, each target a preset |
-| FBX, [shots in Unity](shot_export_unity.md) | both | FBX with presets, each shot a named take Unity imports as a clip, media embedded, the scene's records in its user properties |
+| FBX, [shots in Unity](shot_export_unity.md) | both | FBX with presets, each shot a named take Unity imports as a clip, media embedded, the scene's records in its user properties; a mesh under a deformer no FBX states plays as blend shapes |
 | GLB and USD | both | GLB (from the checked FBX in Maya, Blender's own writer in Blender) and USD, with the same verbs on both hosts |
 | [DCC Bridge](https://github.com/m3trik/tentacle/blob/main/docs/tools/dcc_bridge.md) | both | Sends the selection to the other app, writes its native scene with no window, imports its scenes, and carries the rig (rebuilt where it can be), the lights and the scene's settings; Maya also imports glTF with no Blender |
 | [WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/reference/webxr_preview.md) | both | The selection in a browser or headset tab that swaps on each push, built by the exporter's own GLB pipeline |
@@ -132,7 +133,7 @@ A tool's name links to its guide; each guide covers both hosts. Signatures are r
 | Scene-data sidecar | both | Each export's record of what it shipped, kept in a per-user store and never beside the file: the baseline the next export's hierarchy check compares against, the same on both hosts |
 | [Reference Manager](https://github.com/m3trik/tentacle/blob/main/docs/tools/reference_manager.md) | both | References (Maya) or linked libraries (Blender) behind one panel: add, remove, convert, import, and the workspace's scene files |
 | [Workspaces](https://github.com/m3trik/tentacle/blob/main/docs/tools/workspaces.md) | both | Project folders that serve Maya and Blender alike: found, created, switched and templated, with a map of them all |
-| Scene files and settings | both | Unsaved-work checks, open, save, recent files; units, frame rates and ranges as one record the bridges carry |
+| Scene files and settings | both | Unsaved-work checks, open, save, import, recent files; a quick export as FBX, OBJ, GLB, USD or the app's own scene; units, frame rates and ranges as one record the bridges carry |
 | Drive the app from outside | both | A fresh Maya or headless Blender launched, code run in it, and only what was launched closed |
 | Operation host | both | `pythontk ops` operations run in a fresh mayapy or Blender, saving only what a finished run changed |
 | Script console | both | A docked live mirror of the script output; in Blender a native dock that remembers its state |
@@ -213,7 +214,7 @@ A tool's name links to its guide; each guide covers both hosts. Signatures are r
 | [Tube rig](https://github.com/m3trik/tentacle/blob/main/docs/tools/tube_rig.md) | both | Hoses, cables, pistons and tails rigged by strategy, the rig recorded so it is found after a restart |
 | [Shadow rig](https://github.com/m3trik/tentacle/blob/main/docs/tools/shadow_rig.md) | both | The target's projected shadow on a ground plane that follows a light, for Unity and WebXR |
 | [Wheel](https://github.com/m3trik/tentacle/blob/main/docs/tools/wheel_rig.md), [telescope](https://github.com/m3trik/tentacle/blob/main/docs/tools/telescope_rig.md) rigs | both | Wheels that roll with their control's travel; segments that telescope between two handles |
-| Rig transfer | both | A rig read into a host-neutral graph and rebuilt in the other app where it can be, the rest baked; nothing that drives the scene is skipped |
+| Rig transfer | both | A rig read into a host-neutral graph, rebuilt in the other app where it can be and checked against the source there, the rest baked; nothing that drives the scene is skipped |
 | Controls, locators, space switches | both | Control shapes from presets, objects under zeroed locators, switch attributes driving constraints |
 | Joints, bones and binding | both | Chains read and inverted, skins rebound keeping weights, Quick Rig or HumanIK (Maya) and Rigify (Blender) |
 | Drivers and constraints | Blender | Bone constraints, Spline IK, tracking and child-of constraints and distance drivers, one call each |

@@ -47,6 +47,8 @@ DEFAULT_INCLUDE = {
     "anim_utils.segment_keys": "SegmentKeys",
     "anim_utils.smart_bake._smart_bake": "SmartBake",
     "anim_utils.world_fit_bake": "WorldFitBake",
+    "anim_utils.deformation": "Deformation",
+    "anim_utils.ma_settling": "MaSettling",
     "anim_utils.smart_bake.bake_session": "RestoreResult",
     "anim_utils.shots.shot_sequencer._shot_sequencer": ["ShotSequencer", "ShotBlock"],
     "anim_utils.shots.shot_sequencer.sequencer_host": "SequencerHost",
@@ -155,7 +157,7 @@ DEFAULT_INCLUDE = {
     "env_utils.workspace_manager": "WorkspaceManager",
     "env_utils.workspace_map": "WorkspaceMap",
     "env_utils.namespace_sandbox": "NamespaceSandbox",
-    "env_utils.reference_manager._reference_manager": ["ReferenceManager", "AssemblyManager"],
+    "env_utils.reference_manager._reference_manager": ["ReferenceManager"],
     # ``ScriptConsole`` is the class this module DEFINES; the previous
     # "ScriptOutput" entry named uitk's widget, which the module merely imports
     # — so ``mtk.ScriptOutput`` resolved to a uitk class leaking through this
@@ -174,14 +176,21 @@ DEFAULT_INCLUDE = {
     # FbxUtils (mirrored by blendertk's ``env_utils.usd``: mtk.UsdUtils ↔
     # btk.UsdUtils). Zero-dep USDZ packaging composes pythontk's UsdzPackager.
     "env_utils.usd": "UsdUtils",
+    "env_utils.scene_import": "SceneImport",
     # Blender bridge engine — one-way send of the selection to a fresh Blender (its panel
     # is tentacle's DCC Bridge, the Blender Bridge in Maya).
     # Counterpart of blendertk's ``MayaBridge``.
     "env_utils.blender_bridge._blender_bridge": "BlenderBridge",
+    # Maya's half of a lightmap bake run in Blender: the tool the bake's script names.
+    "env_utils.blender_bridge.blender_lightmap_bake": "BlenderLightmapBake",
     # Pull direction — import a .blend into the CURRENT Maya scene via a headless
     # Blender FBX round-trip. Counterpart of blendertk's ``MayaSceneImport`` /
     # ``btk.import_maya_scene``.
     "env_utils.blender_bridge._scene_import": "BlenderSceneImport",
+    # Maya's halves of a send: whether a scope holds rig logic, and the scene saved as a
+    # ``.ma`` for Blender to read.
+    "env_utils.rig_census": "RigCensus",
+    "env_utils.ma_saving": "MaSaving",
     # Live browser / WebXR preview — a hand-off bridge whose target is a loopback
     # PreviewServer rather than an app. Counterpart of blendertk's ``WebXrPreview``.
     "env_utils.webxr_preview": "WebXrPreview",
@@ -261,8 +270,6 @@ DEFAULT_INCLUDE = {
     "rig_utils.tube_rig.strategies": ["TubeStrategy", "TubeRigBundle"],
     "rig_utils.tube_rig.tube_path": "TubePath",
     "rig_utils.skinning": ["SkinUtils", "CurveWeights"],
-    "rig_utils.rig_graph_extract": "RigGraphExtractor",
-    "rig_utils.rig_graph_build": "RigGraphBuilder",
     # UV utils
     "uv_utils.rizom_bridge._rizom_bridge": "RizomUVBridge",
     # Scene exporter
@@ -298,6 +305,35 @@ MOVED_NAMES = {
     "ShadowRig.GROUND_OFFSET": ("pythontk.ShadowRecord.GROUND_LIFT (meters)", "0.38.0"),
     # An alias of the manifest's own name that nothing read (2026-12-03).
     "BlenderSceneImport.SHOTS_SECTION": ("pythontk.HandoffManifest.SHOTS", "0.37.0"),
+    # A hand-off carries each hand-set curve whole where its carrier states no
+    # keys (USD, 2026-12-14); an FBX states its steps itself.
+    "MayaExportMixin.stepped_keys": ("removed: a .ma carries each curve whole, its steps included", "0.41.0"),
+    # A pull and an export keep every joint at its own level (2026-12-16).
+    "SkinUtils.flatten_influences": ("removed: a skeleton crosses at its own levels (mayatk.SmartBake(keep_chains=True))", "0.41.0"),
+    # The bakes a project keeps are the shared base's, one for both hosts (2026-12-16).
+    "BAKE_CACHE_KIND": ("pythontk.ForeignSceneImport.BAKE_CACHE_KIND", "0.41.0"),
+    "BAKE_SOURCE_SUFFIX": ("pythontk.ForeignSceneImport.BAKE_SOURCE_SUFFIX", "0.41.0"),
+    # A bake's return is one document, declared once where both apps reach it (2026-12-17).
+    "BlenderBridge.RETURN_MANIFEST_SUFFIX": ("pythontk.LightmapReturn.SUFFIX", "0.41.0"),
+    "BlenderBridge.RETURN_MANIFEST_VERSION": ("pythontk.LightmapReturn.VERSION", "0.41.0"),
+    # The lightmap bake is the tool its script names, apart from the bridge (2026-12-17).
+    "BlenderBridge.bake_lightmaps": ("mayatk.BlenderLightmapBake.bake", "0.41.0"),
+    "BlenderBridge.reassemble_lightmaps": ("mayatk.BlenderLightmapBake.reassemble", "0.41.0"),
+    "BlenderBridge.LIGHTMAP_SECTION": ("pythontk.HandoffManifest.LIGHTMAP", "0.41.0"),
+    # What each shader calls a channel is pythontk's table, read with no Maya (2026-12-17).
+    "LOBE_CHANNELS": ("mayatk.ShaderAttributeMap.LOBE_CHANNELS", "0.41.0"),
+    # A rig from Blender is written as Maya's own text (2026-12-16).
+    "RigGraphExtractor": (
+        "mayatk.RigCensus (machinery, has_rig_logic); a rig is read from its saved scene, pythontk.MaReading.graph",
+        "0.41.0",
+    ),
+    "RigGraphBuilder": ("pythontk.MaRigBuilder (writes the rig into a .ma, with no Maya)", "0.41.0"),
+    # An assembly refuses a skin and the rigs here, and the Reference Manager no
+    # longer lists what became one (2026-12-16).
+    "AssemblyManager": (
+        "removed: reference the file (mayatk.ReferenceManager.add_reference), or import it to rig it (import_references)",
+        "0.41.0",
+    ),
     # A shader template is a ``ptk.MaterialGraph`` document (2026-12-02): the
     # collector and the restorer are classmethods over it, each in its own
     # module, and the store reads and writes the file.

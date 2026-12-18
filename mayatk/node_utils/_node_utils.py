@@ -1441,6 +1441,29 @@ class NodeUtils(ptk.HelpMixin):
                 return None
 
     @staticmethod
+    def drives(node: str) -> bool:
+        """Whether *node* still DRIVES something.
+
+        ``.message`` does not count. Maya wires every utility node's message plug
+        into a default list (``defaultRenderUtilityList1``) purely so the Hypershade
+        can enumerate it, and reading that as "still in use" keeps a dead network's
+        remap nodes alive: measured on a production module, 486 orphan ``setRange``
+        nodes -- all fed by two roughness files, none of them reaching a shader --
+        survived every purge after one round trip.
+        """
+        # connections=True pairs them up as [own_plug, other_plug, ...]; the node
+        # drives something when any of ITS OWN plugs that is wired out is not `.message`.
+        paired = (
+            cmds.listConnections(
+                node, source=False, destination=True, connections=True, plugs=True
+            )
+            or []
+        )
+        return any(
+            paired[i].split(".", 1)[-1] != "message" for i in range(0, len(paired), 2)
+        )
+
+    @staticmethod
     def incoming_connections(sources: List[str]) -> List[Tuple[str, str]]:
         """``(destination plug, source plug)`` for every incoming wire on *sources*.
 

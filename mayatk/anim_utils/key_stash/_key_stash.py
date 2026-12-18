@@ -140,10 +140,7 @@ class _KeyStashInternal(object):
         channel the curve drives (the caller has already resolved it).
         """
         dup = cmds.duplicate(curve, name=f"{curve}{cls.STASH_SUFFIX}")[0]
-        keep = {round(float(t), 6) for t in times}
-        for t in cmds.keyframe(dup, query=True, timeChange=True) or []:
-            if round(float(t), 6) not in keep:
-                cmds.cutKey(dup, time=(t, t), clear=True)
+        cls._cut_times(dup, times, others=True)
         registry = _BakeSessionStoreInternal._ensure_stash_registry(cls.REGISTRY_ATTR)
         cmds.connectAttr(
             f"{dup}.message", f"{registry}.{cls.REGISTRY_ATTR}", nextAvailable=True
@@ -178,9 +175,18 @@ class _KeyStashInternal(object):
         return bool(node)
 
     @staticmethod
-    def _cut_times(curve: str, times: Sequence[float]) -> None:
-        for t in times:
-            cmds.cutKey(curve, time=(t, t), clear=True)
+    def _cut_times(curve: str, times: Sequence[float], others: bool = False) -> None:
+        """Cut *curve*'s keys at *times*, or every other one with *others*: each
+        unbroken run of them in one call, since a cut costs the same for one key
+        as for a thousand."""
+        named = {round(float(t), 6) for t in times}
+        run: List[float] = []
+        for t in (*(cmds.keyframe(curve, query=True, timeChange=True) or []), None):
+            if t is not None and (round(float(t), 6) in named) != others:
+                run.append(t)
+            elif run:
+                cmds.cutKey(curve, time=(run[0], run[-1]), clear=True)
+                run = []
 
     @staticmethod
     def _retrieve_target(rec: Dict[str, Any], target: Optional[str]) -> Optional[str]:

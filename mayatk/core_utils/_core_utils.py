@@ -291,6 +291,41 @@ class _CoreUtilsInternal(object):
 class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
     """ """
 
+    #: What ``file -exportSelected`` carries of the selection beyond its nodes,
+    #: as a fresh session writes it. Each flag persists from the session's last
+    #: such call (measured on Maya 2025): after one write without history,
+    #: every later FBX selection write shipped no skin (no deformer, no bind
+    #: pose) until a call turned it back on, so a write that names none of
+    #: them carries whatever an earlier tool's export left.
+    SELECTION_CONTENT = {
+        "constructionHistory": True,
+        "channels": True,
+        "constraints": True,
+        "expressions": True,
+        "shader": True,
+    }
+
+    @classmethod
+    def export_selected(cls, file_path: str, file_type: str, **flags: Any) -> None:
+        """Write the selection to *file_path* as *file_type* (``"FBX export"``,
+        ``"mayaAscii"``), carrying what :attr:`SELECTION_CONTENT` states rather
+        than what the session's last selection export left.
+
+        Parameters:
+            file_path: The file written, replaced where it exists.
+            file_type: The translator ``cmds.file`` writes with.
+            **flags: Further ``cmds.file`` flags (``options``,
+                ``preserveReferences``); a content flag named here wins over
+                :attr:`SELECTION_CONTENT`.
+        """
+        cmds.file(
+            file_path,
+            force=True,
+            type=file_type,
+            exportSelected=True,
+            **{**cls.SELECTION_CONTENT, **flags},
+        )
+
     @staticmethod
     @contextlib.contextmanager
     def undo_chunk(name: str = ""):

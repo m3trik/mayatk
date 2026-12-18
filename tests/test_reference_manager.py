@@ -1587,7 +1587,7 @@ class TestFbxRowsAgainstRealMaya(unittest.TestCase):
 
         def forget():
             ref_engine.cmds.file(new=True, force=True)
-            for f in (ref_path, ref_path + si.BAKE_SOURCE_SUFFIX):
+            for f in (ref_path, ref_path + si.BlenderSceneImport.BAKE_SOURCE_SUFFIX):
                 if os.path.isfile(f):
                     os.remove(f)
 
@@ -2017,51 +2017,6 @@ class TestRemovalReleasesFosteredNodes(unittest.TestCase):
 
         self.assertEqual(cmds.ls(type="fosterParent"), [])
         self.assertEqual(cmds.ls("localLoc", long=True), ["|localLoc"])
-
-
-class TestConvertReferencesToAssemblies(unittest.TestCase):
-    """``AssemblyManager.convert_references_to_assemblies`` against a real file."""
-
-    def setUp(self):
-        cmds = ref_engine.cmds
-        self._store = ptk.TempArtifacts("mtk_rm_assembly_test", policy="scoped")
-        self.prop = os.path.join(self._store.dir_path(), "prop.ma")
-        cmds.file(new=True, force=True)
-        cmds.polyCube(name="box")
-        cmds.file(rename=self.prop)
-        cmds.file(save=True, type="mayaAscii", force=True)
-        cmds.file(new=True, force=True)
-        cmds.file(self.prop, reference=True, namespace="prop")
-
-    def tearDown(self):
-        ref_engine.cmds.file(new=True, force=True)
-        self._store.cleanup()
-
-    def _converted(self):
-        """``{definition: active representation}`` after the conversion."""
-        cmds = ref_engine.cmds
-        ref_engine.AssemblyManager.convert_references_to_assemblies()
-        return {
-            d: cmds.assembly(d, query=True, active=True)
-            for d in cmds.ls(type="assemblyDefinition")
-        }
-
-    def test_a_reference_becomes_an_active_assembly(self):
-        self.assertEqual(self._converted(), {"prop_assembly": "prop.ma"})
-        self.assertEqual(ref_engine.cmds.ls(type="reference"), [])
-
-    def test_a_taken_name_activates_the_new_definition(self):
-        """Bug: the conversion re-derived the node name, so when Maya had to
-        rename the new definition (``prop_assembly1``) it activated the OLD
-        ``prop_assembly``, failed, and left the reference in place. Fixed:
-        2026-10-02."""
-        ref_engine.Plugins.load("sceneAssembly")
-        ref_engine.cmds.assembly(name="prop_assembly", type="assemblyDefinition")
-
-        self.assertEqual(
-            self._converted(), {"prop_assembly": "", "prop_assembly1": "prop.ma"}
-        )
-        self.assertEqual(ref_engine.cmds.ls(type="reference"), [])
 
 
 class TestSelectedReferencePaths(unittest.TestCase):

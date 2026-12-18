@@ -2,21 +2,17 @@
 # coding=utf-8
 """Test Suite for mayatk.env_utils.blender_bridge.
 
-Maya-side regression coverage for the template-driven send to Blender. The actual Blender launch
-and the FBX export are stubbed (launching Blender would open a GUI; export is covered by the
-``FbxUtils`` suite), so these tests pin the bridge's own logic:
-
-- executable discovery never raises and honors ``$BLENDER_EXE``,
-- template discovery + mode parsing,
-- the rendered Blender script substitutes the FBX path + parameter values,
-- ``send`` derives FBX options from params, writes the script, and launches ``--python``,
-- the strip-materials path exports shader-less duplicates and leaves the originals untouched.
+Maya-side regression coverage for the template-driven send to Blender. The Blender launch is
+stubbed (it would open a GUI); the scene is saved for real, and what Blender's side reads of it
+is read here the same way (``ptk.MaReading``). The export the file bridges share
+(``MayaExportMixin``) is tested on a bridge of its own (``_FileHandoff``).
 
 Run inside a live Maya session via ``run_tests.py`` (``run_tests.py blender_bridge``).
 """
 
 import ast
 import json
+import itertools
 import math
 import os
 import re
@@ -31,16 +27,58 @@ from unittest import mock
 import maya.cmds as cmds
 
 from mayatk.env_utils.blender_bridge._blender_bridge import BlenderBridge, _TEMPLATE_DIR
+from mayatk.env_utils.blender_bridge.blender_lightmap_bake import BlenderLightmapBake
 from mayatk.env_utils.blender_bridge import parameters as params
 
 # Shared engine internals moved upstream: the Maya FBX export lives on
 # MayaExportMixin (handoff_export); the fresh-app launch lives on the pythontk
 # ScriptLaunchDeliverer (app_handoff). Patch them where they're actually looked up.
 from mayatk.env_utils import handoff_export
+from mayatk.env_utils.ma_saving import MaSaving
 
 from base_test import MayaTkTestCase
 import pythontk as ptk
 
+
+def _drop_carrier():
+    """Delete the scene's records node."""
+    from mayatk.node_utils.data_nodes import DataNodes
+
+    for node in cmds.ls(DataNodes.EXPORT, long=True) or []:
+        cmds.lockNode(node, lock=False, lockName=False)
+        cmds.delete(node)
+
+class _FileHandoff(BlenderBridge):
+    """A bridge on the export the file bridges share: FBX, or USD, as the Marmoset and
+    Substance ones write them."""
+
+    carriers = ("fbx", "usd")
+    _produce = handoff_export.MayaExportMixin._produce
+    _includes_animation = handoff_export.MayaExportMixin._includes_animation
+
+
+class _SentCase(MayaTkTestCase):
+    """What Blender's side reads of a scene: the document of the file a send saves."""
+
+    def setUp(self):
+        super().setUp()
+        store = ptk.TempArtifacts("mtk_bridge_sent", policy="scoped")
+        self.addCleanup(store.cleanup)
+        self.tmp = store.dir_path()
+
+    def reading(self, objects):
+        path = os.path.join(self.tmp, "sent.ma")
+        MaSaving.save(cmds.ls(objects, long=True), path)
+        return ptk.MaReading(path)
+
+    def lights(self, objects):
+        return self.sent(objects, materials=False, records=False).get(ptk.HandoffManifest.LIGHTS, [])
+
+    def sent(self, objects, **asked):
+        document = dict(self.reading(objects).manifest(**asked))
+        # what each section holds is declared, and this is what a scene wrote
+        self.assertEqual(ptk.TransferSections.problems(document), [])
+        return document
 
 class TestBlenderBridgeDiscovery(unittest.TestCase):
     """Executable discovery -- pure."""
@@ -64,17 +102,17 @@ class TestBlenderBridgeDiscovery(unittest.TestCase):
 class TestTheImportRefusesWhatItDoesNotTake(unittest.TestCase):
     """``import_scene`` names every format it takes when it refuses a file."""
 
-    def test_an_fbx_is_refused_by_the_import_naming_all_it_takes(self):
+    def test_a_file_it_cannot_read_is_refused_naming_all_it_takes(self):
         from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
 
-        fd, path = tempfile.mkstemp(suffix=".fbx", prefix="not_a_scene_")
+        fd, path = tempfile.mkstemp(suffix=".obj", prefix="not_a_scene_")
         os.close(fd)
         try:
             with self.assertRaises(ValueError) as caught:
                 BlenderSceneImport().import_scene(path)
         finally:
             Path(path).unlink(missing_ok=True)
-        for ext in (".blend", ".glb", ".gltf") + tuple(ptk.USD_EXTENSIONS):
+        for ext in (".blend", ".fbx", ".glb", ".gltf") + tuple(ptk.USD_EXTENSIONS):
             self.assertIn(ext, str(caught.exception))
 
 
@@ -131,17 +169,34 @@ class TestBlenderBridgeTemplates(unittest.TestCase):
         )
 
     def test_render_substitutes_path_and_params(self):
-        merged = params.Parameters.defaults()
-        rendered = BlenderBridge().render_template("import", r"C:\t\x.fbx", merged)
-        self.assertIn("bpy.ops.import_scene.fbx", rendered)
-        self.assertIn(
-            'FBX_PATH = r"C:/t/x.fbx"', rendered
-        )  # forward-slashed, no __KEY__ left
-        self.assertNotIn("__", rendered)  # every placeholder substituted
-        self.assertIn("APPLY_UNIT_SCALE = True", rendered)
-        self.assertIn("INCLUDE_ANIMATION = False", rendered)
-        # The export-options comment was substituted too (panel-visibility echo).
-        self.assertIn("materials=True", rendered)
+        merged = BlenderBridge().params_defaults()
+        rendered = BlenderBridge().render_template("import", r"C:\t\x.ma", merged)
+        self.assertIn('PAYLOAD = r"C:/t/x.ma"', rendered)  # forward-slashed
+        self.assertEqual(re.findall(r"__[A-Z0-9_]+__", rendered), [])
+        ast.parse(rendered)
+
+    def test_what_a_person_turns_off_is_left_unread(self):
+        """The send is the whole of what was picked; the script says what of it to read."""
+
+        def options(**params_):
+            text = BlenderBridge().render_template("import", "C:/t/x.ma", {**BlenderBridge().params_defaults(), **params_})
+            held = next(n for n in ast.parse(text).body if isinstance(n, ast.Assign) and n.targets[0].id == "OPTIONS")
+            return eval(compile(ast.Expression(held.value), "options", "eval"))
+
+        self.assertEqual(
+            options(),
+            {
+                "rig_mode": "auto",
+                "include_animation": False,
+                "materials": True,
+                "lights": True,
+                "scene_data": True,
+                "triangulate": False,
+                "scale": 1.0,
+            },
+        )
+        off = options(INCLUDE_MATERIALS=False, INCLUDE_LIGHTS=False, APPLY_UNIT_SCALE=False, RIG_MODE="rig")
+        self.assertEqual((off["materials"], off["lights"], off["scale"], off["rig_mode"]), (False, False, 100.0, "rig"))
 
     def test_defaults_registry_covers_the_widget_specs(self):
         """``DEFAULTS`` is the render-context SSoT; the widget specs are its panel subset.
@@ -162,10 +217,51 @@ class TestBlenderBridgeTemplates(unittest.TestCase):
         """
         from mayatk.env_utils.blender_bridge._blender_bridge import DEFAULTS
 
+        # The bridge's own, and each tool's (the bake's are the bake's to state).
+        stated = {**DEFAULTS, **ptk.ScriptTools.defaults(BlenderBridge.TOOLS)}
         spec_defaults = params.Parameters.defaults()
-        self.assertEqual(set(spec_defaults), set(DEFAULTS))
+        # A panel asks for the rig's mode where the send has rig logic, so it has no row.
+        self.assertEqual(set(spec_defaults), set(stated) - {"RIG_MODE"})
         for key, value in spec_defaults.items():
-            self.assertEqual(DEFAULTS[key], value, key)
+            self.assertEqual(stated[key], value, key)
+        self.assertEqual(BlenderBridge(blender_path="C:/fake/blender.exe").params_defaults(), stated)
+
+    def test_a_setting_lives_with_what_reads_it(self):
+        """The bridge's files state the bridge's own settings, read by the scripts that
+        name no tool; a tool's settings are stated by the tool and read by its script
+        alone. So a tool is added, changed or removed without a line of the bridge's."""
+        from mayatk.env_utils.blender_bridge._blender_bridge import DEFAULTS
+
+        own, bake = set(DEFAULTS), set(BlenderLightmapBake.DEFAULTS)
+        self.assertEqual(own & bake, set())
+        self.assertEqual(set(BlenderLightmapBake.rows()), bake, "each of the bake's settings has its row")
+        self.assertEqual(list(params.PARAMS)[-len(bake):], list(BlenderLightmapBake.rows()), "after the bridge's own")
+        read_by = {}
+        for name in sorted(os.listdir(_TEMPLATE_DIR)):
+            if name.endswith(".py"):
+                path = os.path.join(_TEMPLATE_DIR, name)
+                tool = ptk.ScriptTemplate.declared(path).tool or ""
+                read_by[tool] = read_by.get(tool, "") + open(path, encoding="utf-8").read()
+        self.assertEqual(set(read_by), {"", BlenderLightmapBake.NAME})
+        plain, baking = read_by[""], read_by[BlenderLightmapBake.NAME]
+        for key in sorted(own):
+            self.assertIn(f"__{key}__", plain, f"{key}: no script of the bridge's own reads it")
+        for key in sorted(bake):
+            self.assertIn(f"__{key}__", baking, f"{key}: the bake's script does not read it")
+            self.assertNotIn(f"__{key}__", plain, f"{key}: read by a script that names no tool")
+        package = os.path.dirname(_TEMPLATE_DIR)
+        for name in ("_blender_bridge.py", "parameters.py"):
+            lines = open(os.path.join(package, name), encoding="utf-8").read().splitlines()
+            named = [line.strip() for line in lines if "lightmap" in line.lower()]
+            rows = [line for line in named if line.startswith("TOOLS = {")]
+            self.assertEqual(named, rows, f"{name} says a word of the bake outside its table of tools")
+        self.assertEqual(BlenderBridge.save_extensions, (".blend",), "a tool's ending is its script's to declare")
+        tokens = params.Parameters.render_context(BlenderBridge(blender_path="C:/fake/blender.exe").params_defaults())
+        self.assertEqual(
+            {key: tokens[key] for key in ("LIGHTMAP_PREFIX", "LIGHTMAP_SUFFIX")},
+            BlenderLightmapBake.tokens(BlenderLightmapBake.DEFAULTS),
+            "the tokens the bake works out reach its script through the bridge's rendering",
+        )
 
     def test_the_bake_recipe_exposes_the_lightmap_bakers_own_dials(self):
         """The bridge drives blendertk's ``LightmapBaker``; it must show its settings.
@@ -231,7 +327,7 @@ class TestBlenderBridgeTemplates(unittest.TestCase):
         template consumes instead of the composite -- through the same
         ``split_affix`` the Lightmap Baker panel's own field resolves with.
         """
-        from mayatk.env_utils.blender_bridge._blender_bridge import DEFAULTS
+        DEFAULTS = BlenderBridge(blender_path="C:/fake/blender.exe").params_defaults()
 
         cases = {
             ("_Lightmap", "suffix"): ("''", "'_Lightmap'"),
@@ -249,6 +345,23 @@ class TestBlenderBridgeTemplates(unittest.TestCase):
                 f"{text!r} pinned {mode}",
             )
 
+    def test_the_bake_works_its_tokens_out_without_qt(self):
+        """The tokens are the tool's, and the tool runs where no Qt does (a headless
+        bake): it resolves them by pythontk's rule alone, never through a panel's
+        field. A bare spelling that does not say its side is a suffix."""
+        from uitk.bridge import ParamRegistry
+
+        with mock.patch.object(ParamRegistry, "affix_parts", side_effect=AssertionError("a panel's field")):
+            self.assertEqual(
+                BlenderLightmapBake.tokens({"LIGHTMAP_AFFIX": {"text": "LM_", "mode": "prefix"}}),
+                {"LIGHTMAP_PREFIX": "'LM_'", "LIGHTMAP_SUFFIX": "''"},
+            )
+            self.assertEqual(
+                BlenderLightmapBake.tokens({"LIGHTMAP_AFFIX": "Lightmap"}),
+                {"LIGHTMAP_PREFIX": "''", "LIGHTMAP_SUFFIX": "'Lightmap'"},
+            )
+            self.assertEqual(BlenderLightmapBake.tokens({"SCOPE": "selection"}), {})
+
     def test_the_bake_template_renders_to_valid_python(self):
         """Every token substituted, and the result still parses.
 
@@ -258,7 +371,7 @@ class TestBlenderBridgeTemplates(unittest.TestCase):
         """
         import ast
 
-        from mayatk.env_utils.blender_bridge._blender_bridge import DEFAULTS
+        DEFAULTS = BlenderBridge(blender_path="C:/fake/blender.exe").params_defaults()
 
         source = open(
             os.path.join(_TEMPLATE_DIR, "bake_lightmaps.py"), encoding="utf-8"
@@ -266,13 +379,15 @@ class TestBlenderBridgeTemplates(unittest.TestCase):
         context = params.Parameters.render_context(DEFAULTS)
         context.update(
             {
-                "FBX_PATH": "C:/t/x.fbx",
+                "PAYLOAD_PATH": "C:/t/x.ma",
                 "OUT_FILE": "C:/t/o.json",
                 "OUT_PART": "C:/t/o.part.json",
-                "EXTRA_SYS_PATH": "['a']",
+                "TOOLKITS": ptk.ScriptTemplate.import_text({"blendertk": "C:/site-packages"}),
             }
         )
         rendered = ptk.StrUtils.replace_delimited(source, context)
+        # A folder there offers the child everything it holds: Maya's own numpy with it.
+        self.assertNotIn("sys.path", rendered)
         self.assertEqual(re.findall(r"__[A-Z0-9_]+__", rendered), [])
         ast.parse(rendered)
         # The new dials substitute as the values the baker takes.
@@ -294,7 +409,9 @@ class TestBlenderBridgeTemplates(unittest.TestCase):
         (``MayaSceneImport.import_payload``), whose node-type tagger shrinks a group
         to Blender's hard minimum -- so the template keeps no hand copy of the
         tagger or its constant to drift from the engine."""
-        text = (_TEMPLATE_DIR / "import.py").read_text(encoding="utf-8")
+        text = "".join(
+            (_TEMPLATE_DIR / name).read_text(encoding="utf-8") for name in ("import.py", "_landing.py")
+        )
         self.assertIn(".import_payload(", text)
         self.assertNotIn("GROUP_EMPTY_DISPLAY_SIZE", text)
         self.assertNotIn("def tag_node_types", text)
@@ -305,25 +422,20 @@ class TestBlenderBridgeTemplates(unittest.TestCase):
         except Exception:  # blendertk is not on mayatk's test path by default
             return
         self.assertIn(
-            "_tag_maya_node_types", inspect.getsource(MayaSceneImport.import_payload)
+            "_LookLanding(self.logger).tag(", inspect.getsource(MayaSceneImport.import_payload)
         )
 
 
 class TestBlenderBridgeSend(MayaTkTestCase):
-    """Send flow -- Blender launch + FBX export stubbed; strip path runs for real."""
+    """Send flow -- Blender's launch stubbed; the scene is saved for real."""
 
     def setUp(self):
         super().setUp()
         self.bridge = BlenderBridge(blender_path="C:/fake/blender.exe")
 
-    def _patches(self, export_side_effect=None):
+    def _patches(self):
         return (
-            mock.patch.object(
-                handoff_export.FbxUtils,
-                "export",
-                side_effect=export_side_effect,
-                return_value="x.fbx",
-            ),
+            mock.patch.object(handoff_export.FbxUtils, "export", return_value="x.fbx"),
             mock.patch.object(handoff_export.FbxUtils, "load_plugin"),
             mock.patch.object(ptk.AppLauncher, "launch", return_value=object()),
         )
@@ -337,21 +449,16 @@ class TestBlenderBridgeSend(MayaTkTestCase):
                 template="import",
                 params={"TRIANGULATE": True, "INCLUDE_ANIMATION": False},
             )
-        opts = m_export.call_args.kwargs["options"]
-        # Both scenes are on this machine: the materials name this scene's own
-        # files. Embedded, Blender's importer packed a copy of each (2026-12-06).
-        self.assertFalse(opts["FBXExportEmbeddedTextures"])
-        self.assertTrue(opts["FBXExportTriangulate"])
-        # The bake belongs to the write plan, applied flag-then-range -- never
-        # to the option pins, whose flag write reset the range a split set.
-        self.assertNotIn("FBXExportBakeComplexAnimation", opts)
-        self.assertFalse(m_export.call_args.kwargs["plan"].bakes)
+        m_export.assert_not_called()  # Blender reads Maya's own file
+        self.assertEqual([node.path for node in ptk.MaReading(result["payload"]).nodes.nodes.values()], ["|bb_send"])
         args = m_launch.call_args.kwargs.get("args") or m_launch.call_args.args[1]
         self.assertEqual(args[0], "--python")
         script = result["script"]
         self.assertEqual(args[1], script)
         self.assertTrue(m_launch.call_args.kwargs.get("detached"))
-        self.assertIn("import_scene.fbx", Path(script).read_text(encoding="utf-8"))
+        text = Path(script).read_text(encoding="utf-8")
+        self.assertIn('"triangulate": True', text)
+        self.assertIn(Path(result["payload"]).name, text)
         Path(script).unlink(missing_ok=True)
 
     def test_export_restores_the_users_own_selection(self):
@@ -416,7 +523,7 @@ class TestBlenderBridgeSend(MayaTkTestCase):
         nodes = set(cmds.ls(long=True))
 
         path = os.path.join(tmp.dir_path(), "unshaded.fbx")
-        self.bridge._export_fbx(
+        _FileHandoff()._export_fbx(
             cmds.ls(group, long=True),
             path,
             {"INCLUDE_MATERIALS": False, "INCLUDE_ANIMATION": True},
@@ -434,34 +541,50 @@ class TestBlenderBridgeSend(MayaTkTestCase):
             self.assertEqual(cmds.listConnections(shape, type="shadingEngine"), [sg])
 
 
-class TestBlenderBridgeUsdCarrier(MayaTkTestCase):
-    """The USD carrier: the same send, produced as a USD layer instead of an FBX.
+class TestTheBridgeSendsMayasOwnFile(MayaTkTestCase):
+    """Blender reads a sent scene from the file Maya saves of it (2026-12-16)."""
 
-    Opt-in beside FBX (``CARRIER`` param), produced through ``UsdUtils.export`` on
-    the shared mixin, and LOUD where USD cannot carry what FBX carries: an instanced
-    selection is refused before anything is exported, because a flat USD would
-    arrive as N independent meshes and only betray itself hours later -- the
-    silent structural loss that reverted a USD default on 2026-08-02.
+    def test_it_offers_no_other_format(self):
+        bridge = BlenderBridge(blender_path="C:/fake/blender.exe")
+        self.assertEqual(bridge.carriers, ("ma",))
+        self.assertNotIn("CARRIER", bridge.params_defaults())
+        self.assertNotIn("CARRIER", params.PARAMS)
+
+    def test_a_format_it_does_not_offer_is_refused(self):
+        bridge = BlenderBridge(blender_path="C:/fake/blender.exe")
+        cube = cmds.polyCube(name="bb_usd_obj")[0]
+        with (
+            mock.patch.object(handoff_export.UsdUtils, "export") as m_usd,
+            mock.patch.object(handoff_export.FbxUtils, "export") as m_fbx,
+            mock.patch.object(ptk.AppLauncher, "launch") as m_launch,
+        ):
+            for carrier in ("fbx", "usd"):
+                with self.subTest(carrier=carrier):
+                    self.assertIsNone(
+                        bridge.send([cube], template="import", params={"CARRIER": carrier})
+                    )
+        for spy in (m_usd, m_fbx, m_launch):
+            spy.assert_not_called()
+
+
+class TestUsdHandoff(MayaTkTestCase):
+    """A hand-off produced as a USD layer instead of an FBX (``UsdExportMixin``).
+
+    Produced through ``UsdUtils.export``, and LOUD where USD cannot carry what FBX
+    carries: an instanced selection is refused before anything is exported, because
+    a flat USD would arrive as N independent meshes and only betray itself hours
+    later -- the silent structural loss that reverted a USD default on 2026-08-02.
     """
 
     def setUp(self):
         super().setUp()
-        self.bridge = BlenderBridge(blender_path="C:/fake/blender.exe")
+        self.bridge = _FileHandoff(blender_path="C:/fake/blender.exe")
 
     def _patches(self):
         return (
             mock.patch.object(handoff_export.UsdUtils, "export", return_value="x.usd"),
             mock.patch.object(handoff_export.FbxUtils, "export", return_value="x.fbx"),
             mock.patch.object(ptk.AppLauncher, "launch", return_value=object()),
-        )
-
-    def test_the_bridge_offers_both_carriers_and_defaults_to_fbx(self):
-        self.assertEqual(self.bridge.carriers, ("fbx", "usd"))
-        self.assertEqual(self.bridge.params_defaults()["CARRIER"], "fbx")
-        # The panel renders the same choice the engine enforces.
-        self.assertEqual(params.PARAMS["CARRIER"].default, "fbx")
-        self.assertEqual(
-            [v for _l, v in params.PARAMS["CARRIER"].choices], ["fbx", "usd"]
         )
 
     def test_usd_carrier_exports_a_usd_layer_through_usd_utils(self):
@@ -480,18 +603,13 @@ class TestBlenderBridgeUsdCarrier(MayaTkTestCase):
         self.assertTrue(kwargs["selection_only"])
         self.assertIn(cube, [n.split("|")[-1] for n in kwargs["objects"]])
         opts = kwargs["options"]
-        # The live-verified interchange set of the pull route, not a new guess.
+        # The set measured for another app to read, not a new guess.
         self.assertEqual(opts["shadingMode"], "useRegistry")
         self.assertEqual(opts["convertMaterialsTo"], ["UsdPreviewSurface"])
         self.assertEqual(opts["defaultMeshScheme"], "none")
         self.assertEqual(opts["exportRelativeTextures"], "absolute")
         self.assertIs(opts["exportInstances"], False)
         self.assertNotIn("frameRange", opts)  # static send samples no frames
-        # The receiving template sees the payload under both token names and
-        # routes a USD payload to the USD importer.
-        body = Path(result["script"]).read_text(encoding="utf-8")
-        self.assertIn(result["payload"].replace("\\", "/"), body)
-        self.assertIn("wm.usd_import", body)
         Path(result["script"]).unlink(missing_ok=True)
 
     def test_fbx_stays_the_default_route(self):
@@ -522,7 +640,7 @@ class TestBlenderBridgeUsdCarrier(MayaTkTestCase):
 
     def test_lights_off_leaves_each_light_its_transform_on_usd(self):
         """REGRESSION (2026-12-05 review): Include Lights off still shipped every
-        light on the USD route (blendertk's maps it to ``export_lights``). Off,
+        light in a USD payload (blendertk's maps it to ``export_lights``). Off,
         each light's shape is left out and its transform crosses as a plain
         Xform, its children kept: the FBX route's null. mayaUsd's own
         ``excludeExportTypes`` ``Lights`` drops the transform and everything
@@ -624,42 +742,23 @@ class TestBlenderBridgeUsdCarrier(MayaTkTestCase):
         self.assertIsNotNone(result)
         m_fbx.assert_called_once()
 
-    def test_a_carrier_the_bridge_does_not_offer_is_refused(self):
-        cube = cmds.polyCube(name="bb_usd_obj")[0]
-        usd, fbx, launch = self._patches()
-        with usd as m_usd, fbx as m_fbx, launch:
-            self.assertIsNone(
-                self.bridge.send([cube], template="import", params={"CARRIER": "obj"})
-            )
-        m_usd.assert_not_called()
-        m_fbx.assert_not_called()
 
-
-if __name__ == "__main__":
-    unittest.main()
-
-
-class TestBlenderBridgeTextureManifest(MayaTkTestCase):
-    """The send writes a texture sidecar so Maya materials survive the FBX hop.
-
-    The FBX carries the StingrayPBS bindings (``Maya|TEX_*`` via
-    ``FbxImplementation``), but Blender's importer discards them by design
-    (``material link ... ignored``) and wires only the native Lambert/Phong
-    slots -- nothing reaches Python, so a real production selection landed in
-    Blender unshaded. ``BlenderBridge`` sidecars each
-    textured material's ORIGINAL image files and the Blender-side ``import``
-    template replays them through blendertk's existing applier, mirroring what
-    ``btk.MayaBridge`` already does in the other direction.
+class TestBlenderBridgeTextureManifest(_SentCase):
+    """A sent scene states its materials: each one's shader, values and maps, read off
+    the file, for Blender's side to build (a production selection once landed unshaded).
     """
 
     def setUp(self):
         super().setUp()
-        self.tmp = tempfile.mkdtemp(prefix="bb_manifest_")
         # A real file on disk: the Blender-side applier drops entries whose
         # paths don't resolve, so the collector must record resolvable ones.
         self.tex = os.path.join(self.tmp, "cube_BaseColor.png")
         with open(self.tex, "wb") as fh:
             fh.write(b"\x89PNG\r\n\x1a\n")
+
+    def _entry(self, objects, name="mfx_mat"):
+        (entry,) = [e for e in self.sent(objects)["materials"] if e["name"] == name]
+        return entry
 
     def _textured_cube(self):
         cube = cmds.polyCube(name="mfx_cube")[0]
@@ -674,40 +773,15 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
         cmds.sets(cube, edit=True, forceElement=sg)
         return cube
 
-    def test_a_push_reads_each_material_once(self):
-        """The manifest's entry and the files its maps name come from one walk
-        of the material's network: the push walked each one twice."""
-        from mayatk.mat_utils.mat_manifest import MatManifest
-
-        cube = self._textured_cube()
-        group = cmds.group(cube, name="mfx_group")
-        walks = []
-        read = MatManifest._read
-        with mock.patch.object(MatManifest, "_read", side_effect=lambda mat: walks.append(str(mat)) or read(mat)):
-            BlenderBridge()._write_manifest([group], os.path.join(self.tmp, "payload.fbx"))
-        self.assertEqual(walks, ["mfx_mat"])
-
     def test_manifest_records_the_material_texture(self):
-        import json
-
-        cube = self._textured_cube()
-        fbx = os.path.join(self.tmp, "payload.fbx")
-        BlenderBridge()._write_manifest([cube], fbx)
-
-        manifest = fbx + ".manifest.json"
-        self.assertTrue(os.path.isfile(manifest), "no sidecar written")
-        with open(manifest, encoding="utf-8") as fh:
-            data = json.load(fh)
-
-        names = [e["name"] for e in data["materials"]]
-        self.assertIn("mfx_mat", names)
-        entry = next(e for e in data["materials"] if e["name"] == "mfx_mat")
+        data = self.sent([self._textured_cube()])
+        (entry,) = [e for e in data["materials"] if e["name"] == "mfx_mat"]
         # The entry the Blender side reads: the material's reading, bound to
         # the objects that wear it (``ptk.MaterialReading.entry``).
         self.assertEqual(data["version"], ptk.HandoffManifest.VERSION)
         self.assertEqual(ptk.MaterialReading.check(entry), [])
         self.assertEqual(entry["shader_type"], "standardSurface")
-        self.assertNotIn("carrier_material", entry, "the carrier names it as Maya does")
+        self.assertNotIn("carrier_material", entry)
         self.assertIn("mfx_cube", entry["objects"])
         self.assertEqual([stated["channel"] for stated in entry["maps"]], ["baseColor"])
         self.assertEqual(
@@ -723,17 +797,7 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
         but Maya knew which shader input it came from. Dropping that on the
         floor is what left 6 of 9 production materials unshaded.
         """
-        import json
-
-        cube = self._textured_cube()
-        fbx = os.path.join(self.tmp, "slots.fbx")
-        BlenderBridge()._write_manifest([cube], fbx)
-
-        with open(fbx + ".manifest.json", encoding="utf-8") as fh:
-            entry = next(
-                e for e in json.load(fh)["materials"] if e["name"] == "mfx_mat"
-            )
-
+        entry = self._entry([self._textured_cube()])
         self.assertNotIn("slots", entry)
         self.assertTrue(entry["maps"], "the manifest dropped the material's maps")
         # Each channel must be one the shared registry can resolve.
@@ -746,8 +810,6 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
     def test_an_image_no_map_states_rides_in_files(self):
         """Two images multiplied into one channel read as no map (``unread``
         says why); both still cross, for the Blender side to place by name."""
-        import json
-
         cube = self._textured_cube()
         mix = cmds.shadingNode("multiplyDivide", asUtility=True)
         cmds.connectAttr("mfx_file.outColor", f"{mix}.input1")
@@ -758,11 +820,7 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
         cmds.connectAttr(f"{other}.outColor", f"{mix}.input2")
         cmds.connectAttr(f"{mix}.output", "mfx_mat.baseColor", force=True)
 
-        fbx = os.path.join(self.tmp, "loose.fbx")
-        BlenderBridge()._write_manifest([cube], fbx)
-        with open(fbx + ".manifest.json", encoding="utf-8") as fh:
-            entry = next(e for e in json.load(fh)["materials"] if e["name"] == "mfx_mat")
-
+        entry = self._entry([cube])
         self.assertEqual(entry["maps"], [])
         self.assertEqual(
             sorted(os.path.basename(path) for path in entry["files"]),
@@ -774,8 +832,6 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
         """A packed map's green and an inverted map are stated as they are
         read, so the Blender side builds each from its path; a scalar read
         from the red is the plain map, stated whole. No file is listed twice."""
-        import json
-
         cube = self._textured_cube()
 
         def texture(name):
@@ -789,11 +845,7 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
         cmds.connectAttr(f"{texture('thing_gloss.png')}.outColorR", f"{reverse}.inputX")
         cmds.connectAttr(f"{reverse}.outputX", "mfx_mat.coatRoughness")
 
-        fbx = os.path.join(self.tmp, "paths.fbx")
-        BlenderBridge()._write_manifest([cube], fbx)
-        with open(fbx + ".manifest.json", encoding="utf-8") as fh:
-            entry = next(e for e in json.load(fh)["materials"] if e["name"] == "mfx_mat")
-
+        entry = self._entry([cube])
         self.assertEqual(
             {
                 stated["channel"]: (
@@ -820,30 +872,16 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
         cmds.sets(cube, edit=True, forceElement=sg)
         return cube, shader
 
-    def test_untextured_material_writes_no_sidecar(self):
-        """A Lambert's flat color rides the FBX fine (it is FBX's own model):
-        no sidecar, no spurious warning."""
-        cube, _ = self._shaded_cube("lambert", "mfx_plain")
-        fbx = os.path.join(self.tmp, "plain.fbx")
-        BlenderBridge()._write_manifest([cube], fbx)
-        self.assertFalse(os.path.isfile(fbx + ".manifest.json"))
-
     def test_a_surface_shader_of_values_alone_is_an_entry_of_them(self):
         """A surface shader with no texture had no entry ("flat values ride
         the carrier"), and FBX's material model holds no metal, roughness or
         coat: they never crossed. Its entry states them. Fixed: 2026-12-03."""
-        import json
-
         cube, shader = self._shaded_cube("standardSurface", "mfx_flat")
         cmds.setAttr(f"{shader}.baseColor", 0.2, 0.4, 0.6, type="double3")
         cmds.setAttr(f"{shader}.metalness", 0.35)
         cmds.setAttr(f"{shader}.specularRoughness", 0.45)
         cmds.setAttr(f"{shader}.coat", 0.55)
-        fbx = os.path.join(self.tmp, "flat.fbx")
-        BlenderBridge()._write_manifest([cube], fbx)
-        with open(fbx + ".manifest.json", encoding="utf-8") as fh:
-            data = json.load(fh)
-        (entry,) = [e for e in data["materials"] if e["name"] == "mfx_flat"]
+        entry = self._entry([cube], "mfx_flat")
         self.assertEqual(ptk.MaterialReading.check(entry), [])
         self.assertEqual((entry["maps"], entry["objects"]), ([], ["mfx_flat_cube"]))
         self.assertNotIn("files", entry)
@@ -858,9 +896,9 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
                 self.assertAlmostEqual(got, want, places=6, msg=name)
 
     def test_manifest_spells_namespaced_names_as_blender_will_see_them(self):
-        """A referenced asset's nodes are namespaced; FBX keeps the colon, USD
-        sanitizes it -- a manifest that strips the namespace matches nothing
-        (live: the namespaced mesh arrived untextured)."""
+        """A referenced asset's nodes are namespaced and keep the colon: a
+        manifest that strips the namespace matches nothing (live: the namespaced
+        mesh arrived untextured)."""
         cmds.namespace(add="bbns")
         cube = cmds.polyCube(name="bbns:wall")[0]
         shader = cmds.shadingNode(
@@ -878,76 +916,40 @@ class TestBlenderBridgeTextureManifest(MayaTkTestCase):
         cmds.sets(cube, edit=True, forceElement=sg)
         marker = cmds.spaceLocator(name="bbns:snap")[0]
 
-        for carrier, want_obj, want_mat in (
-            ("fbx", "bbns:wall", "bbns:wall_mat"),
-            ("usd", "bbns_wall", "bbns_wall_mat"),
-        ):
-            with self.subTest(carrier=carrier):
-                path = os.path.join(self.tmp, f"m.{carrier}")
-                BlenderBridge()._write_manifest(
-                    [cube, marker],
-                    path,
-                    spell=BlenderBridge._manifest_spelling(carrier),
-                )
-                import json
-
-                with open(path + ".manifest.json", encoding="utf-8") as fh:
-                    data = json.load(fh)
-                entry = data["materials"][0]
-                self.assertEqual(entry["name"], want_mat)
-                self.assertNotIn("carrier_material", entry)
-                self.assertEqual(entry["objects"], [want_obj])
-                self.assertIn(
-                    BlenderBridge._manifest_spelling(carrier)(marker),
-                    data["transforms"],
-                )
-
-    def test_produce_states_no_manifest_when_materials_are_off(self):
-        """INCLUDE_MATERIALS=False is a geometry-only hand-off by contract."""
-        cube = self._textured_cube()
-        fbx = os.path.join(self.tmp, "nomat.fbx")
-        bridge = BlenderBridge()
-        with (
-            mock.patch.object(handoff_export.FbxUtils, "export"),
-            mock.patch.object(handoff_export.FbxUtils, "load_plugin"),
-            mock.patch.object(ptk.FbxMedia, "drop_materials"),
-            mock.patch.object(bridge, "_make_payload_path", return_value=fbx),
-        ):
-            request = mock.Mock()
-            request.params = {"INCLUDE_MATERIALS": False}
-            bridge._produce([cube], request)
-        self.assertFalse(ptk.HandoffManifest.read(fbx).present)
+        data = self.sent([cube, marker])
+        entry = data["materials"][0]
+        self.assertEqual(entry["name"], "bbns:wall_mat")
+        self.assertNotIn("carrier_material", entry)
+        self.assertEqual(entry["objects"], ["bbns:wall"])
+        self.assertIn("bbns:snap", data["transforms"])
 
     def test_template_replays_the_sidecar_through_the_shared_applier(self):
         """One consumer, not a second sequence of the appliers: both receivers hand the
         payload to ``MayaSceneImport.import_payload``, the call blendertk's own pull
         makes too."""
+        landing = (_TEMPLATE_DIR / "_landing.py").read_text(encoding="utf-8")
+        self.assertIn("MayaSceneImport", landing)
+        self.assertIn(".import_payload(", landing)
         for name in ("import.py", "_save_scene.py"):
-            text = (_TEMPLATE_DIR / name).read_text(encoding="utf-8")
-            self.assertIn("MayaSceneImport", text, name)
-            self.assertIn(".import_payload(", text, name)
+            text = (_TEMPLATE_DIR / name).read_text(encoding="utf-8").replace("__LANDING__", landing)
+            self.assertIn("import_payload(PAYLOAD, **OPTIONS)", text, name)
             for applier in (
-                "_apply_texture_manifest(",
-                "_tag_maya_node_types(",
+                "_MaterialLanding(",
+                "_LookLanding(",
                 "build_lights(",  # ``MayaSceneImport.build_lights``, the lights applier
             ):
                 self.assertNotIn(applier, text, f"{name} re-sequences {applier}")
         text = (_TEMPLATE_DIR / "import.py").read_text(encoding="utf-8")
         # Replayed regardless of the viewport-framing option.
         self.assertLess(
-            text.index("new = import_payload()"), text.index("if not FRAME_VIEW")
+            text.index("new = import_payload("), text.index("if not FRAME_VIEW")
         )
 
 
-class TestBlenderBridgeShotManifest(MayaTkTestCase):
-    """The send sidecars the scene's portable records so Blender shows the same
-    shots and emissive groups.
-
-    Neither carrier holds a shot or a group's membership; the ``shots`` section
-    (``ShotStore.export_transfer`` over pythontk's ``ShotTransfer``) and the generic
-    ``records`` one (``DataNodes.transfer_sections``) ride the same manifest the
-    materials and lights do, scoped to what is sent and spelled the way the carrier
-    spells names.
+class TestBlenderBridgeShotManifest(_SentCase):
+    """A sent scene states its portable records, so Blender shows the same shots and
+    emissive groups: the ``shots`` section (``ptk.ShotTransfer``) and the generic
+    ``records`` one, scoped to what is sent and spelled the way the file spells names.
     """
 
     def setUp(self):
@@ -956,16 +958,13 @@ class TestBlenderBridgeShotManifest(MayaTkTestCase):
 
         ShotStore.clear_active()
         ShotStore._auto_export_disabled = False
-        self.tmp = tempfile.mkdtemp(prefix="bb_shots_")
 
     def tearDown(self):
-        import shutil
         from mayatk.anim_utils.shots._shots import ShotStore
 
         ShotStore.disable_auto_export()
         ShotStore._auto_export_disabled = False
         ShotStore.clear_active()
-        shutil.rmtree(self.tmp, ignore_errors=True)
         super().tearDown()
 
     def _scene_with_a_shot(self):
@@ -980,46 +979,24 @@ class TestBlenderBridgeShotManifest(MayaTkTestCase):
         shot = store.define_shot("Intro", 1, 24, objects=[cube, stayed])
         curve = cmds.listConnections(f"{cube}.translateX", type="animCurve")[0]
         store.edit_ledger.record_key(curve, 24.0, shot.shot_id, "end")
+        store.mark_dirty()
         return cube, shot
-
-    def _manifest(self, **kwargs):
-        fbx = os.path.join(self.tmp, "send.fbx")
-        path = fbx + ".manifest.json"
-        if os.path.exists(path):
-            os.remove(path)
-        BlenderBridge()._write_manifest(kwargs.pop("objects"), fbx, **kwargs)
-        if not os.path.exists(path):
-            return None
-        with open(path, "r", encoding="utf-8") as fh:
-            return json.load(fh)
 
     def test_the_manifest_carries_the_shots_scoped_to_the_send(self):
         cube, shot = self._scene_with_a_shot()
-        manifest = self._manifest(objects=[cube])
+        manifest = self.sent([cube])
         section = manifest["shots"]
         self.assertEqual(section["store"]["shots"][0]["objects"], ["ref:sent_cube"])
         self.assertEqual(
             section["ledger"]["keys"],
             {"ref:sent_cube": {"translateX": [[24.0, shot.shot_id, "end"]]}},
         )
-        # USD spells the prim; the section follows the carrier like every section.
-        usd = self._manifest(
-            objects=[cube], spell=BlenderBridge._manifest_spelling("usd")
-        )
-        self.assertEqual(
-            usd["shots"]["store"]["shots"][0]["objects"], ["ref_sent_cube"]
-        )
 
     def test_the_artist_can_opt_out(self):
         cube, _shot = self._scene_with_a_shot()
-        # The cube's default surface shader states its values, so the send
-        # still has a manifest: one with no scene data in it.
-        manifest = self._manifest(objects=[cube], include_scene_data=False)
+        manifest = self.sent([cube], records=False)
         self.assertNotIn("shots", manifest)
         self.assertNotIn(ptk.HandoffManifest.RECORDS, manifest)
-        self.assertIsNone(
-            self._manifest(objects=[cube], include_scene_data=False, include_materials=False)
-        )
 
     def test_the_retired_parameter_name_is_gone(self):
         """``INCLUDE_SHOTS`` became ``INCLUDE_SCENE_DATA`` and warned until 0.19.0,
@@ -1030,8 +1007,7 @@ class TestBlenderBridgeShotManifest(MayaTkTestCase):
 
     def test_every_portable_record_rides_the_records_section(self):
         """An emissive group crosses as its copies' tags and emission keys
-        (scoped to the copies a sent face wears): the FBX carries the
-        materials and their faces, never the tags."""
+        (scoped to the copies a sent face wears)."""
         from mayatk.mat_utils._mat_utils import MatUtils
         from mayatk.mat_utils.emissive_groups import EmissiveGroups
 
@@ -1042,7 +1018,7 @@ class TestBlenderBridgeShotManifest(MayaTkTestCase):
         EmissiveGroups.add_group("glow", [f"{cube}.f[1]", f"{cube}.f[3]"])
         EmissiveGroups.add_group("rim", ["stayed.f[0]"])  # its own copy, not sent
         EmissiveGroups.key_weight("glow", 0.5, frame=4)
-        records = self._manifest(objects=[cube])["records"]
+        records = self.sent([cube])["records"]
         payload = records[ptk.SceneRecords.EMISSIVE_REGISTRY.key]
         self.assertEqual(
             payload,
@@ -1051,126 +1027,16 @@ class TestBlenderBridgeShotManifest(MayaTkTestCase):
         # A record bound to Maya's constructs never rides a hand-off.
         self.assertEqual(list(records), [ptk.SceneRecords.EMISSIVE_REGISTRY.key])
 
-    def test_the_sidecar_is_written_atomically(self):
-        """Through ``HandoffManifest.write``: a send that died mid-write must not
-        leave a truncated sidecar the consumer would read as 'nothing to say'."""
-        cube, _shot = self._scene_with_a_shot()
-        with mock.patch.object(
-            ptk.FileUtils, "write_json", wraps=ptk.FileUtils.write_json
-        ) as write:
-            self.assertIsNotNone(self._manifest(objects=[cube]))
-        self.assertEqual(write.call_count, 1)
-
-
-class TestSteppedKeysRideTheManifest(MayaTkTestCase):
-    """A Maya stepped key holds in Blender (``HandoffManifest.STEPPED_KEYS``).
-
-    FBX carries the key, but Blender's importer makes every key LINEAR, so a
-    hold arrived as a ramp to the next key (a production scene's SCREWDRIVER
-    steps at 12 and holds to 731; pulled, it moved the whole way).
-    ``MayaExportMixin.stepped_keys`` lists the steps off the authored curves --
-    for the pull's conversion template and for the send -- and blendertk's
-    ``MayaSceneImport`` makes those keys CONSTANT again.
-    """
-
-    def setUp(self):
-        super().setUp()
-        tmp = ptk.TempArtifacts("mtk_bridge_stepped_keys", policy="scoped")
-        self.addCleanup(tmp.cleanup)
-        self.tmp = tmp.dir_path()
-
-    @staticmethod
-    def _held(name, attrs=("translateY",), step_at=12, also=()):
-        cube = cmds.polyCube(name=name)[0]
-        for attr in attrs:
-            for f, v in ((1, 0.0), (step_at, 0.0), (731, -0.65), (760, -0.3)):
-                cmds.setKeyframe(cube, attribute=attr, t=f, v=v)
-            cmds.keyTangent(
-                cube, attribute=attr, time=(step_at, step_at), outTangentType="step"
-            )
-        for attr in also:  # keyed in the family, never stepped
-            for f in (1, 12, 731):
-                cmds.setKeyframe(cube, attribute=attr, t=f, v=f * 0.01)
-        return cube
-
-    def test_the_collector_lists_a_step_per_transform_family(self):
-        from mayatk.env_utils.handoff_export import MayaExportMixin
-
-        held = self._held("held")
-        both = self._held("both", attrs=("rotateX", "rotateZ"))
-        mixed = self._held("mixed", also=("translateX",))
-        cmds.polyCube(name="plain")
-        cmds.setKeyframe("plain", attribute="translateX", t=1, v=0)
-        cmds.setKeyframe("plain", attribute="translateX", t=9, v=1)
-        found = MayaExportMixin.stepped_keys()
-        self.assertEqual(found.get(held), {"translate": [12.0]})
-        self.assertEqual(found.get(both), {"rotate": [12.0]})
-        # translateX keys 12 linearly: a family-wide CONSTANT would freeze it.
-        self.assertNotIn(mixed, found)
-        self.assertNotIn("plain", found)
-        # Scoped to the nodes asked for, spelled as the carrier spells them.
-        scoped = MayaExportMixin.stepped_keys(
-            [held], spell=lambda name: "x_" + name.split("|")[-1]
-        )
-        self.assertEqual(scoped, {"x_held": {"translate": [12.0]}})
-
-    def test_a_family_frame_needs_every_animated_channel_stepping_there(self):
-        """Bug: a frame was listed where a sibling channel of its family moves
-        through it with no key. Blender's FBX importer keys every transform
-        curve of an object at the union of their times, so the sibling got a
-        key there, made CONSTANT: it held where Maya ramps.
-        Fixed: 2026-10-12"""
-        from mayatk.env_utils.handoff_export import MayaExportMixin
-
-        moving = self._held("moving_sibling")  # translateY steps at 12
-        for f, v in ((0, 0.0), (30, 3.0)):  # translateX ramps through 12
-            cmds.setKeyframe(moving, attribute="translateX", t=f, v=v)
-        static = self._held("static_sibling")
-        cmds.setKeyframe(static, attribute="translateX", t=5, v=1.0)  # one key
-        found = MayaExportMixin.stepped_keys()
-        self.assertNotIn(moving, found)
-        self.assertEqual(found.get(static), {"translate": [12.0]})
-
-    def test_a_send_with_animation_sidecars_its_steps(self):
-        cube = self._held("sent_cube")
-        fbx = os.path.join(self.tmp, "send.fbx")
-        path = fbx + ".manifest.json"
-        BlenderBridge()._write_manifest(
-            [cube], fbx, include_materials=False, include_animation=True
-        )
-        with open(path, "r", encoding="utf-8") as fh:
-            manifest = json.load(fh)
-        self.assertEqual(
-            manifest[ptk.HandoffManifest.STEPPED_KEYS],
-            {"sent_cube": {"translate": [12.0]}},
-        )
-        # A send without animation ships no curves, so no steps either.
-        os.remove(path)
-        BlenderBridge()._write_manifest(
-            [cube], fbx, include_materials=False, include_scene_data=False
-        )
-        self.assertFalse(os.path.exists(path))
-
-
-class TestAnUndrawnObjectIsStated(MayaTkTestCase):
+class TestAnUndrawnObjectIsStated(_SentCase):
     """What Maya's screen does not show arrives hidden (2026-12-07).
 
-    The payload states a transform's own ``visibility``. A display layer, a drawing
+    Blender's side reads a transform's own ``visibility``. A display layer, a drawing
     override and a shape hidden by itself are none of it, so what they hide arrived
     in Blender shown. The manifest states each, by itself (``{name: 0}``).
     """
 
-    def setUp(self):
-        super().setUp()
-        tmp = ptk.TempArtifacts("mtk_bridge_undrawn", policy="scoped")
-        self.addCleanup(tmp.cleanup)
-        self.fbx = os.path.join(tmp.dir_path(), "send.fbx")
-
-    def _stated(self, objects, **kwargs):
-        BlenderBridge()._write_manifest(
-            objects, self.fbx, include_materials=False, include_scene_data=False, **kwargs
-        )
-        return ptk.HandoffManifest.read(self.fbx).get(ptk.HandoffManifest.VISIBILITY)
+    def _stated(self, objects):
+        return self.sent(objects, materials=False, records=False).get(ptk.HandoffManifest.VISIBILITY)
 
     def test_by_a_layer_an_override_or_its_shape(self):
         names = ("und_shown", "und_layer", "und_override", "und_shape", "und_keyed", "und_off")
@@ -1189,73 +1055,69 @@ class TestAnUndrawnObjectIsStated(MayaTkTestCase):
         before = {n: cmds.getAttr(f"{n}.visibility") for n in names + (under, child)}
 
         self.assertEqual(
-            self._stated(list(names), include_hidden_state=True),
+            self._stated(list(names)),
             {"und_layer": 0, "und_under": 0, "und_override": 0, "und_shape": 0},
         )
         self.assertEqual({n: cmds.getAttr(f"{n}.visibility") for n in before}, before, "the scene is only read")
 
-    def test_two_of_one_name_that_differ_are_left_and_said(self):
-        """The far side finds an object by its name."""
+    def test_two_of_one_name_are_told_apart(self):
+        """Each is named by its path, so the one Maya hides is the one hidden."""
         groups = []
         for group in ("und_a", "und_b"):
             cube = cmds.polyCube()[0]
             groups.append(cmds.group(cube, name=group))
             cmds.rename(f"{group}|{cube}", "und_twin")
-        cmds.setAttr("und_a|und_twin.overrideEnabled", True)
-        cmds.setAttr("und_a|und_twin.overrideVisibility", False)
-        with self.assertLogs(BlenderBridge().logger, "WARNING") as said:
-            self.assertIsNone(self._stated(groups, include_hidden_state=True))
-        self.assertIn("und_twin", " ".join(said.output))
+        cmds.setAttr("und_b|und_twin.overrideEnabled", True)
+        cmds.setAttr("und_b|und_twin.overrideVisibility", False)
+        self.assertEqual(self._stated(groups), {"und_b|und_twin": 0})
 
 
 class TestAReceiverOlderThanTheSender(MayaTkTestCase):
     """The receiving app may hold an older toolkit, already loaded (2026-12-07).
 
-    One that predates the document inside a payload reads none, and landed the
-    geometry alone without a word. The scripts take it for an absent one: the bare
-    import, which says what to update.
+    One that cannot read a ``.ma`` is named, with what to update.
     """
 
-    def test_is_named_and_the_payload_comes_in_bare(self):
-        class Manifest:
-            HOLDERS = {}
-
+    def test_is_named(self):
         class Engine:
-            release_payload = None
+            """blendertk's importer."""
 
-        def modules(manifest, engine):
+        def modules(reads):
             leaf = types.ModuleType("blendertk.env_utils.maya_bridge._scene_import")
-            leaf.MayaSceneImport = engine
+            leaf.MayaSceneImport = Engine
             toolkit = types.ModuleType("pythontk")
-            toolkit.HandoffManifest = manifest
+            if reads:
+                toolkit.MaReading = ptk.MaReading
             held = {"pythontk": toolkit, leaf.__name__: leaf}
             for name in ("blendertk", "blendertk.env_utils", "blendertk.env_utils.maya_bridge"):
                 held[name] = types.ModuleType(name)
             return mock.patch.dict(sys.modules, held)
 
-        for name in ("import.py", "_save_scene.py"):
-            tree = ast.parse((_TEMPLATE_DIR / name).read_text(encoding="utf-8"))
-            found = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "scene_import"]
-            namespace = {"_extend_sys_path": lambda: None}
-            exec(compile(ast.Module(body=found, type_ignores=[]), name, "exec"), namespace)
-            with self.subTest(name):
-                with modules(Manifest, Engine):
-                    self.assertIs(namespace["scene_import"](), Engine)
-                for old in ((object, Engine), (Manifest, object)):
-                    with modules(*old), self.assertRaisesRegex(ImportError, "older .* update"):
-                        namespace["scene_import"]()
+        tree = ast.parse((_TEMPLATE_DIR / "_landing.py").read_text(encoding="utf-8"))
+        found = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "scene_import"]
+        namespace = {}
+        exec(compile(ast.Module(body=found, type_ignores=[]), "_landing.py", "exec"), namespace)
+
+        def landed(reads):
+            with modules(reads):
+                namespace["pythontk"] = sys.modules["pythontk"]  # what the script found loaded
+                return namespace["scene_import"]()
+
+        self.assertIs(landed(True), Engine)
+        with self.assertRaisesRegex(ImportError, "older .* update"):
+            landed(False)
 
 
 class TestTheBlendSaveRenamesLast(unittest.TestCase):
     """``templates/_save_scene.py`` (the ``save_as`` send, run in Blender) saved
     straight to ``__OUT_FILE__``: a Blender that died part way through its save
     left a non-empty ``.blend``, which the runner took for finished (the exit code
-    is advisory). Its ``save`` runs here over a stubbed ``bpy``.
+    is advisory). Its ``main`` runs here over a stubbed ``bpy``.
     Added: 2026-12-09"""
 
     def test_a_blend_save_that_dies_before_its_rename_leaves_no_blend(self):
         tree = ast.parse((_TEMPLATE_DIR / "_save_scene.py").read_text(encoding="utf-8"))
-        found = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "save"]
+        found = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main"]
         folder = tempfile.mkdtemp(prefix="mtk_blend_save_")
         self.addCleanup(shutil.rmtree, folder, True)
         out, part = os.path.join(folder, "sent.blend"), os.path.join(folder, "sent.part.blend")
@@ -1271,8 +1133,9 @@ class TestTheBlendSaveRenamesLast(unittest.TestCase):
         namespace = {
             "os": os,
             "bpy": types.SimpleNamespace(ops=ops),
-            "import_payload": lambda: [],
-            "seal_streams": lambda: None,
+            "import_payload": lambda path, **_settings: [],
+            "PAYLOAD": "",
+            "OPTIONS": {},
             "OUT_FILE": out,
             "OUT_PART": part,
         }
@@ -1286,100 +1149,71 @@ class TestTheBlendSaveRenamesLast(unittest.TestCase):
             return replace(src, dst, *args, **kwargs)
 
         with mock.patch("os.replace", _died), self.assertRaises(SystemExit):
-            namespace["save"]()
+            namespace["main"]()
         self.assertFalse(os.path.exists(out), "a .blend the save never finished")
         self.assertTrue(os.path.isfile(part), "the save wrote beside it")
-        namespace["save"]()
+        namespace["main"]()
         self.assertTrue(os.path.isfile(out))
         self.assertFalse(os.path.exists(part), "renamed, not copied")
 
 
-class TestHandoffShipsOneWholeTake(MayaTkTestCase):
-    """A DCC hand-off FBX carries the animation as ONE whole-timeline take.
+class TestASendSettlesTheRecordsFirst(MayaTkTestCase):
+    """A send settles the scene's records before it lists what it ships.
 
-    Every importer plays one take (Maya the last, Blender the first per
-    object) and the receiver lands the shots from the manifest's ``shots``
-    section, so a per-shot split is nothing a DCC reads -- and an unresampled
-    split cuts each shot's channels at its window (a curve with no key inside
-    a shot contributes nothing to it), while the bake range shrinks to the
-    union of the shots, dropping every key outside them.
-    """
+    Settling them deletes a carrier an import left beside the scene's own
+    (``ptk.SceneStoreBase.migrate``), and the send had it in its list: a
+    production scene's whole-scene send failed on "No object matches name".
+    Fixed: 2026-12-15"""
 
-    def setUp(self):
-        super().setUp()
-        tmp = ptk.TempArtifacts("mtk_bridge_whole_take", policy="scoped")
-        self.addCleanup(tmp.cleanup)
-        self.fbx = tmp.path(extension=".fbx")
-        self.addCleanup(self._drop_carrier)
-
-    @staticmethod
-    def _drop_carrier():
+    def test_a_leftover_carrier_among_the_sent_objects_costs_nothing(self):
         from mayatk.node_utils.data_nodes import DataNodes
 
-        for node in cmds.ls(DataNodes.EXPORT, long=True) or []:
-            cmds.lockNode(node, lock=False, lockName=False)
-            cmds.delete(node)
+        tmp = ptk.TempArtifacts("mtk_bridge_settled", policy="scoped")
+        self.addCleanup(tmp.cleanup)
+        path = tmp.path(extension=".fbx")
+        cube = cmds.polyCube(name="settled_cube")[0]
+        DataNodes.write(
+            ptk.Scope.DELIVERABLE,
+            ptk.SceneRecords.LIGHTMAPS.key,
+            '{"version": 2, "objects": []}',
+        )
+        left = cmds.createNode("transform", name="data_export1")
+        cmds.createNode("locator", name="data_export1Shape", parent=left)
+        cmds.addAttr(left, longName="lightmap_metadata", dataType="string")
+        cmds.setAttr(f"{left}.lightmap_metadata", '{"version": 1}', type="string")
 
-    def test_a_scene_with_shots_hands_off_one_take_holding_everything(self):
-        """Bug: the Blender bridge split the scene's declared shots into
-        per-shot takes beside a whole take bounded by the shots' union, so
-        keys outside every shot never shipped.
-        Fixed: 2026-10-13"""
-
-        cmds.currentUnit(time="film")
-        cmds.playbackOptions(animationStartTime=1, animationEndTime=100)
-        cube = cmds.ls(cmds.polyCube(name="whole_take_cube")[0], long=True)[0]
-        for frame, value in ((1, 0.0), (40, 4.0), (100, 10.0)):
-            cmds.setKeyframe(cube, attribute="translateX", t=frame, v=value)
-        from mayatk.anim_utils.shots._shots import ShotStore
-
-        # The scene's shots: the store is where an export reads its takes.
-        store = ShotStore()
-        ShotStore.set_active(store)
-        self.addCleanup(ShotStore.clear_active)
-        store.define_shot("Shot_A", 10, 30)
-        store.define_shot("Shot_B", 50, 70)
-        self.assertEqual(len(handoff_export.FbxUtils.declared_takes()), 2)
-
-        BlenderBridge()._export_fbx(
-            [cube], self.fbx, {"INCLUDE_ANIMATION": True, "INCLUDE_MATERIALS": True}
+        _FileHandoff()._export_payload(
+            cmds.ls([cube, left], long=True), path, {"INCLUDE_MATERIALS": False}
         )
 
-        fbx = ptk.FbxFile.load(self.fbx, raw_payloads=False, span_arrays=("KeyTime",))
-        takes = fbx.take_names()
-        self.assertEqual(len(takes), 1, f"takes: {takes}")
-        first, last = fbx.take_spans()[takes[0]]
-        fps = 24.0  # film, set above
-        self.assertAlmostEqual(first * fps, 1.0, places=3)
-        self.assertAlmostEqual(last * fps, 100.0, places=3)
-
-    def test_the_takes_a_consumer_plays_still_split(self):
-        """The Unity bridge (clips built from the takes) and the WebXR
-        preview (one clip per take) keep the split; only the DCC hand-offs
-        drop it."""
-        from mayatk.env_utils.unity_bridge._unity_bridge import UnityBridge
-        from mayatk.env_utils.webxr_preview import WebXrPreview
-
-        self.assertIs(BlenderBridge.split_takes, False)
-        self.assertIs(UnityBridge.split_takes, True)
-        self.assertIs(WebXrPreview.split_takes, True)
+        self.assertFalse(cmds.objExists(left))
+        names = {node.name for node in ptk.FbxNodes.load(path).nodes.values()}
+        self.assertIn("settled_cube", names)
+        self.assertNotIn("data_export1", names)
 
 
-class TestARigsBendCrosses(MayaTkTestCase):
-    """A hand-off carries a rig's pose and motion whatever moves its joints,
+class TestARigsBendCrosses(_SentCase):
+    """A file hand-off carries a rig's pose and motion whatever moves its joints,
     and the skinning method the receiver deforms with.
 
     A stretchy Tube Rig moves its bind joints through a connected
     offsetParentMatrix, which the FBX write samples once (the hose shipped
-    straight), and skins dual-quaternion, which FBX does not tell Blender (a
-    linear skin of the same pose sits 0.9 off on this hose).
+    straight), and skins dual-quaternion, which Blender's own importer does not
+    read (a linear skin of the same pose sits 0.9 off on this hose).
     """
 
     def setUp(self):
         super().setUp()
-        tmp = ptk.TempArtifacts("mtk_bridge_rig_bend", policy="scoped")
-        self.addCleanup(tmp.cleanup)
-        self.fbx = tmp.path(extension=".fbx")
+        self.fbx = os.path.join(self.tmp, "sent.fbx")
+
+    @staticmethod
+    def _tops():
+        """Every root but the cameras."""
+        return [
+            top
+            for top in cmds.ls(assemblies=True, long=True)
+            if not cmds.listRelatives(top, shapes=True, type="camera")
+        ]
 
     @staticmethod
     def _hose(keyed=True):
@@ -1436,15 +1270,11 @@ class TestARigsBendCrosses(MayaTkTestCase):
         Fixed: 2026-12-13"""
         tube = self._hose()
         bent = self._points(tube, 10)
-        sent = [
-            top
-            for top in cmds.ls(assemblies=True)
-            if not cmds.listRelatives(top, shapes=True, type="camera")
-        ]
-        BlenderBridge()._export_fbx(
+        sent = self._tops()
+        _FileHandoff()._export_fbx(
             sent,
             self.fbx,
-            {"INCLUDE_ANIMATION": True, "INCLUDE_MATERIALS": False, "EMBED_TEXTURES": False},
+            {"INCLUDE_ANIMATION": True, "INCLUDE_MATERIALS": False},
         )
         self.assertLess(
             self._apart(self._points(tube, 10), bent), 1e-4, "the scene is put back"
@@ -1468,15 +1298,11 @@ class TestARigsBendCrosses(MayaTkTestCase):
         Fixed: 2026-12-13"""
         tube = self._hose(keyed=False)
         bent = self._points(tube, 1)
-        sent = [
-            top
-            for top in cmds.ls(assemblies=True)
-            if not cmds.listRelatives(top, shapes=True, type="camera")
-        ]
-        BlenderBridge()._export_fbx(
+        sent = self._tops()
+        _FileHandoff()._export_fbx(
             sent,
             self.fbx,
-            {"INCLUDE_ANIMATION": False, "INCLUDE_MATERIALS": False, "EMBED_TEXTURES": False},
+            {"INCLUDE_ANIMATION": False, "INCLUDE_MATERIALS": False},
         )
         self.assertLess(
             self._apart(self._points(tube, 1), bent), 1e-4, "the scene is put back"
@@ -1495,15 +1321,76 @@ class TestARigsBendCrosses(MayaTkTestCase):
         )[0]
         self.assertLess(self._apart(self._points(mesh, 1), bent), 0.01)
 
-    def test_the_manifest_says_how_a_mesh_is_skinned(self):
-        """Bug: the FBX send's manifest had no ``skins`` section, so Blender
-        deformed a dual-quaternion skin linearly.
+    def test_the_fbx_says_how_a_mesh_is_skinned(self):
+        """Bug: Blender deformed a dual-quaternion skin linearly. The sent FBX
+        states the method of each skin, where ``btk.FbxUtils.import_fbx`` reads it
+        (``ptk.FbxFile.skinning_methods``), so the manifest repeats none.
+        Fixed: 2026-12-13; read off the file since 2026-12-15"""
+        tube = self._hose(keyed=False)
+        sent = self._tops()
+        _FileHandoff()._export_fbx(
+            sent,
+            self.fbx,
+            {"INCLUDE_ANIMATION": False, "INCLUDE_MATERIALS": False},
+        )
+        self.assertEqual(
+            ptk.FbxFile.load(self.fbx).skinning_methods().get(tube), "dualQuaternion"
+        )
+
+    def test_the_manifest_names_the_rigs_apparatus(self):
+        """Bug: a send wrote no ``machinery`` section, so a rigged hose arrived
+        in Blender with every control, constraint and group of its rig, and its
+        proxy and driver chains as bones of the hose's armature.
         Fixed: 2026-12-13"""
-        tube = self._hose()
-        BlenderBridge()._write_manifest([tube], self.fbx)
-        with open(self.fbx + ".manifest.json", "r", encoding="utf-8") as fh:
-            manifest = json.load(fh)
-        self.assertEqual(manifest.get(ptk.HandoffManifest.SKINS), {tube: "dualQuaternion"})
+        tube = self._hose(keyed=False)
+        section = self.sent(self._tops()).get(ptk.HandoffManifest.MACHINERY) or {}
+        named = {path.rsplit("|", 1)[-1]: kind for path, kind in section.items()}
+        skin = cmds.ls(cmds.listHistory(tube), type="skinCluster")[0]
+        influences = cmds.skinCluster(skin, query=True, influence=True)
+        self.assertIn("control", named.values())
+        self.assertIn("joint", named.values())  # the proxy and driver chains
+        self.assertFalse(set(influences) & set(named), "a joint the skin deforms with")
+        self.assertNotIn(tube, named)
+
+    def test_a_rig_send_carries_the_rig_for_blender_to_build(self):
+        """Bug: a send carried a rig's pose and motion but never the rig, so
+        the hose arrived in Blender with no control that moves it.
+        Fixed: 2026-12-14"""
+        self._hose(keyed=False)
+        sent = self._tops()
+        reading = self.reading(sent)
+        self.assertNotIn(ptk.HandoffManifest.RIG, reading.manifest(), "sent only when asked")
+        rig = reading.manifest(rig_mode="rig")[ptk.HandoffManifest.RIG]
+        graph = ptk.RigGraph.from_dict(rig["graph"])
+        self.assertEqual(graph.coverage()["unaccounted"], 0)
+        self.assertIn("spline_ik", {record.op for record in graph.records})
+        self.assertNotIn("plan", rig, "Blender plans it against its own builder")
+        path_of = {node.id: node.path for node in graph.nodes}
+        chain = next(r for r in graph.records if r.op == "spline_ik").target_ids()
+        ((frame, _places),) = rig["verify_samples"][chain[0]].items()
+        self.assertEqual(float(frame), float(cmds.currentTime(query=True)))
+        for node_id in chain:
+            want = cmds.xform(path_of[node_id], query=True, worldSpace=True, translation=True)
+            got = rig["verify_samples"][node_id][frame]
+            self.assertLess(math.dist(want, got), 1e-5, node_id)
+
+    def test_a_rig_mode_it_does_not_know_is_refused(self):
+        cube = cmds.ls(cmds.polyCube()[0], long=True)
+        with self.assertRaises(ValueError):
+            BlenderBridge()._produce(cube, ptk.HandoffRequest(
+                template="import", mode="send_to", params={"RIG_MODE": "rigs"}, extras={}
+            ))
+
+    def test_the_panels_question_is_asked_of_the_scope(self):
+        """A probe that fails asks."""
+        from mayatk.env_utils.rig_census import RigCensus
+
+        bridge = BlenderBridge()
+        self.assertFalse(bridge.has_rig_logic([cmds.polyCube()[0]]))
+        self._hose(keyed=False)
+        self.assertTrue(bridge.has_rig_logic(self._tops()))
+        with mock.patch.object(RigCensus, "has_rig_logic", side_effect=RuntimeError):
+            self.assertTrue(bridge.has_rig_logic(self._tops()))
 
 
 class TestTheSendsBakeLeavesNoTrace(MayaTkTestCase):
@@ -1532,14 +1419,8 @@ class TestTheSendsBakeLeavesNoTrace(MayaTkTestCase):
         self.sent = [driver, self.follower, self.driven]
 
     def _send(self, animated=True):
-        BlenderBridge()._export_fbx(
-            self.sent,
-            self.fbx,
-            {
-                "INCLUDE_ANIMATION": animated,
-                "INCLUDE_MATERIALS": False,
-                "EMBED_TEXTURES": False,
-            },
+        _FileHandoff()._export_fbx(
+            self.sent, self.fbx, {"INCLUDE_ANIMATION": animated, "INCLUDE_MATERIALS": False}
         )
 
     def _assert_put_back(self):
@@ -1644,6 +1525,46 @@ class TestTheSendsBakeLeavesNoTrace(MayaTkTestCase):
                 self._assert_put_back()
 
 
+class TestAFileHandoffMovesAStretchyChainOut(MayaTkTestCase):
+    """A chain whose joints stretch leaves in a file as a delivery to an engine has it:
+    each joint under the rig's own group, with no parent whose scale it must set aside."""
+
+    def setUp(self):
+        super().setUp()
+        tmp = ptk.TempArtifacts("mtk_bridge_send_chain", policy="scoped")
+        self.addCleanup(tmp.cleanup)
+        self.fbx = tmp.path(extension=".fbx")
+        cmds.playbackOptions(min=1, max=5, animationStartTime=1, animationEndTime=5)
+        parent = self.group = cmds.group(empty=True, name="hose_GRP")
+        self.joints = []
+        for index in range(3):
+            cmds.select(parent)
+            joint = cmds.joint(name=f"hose_jnt_{index + 1}")
+            cmds.setAttr(f"{joint}.translate", 0, 0, 0)
+            world = cmds.createNode("composeMatrix")
+            cmds.setAttr(f"{world}.inputTranslateX", 4.0 * index)
+            cmds.setAttr(f"{world}.inputRotateZ", 20.0 * index)
+            for time, value in ((1, 1.0), (5, 1.5 + 0.1 * index)):
+                cmds.setKeyframe(world, attribute="inputScaleX", time=time, value=value)
+            fold = cmds.createNode("multMatrix")
+            cmds.connectAttr(f"{world}.outputMatrix", f"{fold}.matrixIn[0]")
+            cmds.connectAttr(f"{parent}.worldInverseMatrix[0]", f"{fold}.matrixIn[1]")
+            cmds.connectAttr(f"{fold}.matrixSum", f"{joint}.offsetParentMatrix")
+            self.joints.append(joint)
+            parent = joint
+        cmds.select(clear=True)
+
+    def test_each_joint_lands_under_the_rigs_group(self):
+        _FileHandoff()._export_fbx(
+            [self.group], self.fbx, {"INCLUDE_ANIMATION": True, "INCLUDE_MATERIALS": False}
+        )
+        nodes = ptk.FbxNodes.load(self.fbx).nodes
+        self.assertEqual(
+            {node.name: nodes[node.parent].name for node in nodes.values() if node.name in self.joints},
+            dict.fromkeys(self.joints, self.group),
+        )
+
+
 class TestStaticHandoffShipsNoAnimation(MayaTkTestCase):
     """A hand-off sent with ``INCLUDE_ANIMATION`` off carries no animation:
     no take, no curve -- what blendertk's twin writes (``bake_anim`` off).
@@ -1668,7 +1589,7 @@ class TestStaticHandoffShipsNoAnimation(MayaTkTestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = tmp.dir_path()
         self.addCleanup(FbxUtils.reset_export)
-        self.addCleanup(TestHandoffShipsOneWholeTake._drop_carrier)
+        self.addCleanup(_drop_carrier)
         cmds.currentUnit(time="film")
         cmds.playbackOptions(min=1, max=24, ast=1, aet=24)
         self.cube = cmds.ls(cmds.polyCube(name="static_probe")[0], long=True)[0]
@@ -1705,7 +1626,7 @@ class TestStaticHandoffShipsNoAnimation(MayaTkTestCase):
         from mayatk.env_utils.fbx_utils import FbxUtils
         from mayatk.env_utils.webxr_preview import WebXrPreview
 
-        for bridge in (BlenderBridge, WebXrPreview):
+        for bridge in (_FileHandoff, WebXrPreview):
             with self.subTest(bridge=bridge.__name__):
                 fbx, animated = self._send(bridge, animated=False)
 
@@ -1719,7 +1640,7 @@ class TestStaticHandoffShipsNoAnimation(MayaTkTestCase):
                 self.assertTrue(FbxUtils.animation_export_enabled())
 
     def test_an_animated_send_still_ships_the_curves(self):
-        fbx, animated = self._send(BlenderBridge, animated=True)
+        fbx, animated = self._send(_FileHandoff, animated=True)
 
         self.assertEqual(len(fbx.take_names()), 1, fbx.take_names())
         (curves,) = fbx.take_curves().values()
@@ -1751,6 +1672,7 @@ class TestBridgeRebuildDeclaredOpacity(MayaTkTestCase):
 
     def test_declared_opacity_survives_prepare_maps_dropping_its_file(self):
 
+        from mayatk.env_utils.blender_bridge._material_landing import _MaterialLanding
         from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
 
         files = [
@@ -1769,7 +1691,7 @@ class TestBridgeRebuildDeclaredOpacity(MayaTkTestCase):
             "premise: prepare_maps drops it, so the set cannot vouch for it",
         )
 
-        sg = BlenderSceneImport._rebuild_material(
+        sg = _MaterialLanding(BlenderSceneImport.logger)._rebuild_material(
             files,
             "bb_declared",
             [{"channel": "opacity", "file": mystery}],
@@ -1885,20 +1807,20 @@ class TestBlenderBridgeSaveAs(MayaTkTestCase):
         """``bake_lightmaps`` writes its return manifest through the bake recipe.
 
         Three wiring points that each fail silently: the wrong template renders a
-        ``save_as_mainfile`` script (a .blend named .json), a ``.json`` missing from
-        ``save_extensions`` gets rewritten to ``.blend`` by ``resolve_save_path``, and a
+        ``save_as_mainfile`` script (a .blend named .json), an ending the script
+        declares and ``resolve_save_path`` is not told gets ``.blend`` appended, and a
         kwarg that never reaches the render context leaves the bake on its default.
         """
         cube = cmds.polyCube(name="bb_bake")[0]
         out = os.path.join(self.tmp, "room.lightmaps.json")
         export, load = self._export_patches()
         with export, load, self._run_patch():
-            result = self.bridge.bake_lightmaps(
+            result = BlenderLightmapBake(self.bridge).bake(
                 out, [cube], environment_hdr="C:/hdri/room.hdr", samples=64
             )
 
         self.assertIsNotNone(result)
-        self.assertEqual(result["output"], out)  # .json survived resolve_save_path
+        self.assertEqual(result["output"], out)  # the ending its script declares stood
         self.assertEqual(len(self.runs), 1)
         script = self.runs[0]["script"]
         # The bake recipe (blendertk's platform-agnostic baker), not _save_scene --
@@ -1911,11 +1833,8 @@ class TestBlenderBridgeSaveAs(MayaTkTestCase):
         # Named kwargs reach the template as Python literals (overriding the preset).
         self.assertIn("LIGHTMAP_SAMPLES = 64", script)
         self.assertIn("ENVIRONMENT_HDR = 'C:/hdri/room.hdr'", script)
-        # The fused/unlit level was removed, so the template no longer takes a mode
-        # token -- but the manifest still CARRIES ``"mode": "separated"``, which is the
-        # wire format every downstream reader keys on.
+        # The fused/unlit level was removed, so the template takes no mode token.
         self.assertNotIn("LIGHTMAP_MODE", script)
-        self.assertIn('"mode": "separated"', script)
         self.assertFalse(re.findall(r"__[A-Z][A-Z0-9_]*__", script))
 
     def test_bake_lightmaps_outlives_the_default_run_timeout(self):
@@ -1929,7 +1848,7 @@ class TestBlenderBridgeSaveAs(MayaTkTestCase):
         cube = cmds.polyCube(name="bb_bake_timeout")[0]
         export, load = self._export_patches()
         with export, load, self._run_patch():
-            self.bridge.bake_lightmaps(
+            BlenderLightmapBake(self.bridge).bake(
                 os.path.join(self.tmp, "t.lightmaps.json"), [cube]
             )
 
@@ -1946,16 +1865,19 @@ class TestBlenderBridgeSaveAs(MayaTkTestCase):
         """The artifact contract comes from the template, not its name.
 
         The compound suffix is load-bearing: the panel's reassembly step triggers on an
-        artifact NAMED this way, so a drift between the declaration and
-        ``RETURN_MANIFEST_SUFFIX`` would leave the bake succeeding while the round trip
-        silently degraded to a one-way export. Its FINAL extension must still be one the
-        bridge accepts, or ``resolve_save_path`` would rewrite the derived name.
+        artifact NAMED this way, so a drift between the header and the document's own
+        ending (``ptk.LightmapReturn.SUFFIX``) would leave the bake succeeding while the
+        round trip silently degraded to a one-way export. The bridge accepts it because
+        the script declares it, never because the bridge lists it: a path of that ending
+        stands, and any other gets it appended.
         """
         declared = BlenderBridge.template_output_ext(
             _TEMPLATE_DIR / "bake_lightmaps.py"
         )
-        self.assertEqual(declared, BlenderBridge.RETURN_MANIFEST_SUFFIX)
-        self.assertIn(os.path.splitext(declared)[1], BlenderBridge.save_extensions)
+        self.assertEqual(declared, ptk.LightmapReturn.SUFFIX)
+        named = os.path.abspath("room" + declared)
+        self.assertEqual(BlenderBridge.resolve_save_path(named, declared), named)
+        self.assertEqual(BlenderBridge.resolve_save_path(os.path.abspath("room"), declared), named)
         # The bake's artifact is pipeline plumbing: the panel derives its path
         # instead of prompting. An unannotated template keeps the save dialog.
         self.assertEqual(
@@ -1983,14 +1905,14 @@ class TestBlenderBridgeSaveAs(MayaTkTestCase):
         survive intact -- the panel triggers reassembly on it.
         """
         out = BlenderBridge.default_output_path("bake_lightmaps")
-        self.assertTrue(out.endswith(BlenderBridge.RETURN_MANIFEST_SUFFIX), out)
+        self.assertTrue(out.endswith(ptk.LightmapReturn.SUFFIX), out)
         # The store's own folder under the ecosystem temp root.
         self.assertEqual(
             os.path.normcase(os.path.dirname(out)),
             os.path.normcase(os.path.join(ptk.TempArtifacts.root(), "blender_bridge")),
             out,
         )
-        project = BlenderBridge._default_lightmap_dir()
+        project = BlenderLightmapBake._default_lightmap_dir()
         if project:  # a workspace is always set in Maya, but do not assume it here
             self.assertNotEqual(
                 os.path.normcase(os.path.dirname(out)), os.path.normcase(project)
@@ -2031,7 +1953,7 @@ class TestBlenderBridgeSaveAs(MayaTkTestCase):
             "lm_dir_a", os.path.join(tex_dir, "SET_A_Base_color.png")
         )
         self.assertEqual(
-            os.path.normcase(BlenderBridge._default_lightmap_dir([cube])),
+            os.path.normcase(BlenderLightmapBake._default_lightmap_dir([cube])),
             os.path.normcase(tex_dir),
         )
 
@@ -2049,7 +1971,7 @@ class TestBlenderBridgeSaveAs(MayaTkTestCase):
             self._textured_cube("lm_dir_m2", os.path.join(many, "SET_MANY_Normal.png")),
         ]
         self.assertEqual(
-            os.path.normcase(BlenderBridge._default_lightmap_dir(cubes)),
+            os.path.normcase(BlenderLightmapBake._default_lightmap_dir(cubes)),
             os.path.normcase(many),
         )
 
@@ -2087,14 +2009,14 @@ class TestBlenderBridgeSaveAs(MayaTkTestCase):
 
         self.assertEqual(
             os.path.normcase(LightmapRecords._home(folder.replace("/", os.sep))),
-            os.path.normcase(BlenderBridge._default_lightmap_dir([cube])),
+            os.path.normcase(BlenderLightmapBake._default_lightmap_dir([cube])),
         )
 
     def test_untextured_objects_fall_back_to_sourceimages(self):
         """No texture set to join -> the project's own texture folder, never temp."""
         cube = cmds.ls(cmds.polyCube(name="lm_dir_bare")[0], long=True)[0]
-        fallback = BlenderBridge._default_lightmap_dir([cube])
-        self.assertEqual(fallback, BlenderBridge._default_lightmap_dir())
+        fallback = BlenderLightmapBake._default_lightmap_dir([cube])
+        self.assertEqual(fallback, BlenderLightmapBake._default_lightmap_dir())
         self.assertTrue(
             not fallback or fallback.lower().endswith("sourceimages"), fallback
         )
@@ -2110,20 +2032,9 @@ class TestBlenderBridgeSaveAs(MayaTkTestCase):
         """ "Save the scene as ..." is about the scene -- selection state is irrelevant."""
         cube = cmds.polyCube(name="bb_saveas_scene")[0]
         cmds.select(clear=True)
-        export, load = self._export_patches()
-        with (
-            export,
-            load,
-            self._run_patch(),
-            mock.patch.object(
-                self.bridge, "_export_fbx", return_value=None
-            ) as m_export,
-        ):
-            # _export_fbx is stubbed, so no FBX lands -- the payload path still
-            # threads through and the run stub writes the artifact.
+        with self._run_patch(), mock.patch("mayatk.MaSaving.save", return_value=[]) as m_save:
             self.bridge.save_as(self.out)
-        exported = m_export.call_args.args[0]
-        self.assertIn(cube, [n.split("|")[-1] for n in exported])
+        self.assertIn(cube, [n.split("|")[-1] for n in m_save.call_args.args[0]])
 
     def test_startup_cameras_are_not_part_of_the_scene(self):
         """They are viewport furniture; FBX drops them anyway, so carrying them would
@@ -2153,7 +2064,7 @@ class TestBlenderBridgeSaveAs(MayaTkTestCase):
         """The bake declares ``round_trip`` alone, and the strict parser holds it to that.
 
         Not pedantry: ``save_as`` would run the identical bake and then hand the caller a
-        manifest with nothing to read it -- the return leg (``_ingest``) is what makes the
+        manifest with nothing to read it -- the return leg (the tool's ``land``) is what makes the
         maps land in the scene. Failing in preflight beats succeeding at a no-op minutes
         later, which is indistinguishable from a bake that produced nothing.
         """
@@ -2179,21 +2090,19 @@ class TestBlenderBridgeSaveAs(MayaTkTestCase):
         self.assertEqual(self.runs, [])
         m_export.assert_not_called()  # aborted before the export
 
-    def test_texture_manifest_rides_along(self):
-        """save_as reuses ``_produce``, so the material sidecar is not a send-only fix."""
+    def test_it_saves_the_scene_a_send_sends(self):
+        """One saver for both, so a fix is never a send's alone: the materials travel."""
         cube = cmds.polyCube(name="bb_saveas_mat")[0]
-        fbx = os.path.join(self.tmp, "payload.fbx")
-        export, load = self._export_patches()
-        with (
-            export,
-            load,
-            self._run_patch(),
-            mock.patch.object(self.bridge, "_make_payload_path", return_value=fbx),
-            mock.patch.object(self.bridge, "_write_manifest") as m_manifest,
-        ):
+        shader = cmds.shadingNode("lambert", asShader=True, name="bb_saveas_paint")
+        group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True)
+        cmds.connectAttr(f"{shader}.outColor", f"{group}.surfaceShader")
+        cmds.sets(cube, forceElement=group)
+        payload = os.path.join(self.tmp, "payload.ma")
+        with self._run_patch(), mock.patch.object(self.bridge, "_make_payload_path", return_value=payload):
             self.bridge.save_as(self.out, [cube])
-        m_manifest.assert_called_once()
-        self.assertEqual(m_manifest.call_args.args[1], fbx)
+        reading = ptk.MaReading(payload)
+        self.assertEqual([node.path for node in reading.nodes.nodes.values()], ["|bb_saveas_mat"])
+        self.assertIn('connectAttr "bb_saveas_paint.oc"', Path(payload).read_text(encoding="utf-8"))
 
 
 class TestBridgeScopeParam(unittest.TestCase):
@@ -2225,12 +2134,6 @@ class TestBridgeScopeParam(unittest.TestCase):
     # panel must show the Format combo). A bridge declaring only ("fbx",) must
     # NOT register the param: a choice the engine would refuse is not a choice.
     _CARRIER_SURFACES = (
-        (
-            "mayatk.env_utils.blender_bridge",
-            "_blender_bridge",
-            "BlenderBridge",
-            ("import",),
-        ),
         (
             "mayatk.mat_utils.marmoset_bridge",
             "_marmoset_bridge",
@@ -2272,7 +2175,11 @@ class TestBridgeScopeParam(unittest.TestCase):
     def test_fbx_only_bridges_offer_no_format_choice(self):
         import importlib
 
-        for pkg in ("mayatk.env_utils.unity_bridge", "mayatk.uv_utils.rizom_bridge"):
+        for pkg in (
+            "mayatk.env_utils.blender_bridge",
+            "mayatk.env_utils.unity_bridge",
+            "mayatk.uv_utils.rizom_bridge",
+        ):
             params = importlib.import_module(pkg + ".parameters")
             with self.subTest(bridge=pkg):
                 self.assertNotIn("CARRIER", params.PARAMS)
@@ -2293,206 +2200,17 @@ class TestBridgeLightmapRoundTrip(unittest.TestCase):
     object's lightmap onto another, which reads as a bad bake rather than a bug.
     """
 
-    def test_resolves_blender_names_against_the_exported_selection(self):
-        resolved, ambiguous, unmatched = BlenderBridge._resolve_returned_objects(
-            ["pCube1", "wall"], ["|grp|pCube1", "|grp|wall", "|grp|floor"]
-        )
-        self.assertEqual(resolved, {"pCube1": "|grp|pCube1", "wall": "|grp|wall"})
-        self.assertEqual((ambiguous, unmatched), ([], []))
-
-    def test_strips_blenders_collision_suffix(self):
-        """Blender renames an incoming duplicate to ``name.001``; that is still the node."""
-        resolved, _amb, unmatched = BlenderBridge._resolve_returned_objects(
-            ["pCube1.001"], ["|grp|pCube1"]
-        )
-        self.assertEqual(resolved, {"pCube1.001": "|grp|pCube1"})
-        self.assertEqual(unmatched, [])
-
-    def test_refuses_to_guess_between_duplicate_leaf_names(self):
-        """Maya allows |a|wheel and |b|wheel; guessing would mis-assign a lightmap."""
-        resolved, ambiguous, _un = BlenderBridge._resolve_returned_objects(
-            ["wheel"], ["|a|wheel", "|b|wheel"]
-        )
-        self.assertEqual(resolved, {})
-        self.assertEqual(ambiguous, ["wheel"])
-
-    # -- position-based disambiguation -------------------------------------
-    #
-    # A duplicated group leaves two exported nodes sharing a leaf name, FBX
-    # collapses the paths, and Blender hands back `PROPS_083` + `PROPS_083.001`.
-    # Measured on a production room: 2 of 50 objects went unlit. The manifest now
-    # carries each object's location, and matching is by SHAPE of the point set
-    # rather than by coordinates, so no axis or unit convention is assumed
-    # anywhere -- the Maya->Blender crossing is Y-up/cm to Z-up/m, and a fix that
-    # hard-codes that mapping mis-wires silently the day either side changes it.
-
-    #: Maya world translations for a scene with two same-named cabinets.
-    _MAYA_POS = {
-        "|DA1|PROPS_083": (100.0, 0.0, 0.0),
-        "|DA2|PROPS_083": (900.0, 0.0, 400.0),
-        "|grp|anchor_a": (0.0, 0.0, 0.0),
-        "|grp|anchor_b": (500.0, 200.0, 0.0),
-        "|grp|anchor_c": (0.0, 0.0, 800.0),
-    }
-
-    @staticmethod
-    def _as_blender(point):
-        """Y-up centimeters to Z-up meters -- what the FBX crossing actually does.
-
-        The resolver is never told this. It is applied only to build the fixture,
-        so a resolver that assumed any particular mapping would fail the test.
-        """
-        x, y, z = point
-        return (x * 0.01, -z * 0.01, y * 0.01)
-
-    def _round_trip(self, names, extra_maya=None):
-        maya = dict(self._MAYA_POS)
-        maya.update(extra_maya or {})
-        locations = {}
-        for name in names:
-            node = names[name]
-            locations[name] = self._as_blender(maya[node]) if node else None
-        return maya, {k: v for k, v in locations.items() if v is not None}
-
-    def test_position_disambiguates_two_same_named_nodes(self):
-        names = {
-            "PROPS_083": "|DA1|PROPS_083",
-            "PROPS_083.001": "|DA2|PROPS_083",
-            "anchor_a": "|grp|anchor_a",
-            "anchor_b": "|grp|anchor_b",
-            "anchor_c": "|grp|anchor_c",
-        }
-        maya, locations = self._round_trip(names)
-        resolved, ambiguous, unmatched = BlenderBridge._resolve_returned_objects(
-            list(names),
-            list(maya),
-            locations=locations,
-            node_position=maya.get,
-        )
-        self.assertEqual((ambiguous, unmatched), ([], []))
-        self.assertEqual(resolved["PROPS_083"], "|DA1|PROPS_083")
-        self.assertEqual(resolved["PROPS_083.001"], "|DA2|PROPS_083")
-
-    def test_a_manifest_without_locations_still_refuses_to_guess(self):
-        """An older Blender side ships no location; behavior must not change."""
-        resolved, ambiguous, _un = BlenderBridge._resolve_returned_objects(
-            ["wheel"],
-            ["|a|wheel", "|b|wheel"],
-            locations={},
-            node_position=lambda n: None,
-        )
-        self.assertEqual(resolved, {})
-        self.assertEqual(ambiguous, ["wheel"])
-
-    def test_two_duplicates_at_the_SAME_position_stay_ambiguous(self):
-        """A genuine tie is not resolvable, and guessing it is the original bug."""
-        names = {
-            "PROPS_083": "|DA1|PROPS_083",
-            "PROPS_083.001": "|DA2|PROPS_083",
-            "anchor_a": "|grp|anchor_a",
-            "anchor_b": "|grp|anchor_b",
-            "anchor_c": "|grp|anchor_c",
-        }
-        maya, locations = self._round_trip(names)
-        maya["|DA2|PROPS_083"] = maya["|DA1|PROPS_083"]  # stacked duplicates
-        resolved, ambiguous, _un = BlenderBridge._resolve_returned_objects(
-            list(names), list(maya), locations=locations, node_position=maya.get
-        )
-        self.assertNotIn("PROPS_083", resolved)
-        self.assertIn("PROPS_083", ambiguous)
-
-    def test_two_duplicated_groups_in_one_run_do_not_steal_each_other(self):
-        """A production room duplicates more than one thing.
-
-        Every pending name is scored against every candidate, so the scoring
-        has to be restricted to the nodes a name actually matched. Here a wheel
-        sits at exactly the position of the OTHER group's cabinet -- legal, and
-        the adversarial case: unscoped, that cabinet scores a perfect zero for
-        `wheel` and competes for it, and however that resolves the wheel does
-        not end up wired to its own node.
-        """
-        maya = dict(self._MAYA_POS)
-        maya.update(
-            {
-                "|DA1|wheel": maya["|DA2|PROPS_083"],  # decoy for the other name
-                "|DA2|wheel": (150.0, 0.0, 50.0),
-            }
-        )
-        names = {
-            "PROPS_083": "|DA1|PROPS_083",
-            "PROPS_083.001": "|DA2|PROPS_083",
-            "wheel": "|DA1|wheel",
-            "wheel.001": "|DA2|wheel",
-            "anchor_a": "|grp|anchor_a",
-            "anchor_b": "|grp|anchor_b",
-            "anchor_c": "|grp|anchor_c",
-        }
-        locations = {n: self._as_blender(maya[node]) for n, node in names.items()}
-        resolved, ambiguous, unmatched = BlenderBridge._resolve_returned_objects(
-            list(names), list(maya), locations=locations, node_position=maya.get
-        )
-        self.assertEqual((ambiguous, unmatched), ([], []))
-        for name, node in names.items():
-            self.assertEqual(resolved[name], node, f"{name} wired to the wrong node")
-
-    def test_two_anchors_refuse_even_though_the_distances_would_separate_them(self):
-        """Three anchors is the floor, and these duplicates are NOT the reason.
-
-        Two anchors give exactly one pair, so the measured scale has nothing to
-        agree with and the similarity check is vacuous. These duplicates sit at
-        distinct distances from both anchors, so a two-anchor signature would
-        happily separate them -- the refusal is the calibration floor doing its
-        job, not a tie.
-        """
-        maya = {
-            "|a|wheel": (100.0, 0.0, 0.0),
-            "|b|wheel": (300.0, 0.0, 0.0),
-            "|grp|anchor_a": (0.0, 0.0, 0.0),
-            "|grp|anchor_b": (500.0, 0.0, 0.0),
-        }
-        locations = {
-            "wheel": self._as_blender(maya["|a|wheel"]),
-            "wheel.001": self._as_blender(maya["|b|wheel"]),
-            "anchor_a": self._as_blender(maya["|grp|anchor_a"]),
-            "anchor_b": self._as_blender(maya["|grp|anchor_b"]),
-        }
-        resolved, ambiguous, _un = BlenderBridge._resolve_returned_objects(
-            ["wheel", "wheel.001", "anchor_a", "anchor_b"],
-            list(maya),
-            locations=locations,
-            node_position=maya.get,
-        )
-        self.assertNotIn("wheel", resolved)
-        self.assertEqual(sorted(ambiguous), ["wheel", "wheel.001"])
-
-    def test_leaf_matches_names_every_node_a_returned_name_could_be(self):
-        """The colliding nodes, ``.001`` suffix ignored -- what the warning must name."""
-        pool = ["|a|wheel", "|b|wheel", "|c|hub", "|d|ns:wheel"]
-        self.assertEqual(
-            BlenderBridge._leaf_matches("wheel.001", pool),
-            ["|a|wheel", "|b|wheel", "|d|ns:wheel"],
-        )
-        self.assertEqual(BlenderBridge._leaf_matches("hub", pool), ["|c|hub"])
-        self.assertEqual(BlenderBridge._leaf_matches("axle", pool), [])
-
-    def test_ignores_scene_objects_the_run_did_not_export(self):
-        """Resolution is scoped to this run, so a same-named stranger can't be picked up."""
-        resolved, _amb, unmatched = BlenderBridge._resolve_returned_objects(
-            ["stranger"], ["|grp|pCube1"]
-        )
-        self.assertEqual((resolved, unmatched), ({}, ["stranger"]))
-
     def test_missing_manifest_is_reported_and_commits_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             gone = os.path.join(tmp, "nope.lightmaps.json")
-            self.assertEqual(BlenderBridge().reassemble_lightmaps(gone, []), {})
+            self.assertEqual(BlenderLightmapBake().reassemble(gone, []), {})
 
     def test_unreadable_manifest_does_not_raise(self):
         """The bake already cost minutes; a bad manifest must not throw its result away."""
         with tempfile.TemporaryDirectory() as tmp:
             bad = os.path.join(tmp, "bad.lightmaps.json")
             Path(bad).write_text("{not json")
-            self.assertEqual(BlenderBridge().reassemble_lightmaps(bad, []), {})
+            self.assertEqual(BlenderLightmapBake().reassemble(bad, []), {})
 
     def test_lightmap_dir_is_a_registered_parameter(self):
         """It must reach the panel, or the EXRs silently land beside the manifest."""
@@ -2519,75 +2237,73 @@ class TestBridgeLightmapRoundTrip(unittest.TestCase):
                 BlenderBridge, "round_trip", return_value=None
             ) as round_trip,
             mock.patch.object(
-                BlenderBridge, "_scene_objects", return_value=["|grp|pCube1"]
-            ) as scene_objects,
+                BlenderBridge, "export_set", return_value=["|grp|pCube1"]
+            ) as export_set,
         ):
-            bridge.bake_lightmaps()
-        scene_objects.assert_called_once()
+            BlenderLightmapBake(bridge).bake()
+        export_set.assert_called_once_with(None)  # the whole scene, as the send resolves it
         self.assertEqual(round_trip.call_args.args[0], ["|grp|pCube1"])
         # No out= given: the derived path follows the manifest naming convention
         # (which is also what triggers the reassembly step) -- and it comes from the
         # template's declaration, with no template named in the deriver.
         derived = str(round_trip.call_args.kwargs["out"])
-        self.assertTrue(derived.endswith(BlenderBridge.RETURN_MANIFEST_SUFFIX), derived)
+        self.assertTrue(derived.endswith(ptk.LightmapReturn.SUFFIX), derived)
 
-    @staticmethod
-    def _template_constant(name):
-        """Read a module-level constant out of the (unrendered) bake template."""
+    def test_the_bake_is_the_tool_its_script_names(self):
+        """The bridge is the vehicle: the bake's script asks for its tool by name, the
+        bridge finds it in its table, and the bridge class itself holds no word of it."""
+        bridge = BlenderBridge(blender_path="C:/fake/blender.exe")
+        tool = bridge.tool(BlenderLightmapBake.TEMPLATE)
+        self.assertIsInstance(tool, BlenderLightmapBake)
+        self.assertIsInstance(tool, ptk.ScriptTool)
+        self.assertIs(tool.bridge, bridge)
+        self.assertEqual(set(BlenderBridge.TOOLS), {BlenderLightmapBake.NAME})
+        for plain in ("import", "_save_scene"):
+            self.assertIsInstance(bridge.tool(plain), ptk.PureScriptTool, plain)
+        held = [name for name in vars(BlenderBridge) if "lightmap" in name.lower() or "bake" in name.lower()]
+        self.assertEqual(held, [], "the bridge class names nothing of the bake")
+        self.assertIs(BlenderBridge._ingest, ptk.HandoffBridge._ingest, "the return leg is the tool's")
+
+    def test_the_template_states_no_version_of_its_own(self):
+        """The return's version is its template's (``ptk.LightmapReturn``), which the
+        script writes by and this side reads by: a second statement of it could differ,
+        and then every bake would come home refused."""
         import ast
 
         src = (_TEMPLATE_DIR / "bake_lightmaps.py").read_text(encoding="utf-8")
-        for node in ast.parse(src).body:
-            if isinstance(node, ast.Assign) and any(
-                getattr(t, "id", None) == name for t in node.targets
-            ):
-                return ast.literal_eval(node.value)
-        raise AssertionError(f"{name} is not a module-level constant in the template")
+        stated = [
+            target.id
+            for node in ast.parse(src).body
+            if isinstance(node, ast.Assign)
+            for target in node.targets
+            if "VERSION" in getattr(target, "id", "")
+        ]
+        self.assertEqual(stated, [])
+        self.assertIn("ptk.Sidecar.build(\n        ptk.LightmapReturn.SPEC,", src.replace("\r\n", "\n"))
 
-    def test_sidecar_contract_matches_the_template(self):
-        """Both sides hardcode it -- the template runs in Blender and cannot import this.
+    def test_refuses_a_sidecar_of_another_schema(self):
+        """Misreading another schema writes WRONG UVs -- worse than doing nothing. The
+        refusal says both versions and the cure."""
+        for step in (-1, 1):
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as tmp:
+                manifest = os.path.join(tmp, "other.lightmaps.json")
+                Path(manifest).write_text(
+                    json.dumps(
+                        {
+                            "version": ptk.LightmapReturn.VERSION + step,
+                            "objects": {"pCube1": {"map": "x.exr", "uv_layout": {}}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                bridge = BlenderBridge()
+                with mock.patch.object(bridge.logger, "error") as error:
+                    self.assertEqual(BlenderLightmapBake(bridge).reassemble(manifest, ["|grp|pCube1"]), {})
+                said = " ".join(str(c.args[0]) for c in error.call_args_list)
+                self.assertIn(f"version {ptk.LightmapReturn.VERSION + step}", said)
+                self.assertIn("Nothing wired back", said)
 
-        A drift wouldn't raise anywhere: the bake would succeed, the panel would simply
-        not find the sidecar, and the round trip would quietly become a one-way export.
-        """
-        self.assertEqual(
-            self._template_constant("RETURN_MANIFEST_VERSION"),
-            BlenderBridge.RETURN_MANIFEST_VERSION,
-        )
-
-    def test_refuses_a_sidecar_from_a_newer_schema(self):
-        """Misreading a newer payload writes WRONG UVs -- worse than doing nothing."""
-        import json
-
-        with tempfile.TemporaryDirectory() as tmp:
-            manifest = os.path.join(tmp, "future.lightmaps.json")
-            Path(manifest).write_text(
-                json.dumps(
-                    {
-                        "version": BlenderBridge.RETURN_MANIFEST_VERSION + 1,
-                        "objects": {"pCube1": {"map": "x.exr", "uv_layout": {}}},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            self.assertEqual(
-                BlenderBridge().reassemble_lightmaps(manifest, ["|grp|pCube1"]), {}
-            )
-
-    def test_refuses_when_two_baked_objects_resolve_to_one_maya_node(self):
-        """They would collapse in the caller's {maya: ...} mapping, winner arbitrary.
-
-        The surviving object would wear the other's lightmap -- which reads as a bad
-        bake, not as a name-resolution bug, so it must never be guessed at.
-        """
-        resolved, ambiguous, _un = BlenderBridge._resolve_returned_objects(
-            ["wheel", "wheel.001"], ["|a|wheel"]
-        )
-        self.assertEqual(resolved, {})
-        self.assertEqual(sorted(ambiguous), ["wheel", "wheel.001"])
-
-
-class TestBridgePerInstanceLightmaps(MayaTkTestCase):
+class TestBridgePerInstanceLightmaps(_SentCase):
     """Instances are FIRST-CLASS lightmap citizens on the separated path.
 
     Each copy is baked separately (each stands in different light) and its atlas rect
@@ -2649,12 +2365,12 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
 
     def test_detects_a_shape_worn_by_several_transforms(self):
         src, copy = self._instanced_pair()
-        found = BlenderBridge._instanced_shapes([src, copy])
+        found = BlenderBridge.instanced_shapes([src, copy])
         self.assertEqual(len(found), 1)
         self.assertEqual(len(next(iter(found.values()))), 2)
         # A plain (non-instanced) mesh is not flagged.
         solo = cmds.ls(cmds.polyCube(name="bb_solo")[0], long=True)[0]
-        self.assertEqual(BlenderBridge._instanced_shapes([solo]), {})
+        self.assertEqual(BlenderBridge.instanced_shapes([solo]), {})
 
     def test_preflight_accepts_instances_on_the_separated_path(self):
         src, copy = self._instanced_pair()
@@ -2666,29 +2382,22 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
     def test_the_real_bake_path_exports_instanced_geometry(self):
         """The acceptance has to hold on the route the PANEL takes, not just directly.
 
-        The flip of the old refusal test: an instanced bake now reaches the FBX export
-        and the (stubbed) Blender run.
+        The flip of the old refusal test: an instanced bake now reaches the sent scene,
+        one mesh on two objects, and the (stubbed) Blender run.
         """
         src, copy = self._instanced_pair()
         bridge = BlenderBridge(blender_path="C:/fake/blender.exe")
-        export, load = (
-            mock.patch.object(handoff_export.FbxUtils, "export", return_value="x.fbx"),
-            mock.patch.object(handoff_export.FbxUtils, "load_plugin"),
-        )
         with tempfile.TemporaryDirectory() as tmp:
-            out = os.path.join(tmp, "asset.lightmaps.json")
-            with export as m_export, load, self._run_patch():
+            out, payload = os.path.join(tmp, "asset.lightmaps.json"), os.path.join(tmp, "sent.ma")
+            with self._run_patch(), mock.patch.object(bridge, "_make_payload_path", return_value=payload):
                 bridge.round_trip(
                     [src, copy], template="bake_lightmaps", params={}, out=out
                 )
-            m_export.assert_called()
-            exported = {
-                str(o).rsplit("|", 1)[-1]
-                for o in m_export.call_args.kwargs.get("objects") or []
-            }
-            self.assertEqual(exported, {"bb_inst_src", "bb_inst_copy"})
+            sent = ptk.MaReading(payload)
+            self.assertEqual({node.name for node in sent.nodes.nodes.values()}, {"bb_inst_src", "bb_inst_copy"})
+            self.assertEqual(len({uid for way in sent.ways for uid in sent.text.nodes[way[-1]].children}), 1)
 
-    def test_v2_manifest_wires_instances_with_their_own_rects(self):
+    def test_the_manifest_wires_instances_with_their_own_rects(self):
         """The shared shape gets the layout ONCE; each transform gets its own rect."""
         import json
 
@@ -2704,15 +2413,20 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
             Path(manifest).write_text(
                 json.dumps(
                     {
-                        "version": 2,
-                        "mode": "separated",
+                        "version": ptk.LightmapReturn.VERSION,
                         "lighting": {},
                         "meshes": {"Mesh": self._layout_from(shape)},
                         "objects": {
-                            "bb_inst_src": {"map": exr, "mesh": "Mesh", "rect": rect_a},
+                            "bb_inst_src": {
+                                "map": exr,
+                                "mesh": "Mesh",
+                                "node": src,
+                                "rect": rect_a,
+                            },
                             "bb_inst_copy": {
                                 "map": exr,
                                 "mesh": "Mesh",
+                                "node": copy,
                                 "rect": rect_b,
                             },
                         },
@@ -2720,7 +2434,7 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
                 ),
                 encoding="utf-8",
             )
-            wired = BlenderBridge().reassemble_lightmaps(manifest, [src, copy])
+            wired = BlenderLightmapBake().reassemble(manifest, [src, copy])
         self.assertEqual(set(wired), {src, copy})
         self.assertEqual(LightmapRecords._marker_info(src)["scaleOffset"], rect_a)
         self.assertEqual(LightmapRecords._marker_info(copy)["scaleOffset"], rect_b)
@@ -2735,38 +2449,6 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
         self.assertEqual(set(recs), {"bb_inst_src", "bb_inst_copy"})
         self.assertEqual(recs["bb_inst_src"]["scaleOffset"], rect_a)
         self.assertEqual(recs["bb_inst_copy"]["scaleOffset"], rect_b)
-
-    def test_v1_manifest_still_reassembles(self):
-        """Legacy inline-layout manifests keep working (identity rects)."""
-        import json
-
-        from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
-
-        solo = cmds.ls(cmds.polyCube(name="bb_v1_solo")[0], long=True)[0]
-        shape = cmds.listRelatives(solo, shapes=True, fullPath=True)[0]
-        with tempfile.TemporaryDirectory() as tmp:
-            exr = os.path.join(tmp, "v1_Lightmap.exr")
-            open(exr, "wb").close()
-            manifest = os.path.join(tmp, "x.lightmaps.json")
-            Path(manifest).write_text(
-                json.dumps(
-                    {
-                        "version": 1,
-                        "mode": "separated",
-                        "objects": {
-                            "bb_v1_solo": {
-                                "map": exr,
-                                "uv_layout": self._layout_from(shape),
-                            }
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            wired = BlenderBridge().reassemble_lightmaps(manifest, [solo])
-        self.assertEqual(set(wired), {solo})
-        info = LightmapRecords._marker_info(solo)
-        self.assertEqual(info["scaleOffset"], [1.0, 1.0, 0.0, 0.0])
 
     def test_a_legacy_marker_is_settled_before_the_returned_layout_lands(self):
         """``commit`` carries a LEGACY marker's ``uvRect`` forward: the squeeze it
@@ -2801,16 +2483,15 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
             Path(manifest).write_text(
                 json.dumps(
                     {
-                        "version": 2,
-                        "mode": "separated",
+                        "version": ptk.LightmapReturn.VERSION,
                         "lighting": {},
                         "meshes": {"Mesh": layout},
-                        "objects": {"bb_legacy_solo": {"map": exr, "mesh": "Mesh"}},
+                        "objects": {"bb_legacy_solo": {"map": exr, "mesh": "Mesh", "node": solo}},
                     }
                 ),
                 encoding="utf-8",
             )
-            wired = BlenderBridge().reassemble_lightmaps(manifest, [solo])
+            wired = BlenderLightmapBake().reassemble(manifest, [solo])
         self.assertEqual(set(wired), {solo})
         info = LightmapRecords._marker_info(solo)
         self.assertNotIn("uvRect", info)
@@ -2818,8 +2499,9 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
         self.assertEqual(info["scaleOffset"], [1.0, 1.0, 0.0, 0.0])
         self.assertEqual(LightmapRecords.migrate_legacy([solo]), [])
 
-    def test_ingest_owns_the_return_leg_and_never_the_browser(self):
-        """One return leg for panel and API: _ingest reassembles, and stops there.
+    def test_the_tool_owns_the_return_leg_and_never_the_browser(self):
+        """One return leg for panel and API: the script's tool reassembles (``land``),
+        and stops there.
 
         The panel no longer sniffs the artifact suffix -- a round trip through the REAL
         route must reassemble exactly once and honor ``reassemble=False``. It must
@@ -2840,7 +2522,7 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
                 load,
                 self._run_patch(),
                 mock.patch.object(
-                    BlenderBridge, "reassemble_lightmaps", return_value={solo: "m.exr"}
+                    BlenderLightmapBake, "reassemble", return_value={solo: "m.exr"}
                 ) as m_re,
                 mock.patch("mayatk.env_utils.webxr_preview.WebXrPreview") as m_prev,
             ):
@@ -2859,7 +2541,7 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
                 export,
                 load,
                 self._run_patch(),
-                mock.patch.object(BlenderBridge, "reassemble_lightmaps") as m_re3,
+                mock.patch.object(BlenderLightmapBake, "reassemble") as m_re3,
             ):
                 bridge.round_trip(
                     [solo],
@@ -2952,39 +2634,23 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
         self.assertEqual(mel.eval("FBXExportBakeComplexStart -q"), 20)
         self.assertEqual(mel.eval("FBXExportBakeComplexEnd -q"), 310)
 
-    def test_scene_lights_travel_as_manifest_data_not_fbx_lights(self):
-        """The bake is of the artist's own lighting -- carried as DATA, not as FBX lights.
-
-        The light OBJECT deliberately never enters the FBX: Blender 5.1's bundled
-        importer sets ``lamp.cycles.cast_shadow`` (removed in Cycles 5.x), so ONE
-        light aborts the entire import, geometry and all (measured on 5.1.2). Its
-        transform still ships as a null the importer places correctly, so the
-        manifest carries the light's statement keyed by the null's path
-        (``ptk.LightTransfer``) -- the only route that can carry an
-        ``aiAreaLight`` at all.
-        """
+    def test_a_light_is_stated_with_its_place(self):
+        """Blender's side builds each light from its statement (``ptk.LightTransfer``),
+        an ``aiAreaLight`` too: keyed by the path of the node that holds it."""
         self.assertIs(BlenderBridge().params_defaults()["INCLUDE_LIGHTS"], True)
-        self.assertIs(BlenderBridge()._fbx_options({})["FBXExportLights"], False)
 
         spot = cmds.spotLight(name="bb_key")
         transform = cmds.listRelatives(
             cmds.ls(spot, long=True)[0], parent=True, fullPath=True
         )[0]
-        cmds.setAttr(f"{transform}.rotateX", -90)  # aim straight down
         cmds.setAttr(f"{cmds.ls(spot, long=True)[0]}.coneAngle", 60)
 
-        entries = BlenderBridge()._manifest_lights([transform])
+        entries = self.lights([transform])
         self.assertEqual(len(entries), 1)
         entry = entries[0]
         self.assertEqual(entry["path"], ["bb_key"])
         self.assertEqual(entry["light"]["type"], "SphereLight")
         self.assertAlmostEqual(entry["light"]["shaping:cone:angle"], 30.0, places=6)
-        # AIM is load-bearing and measured: Maya's exporter reconciles light nodes
-        # against FBX's light-axis convention, so the arriving null's ROTATION is
-        # just the importer's up-axis fix -- a spot aimed down would bake sideways.
-        # Maya aims down local -Z, and rotateX=-90 turns that into world -Y.
-        self.assertEqual([round(v, 6) for v in entry["aim"]], [0.0, -1.0, 0.0])
-        self.assertEqual(entry["axis_up"], "Y")
         # The entry is the one pythontk declares: it reads back whole.
         self.assertEqual(ptk.LightTransfer.read([entry]), ([entry], []))
 
@@ -3007,9 +2673,9 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
             cmds.ls(ambient, long=True)[0], parent=True, fullPath=True
         )[0]
 
-        bridge = BlenderBridge()
-        with self.assertLogs(bridge.logger, level="WARNING") as caught:
-            entries = bridge._manifest_lights([sun_xf, point_xf, ambient_xf])
+        reading = self.reading([sun_xf, point_xf, ambient_xf])
+        with self.assertLogs(reading.logger, level="WARNING") as caught:
+            entries = reading.lights()
         by_name = {e["path"][-1]: e["light"] for e in entries}
         self.assertEqual(set(by_name), {"bb_sun", "bb_pt"})
         self.assertIn("bb_amb", "\n".join(caught.output))
@@ -3027,20 +2693,17 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
         shape = cmds.ls(cmds.pointLight(name="bb_exp"), long=True)[0]
         transform = cmds.listRelatives(shape, parent=True, fullPath=True)[0]
         cmds.setAttr(f"{shape}.intensity", 1.0)
-        base = BlenderBridge()._manifest_lights([transform])[0]["light"]
+        base = self.lights([transform])[0]["light"]
 
         if not cmds.attributeQuery("aiExposure", node=shape, exists=True):
-            cmds.addAttr(shape, longName="exposure", attributeType="double")
-        attr = "aiExposure" if cmds.attributeQuery("aiExposure", node=shape, exists=True) else "exposure"
-        cmds.setAttr(f"{shape}.{attr}", 5.0)
-        lifted = BlenderBridge()._manifest_lights([transform])[0]["light"]
+            cmds.addAttr(shape, longName="aiExposure", attributeType="float")  # mtoa's
+        cmds.setAttr(f"{shape}.aiExposure", 5.0)
+        lifted = self.lights([transform])[0]["light"]
         self.assertEqual(lifted["intensity"], base["intensity"])
         self.assertEqual((base["exposure"], lifted["exposure"]), (0.0, 5.0))
 
-    def test_the_usd_route_spells_prims_and_keeps_the_rotation(self):
-        """Keyed by the node's path as each route's exporter writes it: FBX keeps
-        the namespace, maya-usd sanitizes every name (``lgt:key`` -> ``lgt_key``);
-        a USD prim keeps the light's rotation, so no aim rides."""
+    def test_an_entry_names_its_node_by_path(self):
+        """Keyed by the node's path, the namespace kept (``lgt:key``)."""
         group = cmds.group(empty=True, name="bb_rig")
         cmds.namespace(add="lgt")
         point = cmds.pointLight(name="lgt:key")
@@ -3048,47 +2711,8 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
             cmds.ls(point, long=True)[0], parent=True, fullPath=True
         )[0]
         transform = cmds.ls(cmds.parent(transform, group)[0], long=True)[0]
-        bridge = BlenderBridge()
-        fbx = bridge._manifest_lights([transform])[0]
-        usd = bridge._manifest_lights(
-            [transform], bridge._manifest_spelling("usd"), aim=False
-        )[0]
-        self.assertEqual(fbx["path"], ["bb_rig", "lgt:key"])
-        self.assertEqual(usd["path"], ["bb_rig", "lgt_key"])
-        for key in ("aim", "right", "axis_up"):
-            self.assertIn(key, fbx)
-            self.assertNotIn(key, usd)
-
-    def test_the_usd_route_keys_each_light_by_its_object(self):
-        """REGRESSION (2026-12-05, the light proof): mayaUsd writes a light
-        whose transform holds another child as a prim of its own beneath the
-        transform's (``/hub/hubShape``); keyed by the transform, the entry met
-        an empty in Blender and the light mayaUsd wrote went unclaimed. The
-        file now says the two prims are one object, the read makes them one
-        (``ptk.UsdObjects``), and an entry names that object: every entry of a
-        USD send names an object whose light the payload holds."""
-        hub = cmds.listRelatives(
-            cmds.pointLight(name="bb_hub"), parent=True, fullPath=True
-        )[0]
-        cmds.parent(cmds.group(empty=True, name="bb_hub_child"), hub)
-        solo = cmds.listRelatives(
-            cmds.spotLight(name="bb_solo"), parent=True, fullPath=True
-        )[0]
-        hub_shape = cmds.listRelatives(hub, shapes=True)[0]
-        request = types.SimpleNamespace(template="import", params={"CARRIER": "usd"})
-        payload = BlenderBridge()._produce([hub, solo], request)
-        self.addCleanup(lambda: Path(payload.primary).unlink(missing_ok=True))
-        from pxr import Usd, UsdLux
-
-        stage = Usd.Stage.Open(payload.primary)
-        lights = ptk.HandoffManifest.read(payload.primary).get("lights") or []
-        self.assertEqual(sorted(entry["path"] for entry in lights), [["bb_hub"], ["bb_solo"]])
-        pairs = ptk.UsdObjects.pairs(payload.primary, hidden=True)
-        self.assertEqual(pairs, {"/bb_hub": "/bb_hub/" + hub_shape})
-        for entry in lights:
-            at = "/" + "/".join(entry["path"])
-            prim = stage.GetPrimAtPath(pairs.get(at, at))
-            self.assertTrue(prim and prim.HasAPI(UsdLux.LightAPI), entry["path"])
+        entry = self.lights([group])[0]
+        self.assertEqual(entry["path"], ["bb_rig", "lgt:key"])
 
     def test_light_params_get_panel_rows(self):
         """A knob that changes what the FBX carries must be visible, not implicit.
@@ -3382,20 +3006,28 @@ class TestBridgePerInstanceLightmaps(MayaTkTestCase):
             DataNodes.read(ptk.Scope.DELIVERABLE, RenderEffects.DATA_CHANNEL)
         )
 
+        # What the write reads is what ships: read the carrier as it writes.
+        written = {}
+
+        def write(**kwargs):
+            written["objects"] = kwargs["objects"]
+            written["published"] = DataNodes.read(ptk.Scope.DELIVERABLE, RenderEffects.DATA_CHANNEL)
+
         with (
-            mock.patch.object(handoff_export.FbxUtils, "export") as m_export,
+            mock.patch.object(handoff_export.FbxUtils, "export", side_effect=write),
             mock.patch.object(handoff_export.FbxUtils, "load_plugin"),
         ):
             WebXrPreview()._export_fbx([grp], "x.fbx", {})
 
-        shipped = m_export.call_args.kwargs["objects"]
+        shipped = written["objects"]
         self.assertTrue(
             [n for n in shipped if DataNodes.EXPORT in n],
             f"the carrier itself must still ship: {shipped}",
         )
-        published = DataNodes.read(ptk.Scope.DELIVERABLE, RenderEffects.DATA_CHANNEL)
-        self.assertTrue(published, "the derived channel was not refreshed")
-        self.assertIn("PREVIEW_GATE", published)
+        self.assertTrue(written["published"], "the derived channel was not refreshed")
+        self.assertIn("PREVIEW_GATE", written["published"])
+        # A carrier that held nothing held the refresh for the write alone.
+        self.assertFalse(DataNodes.read(ptk.Scope.DELIVERABLE, RenderEffects.DATA_CHANNEL))
 
     def test_the_refresh_does_not_clear_a_channel_it_cannot_regenerate(self):
         """The narrow half of the rule above, and the reason it IS narrow.
@@ -3447,7 +3079,7 @@ class TestBridgeAtlasCells(MayaTkTestCase):
     """A bridge-baked atlas records its cells, so a partial re-bake goes in place.
 
     The template hands back where in its atlas each object was written
-    (``bake_atlased``: blendertk's ``_bake_atlas``), and the return leg records
+    (blendertk's ``LightmapBaker._bake_atlas``), and the return leg records
     it in the bake baseline (``LightmapRecords.commit(cells=)``) with the extent
     measured HERE -- what a later bake measures against before writing a cell
     back in place (Blender's is in its own scene's units). Before, the bridge
@@ -3505,7 +3137,7 @@ class TestBridgeAtlasCells(MayaTkTestCase):
         for name, node in self.cubes.items():
             shape = cmds.listRelatives(node, shapes=True, fullPath=True)[0]
             meshes[name] = TestBridgePerInstanceLightmaps._layout_from(shape)
-            entry = {"map": atlas, "mesh": name, "rect": list(self.CELLS[name])}
+            entry = {"map": atlas, "mesh": name, "node": node, "rect": list(self.CELLS[name])}
             if cells:
                 # Blender's extent is in ITS units: deliberately not Maya's.
                 entry.update(
@@ -3519,8 +3151,7 @@ class TestBridgeAtlasCells(MayaTkTestCase):
         Path(path).write_text(
             json.dumps(
                 {
-                    "version": BlenderBridge.RETURN_MANIFEST_VERSION,
-                    "mode": "separated",
+                    "version": ptk.LightmapReturn.VERSION,
                     "lighting": {},
                     "meshes": meshes,
                     "objects": objects,
@@ -3534,7 +3165,7 @@ class TestBridgeAtlasCells(MayaTkTestCase):
         from mayatk.light_utils.lightmap_baker.lightmap_baker import LightmapBaker
         from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
 
-        wired = BlenderBridge().reassemble_lightmaps(
+        wired = BlenderLightmapBake().reassemble(
             self._manifest(), list(self.cubes.values())
         )
         self.assertEqual(set(wired), set(self.cubes.values()))
@@ -3553,7 +3184,7 @@ class TestBridgeAtlasCells(MayaTkTestCase):
 
         from mayatk.light_utils.lightmap_baker.lightmap_baker import LightmapBaker
 
-        BlenderBridge().reassemble_lightmaps(
+        BlenderLightmapBake().reassemble(
             self._manifest(), list(self.cubes.values())
         )
         atlas = os.path.join(self.dir, self.ATLAS)
@@ -3598,12 +3229,12 @@ class TestBridgeAtlasCells(MayaTkTestCase):
         row0, row1, col0, col1 = self._cell_rows("bbc_a")
         self.assertTrue(np.allclose(after[row0:row1, col0:col1], 5.0, atol=1e-3))
 
-    def test_an_older_blendertk_records_no_cells_and_says_what_that_costs(self):
+    def test_a_return_without_cells_says_what_that_costs(self):
         from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
 
         bridge = BlenderBridge()
         with mock.patch.object(bridge.logger, "info") as info:
-            bridge.reassemble_lightmaps(
+            BlenderLightmapBake(bridge).reassemble(
                 self._manifest(cells=False), list(self.cubes.values())
             )
         state = LightmapRecords.bake_state()["objects"]
@@ -3612,11 +3243,9 @@ class TestBridgeAtlasCells(MayaTkTestCase):
         self.assertIn("carry no atlas cell", said)
         self.assertIn("re-packs its whole group", said)
 
-    def test_the_template_ships_the_cells_its_blendertk_returns(self):
-        """The Blender half, on stand-ins for bpy and blendertk: a blendertk with
-        ``_bake_atlas`` hands back the cells and each manifest entry carries
-        them; an older one bakes through ``bake_atlas`` alone and says so."""
-        import ast
+    def test_the_template_ships_the_cells_its_baker_returns(self):
+        """The Blender half, on stand-ins for bpy and blendertk: each entry names the
+        Maya node its object was made of, and where in the atlas it went."""
         import io
         from contextlib import redirect_stdout
 
@@ -3624,15 +3253,11 @@ class TestBridgeAtlasCells(MayaTkTestCase):
         nodes = [
             n
             for n in ast.parse(source).body
-            if isinstance(n, ast.FunctionDef)
-            and n.name in ("bake_atlased", "write_return_manifest")
+            if isinstance(n, ast.FunctionDef) and n.name == "write_return_manifest"
         ]
         code = compile(ast.Module(nodes, type_ignores=[]), "template", "exec")
         out_file = os.path.join(self.store.dir_path(), "t.lightmaps.json")
-        obj = types.SimpleNamespace(
-            data=types.SimpleNamespace(name="CrateMesh"),
-            matrix_world=types.SimpleNamespace(translation=(1.0, 2.0, 3.0)),
-        )
+        obj = types.SimpleNamespace(data=types.SimpleNamespace(name="CrateMesh"))
         bpy = types.SimpleNamespace(data=types.SimpleNamespace(objects={"crate": obj}))
         uv_module = types.ModuleType("_uv_utils")
         uv_module.UvUtils = types.SimpleNamespace(
@@ -3641,45 +3266,31 @@ class TestBridgeAtlasCells(MayaTkTestCase):
         namespace = {
             "bpy": bpy,
             "os": os,
-            "json": json,
+            "SCENE": {"nodes": {"crate": "|props|crate"}},
             "OUT_FILE": out_file,
-            "OUT_PART": os.path.join(self.store.dir_path(), "t.lightmaps.part.json"),
-            "RETURN_MANIFEST_VERSION": BlenderBridge.RETURN_MANIFEST_VERSION,
         }
         exec(code, namespace)
         cell = {"cell": [0.5, 0.5, 0.0, 0.0], "extent": [2.0, 1.0]}
         cell.update(size=64, packing="atlas")
         packed = {"crate": ("C:/maps/Crate_Lightmap.exr", [0.5, 0.5, 0.0, 0.0])}
-
-        class _NewBaker:
-            def _bake_atlas(self, meshes, **kwargs):
-                self.kwargs = kwargs
-                return types.SimpleNamespace(packed=packed, cells={"crate": cell})
-
-        class _OldBaker:
-            def bake_atlas(self, meshes, **kwargs):
-                self.kwargs = kwargs
-                return packed
-
-        new = _NewBaker()
-        got_packed, got_cells = namespace["bake_atlased"](
-            new, ["crate"], "C:/maps", "", "_Lightmap", {"x.exr": ["y"]}
-        )
-        self.assertEqual((got_packed, got_cells), (packed, {"crate": cell}))
-        self.assertEqual(new.kwargs["claims"], {"x.exr": ["y"]})
         with (
             mock.patch.dict(sys.modules, {"blendertk.uv_utils._uv_utils": uv_module}),
             redirect_stdout(io.StringIO()),
         ):
-            namespace["write_return_manifest"](got_packed, {}, None, got_cells)
-        entry = json.loads(Path(out_file).read_text(encoding="utf-8"))["objects"][
-            "crate"
-        ]
+            namespace["write_return_manifest"](packed, {}, None, {"crate": cell})
+        returned = ptk.Sidecar.read(out_file, ptk.LightmapReturn.SPEC)
+        self.assertIsNone(returned.refused)
+        entry = returned["objects"]["crate"]
         self.assertEqual({k: entry[k] for k in cell}, cell)
-        self.assertFalse(os.path.exists(namespace["OUT_PART"]), "renamed, not copied")
+        self.assertEqual(entry["node"], "|props|crate")
+        self.assertEqual(
+            [n for n in os.listdir(os.path.dirname(out_file)) if n.startswith("t.")],
+            [os.path.basename(out_file)],
+            "written whole, with nothing left beside it",
+        )
 
-        # Written beside OUT_FILE and renamed last: a Blender that dies part way
-        # through leaves no manifest for the run to count as finished (2026-12-09).
+        # Written whole or not at all: a Blender that dies part way through leaves
+        # no manifest for the run to count as finished (2026-12-09).
         os.remove(out_file)
 
         def _died(*_args, **_kwargs):
@@ -3691,25 +3302,13 @@ class TestBridgeAtlasCells(MayaTkTestCase):
             redirect_stdout(io.StringIO()),
             self.assertRaises(SystemExit),
         ):
-            namespace["write_return_manifest"](got_packed, {}, None, got_cells)
+            namespace["write_return_manifest"](packed, {}, None, {"crate": cell})
         self.assertFalse(os.path.exists(out_file), "a manifest the write never finished")
 
-        printed = io.StringIO()
-        with redirect_stdout(printed):
-            old_packed, old_cells = namespace["bake_atlased"](
-                _OldBaker(), ["crate"], "C:/maps", "", "_Lightmap", None
-            )
-        self.assertEqual((old_packed, old_cells), (packed, {}))
-        self.assertIn("returns no atlas cells", printed.getvalue())
 
-
-class TestBridgeLightManifest(MayaTkTestCase):
-    """``_manifest_lights`` -- the only carrier of a light's PHYSICS across the bridge.
-
-    The FBX ships the light's transform as a null and nothing else (a real light
-    node aborts Blender 5.1's whole import), so every one of these values is either
-    read correctly here or lost silently -- and a bake that comes back wrong reads
-    as a baker bug, not a translation one.
+class TestBridgeLightManifest(_SentCase):
+    """Every value of a light the far side builds it from: one read wrong here is a
+    bake that comes back wrong, which reads as a baker bug, not a translation one.
     """
 
     def setUp(self):
@@ -3742,7 +3341,7 @@ class TestBridgeLightManifest(MayaTkTestCase):
 
     def _record(self, transform):
         """The light's entry (``ptk.LightTransfer``), or None."""
-        entries = self.bridge._manifest_lights([transform])
+        entries = self.lights([transform])
         return entries[0] if entries else None
 
     def _stated(self, transform):
@@ -3851,89 +3450,45 @@ class TestBridgeLightManifest(MayaTkTestCase):
         # Re-resolve: grouping REPARENTED the light, so its old path is stale.
         transform = cmds.listRelatives(group, children=True, fullPath=True)[0]
 
-        entries = self.bridge._manifest_lights([transform])
+        entries = self.lights([group])
         self.assertEqual(len(entries), 1)
         self.assertIs(entries[0]["hidden"], True)
         self.assertEqual(entries[0]["path"], ["bb_hidden_rig", transform.rsplit("|", 1)[-1]])
         # ...and the bake still refuses it, with the explanation that a room
         # which baked dark needs.
         with self.assertLogs(self.bridge.logger, level="WARNING") as caught:
-            self.assertEqual(self.bridge._contributing_lights(entries), [])
+            self.assertEqual(BlenderLightmapBake(self.bridge)._contributing_lights(entries), [])
         self.assertIn("bb_hidden_rig", "\n".join(caught.output))
         # Include Hidden Lights: it crosses switched on.
-        on = self.bridge._contributing_lights(entries, include_hidden=True)
+        on = BlenderLightmapBake(self.bridge)._contributing_lights(entries, include_hidden=True)
         self.assertEqual(len(on), 1)
         self.assertNotIn("hidden", on[0])
 
-    def test_an_area_light_carries_its_roll_as_right(self):
-        """The FBX strips a light's rotation and ``aim`` fixes only where it
-        points, so a rectangle's long side rides ``right`` (its world local X).
-        Measured on the production office (2026-10-01): its fixture strips sit
-        under a group turned 90 degrees about Y and crossed turned 90 from the
-        fixtures they light, so every shadow smeared the wrong way.
-        Added: 2026-10-01
-        """
-        transform, _shape = self._light("areaLight", intensity=10.0)
-        cmds.setAttr(f"{transform}.rotateX", -90)  # facing down
-        group = cmds.group(transform, name="bb_turned_rig")
-        cmds.setAttr(f"{group}.rotateY", 90)
-        transform = cmds.listRelatives(group, children=True, fullPath=True)[0]
-
-        record = self.bridge._manifest_lights([transform])[0]
-
-        for got, want in zip(record["aim"], (0.0, -1.0, 0.0)):
-            self.assertAlmostEqual(got, want, places=5)
-        # Local X, turned 90 about world Y, points along world -Z.
-        for got, want in zip(record["right"], (0.0, 0.0, -1.0)):
-            self.assertAlmostEqual(got, want, places=5)
-
-    def test_a_z_up_scene_states_its_aim_with_its_up_axis(self):
-        """REGRESSION (2026-12-05 review): the aim and roll are the light's
-        world rows in the scene's own axes, but ``axis_up`` was always ``Y``,
-        so a Z-up scene's spot aimed straight down arrived aimed sideways
-        (turned 90 degrees about X). It arrives aimed down in a Z-up scene
-        and in a Y-up one."""
-        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
-
-        self.addCleanup(cmds.upAxis, axis="y")
-        cmds.upAxis(axis="z")
-        transform, _shape = self._light("spotLight", intensity=1.0)  # its -Z: world down
-        record = self._record(transform)
-        self.assertEqual(record["axis_up"], "Z")
-        for got, want in zip(record["aim"], (0.0, 0.0, -1.0)):
-            self.assertAlmostEqual(got, want, places=5)
-        node = cmds.ls(cmds.createNode("transform", name="bb_landed"), long=True)[0]
-        for up, down in (("z", (0.0, 0.0, -1.0)), ("y", (0.0, -1.0, 0.0))):
-            cmds.upAxis(axis=up)
-            BlenderSceneImport._orient_light(node, record)
-            m = cmds.xform(node, query=True, matrix=True, worldSpace=True)
-            for got, want in zip(m[8:11], down):
-                self.assertAlmostEqual(-got, want, places=5, msg=up)
-
     def test_a_zero_intensity_light_is_recorded_as_hidden_not_dropped(self):
         transform, _shape = self._light("pointLight", intensity=0.0)
-        entries = self.bridge._manifest_lights([transform])
+        entries = self.lights([transform])
         self.assertEqual(len(entries), 1)
         self.assertTrue(entries[0]["hidden"])
         self.assertEqual(
-            self.bridge._contributing_lights(entries, include_hidden=True), [],
+            BlenderLightmapBake(self.bridge)._contributing_lights(entries, include_hidden=True), [],
             "a light at zero power lights nothing, switched on or not",
         )
 
     def test_a_contributing_light_carries_no_hidden_key_at_all(self):
         """An absent key means "contributes", so the common case adds nothing."""
         transform, _shape = self._light("pointLight", intensity=3.0)
-        record = self.bridge._manifest_lights([transform])[0]
+        record = self._record(transform)
         self.assertNotIn("hidden", record)
-        self.assertEqual(self.bridge._contributing_lights([record]), [record])
+        self.assertEqual(BlenderLightmapBake(self.bridge)._contributing_lights([record]), [record])
 
     def test_decay_rides_mayas_attrs_without_a_warning(self):
         """Arnold renders every light inverse-square whatever ``decayRate`` says,
         so a decay is Maya's own setting: it rides ``attrs["maya"]`` where it is
         not Maya's default, and no crossing warns about it."""
         transform, shape = self._light("pointLight", intensity=100.0)
-        with self.assertNoLogs(self.bridge.logger, level="WARNING"):
-            light = self._stated(transform)
+        reading = self.reading([transform])
+        with self.assertNoLogs(reading.logger, level="WARNING"):
+            light = reading.lights()[0]["light"]
         self.assertNotIn("attrs", light)
         cmds.setAttr(f"{shape}.decayRate", 2)
         self.assertEqual(self._stated(transform)["attrs"]["maya"]["decayRate"], 2)
@@ -3988,39 +3543,21 @@ class TestBridgeSceneLighting(MayaTkTestCase):
         return transform
 
     def _send(self, objects, template=None, **params):
-        """``_produce`` with the FBX export stubbed: ``(manifest lights, exported)``.
-
-        *exported* maps each node the export was handed to its world translation
-        AT export time (a null made for the send is gone afterwards)."""
-        template = template or BlenderBridge._LIGHTMAP_TEMPLATE
-        fbx = os.path.join(self.tmp, f"send{len(os.listdir(self.tmp))}.fbx")
-        exported = {}
-
-        def export(_self, objs, _request):
-            for node in objs:
-                exported[cmds.ls(node, long=True)[0]] = [
-                    round(v, 4)
-                    for v in cmds.xform(node, q=True, worldSpace=True, translation=True)
-                ]
-            return types.SimpleNamespace(primary=fbx)
-
-        request = types.SimpleNamespace(
-            template=template, params=dict(params, LIGHTMAP_DIR=self.tmp)
+        """What ``_produce`` sends: ``(the lights it tells the bake, sent)``, *sent*
+        each node of the file and its place in the world."""
+        path = os.path.join(self.tmp, f"send{len(os.listdir(self.tmp))}.ma")
+        request = ptk.HandoffRequest(
+            template=template or BlenderLightmapBake.TEMPLATE,
+            params=dict(params, LIGHTMAP_DIR=self.tmp),
+            extras={"payload_path": path},
         )
-        with mock.patch.object(
-            handoff_export.MayaExportMixin,
-            "_produce",
-            autospec=True,
-            side_effect=export,
-        ):
-            self.bridge._produce(objects, request)
-        manifest = Path(fbx + ".manifest.json")
-        lights = (
-            json.loads(manifest.read_text(encoding="utf-8")).get("lights") or []
-            if manifest.exists()
-            else []
-        )
-        return {entry["path"][-1]: entry for entry in lights}, exported
+        self.assertTrue(self.bridge._tool(request).produce(objects, request))
+        reading = ptk.MaReading(path)
+        sent = {
+            reading._path(way): [round(v, 4) for v in reading.scene.world(reading._node(way))[12:15]]
+            for way in reading.ways
+        }
+        return {entry["path"][-1]: entry for entry in reading.said.get("lights") or []}, sent
 
     def _module(self):
         group = cmds.group(empty=True, name="bbsl_module")
@@ -4044,32 +3581,33 @@ class TestBridgeSceneLighting(MayaTkTestCase):
             keys.index("INCLUDE_ENVIRONMENT") + 1, keys.index("INCLUDE_HIDDEN_LIGHTS")
         )
 
-    def test_every_scene_light_crosses_on_a_null_placed_where_it_is(self):
+    def test_every_scene_light_crosses_where_it_is_and_nothing_else_there(self):
+        """One outside the send comes under what carries it, less its geometry: a lamp's
+        own mesh, and what hangs under the light, would bake as targets."""
         module = self._module()
-        rig = cmds.group(empty=True, name="bbsl_rig")
-        cmds.setAttr(f"{rig}.rotateY", 30)
-        outside = self._light("bbsl_out", parent=rig, at=(120.0, 50.0, -30.0))
-        before = set(cmds.ls(assemblies=True, long=True))
+        lamp = cmds.polyCube(name="bbsl_lamp", constructionHistory=False)[0]
+        cmds.setAttr(f"{lamp}.rotateY", 30)
+        outside = self._light("bbsl_out", parent=lamp, at=(120.0, 50.0, -30.0))
+        cmds.parent(cmds.polyCube(name="bbsl_shade", constructionHistory=False)[0], outside)
+        before = set(cmds.ls(long=True))
 
-        lights, exported = self._send([module])
+        lights, sent = self._send([module])
 
-        self.assertIn("bbsl_out", lights, "the light outside the send crossed")
+        self.assertEqual(lights["bbsl_out"]["path"], ["bbsl_lamp", "bbsl_out"])
         self.assertNotIn("hidden", lights["bbsl_out"])
-        self.assertIn("|bbsl_out", exported, "its null rode the export")
-        self.assertEqual(exported["|bbsl_out"], [120.0, 50.0, -30.0])
-        self.assertNotIn(outside, exported, "never the light's own branch")
-        self.assertNotIn(cmds.ls(rig, long=True)[0], exported)
-        self.assertEqual(
-            set(cmds.ls(assemblies=True, long=True)), before, "the null is gone"
-        )
+        self.assertEqual(sent["|bbsl_lamp|bbsl_out"], [120.0, 50.0, -30.0])
+        self.assertEqual(set(sent), {"|bbsl_module", "|bbsl_module|bbsl_floor", "|bbsl_lamp", "|bbsl_lamp|bbsl_out"})
+        text = Path(self.tmp, "send0.ma").read_text(encoding="utf-8")
+        self.assertEqual(text.count("createNode mesh"), 1, "the floor's alone")
+        self.assertEqual(set(cmds.ls(long=True)), before, "the scene is as it was")
 
     def test_with_the_master_off_only_the_sends_lights_cross(self):
         module = self._module()
         self._light("bbsl_in", parent=module, at=(0.0, 100.0, 0.0))
         self._light("bbsl_away", at=(500.0, 100.0, 0.0))
-        lights, exported = self._send([module], INCLUDE_SCENE_LIGHTS=False)
+        lights, sent = self._send([module], INCLUDE_SCENE_LIGHTS=False)
         self.assertEqual(set(lights), {"bbsl_in"})
-        self.assertEqual(list(exported), [module])
+        self.assertEqual(set(sent), {module, f"{module}|bbsl_floor", f"{module}|bbsl_in"})
 
     def test_a_hidden_light_crosses_switched_on_only_when_asked(self):
         module = self._module()
@@ -4077,26 +3615,22 @@ class TestBridgeSceneLighting(MayaTkTestCase):
         cmds.setAttr(f"{hidden}.visibility", False)
         self._light("bbsl_zero", parent=module, intensity=0.0)
 
-        lights, _exported = self._send([module])
+        lights, _sent = self._send([module])
         self.assertEqual(lights, {}, "hidden and zero lights stay out by default")
 
-        lights, exported = self._send([module], INCLUDE_HIDDEN_LIGHTS=True)
-        # Its own null arrives hidden (Blender would place it at the origin), so
-        # it rides one of its own, named apart from it.
-        name = "bbsl_hid" + BlenderBridge._LIGHT_PROXY_SUFFIX
-        self.assertEqual(set(lights), {name}, "the zero-intensity one lights nothing")
-        self.assertNotIn("hidden", lights[name], "it crosses switched ON")
-        self.assertEqual(exported[f"|{name}"], [10.0, 200.0, 5.0])
+        lights, sent = self._send([module], INCLUDE_HIDDEN_LIGHTS=True)
+        self.assertEqual(set(lights), {"bbsl_hid"}, "the zero-intensity one lights nothing")
+        self.assertNotIn("hidden", lights["bbsl_hid"], "it crosses switched ON")
+        self.assertEqual(sent[f"{module}|bbsl_hid"], [10.0, 200.0, 5.0])
         self.assertFalse(cmds.getAttr(f"{hidden}.visibility"), "Maya is untouched")
-        self.assertFalse(cmds.objExists(f"|{name}"))
 
     def test_a_plain_send_carries_the_send_alone(self):
         """The switches are the bake's: a send to Blender is authored content."""
         module = self._module()
         self._light("bbsl_elsewhere", at=(0.0, 300.0, 0.0))
-        lights, exported = self._send([module], template="import")
+        lights, sent = self._send([module], template="import")
         self.assertEqual(lights, {})
-        self.assertEqual(list(exported), [module])
+        self.assertEqual(set(sent), {module, f"{module}|bbsl_floor"})
 
     def test_the_blender_baker_renders_what_crossed(self):
         """The child's baker is pinned to every light, the world and no hidden one:
@@ -4155,7 +3689,7 @@ class TestBridgeSceneLighting(MayaTkTestCase):
         # The row's own value reaches the baker's switch (Added: 2026-10-17).
         self.assertIs(asked.get("reflection_probe"), False)
 
-    def test_the_nulls_never_reach_the_undo_queue(self):
+    def test_a_bake_leaves_the_undo_queue_as_it_was(self):
         module = self._module()
         self._light("bbsl_undo", at=(0.0, 300.0, 0.0))
         cmds.flushUndo()
@@ -4169,7 +3703,7 @@ class TestBridgeSceneLighting(MayaTkTestCase):
         )
 
 
-class TestBridgeSkyDomeWorld(MayaTkTestCase):
+class TestBridgeSkyDomeWorld(_SentCase):
     """``_manifest_world`` -- the scene's sky dome, sent as the bake's world.
 
     An Arnold scene lit by a dome (the common IBL setup) baked black unless
@@ -4219,7 +3753,7 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
         self._textured(shape, image)
         cmds.setAttr(f"{transform}.rotateY", 30.0)
 
-        world = self.bridge._manifest_world()
+        world = BlenderLightmapBake(self.bridge)._manifest_world()
         self.assertEqual(world["name"], transform.rsplit("|", 1)[-1])
         self.assertEqual(os.path.normcase(world["hdri"]), os.path.normcase(image))
         self.assertNotIn("color", world)
@@ -4234,7 +3768,7 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
     def test_an_untextured_dome_travels_as_its_colour(self):
         _transform, shape = self._dome(intensity=0.5)
         cmds.setAttr(f"{shape}.color", 0.2, 0.3, 0.4, type="double3")
-        world = self.bridge._manifest_world()
+        world = BlenderLightmapBake(self.bridge)._manifest_world()
         self.assertNotIn("hdri", world)
         self.assertEqual([round(c, 6) for c in world["color"]], [0.2, 0.3, 0.4])
         self.assertAlmostEqual(world["strength"], 0.5, places=6)
@@ -4249,15 +3783,15 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
         transform, shape = self._dome()
         cmds.setAttr(f"{transform}.visibility", 0)
         with self.assertLogs(self.bridge.logger, level="WARNING"):
-            self.assertIsNone(self.bridge._manifest_world())
+            self.assertIsNone(BlenderLightmapBake(self.bridge)._manifest_world())
         cmds.setAttr(f"{transform}.visibility", 1)
         cmds.setAttr(f"{shape}.format", 0)  # mirrored_ball
         with self.assertLogs(self.bridge.logger, level="WARNING"):
-            self.assertIsNone(self.bridge._manifest_world())
+            self.assertIsNone(BlenderLightmapBake(self.bridge)._manifest_world())
         cmds.setAttr(f"{shape}.format", 2)  # latlong
         self._textured(shape, "X:/nowhere/sky.exr")
         with self.assertLogs(self.bridge.logger, level="WARNING"):
-            self.assertIsNone(self.bridge._manifest_world())
+            self.assertIsNone(BlenderLightmapBake(self.bridge)._manifest_world())
 
     def test_a_dome_tilted_off_its_up_axis_is_warned(self):
         """Only a turn about the up axis reaches the bake: the record says where
@@ -4270,11 +3804,11 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
             cmds.xform(transform, rotation=(0.0, 0.0, 0.0))
             cmds.setAttr(f"{transform}.{attr}", angle)
             with self.assertLogs(self.bridge.logger, level="WARNING") as caught:
-                self.assertIsNotNone(self.bridge._manifest_world())
+                self.assertIsNotNone(BlenderLightmapBake(self.bridge)._manifest_world())
             self.assertIn("tilted", "\n".join(caught.output), (attr, angle))
         cmds.xform(transform, rotation=(0.0, 75.0, 0.0))
         with self.assertNoLogs(self.bridge.logger, level="WARNING"):
-            self.assertIsNotNone(self.bridge._manifest_world())
+            self.assertIsNotNone(BlenderLightmapBake(self.bridge)._manifest_world())
 
     def test_a_z_up_scene_states_its_world_with_its_up_axis(self):
         """REGRESSION (2026-12-05 review): ``center`` is a world direction in
@@ -4286,36 +3820,31 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
         transform, _shape = self._dome(intensity=1.0)
         cmds.setAttr(f"{transform}.rotateX", 90.0)
         with self.assertNoLogs(self.bridge.logger, level="WARNING"):
-            world = self.bridge._manifest_world()
+            world = BlenderLightmapBake(self.bridge)._manifest_world()
         self.assertEqual(world["axis_up"], "Z")
         for got, want in zip(world["center"], (0.0, -1.0, 0.0)):
             self.assertAlmostEqual(got, want, places=5)
         cmds.setAttr(f"{transform}.rotateX", 0.0)  # its image's up lies on world Y
         with self.assertLogs(self.bridge.logger, level="WARNING") as caught:
-            self.bridge._manifest_world()
+            BlenderLightmapBake(self.bridge)._manifest_world()
         self.assertIn("tilted", "\n".join(caught.output))
 
-    def test_the_manifest_carries_the_world_only_when_asked(self):
+    def test_the_bake_is_told_the_world_only_when_asked(self):
         """Only the bake's template reads a world, and its Include Environment
         row leaves one out -- the Arnold baker's own toggle, same meaning."""
-        cube = cmds.polyCube(name="bb_world_cube")[0]
-        fd, fbx = tempfile.mkstemp(suffix=".fbx", prefix="bb_world_")
-        os.close(fd)
-        manifest = Path(fbx + ".manifest.json")
-        self.addCleanup(Path(fbx).unlink, missing_ok=True)
-        self.addCleanup(manifest.unlink, missing_ok=True)
+        cube = cmds.ls(cmds.polyCube(name="bb_world_cube")[0], long=True)
+        reading = self.reading(cube)
 
-        # Materials left out: the cube's default shader states its values,
-        # which is another section's business.
-        self.bridge._write_manifest([cube], fbx, include_environment=True, include_materials=False)
-        self.assertFalse(manifest.exists(), "no dome, nothing to say")
+        def told(**asked):
+            asked = {**self.bridge.params_defaults(), **asked}
+            document = ptk.HandoffManifest.build(**BlenderLightmapBake(self.bridge)._bake_sections(cube, asked, reading))
+            self.assertEqual(ptk.TransferSections.problems(document), [])
+            return document.get("world")
+
+        self.assertIsNone(told(), "no dome, nothing to say")
         self._dome(intensity=1.0)
-        self.bridge._write_manifest([cube], fbx, include_environment=True, include_materials=False)
-        world = json.loads(manifest.read_text(encoding="utf-8"))["world"]
-        self.assertAlmostEqual(world["strength"], 1.0, places=6)
-        manifest.unlink()
-        self.bridge._write_manifest([cube], fbx, include_materials=False)
-        self.assertFalse(manifest.exists(), "a send without the world has none")
+        self.assertAlmostEqual(told()["strength"], 1.0, places=6)
+        self.assertIsNone(told(INCLUDE_ENVIRONMENT=False))
 
     def test_only_the_bake_asks_for_the_world(self):
         """A plain send lights no world, so it reads no dome (and warns about
@@ -4323,27 +3852,19 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
         cube = cmds.polyCube(name="bb_world_send")[0]
         asked = []
 
-        def include_environment(template, **params):
-            request = types.SimpleNamespace(template=template, params=dict(params))
-            with (
-                mock.patch.object(
-                    BlenderBridge,
-                    "_write_manifest",
-                    side_effect=lambda *_args, **kwargs: asked.append(kwargs),
-                ),
-                mock.patch.object(
-                    handoff_export.MayaExportMixin,
-                    "_produce",
-                    return_value=types.SimpleNamespace(primary="payload.fbx"),
-                ),
+        def asks(template, **params):
+            del asked[:]
+            request = ptk.HandoffRequest(template=template, params=dict(params))
+            with mock.patch.object(
+                BlenderLightmapBake, "_manifest_world", side_effect=lambda *_args, **_kwargs: asked.append(1)
             ):
-                self.bridge._produce([cube], request)
-            return asked[-1]["include_environment"]
+                self.assertTrue(self.bridge._tool(request).produce([cube], request))
+            return bool(asked)
 
-        bake = BlenderBridge._LIGHTMAP_TEMPLATE
-        self.assertIs(include_environment("send"), False)
-        self.assertIs(include_environment(bake), True)
-        self.assertIs(include_environment(bake, INCLUDE_ENVIRONMENT=False), False)
+        bake = BlenderLightmapBake.TEMPLATE
+        self.assertIs(asks("import"), False)
+        self.assertIs(asks(bake), True)
+        self.assertIs(asks(bake, INCLUDE_ENVIRONMENT=False), False)
 
     def test_an_emissive_map_lights_the_bake_at_arnolds_weight(self):
         """``ArnoldBridge`` wires an emissive map at emission 1, so Maya's own
@@ -4351,23 +3872,14 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
         Cycles bake at 2.0 lit it with twice that.
         Added: 2026-10-01
         """
-        from mayatk.env_utils.blender_bridge._blender_bridge import DEFAULTS
-
-        self.assertEqual(DEFAULTS["EMISSION_STRENGTH"], 1.0)
+        self.assertEqual(BlenderLightmapBake.DEFAULTS["EMISSION_STRENGTH"], 1.0)
 
     def test_the_bake_template_lights_its_world_through_the_applier(self):
         """The precedence -- explicit HDRI, the dome, ambient -- lives in ONE place,
         blendertk's ``MayaSceneImport.apply_world`` (tested there in Blender), so
-        the template calls it rather than set the world itself. mayatk publishes
-        before blendertk and the template runs against whichever blendertk the
-        Blender side has, so one without the applier keeps the world the
-        template set before the dome traveled -- the explicit HDRI, else flat
-        ambient -- in the same report. The template only ever runs inside
-        Blender, so ``light_scene`` runs here on stand-ins, both ways."""
-        import ast
-        import sys
-
-        source = (_TEMPLATE_DIR / f"{BlenderBridge._LIGHTMAP_TEMPLATE}.py").read_text(
+        the template calls it rather than set the world itself. The template only
+        ever runs inside Blender, so ``light_scene`` runs here on stand-ins."""
+        source = (_TEMPLATE_DIR / f"{BlenderLightmapBake.TEMPLATE}.py").read_text(
             encoding="utf-8"
         )
         light_scene = next(
@@ -4392,7 +3904,7 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
             namespace = {
                 "os": os,
                 "bpy": types.SimpleNamespace(data=types.SimpleNamespace(objects=[])),
-                "FBX_PATH": "C:/bake/scene.fbx",
+                "PAYLOAD": "C:/bake/scene.ma",
                 "ENVIRONMENT_HDR": hdri,
                 "WORLD_STRENGTH": 2.0,
                 "EMISSION_STRENGTH": 1.0,
@@ -4424,16 +3936,15 @@ class TestBridgeSkyDomeWorld(MayaTkTestCase):
         self.assertEqual((report["hdri"], report["sky_dome"]), ("", "Sky (sky.exr)"))
         self.assertFalse(report["warnings"], "the dome lights the bake")
 
-        class NoApplier:  # a blendertk from before the dome traveled
-            pass
+        class NoWorld:  # what the applier answers with no HDRI and no dome
+            @staticmethod
+            def apply_world(manifest, hdri="", strength=1.0):
+                return {"description": "ambient", "hdri": "", "sky_dome": ""}
 
-        report = run(NoApplier, "C:/maps/studio.hdr")
-        self.assertEqual(worlds.pop(), ("C:/maps/studio.hdr", 2.0))
-        self.assertEqual((report["hdri"], report["sky_dome"]), ("studio.hdr", ""))
-        report = run(NoApplier, "")
+        report = run(NoWorld, "")
         # Nothing lights the world, so it goes black -- as Arnold renders it --
         # rather than keeping the flat ambient Maya's own baker never sees.
-        self.assertEqual(worlds[-2:], [(None, 2.0), (None, 0.0)])
+        self.assertEqual(worlds[-1], (None, 0.0))
         self.assertEqual((report["hdri"], report["sky_dome"]), ("", ""))
         self.assertIn("BLACK", " ".join(report["warnings"]))
 
@@ -4466,7 +3977,7 @@ class TestBridgeBakeableScope(MayaTkTestCase):
         hidden = self._cube("hid_cube", visible=False)
 
         self.assertEqual(
-            self._names(self.bridge._bakeable([visible, hidden])), ["vis_cube"]
+            self._names(BlenderLightmapBake(self.bridge)._bakeable([visible, hidden])), ["vis_cube"]
         )
 
     def test_visibility_is_inherited_so_a_hidden_group_takes_its_children(self):
@@ -4478,7 +3989,7 @@ class TestBridgeBakeableScope(MayaTkTestCase):
         child = cmds.listRelatives(group, children=True, fullPath=True)[0]
         self.assertTrue(cmds.getAttr(f"{child}.visibility"))
 
-        self.assertEqual(self.bridge._bakeable([child]), [])
+        self.assertEqual(BlenderLightmapBake(self.bridge)._bakeable([child]), [])
 
     def test_a_mesh_hidden_only_by_its_display_layer_is_still_baked(self):
         """Maya's FBX exporter writes a layer-hidden mesh with full vertex data
@@ -4489,7 +4000,7 @@ class TestBridgeBakeableScope(MayaTkTestCase):
         layer = cmds.createDisplayLayer([cube], name="bb_hidden_lyr", noRecurse=True)
         cmds.setAttr(f"{layer}.visibility", False)
 
-        self.assertEqual(self._names(self.bridge._bakeable([cube])), ["layer_cube"])
+        self.assertEqual(self._names(BlenderLightmapBake(self.bridge)._bakeable([cube])), ["layer_cube"])
 
     def test_a_non_mesh_passes_through_however_it_is_hidden(self):
         """Lights are gated separately and for a different reason (their own
@@ -4500,7 +4011,7 @@ class TestBridgeBakeableScope(MayaTkTestCase):
         cmds.setAttr(f"{locator}.visibility", False)
 
         self.assertEqual(
-            self._names(self.bridge._bakeable([light, locator])),
+            self._names(BlenderLightmapBake(self.bridge)._bakeable([light, locator])),
             ["loc", light.rsplit("|", 1)[-1]],
         )
 
@@ -4508,62 +4019,41 @@ class TestBridgeBakeableScope(MayaTkTestCase):
         """A plain send-to-Blender carries hidden meshes on purpose -- the artist
         may be going there to work on exactly that object."""
         hidden = self._cube("hid_cube", visible=False)
-        sent = []
+        request = ptk.HandoffRequest(template="import", params={})
+        with mock.patch("mayatk.MaSaving.save", return_value=[]) as m_save:
+            self.bridge._tool(request).produce([hidden], request)
 
-        request = types.SimpleNamespace(template="send", params={})
-        with (
-            mock.patch.object(BlenderBridge, "_write_manifest", return_value=None),
-            mock.patch.object(
-                handoff_export.MayaExportMixin,
-                "_produce",
-                side_effect=lambda objects, req: sent.append(list(objects)),
-            ),
-        ):
-            self.bridge._produce([hidden], request)
-
-        self.assertEqual(self._names(sent[0]), ["hid_cube"])
+        self.assertEqual(self._names(m_save.call_args.args[0]), ["hid_cube"])
 
 
-class TestBridgeAmbiguityReport(MayaTkTestCase):
-    """The ambiguity warning names the colliding Maya nodes and the remedy."""
+class TestAReturnedObjectThatWasNotSent(MayaTkTestCase):
+    """The return leg wires what its run sent, and names what it did not."""
 
-    def test_warning_names_the_colliding_dag_paths(self):
-        """Blender's ``wheel`` / ``wheel.001`` alone cannot tell the artist what to rename.
-
-        Measured on a production room: a duplicated cabinet group left two transforms
-        both named ``PROPS_083``; 2 of 50 objects came back unlit behind a warning
-        that named only the Blender-side names.
-        """
-        a = cmds.group(cmds.polyCube(name="wheel")[0], name="a")
-        b = cmds.group(cmds.polyCube(name="wheel")[0], name="b")
-        pool = cmds.listRelatives(a, children=True, fullPath=True) + cmds.listRelatives(
-            b, children=True, fullPath=True
-        )
+    def test_is_named_and_left_alone(self):
+        sent = cmds.ls(cmds.group(cmds.polyCube(name="wheel")[0], name="a"), long=True)
+        other = cmds.ls(cmds.group(cmds.polyCube(name="wheel")[0], name="b"), long=True)[0]
         with tempfile.TemporaryDirectory() as tmp:
-            manifest = os.path.join(tmp, "amb.lightmaps.json")
+            manifest = os.path.join(tmp, "other.lightmaps.json")
             Path(manifest).write_text(
                 json.dumps(
                     {
-                        "version": 2,
+                        "version": ptk.LightmapReturn.VERSION,
                         "meshes": {},
                         "objects": {
-                            "wheel": {"map": "missing.exr", "mesh": "m"},
-                            "wheel.001": {"map": "missing.exr", "mesh": "m"},
+                            "wheel_1": {"map": "missing.exr", "mesh": "m", "node": f"{other}|wheel"},
+                            "made_there": {"map": "missing.exr", "mesh": "m", "node": None},
                         },
                     }
                 ),
                 encoding="utf-8",
             )
-            bridge = (
-                BlenderBridge()
-            )  # its logger does not propagate: capture it directly
+            bridge = BlenderBridge()  # its logger does not propagate: capture it directly
             with self.assertLogs(bridge.logger, level="WARNING") as captured:
-                self.assertEqual(bridge.reassemble_lightmaps(manifest, pool), {})
+                self.assertEqual(BlenderLightmapBake(bridge).reassemble(manifest, sent), {})
         text = "\n".join(captured.output)
-        self.assertIn("2 baked object(s) ambiguous", text)
-        for path in pool:
-            self.assertIn(path, text)
-        self.assertIn("unique name", text)
+        self.assertIn("2 baked object(s) unmatched", text)
+        for name in ("wheel_1", "made_there"):
+            self.assertIn(name, text)
 
 
 class TestBridgeLightingReport(unittest.TestCase):
@@ -4577,7 +4067,7 @@ class TestBridgeLightingReport(unittest.TestCase):
         """
         bridge = BlenderBridge()
         with self.assertLogs(bridge.logger, level="INFO") as captured:
-            bridge._report_bake_lighting({"emissive_materials": 4, "warnings": []})
+            BlenderLightmapBake(bridge)._report_bake_lighting({"emissive_materials": 4, "warnings": []})
         text = " ".join(captured.output)
         self.assertIn("4 emissive material(s)", text)
         self.assertNotIn("NONE", text)
@@ -4585,7 +4075,7 @@ class TestBridgeLightingReport(unittest.TestCase):
     def test_nothing_lit_is_still_reported_as_none(self):
         bridge = BlenderBridge()
         with self.assertLogs(bridge.logger, level="INFO") as captured:
-            bridge._report_bake_lighting(
+            BlenderLightmapBake(bridge)._report_bake_lighting(
                 {"emissive_materials": 0, "imported_lights": 0}
             )
         self.assertIn("NONE", " ".join(captured.output))
@@ -4593,7 +4083,7 @@ class TestBridgeLightingReport(unittest.TestCase):
     def test_a_sky_dome_that_lit_the_world_is_named(self):
         bridge = BlenderBridge()
         with self.assertLogs(bridge.logger, level="INFO") as captured:
-            bridge._report_bake_lighting(
+            BlenderLightmapBake(bridge)._report_bake_lighting(
                 {"sky_dome": "skydome (sky.exr)", "imported_lights": 0}
             )
         text = " ".join(captured.output)
@@ -4601,21 +4091,12 @@ class TestBridgeLightingReport(unittest.TestCase):
         self.assertNotIn("NONE", text)
 
 
-class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
-    """blendertk's Maya-side conversion templates carry dependency-free COPIES of
-    readers that live HERE, and this is the test that keeps them honest.
+class TestTheSendTemplatesInMaya(MayaTkTestCase):
+    """blendertk's templates that run in a Maya, and mayatk's own bake, run in this one.
 
-    The copies are structural, not laziness: those templates run in whatever mayapy
-    the pull happens to find, which may have no mayatk (their headers state the
-    contract, blendertk declares no mayatk dependency, and the one reader that does
-    delegate -- lights -- is wrapped in a try/except that degrades to "not carried").
-    CODE_STANDARD 6 sanctions exactly one kind of duplicate: a drift-GUARDED one.
-    Until this test the docstrings instead said "kept in step by hand", and both
-    copies had drifted -- one of them wrongly, on exactly the referenced-and-rigged
-    scenes the bridge exists for.
-
-    This lives in mayatk's suite because only here are BOTH halves present: real
-    ``maya.cmds`` to execute them, and the sibling blendertk checkout to read.
+    They must land a payload in a Maya with no mayatk too, so they cannot be held by
+    an import. This lives in mayatk's suite because only here are both halves present:
+    real ``maya.cmds`` to run them, and the sibling blendertk checkout to read.
     """
 
     @classmethod
@@ -4640,19 +4121,11 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
 
     @staticmethod
     def _template_source(path):
-        """A blendertk template's text with the texts its folder's templates share
-        placed in it (``__SCENE_READERS__`` is ``_scene_readers.py``): what its own
-        renderer makes, the per-run values aside."""
-        shared = {
-            readers.stem.strip("_").upper(): readers.read_text(encoding="utf-8")
-            for readers in path.parent.glob("_*_readers.py")
-        }
-        return ptk.StrUtils.replace_delimited(path.read_text(encoding="utf-8"), shared)
-
-    def _template_function(self, filename, name):
-        """The named top-level function of a blendertk template, compiled on its own
-        (:meth:`_template_namespace`)."""
-        return self._template_namespace(filename, name)[name]
+        """A template's text as it stands, its per-run values still to be filled in,
+        with the landing it shares where it names it (``MayaBridge.render_context``)."""
+        text = path.read_text(encoding="utf-8")
+        landing = path.with_name("_landing.py")
+        return text.replace("__LANDING__", landing.read_text(encoding="utf-8")) if landing.is_file() else text
 
     def _template_namespace(self, filename, *names):
         """The named top-level functions of a blendertk template (every one when none
@@ -4710,83 +4183,54 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
             namespace["main"]()
 
     def _send_payloads(self, name):
-        """``(store, fbx, usd)``: a temp store *name*, an FBX holding
-        ``CubeFBXASC046001`` -- Maya's importer spells Blender's ``Cube.001`` so,
-        and written that way the payload lands the residue a Blender export
-        leaves -- and a USD holding ``Sent``, beside the send's sidecar as
-        ``MayaBridge._write_manifest`` builds it. The scene is new after."""
-        from mayatk.env_utils.fbx_utils import FbxUtils
-
+        """``(store, payload)``: a temp store *name* and a ``.ma`` holding a cube under a
+        group, with what Blender's side leaves in one: here, a clock at 30 frames a
+        second. The scene is new after."""
         store = ptk.TempArtifacts(name, policy="scoped")
         self.addCleanup(store.cleanup)
-        fbx = os.path.join(store.dir_path(), "sent.fbx")
-        usd = os.path.join(store.dir_path(), "sent.usda")
-        cube = cmds.polyCube(name="CubeFBXASC046001", constructionHistory=False)[0]
-        FbxUtils.load_plugin()
-        cmds.select(cube)
-        cmds.file(fbx, exportSelected=True, type="FBX export", force=True)
+        payload = os.path.join(store.dir_path(), "sent.ma")
+        cube = cmds.polyCube(name="crate", constructionHistory=False)[0]
+        cmds.select(cmds.group(cube, name="grp"))
+        cmds.file(payload, exportSelected=True, type="mayaAscii", force=True)
         cmds.file(new=True, force=True)
-        cmds.polyCube(name="Sent", constructionHistory=False)
-        if not cmds.pluginInfo("mayaUsdPlugin", query=True, loaded=True):
-            cmds.loadPlugin("mayaUsdPlugin", quiet=True)
-        cmds.mayaUSDExport(file=usd, mergeTransformAndShape=True, shadingMode="none")
-        cmds.file(new=True, force=True)
-        manifest = ptk.HandoffManifest
-        manifest.build(
-            **{
-                manifest.VERSION_KEY: manifest.VERSION,
-                manifest.MATERIALS: [],
-                manifest.SCENE_MATERIALS: [],
-                manifest.EMPTIES: [],
-            }
-        ).write(usd)
-        return store, fbx, usd
+        said = ptk.HandoffManifest
+        said.build(version=said.VERSION, scene={"fps": 30.0}).write(payload)
+        return store, payload
 
     def test_the_send_templates_land_through_the_one_consumer(self):
         """blendertk's SEND templates -- ``import.py`` for the interactive send,
         ``_save_scene.py`` for save_as -- hand the payload to
         :meth:`BlenderSceneImport.import_payload`, the consumer the pull lands
-        through, so a send gets every repair a pull gets. The visible one: a
-        Blender duplicate's dot, which Maya's FBX importer escapes. Sent, a
-        ``Cube.001`` landed as ``CubeFBXASC046001`` -- the templates called four
-        of the engine's steps, and the residue cleanup was not one of them --
-        where a pull lands ``Cube_001``. Over USD the send lands too: its sidecar
-        carries no instance section, which the engine's USD route used to refuse
-        the whole import for."""
-        store, fbx, usd = self._send_payloads("mtk_send_template_landing")
-        saved = os.path.join(store.dir_path(), "sent.ma")
+        through, so a send gets all a pull gets: what the file has no place for
+        lands from the document in it."""
+        store, payload = self._send_payloads("mtk_send_template_landing")
+        saved = os.path.join(store.dir_path(), "saved.ma")
         rendered = dict(
-            EXTRA_SYS_PATH=[],
             SHADER_TYPE="standard_surface",
             CLEAR_SCENE=False,
             FRAME_VIEW=False,
             SOURCE_SCENE="C:/elsewhere/room.blend",
             OUT_FILE=saved,
-            OUT_PART=os.path.join(store.dir_path(), "sent.part.ma"),
+            OUT_PART=os.path.join(store.dir_path(), "saved.part.ma"),
             # The file the user gets, which the save's media home is named after:
             # left as its token, it resolved a workspace from the working folder.
             ARTIFACT_FILE=saved,
         )
         for template in ("import.py", "_save_scene.py"):
-            for payload, carrier, landed in (
-                (fbx, "fbx", "Cube_001"),
-                (usd, "usd", "Sent"),
-            ):
-                with self.subTest(template=template, carrier=carrier):
-                    cmds.file(new=True, force=True)
-                    sent = os.path.join(store.dir_path(), os.path.basename(payload))
-                    shutil.copy2(payload, sent)
-                    script = Path(sent).with_suffix(".py")
-                    script.write_text("# the rendered template", encoding="utf-8")
-                    self._run_send_template(
-                        template, FBX_PATH=sent, CARRIER=carrier, **rendered
-                    )
-                    self.assertEqual(cmds.ls(landed, type="transform"), [landed])
-                    self.assertEqual(cmds.ls("*FBXASC*"), [])
-                    # An interactive import is its payload's last reader; a save
-                    # is run by the sender, which removes it when the run ends.
-                    left = [template == "_save_scene.py"] * 2
-                    self.assertEqual([os.path.isfile(sent), script.is_file()], left)
+            with self.subTest(template=template):
+                cmds.file(new=True, force=True)
+                cmds.currentUnit(time="film")
+                sent = os.path.join(store.dir_path(), "sent_payload.ma")
+                shutil.copy2(payload, sent)
+                script = Path(sent).with_suffix(".py")
+                script.write_text("# the rendered template", encoding="utf-8")
+                self._run_send_template(template, PAYLOAD=sent, **rendered)
+                self.assertTrue(cmds.objExists("|grp|crate"))
+                self.assertEqual(cmds.currentUnit(query=True, time=True), "ntsc")
+                # An interactive import is its payload's last reader; a save
+                # is run by the sender, which removes it when the run ends.
+                left = [template == "_save_scene.py"] * 2
+                self.assertEqual([os.path.isfile(sent), script.is_file()], left)
 
     def test_a_save_that_dies_before_its_rename_leaves_no_scene(self):
         """blendertk's ``_save_scene.py`` saved straight to ``__OUT_FILE__``: a
@@ -4794,11 +4238,11 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
         run counted as finished (the exit code is advisory), and the truncated
         scene replaced the user's. It saves to ``__OUT_PART__`` and renames last:
         a death before the rename leaves no scene. Added: 2026-12-09"""
-        store, fbx, _usd = self._send_payloads("mtk_save_dies_mid_save")
-        saved = os.path.join(store.dir_path(), "sent.ma")
-        part = os.path.join(store.dir_path(), "sent.part.ma")
-        sent = os.path.join(store.dir_path(), "sent_payload.fbx")
-        shutil.copy2(fbx, sent)
+        store, payload = self._send_payloads("mtk_save_dies_mid_save")
+        saved = os.path.join(store.dir_path(), "saved.ma")
+        part = os.path.join(store.dir_path(), "saved.part.ma")
+        sent = os.path.join(store.dir_path(), "sent_payload.ma")
+        shutil.copy2(payload, sent)
         replace = os.replace
 
         def _died(src, dst, *args, **kwargs):
@@ -4810,10 +4254,8 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
         with mock.patch("os.replace", _died), self.assertRaises(SystemExit):
             self._run_send_template(
                 "_save_scene.py",
-                EXTRA_SYS_PATH=[],
                 SHADER_TYPE="standard_surface",
-                FBX_PATH=sent,
-                CARRIER="fbx",
+                PAYLOAD=sent,
                 OUT_FILE=saved,
                 OUT_PART=part,
                 ARTIFACT_FILE=saved,
@@ -4822,10 +4264,8 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
         self.assertTrue(os.path.isfile(part), "the save wrote beside it")
         self._run_send_template(
             "_save_scene.py",
-            EXTRA_SYS_PATH=[],
             SHADER_TYPE="standard_surface",
-            FBX_PATH=sent,
-            CARRIER="fbx",
+            PAYLOAD=sent,
             OUT_FILE=saved,
             OUT_PART=part,
             ARTIFACT_FILE=saved,
@@ -4833,40 +4273,38 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
         self.assertTrue(os.path.isfile(saved))
         self.assertFalse(os.path.exists(part), "renamed, not copied")
 
-    def test_a_conversion_that_dies_before_its_rename_leaves_no_artifact(self):
-        """The conversions wrote their artifact in place: an app that died part
-        way through its export or save left a non-empty file, which the run
-        counted as finished (the exit code is advisory) and the pull imported
-        or cached. Each writes its part (``ScriptRunner.part_path``,
-        ``__OUT_PART__``) and renames it last: a death before the rename leaves
-        no artifact. blendertk's two Maya-side conversions and mayatk's own
-        bake, run in this Maya. Added: 2026-12-09"""
+    def test_a_bake_that_dies_before_its_rename_leaves_no_artifact(self):
+        """It wrote its artifact in place: a Maya that died part way through its save
+        left a non-empty file, which the run counted as finished (the exit code is
+        advisory) and the pull cached. It writes its part (``ScriptRunner.part_path``,
+        ``__OUT_PART__``) and renames it last. Added: 2026-12-09"""
         from mayatk.env_utils.fbx_utils import FbxUtils
 
         store = ptk.TempArtifacts("mtk_conversion_dies", policy="scoped")
         self.addCleanup(store.cleanup)
         folder = store.dir_path()
-        scene = os.path.join(folder, "room.ma")
         fbx = os.path.join(folder, "room.fbx")
         cube = cmds.polyCube(name="crate", constructionHistory=False)[0]
         FbxUtils.load_plugin()
         cmds.select(cube)
         cmds.file(fbx, exportSelected=True, type="FBX export", force=True)
-        cmds.file(rename=scene)
-        cmds.file(save=True, type="mayaAscii", force=True)
         child = ptk.ScriptTemplate.child_path  # each path as the renderers spell it
-        pull = dict(
-            SRC_PATH=child(scene),
-            EXTRA_SYS_PATH=[],
-            INCLUDE_ANIMATION=False,
-            EMBED_TEXTURES=False,
-            SMART_BAKE=False,
-            RIG_MODE="raw",
-            RIG_CAPABILITY="",
-            __MANIFEST_VERSION__=ptk.HandoffManifest.VERSION,
-        )
-        bake = dict(
+        out = os.path.join(folder, "bake.ma")
+        part = ptk.ScriptRunner.part_path(out)
+        replace = os.replace
+
+        def _died(src, dst, *args, **kwargs):
+            """Maya dies at the write's last step; every other rename runs."""
+            if os.path.normcase(os.path.abspath(src)) == os.path.normcase(part):
+                raise SystemExit(3)
+            return replace(src, dst, *args, **kwargs)
+
+        # An absolute path joins as itself: mayatk's own template.
+        namespace = self._template_namespace(_TEMPLATE_DIR / "_bake_scene.py")
+        namespace.update(
             SRC_FILE=child(fbx),
+            OUT_MA=child(out),
+            OUT_PART=child(part),
             EXTRA_SYS_PATH=[],
             BAKE_INFO={},
             MEDIA_HOME="",
@@ -4874,32 +4312,12 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
             REDUCE_KEYS=None,
             HAS_MANIFEST=False,
         )
-        replace = os.replace
-        for template, token, name, rendered in (
-            ("_import_scene.py", "OUT_FBX", "conv.fbx", pull),
-            ("_import_scene_usd.py", "OUT_USD", "conv.usd", pull),
-            (_TEMPLATE_DIR / "_bake_scene.py", "OUT_MA", "bake.ma", bake),
-        ):
-            with self.subTest(template=str(template)):
-                out = os.path.join(folder, name)
-                part = ptk.ScriptRunner.part_path(out)
-
-                def _died(src, dst, *args, _part=part, **kwargs):
-                    """The app dies at the write's last step; every other rename runs."""
-                    if os.path.normcase(os.path.abspath(src)) == os.path.normcase(_part):
-                        raise SystemExit(3)
-                    return replace(src, dst, *args, **kwargs)
-
-                # An absolute path joins as itself: mayatk's own bake template.
-                namespace = self._template_namespace(template)
-                namespace.update(rendered)
-                namespace.update({token: child(out), "OUT_PART": child(part)})
-                with mock.patch("os.replace", _died), mock.patch(
-                    "maya.standalone.initialize", lambda **_kwargs: None
-                ), self.assertRaises(SystemExit):
-                    namespace["main"]()
-                self.assertFalse(os.path.exists(out), "an artifact the write never finished")
-                self.assertTrue(os.path.isfile(part), "the write went to its part")
+        with mock.patch("os.replace", _died), mock.patch(
+            "maya.standalone.initialize", lambda **_kwargs: None
+        ), self.assertRaises(SystemExit):
+            namespace["main"]()
+        self.assertFalse(os.path.exists(out), "an artifact the write never finished")
+        self.assertTrue(os.path.isfile(part), "the write went to its part")
 
     def test_media_sent_beside_the_payload_goes_into_the_project(self):
         """An image stored only in the .blend is written out beside the payload:
@@ -4909,41 +4327,34 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
         reached Maya at all)."""
         from mayatk.env_utils.fbx_utils import FbxUtils
 
-        store, fbx, _usd = self._send_payloads("mtk_send_template_media")
+        store = ptk.TempArtifacts("mtk_send_template_media", policy="scoped")
+        self.addCleanup(store.cleanup)
         project = store.dir_path()
         os.makedirs(os.path.join(project, "sourceimages"))
         for home, gone in ((os.path.join(project, "sourceimages", "room"), True), (None, False)):
             with self.subTest(home=home):
                 cmds.file(new=True, force=True)
-                sent = os.path.join(store.dir_path(), "sent.fbx")
-                shutil.copy2(fbx, sent)
+                sent = os.path.join(store.dir_path(), "sent.ma")
                 media = os.path.join(os.path.splitext(sent)[0] + ".media", "0a1b")
                 os.makedirs(media)
                 image = os.path.join(media, "sign_Base_Color.png")
                 ptk.ImgUtils.create_image("RGB", (4, 4), (200, 30, 30)).save(image)
-                manifest = ptk.HandoffManifest
-                manifest.build(
-                    **{
-                        manifest.VERSION_KEY: manifest.VERSION,
-                        manifest.MATERIALS: [
-                            {
-                                "name": "sign_MAT",
-                                "objects": ["Cube.001"],
-                                "maps": [{"channel": "baseColor", "file": image}],
-                                "shader_type": "principled_bsdf",
-                            }
-                        ],
-                        manifest.SCENE_MATERIALS: ["sign_MAT"],
-                        manifest.EMPTIES: [],
-                    }
-                ).write(sent)
-                # The material the payload's own carries, which the entry rebuilds.
+                cube = cmds.polyCube(name="sign", constructionHistory=False)[0]
+                shader = cmds.shadingNode("standardSurface", asShader=True, name="sign_MAT")
+                group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name="sign_MATSG")
+                cmds.connectAttr(f"{shader}.outColor", f"{group}.surfaceShader")
+                texture = cmds.shadingNode("file", asTexture=True, name="sign_color")
+                cmds.setAttr(f"{texture}.fileTextureName", image, type="string")
+                cmds.connectAttr(f"{texture}.outColor", f"{shader}.baseColor")
+                cmds.sets(cube, forceElement=group)
+                cmds.select(cube)
+                cmds.file(sent, exportSelected=True, type="mayaAscii", force=True)
+                cmds.file(new=True, force=True)
+                ptk.HandoffManifest.build(version=ptk.HandoffManifest.VERSION).write(sent)
                 with mock.patch.object(FbxUtils, "_source_media_dir", return_value=home):
                     self._run_send_template(
                         "import.py",
-                        FBX_PATH=sent,
-                        CARRIER="fbx",
-                        EXTRA_SYS_PATH=[],
+                        PAYLOAD=sent,
                         SHADER_TYPE="standard_surface",
                         CLEAR_SCENE=False,
                         FRAME_VIEW=False,
@@ -4960,103 +4371,38 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
                 self.assertEqual(os.path.exists(image), not gone)
 
     def test_the_send_templates_land_bare_without_mayatk(self):
-        """Without mayatk in the receiving Maya, both send templates import the
-        payload bare -- the Empties repaired by the children heuristic, the
-        sidecar's materials and records not landed, the importer's escapes left
-        as they are -- and return the transforms, as the engine does."""
-        import maya.mel as mel
-
-        _store, fbx, usd = self._send_payloads("mtk_send_template_bare")
+        """Without mayatk in the receiving Maya a script imports the payload bare --
+        each node as the file states it, what the document beside it says not landed --
+        and returns the transforms, as the engine does."""
+        _store, payload = self._send_payloads("mtk_send_template_bare")
         engine = "mayatk.env_utils.blender_bridge._scene_import"
         loaded = sys.modules.get(engine)
-        for template in ("import.py", "_save_scene.py"):
-            namespace = self._template_namespace(template)
-            for payload, carrier, landed in (
-                (fbx, "fbx", "CubeFBXASC046001"),
-                (usd, "usd", "Sent"),
-            ):
-                with self.subTest(template=template, carrier=carrier):
-                    cmds.file(new=True, force=True)
-                    namespace.update(
-                        FBX_PATH=payload,
-                        CARRIER=carrier,
-                        SOURCE_SCENE="room.blend",
-                        EXTRA_SYS_PATH=[],
-                        SHADER_TYPE="standard_surface",
-                    )
-                    # None in sys.modules: the import raises ImportError, as on a
-                    # Maya with no mayatk. Only this entry is put back --
-                    # ``mock.patch.dict`` would also drop every module imported
-                    # meanwhile.
-                    sys.modules[engine] = None
-                    try:
-                        imported = namespace["import_payload"](cmds, mel)
-                    finally:
-                        if loaded is None:
-                            del sys.modules[engine]
-                        else:
-                            sys.modules[engine] = loaded
-                    self.assertEqual(
-                        [n.rsplit("|", 1)[-1] for n in imported], [landed]
-                    )
+        landing = self._template_namespace("_landing.py")
+        # None in sys.modules: the import raises ImportError, as on a Maya with no
+        # mayatk. Only this entry is put back -- ``mock.patch.dict`` would also drop
+        # every module imported meanwhile.
+        sys.modules[engine] = None
+        try:
+            imported = landing["import_payload"](payload, "standard_surface", lambda: self.fail("no texture is read"))
+        finally:
+            if loaded is None:
+                del sys.modules[engine]
+            else:
+                sys.modules[engine] = loaded
+        self.assertEqual(sorted(n.rsplit("|", 1)[-1] for n in imported), ["crate", "grp"])
+        self.assertEqual(cmds.ls(type="locator"), [])
 
-    def test_the_send_templates_heuristic_matches_the_engine_on_unmarked_empties(self):
-        """blendertk's SEND templates (they run in Maya too) land through
-        :meth:`BlenderSceneImport.import_payload`, which repairs Empties with
-        :meth:`BlenderSceneImport._restore_empty_groups`, and fall back to the
-        children heuristic when mayatk is missing. For an Empty no manifest marks,
-        the fallback must decide exactly what the engine decides: a parent Empty
-        loses its locator shape, a childless one keeps it, and a transform with a
-        second shape is not an Empty at all. The two templates' copies are held
-        token-identical by blendertk's ``test_maya_bridge``; this runs one."""
-        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
 
-        fallback = self._template_function("_save_scene.py", "restore_empty_groups")
+class TestWhatTheManifestSaysOfANode(_SentCase):
+    """What an Empty would not show: a group from a locator, and a drawn control."""
 
-        def scene():
-            cmds.file(new=True, force=True)
-            nodes = []
-            for name, parent in (
-                ("grp", None),
-                ("leaf", "grp"),
-                ("point", None),
-                ("mixed", None),
-            ):
-                transform = cmds.createNode("transform", name=name, parent=parent)
-                cmds.createNode("locator", name=name + "Shape", parent=transform)
-                nodes.append(transform)
-            mesh = cmds.polyCube(constructionHistory=False)[0]
-            cmds.parent(
-                cmds.listRelatives(mesh, shapes=True)[0],
-                "mixed",
-                shape=True,
-                relative=True,
-            )
-            cmds.delete(mesh)
-            return cmds.ls(nodes, long=True, dag=True)
+    def _tops(self):
+        return [n for n in cmds.ls(assemblies=True, long=True) if not cmds.listRelatives(n, shapes=True, type="camera")]
 
-        def with_locators():
-            return sorted(
-                cmds.listRelatives(shape, parent=True, fullPath=True)[0]
-                for shape in cmds.ls(type="locator", long=True)
-            )
-
-        fallback(cmds, scene())  # the dependency-free branch
-        by_template = with_locators()
-        BlenderSceneImport._restore_empty_groups(scene())  # no manifest: heuristic
-        by_engine = with_locators()
-        self.assertEqual(by_template, by_engine)
-        self.assertEqual(by_engine, ["|grp|leaf", "|mixed", "|point"])
-
-    def test_scene_node_types_copy_matches_the_bridge_collector(self):
-        """Four nodes, two of which the copy used to get wrong.
-
-        A namespaced group and locator (a referenced scene is the production norm):
-        the copy stripped the namespace to ``grp``, while Maya's exporter writes
-        ``ref:grp`` literally and Blender keeps the colon -- so the Blender side
-        looked up a key that was never there and every locator arrived a plain
-        Empty. And a shapeless JOINT: ``ls(type="transform")`` returns joints too
-        (derived type), so a rig's joints were all tagged ``group``.
+    def test_a_group_and_a_locator_are_told_from_a_joint_and_a_mesh(self):
+        """A namespaced group and locator (a referenced scene is the production norm)
+        keep their namespace: Blender keeps the colon, so a stripped name was never
+        found and every locator arrived a plain Empty. A shapeless JOINT is no group.
         """
         cmds.namespace(add="ref")
         cmds.group(empty=True, name="ref:grp")
@@ -5067,304 +4413,146 @@ class TestPullTemplateCopiesMatchTheirSource(MayaTkTestCase):
         cmds.select(clear=True)
         cmds.polyCube(name="ref:cube")
 
-        copy = self._template_function("_import_scene.py", "scene_node_types")
-        got = copy(cmds)
-        want = BlenderBridge._manifest_node_types(
-            cmds.ls(type="transform", long=True) or []
-        )
-        self.assertEqual(got, want, "the template copy has drifted from the bridge")
-        # Pin the behavior itself, so a matching drift on BOTH sides still fails.
+        got = self.sent(self._tops())[ptk.HandoffManifest.TRANSFORMS]
         self.assertEqual(got.get("ref:grp"), "group")
         self.assertEqual(got.get("ref:loc"), "locator")
         self.assertNotIn("ref:jnt", got)  # a joint is not a group
         self.assertNotIn("grp", got)  # the namespace survives
-        self.assertNotIn("ref:cube", got)  # a mesh describes itself in the FBX
+        self.assertNotIn("ref:cube", got)  # a mesh describes itself
 
-    def test_both_skins_sections_name_a_method_as_pythontk_declares_it(self):
-        """The FBX send's ``skins`` section and the pull's name a skin's method
-        by the one table, ``ptk.HandoffManifest.SKINNING_METHODS``, where each
-        held a copy kept in step by a comment.
-        Fixed: 2026-12-13"""
-        table = ptk.HandoffManifest.SKINNING_METHODS
-        want = {}
-        for index, method in table.items():
-            cmds.select(clear=True)
-            root = cmds.joint(name=f"skin_root{index}")
-            cmds.joint(name=f"skin_tip{index}", position=(0, 2, 0))
-            mesh = cmds.polyCube(name=f"skinned{index}")[0]
-            skin = cmds.skinCluster(root, mesh, toSelectedBones=True)[0]
-            cmds.setAttr(f"{skin}.skinningMethod", index)
-            want[mesh] = method
+    def test_a_curve_control_states_the_reach_it_is_drawn_at(self):
+        """A curve transform's drawn reach, in its own space (a rig's control):
+        without it a control arrived as an Empty 1 cm across. Fixed: 2026-12-14"""
+        cmds.namespace(add="ref")
+        circle = cmds.circle(name="ref:ctrl", radius=5, normal=(0, 1, 0))[0]
+        cmds.setAttr(circle + ".translate", 30, 4, -2)  # its reach is its own space's
+        cmds.curve(name="square", degree=1, point=[(-1, 0, -1), (1, 0, -1), (1, 0, 1), (-1, 0, 1), (-1, 0, -1)])
+        cmds.curve(name="guide", degree=1, point=[(10, 0, 0), (20, 0, 0)])  # off its origin
+        cmds.polyCube(name="cube")
+        cmds.group(empty=True, name="grp")
 
-        namespace = self._template_namespace(
-            "_import_scene.py", "skinning_methods", "_parent_pythontk"
-        )
-        namespace["EXTRA_SYS_PATH"] = []  # this mayapy's pythontk is the parent's
-        self.assertEqual(namespace["skinning_methods"](cmds), want)
-        sent = BlenderBridge()._manifest_skins(
-            cmds.ls(list(want), long=True), lambda path: path.split("|")[-1]
-        )
-        self.assertEqual(sent, want)
+        # A domain whose last sample rounds past its end, where Maya refuses to
+        # evaluate: the read raised, and the send lost its whole manifest, the
+        # rig and the materials with it. Fixed: 2026-12-15
+        end, spans = 29.416591353232008, 22
+        self.assertGreater(end * (spans * 8) / (spans * 8), end)
+        knots = [0.0] * 3 + [end * i / spans for i in range(1, spans)] + [end] * 3
+        turns = [2 * math.pi * i / (spans + 2) for i in range(spans + 3)]
+        cmds.curve(name="rounded", degree=3, knot=knots, point=[(3 * math.cos(a), 0, 3 * math.sin(a)) for a in turns])
+
+        # A cube drawn edge by edge, as a Tube Rig's controls are: as a ball it
+        # showed nothing of how it is turned. Fixed: 2026-12-16
+        box = cmds.group(empty=True, name="box")
+        corners = list(itertools.product((-1.5, 1.5), repeat=3))
+        for a, b in itertools.combinations(corners, 2):
+            if sum(x != y for x, y in zip(a, b)) == 1:
+                edge = cmds.curve(degree=1, point=[a, b])
+                cmds.parent(cmds.listRelatives(edge, shapes=True), box, shape=True, relative=True)
+                cmds.delete(edge)
+
+        got = self.sent(self._tops())[ptk.HandoffManifest.CURVES]
+        # No mesh, no group, and no curve an Empty cannot draw about its origin.
+        self.assertEqual(sorted(got), ["box", "ref:ctrl", "rounded", "square"])
+        self.assertEqual(got["box"], {"size": 1.5, "look": "cube"})
+        self.assertEqual({n: e.get("look") for n, e in got.items() if n != "box"}, {"ref:ctrl": "circle", "rounded": "circle", "square": None})
+        self.assertAlmostEqual(got["ref:ctrl"]["size"], 5.0, places=1)
+        self.assertAlmostEqual(got["square"]["size"], math.sqrt(2), places=4)
+
+
+class TestTheFileASendSaves(_SentCase):
+    """A send and a scene converted for someone else are one write (``_produce``):
+    Maya's own file of the objects, which leaves no trace in the scene it reads."""
+
+    def setUp(self):
+        super().setUp()
+        self.out = os.path.join(self.tmp, "out.ma")
+        self.bridge = BlenderBridge(blender_path="C:/fake/blender.exe")
+
+    def _namesakes(self):
+        """Two groups of one name under two parents, a cube in each."""
+        for side in ("left", "right"):
+            cube = cmds.polyCube(name=f"{side}_cube")[0]
+            group = cmds.group(cube, name=f"{side}_hose")
+            cmds.group(group, name=side)
+            cmds.rename(f"{side}|{side}_hose", "hose")
+        return ["|left", "|right"]
+
+    def test_two_of_one_name_are_told_apart_beside_the_scene_alone(self):
+        """What is told of a node names it by its path where two share a name, as the
+        file holds it: Blender, which holds each name once, numbers the second itself and
+        is told which is which. The scene and its undo are as they were."""
+        self._namesakes()
+        cmds.select("|right|hose")
+        cmds.undoInfo(state=True)
+        cmds.group(empty=True, name="last_edit")
+        cmds.select("|right|hose")
+        cmds.file(modified=False)
+        before = cmds.ls(type="transform", long=True)
+        self.assertTrue(self.bridge.write_transfer(self.out))
+        document = ptk.MaReading(self.out).manifest()
         self.assertEqual(
-            sorted(table.values()), ["classicLinear", "dualQuaternion", "weightBlended"]
+            sorted(n for n in document[ptk.HandoffManifest.TRANSFORMS] if n.endswith("hose")),
+            ["left|hose", "right|hose"],
         )
+        self.assertEqual(cmds.ls(type="transform", long=True), before)
+        self.assertEqual(cmds.ls(selection=True, long=True), ["|right|hose"])
+        self.assertFalse(cmds.file(query=True, modified=True))
+        cmds.undo()  # the second selection
+        cmds.undo()
+        self.assertFalse(cmds.objExists("last_edit"), "an undo takes back the artist's own last step")
 
-    def test_scene_settings_copy_matches_env_utils(self):
-        """Both templates' clock reader, against the in-process one, on a scene whose
-        every field differs from the default (a hardcoded fps or a swapped
-        playback/animation range cannot pass by coincidence)."""
-        from mayatk.env_utils._env_utils import EnvUtils
+    def test_what_it_writes_stands_alone(self):
+        """No copy of the scene it was taken from rides along, and no word of what to
+        bring back."""
+        self._namesakes()
+        self.assertTrue(self.bridge.write_transfer(self.out))
+        self.assertNotIn("native", ptk.MaReading(self.out).manifest())
 
-        cmds.currentUnit(time="ntsc")  # 30 fps, not the 24 default
-        cmds.playbackOptions(
-            animationStartTime=-5, animationEndTime=77, minTime=0, maxTime=48
-        )
-        cmds.currentTime(12)
+    def test_a_write_that_fails_leaves_the_scene_and_no_file(self):
+        self._namesakes()
+        before = cmds.ls(type="transform", long=True)
+        with mock.patch.object(MaSaving, "_export", side_effect=RuntimeError("disk full")):
+            with self.assertLogs(self.bridge.logger, "ERROR") as said:
+                self.assertIsNone(self.bridge.write_transfer(self.out))
+        self.assertIn("disk full", " ".join(said.output))
+        self.assertEqual(cmds.ls(type="transform", long=True), before)
+        self.assertEqual(os.listdir(self.tmp), [])
 
-        want = EnvUtils.scene_settings()
-        self.assertEqual(want["fps"], 30.0)  # the reader itself is right
-        for template in ("_import_scene.py", "_import_scene_usd.py"):
-            with self.subTest(template=template):
-                copy = self._template_function(template, "scene_settings")
-                self.assertEqual(copy(cmds), want)
+    def test_a_selected_camera_crosses(self):
+        camera = cmds.camera(name="shot_cam")[0]
+        self.assertTrue(self.bridge.write_transfer(self.out, [camera]))
+        self.assertIn(f"|{camera}", [node.path for node in ptk.MaReading(self.out).nodes.nodes.values()])
 
-    def test_usd_export_flags_are_the_shared_interchange_set(self):
-        """The USD template's ``mayaUSDExport`` kwargs ARE
-        ``UsdUtils.INTERCHANGE_EXPORT_OPTIONS`` -- the hand-off set mayatk adopted
-        FROM this route, reason by measured reason -- plus the destination.
+    def test_animation_crosses_only_where_something_reads_time(self):
+        """A rig with no animation crossed as 160 MB of constant keys."""
+        cube = cmds.polyCube(name="still")[0]
+        self.assertFalse(self.bridge._includes_animation({"INCLUDE_ANIMATION": True}))
+        cmds.setKeyframe(cube, attribute="translateX", time=1, value=0)
+        self.assertTrue(self.bridge._includes_animation({"INCLUDE_ANIMATION": True}))
+        self.assertFalse(self.bridge._includes_animation({"INCLUDE_ANIMATION": False}))
 
-        Compared as DATA (the literals, via ast), so the flags can be guarded
-        without importing a template that must not be importable.
-        """
-        import ast
-
-        from mayatk.env_utils.usd import UsdUtils
-
-        path = self.templates / "_import_scene_usd.py"
-        if not path.is_file():
-            self.skipTest(f"sibling blendertk checkout missing: {path}")
-        source = self._template_source(path)
-        function = next(
-            (
-                n
-                for n in ast.walk(ast.parse(source))
-                if isinstance(n, ast.FunctionDef) and n.name == "export_usd"
-            ),
-            None,
-        )
-        self.assertIsNotNone(function, "USD template lost export_usd()")
-        table = next(n for n in ast.walk(function) if isinstance(n, ast.Dict))
-        flags = {}
-        for key_node, value_node in zip(table.keys, table.values):
-            key = ast.literal_eval(key_node)
-            if key == "file":  # the destination, not a shared flag
-                continue
-            flags[key] = ast.literal_eval(value_node)
-        self.assertEqual(flags, dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS))
-
-    def test_animation_frame_range_copy_matches_sampling_frame_range(self):
-        """The export-cost decision, across all three of its outcomes.
-
-        Getting this wrong is expensive rather than wrong-looking (a full-range
-        sample was measured at 234s vs 1.8s static on a 755-mesh module), so the
-        copy is pinned against the engine on a static scene, a keyed one, and one
-        with an unkeyed driver.
-        """
-        from mayatk.env_utils.usd import UsdUtils
-
-        copy = self._template_function("_import_scene_usd.py", "_animation_frame_range")
-
-        def _same(label):
-            mine = copy(cmds)
-            theirs = UsdUtils.sampling_frame_range()
-            # Normalized: both are unpacked the same way by their callers, so a
-            # list-vs-tuple difference is not the drift worth failing on.
-            self.assertEqual(
-                tuple(mine) if mine else mine,
-                tuple(theirs) if theirs else theirs,
-                f"frame-range copy drifted ({label})",
-            )
-            return tuple(mine) if mine else mine
-
-        cmds.playbackOptions(
-            animationStartTime=1, animationEndTime=50, minTime=1, maxTime=50
-        )
-        self.assertIsNone(_same("static scene"))
-
-        cube = cmds.polyCube()[0]
-        cmds.setKeyframe(cube, attribute="translateX", time=5, value=0.0)
-        cmds.setKeyframe(cube, attribute="translateX", time=20, value=5.0)
-        self.assertEqual(_same("plain keys"), (5.0, 20.0))  # the keys' own span
-
-        follower = cmds.polyCube()[0]
-        cmds.parentConstraint(cube, follower)
-        self.assertEqual(_same("unkeyed driver"), (1.0, 50.0))  # the full range
-
-    def test_time_probe_copy_matches_scene_has_animation(self):
-        """Both templates' "does anything read time" against the engine's, on each
-        of its outcomes: a wrong False drops a scene's animation, a wrong True bakes
-        a still over its whole playback range (measured on a rig with no animation:
-        595 objects on 11,251 frames, a 166 MB FBX that is 4.7 MB as a still)."""
-        from mayatk.anim_utils._anim_utils import AnimUtils
-
-        copies = [
-            self._template_function(template, "_reads_time")
-            for template in ("_import_scene.py", "_import_scene_usd.py")
-        ]
-
-        def _same(label):
-            want = AnimUtils.scene_has_animation()
-            for copy in copies:
-                self.assertIs(copy(cmds), want, f"time probe drifted ({label})")
-            return want
-
-        self.assertFalse(_same("empty scene"))
-        from mayatk.node_utils.data_nodes import DataNodes
-
-        DataNodes.ensure_internal()  # its keep-alive input is time1's message
-        self.assertFalse(_same("a records carrier"))
-        cube, follower = cmds.polyCube()[0], cmds.polyCube()[0]
-        cmds.parentConstraint(cube, follower)
-        self.assertFalse(_same("a constraint alone"))
-        cmds.expression(string=f"{cube}.translateY = sin(time);")
-        self.assertTrue(_same("an expression that reads time"))
-
-        cmds.file(new=True, force=True)
-        cube = cmds.polyCube()[0]
-        cmds.setKeyframe(cube, attribute="translateX", time=5, value=0.0)
-        self.assertTrue(_same("a key"))
-
-    # ---- what a throwaway scene states of what the screen shows ----------------
-
-    def test_what_a_layer_or_a_shape_hides_is_said_by_the_transform(self):
-        """Both carriers state a transform's own ``visibility`` and nothing else, so
-        what a hidden display layer holds arrived in Blender visible (2026-12-07).
-        A keyed switch says more than the layer, and stays."""
-        hide = self._template_namespace("_import_scene.py", "hide_as_drawn", "_drawn_off")["hide_as_drawn"]
-        names = ("had_plain", "had_layer", "had_override", "had_idle", "had_shape", "had_keyed", "had_parent")
-        for name in names:
-            cmds.polyCube(name=name)
-        cmds.parent(cmds.polyCube(name="had_child")[0], "had_parent")
-        layer = cmds.createDisplayLayer(name="had_off", empty=True)
-        cmds.editDisplayLayerMembers(layer, "had_layer", "had_keyed", noRecurse=True)
-        cmds.setAttr(f"{layer}.visibility", False)
-        # A node's own drawing override hides it as a layer does, and only while enabled.
-        for name, enabled in (("had_override", True), ("had_idle", False)):
-            cmds.setAttr(f"{name}.overrideEnabled", enabled)
-            cmds.setAttr(f"{name}.overrideVisibility", False)
-        idle = cmds.createDisplayLayer(name="had_disabled", empty=True)  # hidden, and switched off itself
-        cmds.editDisplayLayerMembers(idle, "had_plain", noRecurse=True)
-        cmds.setAttr(f"{idle}.visibility", False)
-        cmds.setAttr(f"{idle}.enabled", False)
-        cmds.setKeyframe("had_keyed", attribute="visibility", time=1, value=1)
-        for name in ("had_shape", "had_parent"):
-            cmds.setAttr(f"{cmds.listRelatives(name, shapes=True)[0]}.visibility", False)
-
-        self.assertEqual(hide(cmds), 3)
+    def test_a_texture_not_on_disk_is_named_where_its_scene_looks_for_it(self):
+        """A relative path to a file that is not there was read against the payload:
+        the material named a folder of a temp run (2026-12-07)."""
+        project = os.path.join(self.tmp, "project")
+        os.makedirs(os.path.join(project, "sourceimages"))
+        Path(project, "workspace.mel").write_text('workspace -fr "sourceImages" "sourceimages";\n')
+        self.addCleanup(cmds.workspace, cmds.workspace(query=True, rootDirectory=True), openWorkspace=True)
+        cmds.workspace(project, openWorkspace=True)
+        cube = cmds.polyCube(name="crate")[0]
+        material = cmds.shadingNode("standardSurface", asShader=True, name="crate_MAT")
+        group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name="crate_SG")
+        cmds.connectAttr(f"{material}.outColor", f"{group}.surfaceShader")
+        cmds.sets(cube, forceElement=group)
+        texture = cmds.shadingNode("file", asTexture=True, name="lost")
+        cmds.setAttr(f"{texture}.fileTextureName", "sourceimages/gone.png", type="string")
+        cmds.connectAttr(f"{texture}.outColor", f"{material}.baseColor")
+        cmds.file(rename=os.path.join(project, "room.ma"))
+        (entry,) = self.sent([cube])[ptk.HandoffManifest.MATERIALS]
+        (stated,) = entry["maps"]
         self.assertEqual(
-            [name for name in names if not cmds.getAttr(f"{name}.visibility")],
-            ["had_layer", "had_override", "had_shape"],
-            "a parent whose own shape is hidden would take its shown child with it",
-        )
-        self.assertEqual(hide(cmds), 0)
-
-    def test_a_lost_texture_is_named_where_the_scene_looks_for_it(self):
-        """A relative path to a file that is not there went out as it is, and the
-        receiver read it against the payload: the material named a folder of a temp
-        run (2026-12-07). One that resolves, and one spelled whole, stay."""
-        home = self.temp_path("lost_home").replace(os.sep, "/")
-        os.makedirs(os.path.join(home, "sourceimages"), exist_ok=True)
-        with open(os.path.join(home, "sourceimages", "there.png"), "wb") as fh:
-            fh.write(b"png")
-        was = cmds.workspace(query=True, rootDirectory=True)
-        self.addCleanup(cmds.workspace, was, openWorkspace=True)
-        cmds.workspace(home, openWorkspace=True)
-        paths = {
-            "lost": "sourceimages/gone.png",
-            "found": "sourceimages/there.png",
-            "whole": "Q:/elsewhere/gone.png",
-        }
-        for name, path in paths.items():
-            cmds.setAttr(
-                cmds.shadingNode("file", asTexture=True, name=name) + ".fileTextureName", path, type="string"
-            )
-        run = self._template_namespace("_import_scene.py", "state_lost_textures", "_resolved_file")
-        self.assertEqual(run["state_lost_textures"](cmds, home), 1)
-        self.assertEqual(cmds.getAttr("lost.fileTextureName"), home + "/sourceimages/gone.png")
-        self.assertEqual(cmds.getAttr("whole.fileTextureName"), paths["whole"])
-        self.assertTrue(cmds.getAttr("found.fileTextureName").endswith(paths["found"]))
-
-    def test_the_fbx_write_places_a_node_that_ignores_its_parent(self):
-        """FBX has no "do not inherit": a hose with ``inheritsTransform`` off was
-        written as though it inherited, and landed its parent's motion away."""
-        parent = cmds.group(empty=True, name="nwd_grp")
-        cmds.setAttr(f"{parent}.translate", 10, 0, 0)
-        hose = cmds.parent(cmds.polyCube(name="nwd_hose")[0], parent, relative=True)[0]
-        cmds.setAttr(f"{hose}.inheritsTransform", False)
-        cmds.setAttr(f"{hose}.translate", 1, 2, 3)
-
-        def at():
-            return [round(v, 4) for v in cmds.xform(hose, query=True, worldSpace=True, translation=True)]
-
-        self.assertEqual(at(), [1, 2, 3])
-        with self._template_function("_import_scene.py", "nodes_where_drawn")(cmds):
-            self.assertTrue(cmds.getAttr(f"{hose}.inheritsTransform"))
-            self.assertEqual(at(), [1, 2, 3])
-        self.assertFalse(cmds.getAttr(f"{hose}.inheritsTransform"))
-        text = self._template_source(self.templates / "_import_scene.py")
-        self.assertIn("with nodes_where_drawn(cmds):", text)
-
-    # ---- the USD export: ONE implementation, mayatk's -------------------------
-    # The split export (blendshape gate, visibility resampled, static subtrees
-    # left out of the sampled pass) lives in ``UsdUtils._maya_usd_export``, pinned
-    # against mayaUsd by ``test_usd.TestSampledExport``. The template only hands
-    # it the flag table -- and runs one plain pass where mayatk is missing.
-
-    def _export_usd(self):
-        # With what the plain pass calls: it drops the carriers itself.
-        export = self._template_namespace(
-            "_import_scene_usd.py", "export_usd", "drop_carriers"
-        )["export_usd"]
-        # The export writes the part, which main renames to OUT_USD last.
-        export.__globals__["OUT_PART"] = "X:/pull/out.part.usd"
-        return export
-
-    def test_usd_template_exports_through_usdutils(self):
-        """The flag table plus the frame range, the whole scene, shading-group
-        material names (this route's spelling), and ``prune_static``: its scene is
-        a throwaway conversion copy."""
-        import logging
-
-        from mayatk.env_utils.usd import UsdUtils
-
-        log = logging.getLogger("mayatk.env_utils.usd")
-        level, handlers = log.level, list(log.handlers)
-        self.addCleanup(setattr, log, "handlers", handlers)
-        self.addCleanup(log.setLevel, level)
-        fake = mock.MagicMock()
-        with mock.patch.object(UsdUtils, "export") as spy:
-            self._export_usd()(fake, (1.0, 30.0))
-        spy.assert_called_once_with(
-            "X:/pull/out.part.usd",
-            options=dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, frameRange=(1.0, 30.0)),
-            selection_only=False,
-            material_names="shading_group",
-            prune_static=True,
-        )
-        fake.mayaUSDExport.assert_not_called()
-
-    def test_usd_template_runs_one_plain_pass_without_mayatk(self):
-        """A mayapy without mayatk still converts: one ``mayaUSDExport``."""
-        from mayatk.env_utils.usd import UsdUtils
-
-        fake = mock.MagicMock()
-        fake.ls.return_value = []  # no data_export carrier to drop
-        with mock.patch.dict(sys.modules, {"mayatk.env_utils.usd": None}):
-            self._export_usd()(fake, (1.0, 30.0))
-        fake.mayaUSDExport.assert_called_once_with(
-            file="X:/pull/out.part.usd",
-            frameRange=(1.0, 30.0),
-            **UsdUtils.INTERCHANGE_EXPORT_OPTIONS,
+            os.path.normcase(os.path.realpath(stated["file"])),
+            os.path.normcase(os.path.join(os.path.realpath(project), "sourceimages", "gone.png")),
         )
 
 
@@ -5446,56 +4634,26 @@ class TestBridgeMirrorsTheBlenderBaker(unittest.TestCase):
 class TestBridgeReflectionProbe(MayaTkTestCase):
     """A Blender bake's reflection probe comes home recorded in Maya's own space.
 
-    blendertk's bake captures the room it lit (``LightmapBaker.bake_probe``) and
-    the template ships its point and box in the Blender probe record's frame,
-    with ANCHORS -- vertices of baked meshes in that frame. The return leg reads
-    the same vertices here and measures the crossing (no axis or unit convention
-    written down), then records the probe as Maya's own bake does. Added:
-    2026-10-17
+    blendertk's bake captures the room it lit (``LightmapBaker.bake_probe``) and the
+    template ships its point and box in centimeters of a Y-up Maya scene's axes. The
+    return leg records the probe as Maya's own bake does. Added: 2026-10-17
     """
-
-    #: The crossing the fixture simulates: the Blender record is in meters, Maya
-    #: in centimeters -- what the template's FBX import makes of a Maya scene.
-    _SCALE = 0.01
 
     def setUp(self):
         super().setUp()
         self.tmp = self.enterContext(
             ptk.TempArtifacts("bridge_probe", policy="scoped")
         ).dir_path()
-        self.cube = cmds.ls(
-            cmds.polyCube(name="bbProbeRoom", width=600, height=300, depth=400)[0],
-            long=True,
-        )[0]
-        cmds.move(50, 150, -20, self.cube)
 
-    def _probe(self, name="untitled_Probe.exr", turn=False, anchors=None):
+    def _probe(self, name="untitled_Probe.exr"):
         """The template's ``probe`` entry for the fixture room, its file written."""
         path = os.path.join(self.tmp, name)
         with open(path, "wb") as fh:
             fh.write(b"probe")
-
-        def record_frame(point):
-            x, y, z = (c * self._SCALE for c in point)
-            # A turned crossing: a quarter about the up axis.
-            return [z, y, -x] if turn else [x, y, z]
-
-        if anchors is None:
-            anchors = [
-                {
-                    "object": "bbProbeRoom",
-                    "vertex": i,
-                    "point": record_frame(
-                        cmds.pointPosition(f"{self.cube}.vtx[{i}]", world=True)
-                    ),
-                }
-                for i in range(8)
-            ]
         return {
             "map": path,
-            "position": record_frame((50.0, 150.0, -20.0)),
-            "box": [record_frame((-250, 0, -220)), record_frame((350, 300, 180))],
-            "anchors": anchors,
+            "position": [50.0, 150.0, -20.0],
+            "box": [[-250.0, 0.0, -220.0], [350.0, 300.0, 180.0]],
         }
 
     def _commit(self, probe):
@@ -5503,7 +4661,7 @@ class TestBridgeReflectionProbe(MayaTkTestCase):
             LightmapRecords,
         )
 
-        path = BlenderBridge()._commit_returned_probe(probe, {"bbProbeRoom": self.cube})
+        path = BlenderLightmapBake()._commit_returned_probe(probe)
         return path, LightmapRecords.probe()
 
     def test_the_probe_is_recorded_in_this_scenes_space_and_name(self):
@@ -5518,103 +4676,62 @@ class TestBridgeReflectionProbe(MayaTkTestCase):
             for got, want in zip(corner, wanted):
                 self.assertAlmostEqual(got, want, delta=1e-3)
 
-    def test_a_turned_crossing_records_no_probe(self):
-        """The panorama is laid out in the record frame's axes: mapped through a
-        turn, it would reflect the room on its side."""
+    def test_the_units_are_the_scenes_own(self):
+        self.addCleanup(cmds.currentUnit, linear="cm")
+        cmds.currentUnit(linear="m")
+        _path, record = self._commit(self._probe())
+        for got, want in zip(record["position"], (0.5, 1.5, -0.2)):
+            self.assertAlmostEqual(got, want, places=6)
+
+    def test_a_z_up_scene_records_no_probe(self):
+        """The panorama is laid out in Y-up axes: the WebXR preview and Unity would
+        reflect the room on its side."""
+        self.addCleanup(cmds.upAxis, axis="y")
+        cmds.upAxis(axis="z")
         with self.assertLogs(BlenderBridge.logger, level="WARNING") as caught:
-            path, record = self._commit(self._probe(turn=True))
+            path, record = self._commit(self._probe())
         self.assertIsNone(path)
         self.assertIsNone(record)
-        self.assertTrue(any("turned" in line for line in caught.output), caught.output)
-
-    def test_too_few_anchors_record_no_probe(self):
-        probe = self._probe()
-        probe["anchors"] = probe["anchors"][:2]
-        with self.assertLogs(BlenderBridge.logger, level="WARNING"):
-            path, record = self._commit(probe)
-        self.assertIsNone(path)
-        self.assertIsNone(record)
-
-    def test_an_anchor_off_the_crossing_records_no_probe(self):
-        """A mesh edited since the hand-off: its vertices no longer describe one
-        crossing, and a probe placed through them would stand somewhere else."""
-        probe = self._probe()
-        # Moved straight out from the room's middle: the crossing stays unturned,
-        # so only the fit's residual can refuse it.
-        points = [a["point"] for a in probe["anchors"]]
-        middle = [sum(p[i] for p in points) / len(points) for i in range(3)]
-        probe["anchors"][0]["point"] = [
-            m + (c - m) * 1.05 for c, m in zip(points[0], middle)
-        ]
-        with self.assertLogs(BlenderBridge.logger, level="WARNING"):
-            path, record = self._commit(probe)
-        self.assertIsNone(path)
-        self.assertIsNone(record)
+        self.assertTrue(any("Z-up" in line for line in caught.output), caught.output)
 
     def test_a_return_manifest_without_a_probe_records_none(self):
         self.assertEqual(self._commit(None), (None, None))
 
-    def test_the_template_ships_its_anchors_in_the_probe_records_frame(self):
-        """The Blender half (``capture_probe``): the probe's point and box come
-        from blendertk's record -- Blender's Z-up axes read as ``(x, z, -y)`` --
-        so the anchors must be in that frame too, or the measured crossing turns
-        and no probe is recorded. Run on stand-ins for bpy and blendertk."""
-        import ast
-
+    def test_the_template_ships_the_record_in_centimeters(self):
+        """The Blender half (``capture_probe``): blendertk's record is Y-up already, in
+        meters where the scene came in to scale. Run on stand-ins for blendertk."""
         source = (_TEMPLATE_DIR / "bake_lightmaps.py").read_text(encoding="utf-8")
         nodes = [
             n
             for n in ast.parse(source).body
-            if (isinstance(n, ast.FunctionDef) and n.name == "capture_probe")
-            or (
-                isinstance(n, ast.Assign)
-                and getattr(n.targets[0], "id", "") == "PROBE_ANCHOR_OBJECTS"
-            )
+            if isinstance(n, ast.FunctionDef) and n.name == "capture_probe"
         ]
         code = compile(ast.Module(nodes, type_ignores=[]), "template", "exec")
-
-        class _Identity:
-            def __matmul__(self, co):
-                return co
-
-        verts = [(1.0, 2.0, 9.0), (-1.0, 5.0, 0.5), (4.0, -2.0, 7.0)]
-        obj = types.SimpleNamespace(
-            type="MESH",
-            matrix_world=_Identity(),
-            data=types.SimpleNamespace(
-                vertices=[types.SimpleNamespace(co=v) for v in verts]
-            ),
-        )
-        bpy = types.SimpleNamespace(data=types.SimpleNamespace(objects={"room": obj}))
-        record = {"position": [0.0, 1.5, -2.0], "box": None}
+        record = {"position": [0.0, 1.5, -2.0], "box": [[-1.0, 0.0, -3.0], [1.0, 3.0, 0.5]]}
         records = types.ModuleType("lightmap_records")
         records.LightmapRecords = types.SimpleNamespace(probe=lambda: record)
         baker = types.SimpleNamespace(bake_probe=lambda maps: "C:/maps/p.exr")
-        namespace = {"LIGHTMAP_REFLECTION_PROBE": True, "bpy": bpy, "os": os}
+        namespace = {"LIGHTMAP_REFLECTION_PROBE": True, "os": os}
         exec(code, namespace)
-        with mock.patch.dict(
-            sys.modules,
-            {"blendertk.light_utils.lightmap_baker.lightmap_records": records},
-        ):
-            shipped = namespace["capture_probe"](baker, {"room": ("m.exr", None)})
-        self.assertEqual(shipped["position"], record["position"])
-        points = {a["vertex"]: a["point"] for a in shipped["anchors"]}
-        self.assertEqual(sorted(points), [0, 1, 2], "each axis' extremes")
-        for index, (x, y, z) in enumerate(verts):
-            self.assertEqual(points[index], [x, z, -y])
+        packed = {"room": ("m.exr", None)}
+        held = {"blendertk.light_utils.lightmap_baker.lightmap_records": records}
+        for scaled, by in ((True, 100.0), (False, 1.0)):
+            namespace["APPLY_UNIT_SCALE"] = scaled
+            with self.subTest(scaled=scaled), mock.patch.dict(sys.modules, held):
+                shipped = namespace["capture_probe"](baker, packed)
+                self.assertEqual(shipped["position"], [c * by for c in record["position"]])
+                self.assertEqual(shipped["box"], [[c * by for c in point] for point in record["box"]])
         namespace["LIGHTMAP_REFLECTION_PROBE"] = False
-        self.assertIsNone(namespace["capture_probe"](baker, {"room": ("m", None)}))
+        self.assertIsNone(namespace["capture_probe"](baker, packed))
 
 
 class TestBridgeLightmapSceneRecords(MayaTkTestCase):
-    """The scene's lightmap records cross with a bake send (``LIGHTMAP_SECTION``).
+    """The scene's lightmap records cross with a bake send (``ptk.HandoffManifest.LIGHTMAP``).
 
     Maya's own baker gives an Exclude-set member no map but keeps it in the
     render, and never writes over a map another object reads
     (``LightmapRecords.claims``). The bridge bakes in a factory Blender that
-    holds neither record, so both ride the manifest, spelled the way Blender
-    names what it imports -- and a name the bake cannot be sure of is never
-    guessed at.
+    holds neither record, so both ride the manifest, each mesh by its path here.
     """
 
     @staticmethod
@@ -5627,9 +4744,7 @@ class TestBridgeLightmapSceneRecords(MayaTkTestCase):
     @staticmethod
     def _section(objects):
         bridge = BlenderBridge()
-        return bridge._manifest_lightmap(
-            bridge._subtree(objects), bridge._manifest_spelling()
-        )
+        return BlenderLightmapBake(bridge)._manifest_lightmap(BlenderLightmapBake(bridge)._subtree(objects))
 
     def test_the_section_names_excluded_meshes_and_every_reader(self):
         from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
@@ -5649,22 +4764,19 @@ class TestBridgeLightmapSceneRecords(MayaTkTestCase):
 
         section = self._section([keep, skip])
 
-        self.assertEqual(section["exclude"], ["lmx_skip"])
-        # The re-baked reader by its Blender name; the one outside the send
-        # carries a spelling no Blender object has, so the file stays its own.
+        self.assertEqual(ptk.TransferSections.problems({ptk.HandoffManifest.LIGHTMAP: section}), [])
+        self.assertEqual(section["exclude"], [skip])
+        # Each reader by its path, the one outside the send too: no object there is
+        # made of it, so the file stays its own.
         self.assertEqual(
-            section["claims"]["shared_lightmap.exr"],
-            sorted(["lmx_keep", f"{BlenderBridge._FOREIGN_READER}{outside}"]),
-        )
-        # An excluded reader is never the bake's either: its map is not replaced.
-        self.assertEqual(
-            section["claims"]["skip_lightmap.exr"],
-            [f"{BlenderBridge._FOREIGN_READER}{skip}"],
+            section["claims"],
+            {
+                "shared_lightmap.exr": sorted([keep, outside]),
+                "skip_lightmap.exr": [skip],
+            },
         )
 
-    def test_a_leaf_name_two_sent_meshes_share_is_never_guessed(self):
-        """FBX keeps leaf names, so Blender sees ``twin`` and ``twin.001``;
-        which is which cannot be known from here."""
+    def test_two_meshes_of_one_name_are_told_apart(self):
         from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
         from mayatk.mat_utils.bake_sets import LightmapExcludeSet
 
@@ -5679,25 +4791,28 @@ class TestBridgeLightmapSceneRecords(MayaTkTestCase):
 
         section = self._section([grp_a, grp_b])
 
-        self.assertEqual(section["exclude"], [], "caught on the way back instead")
-        self.assertEqual(
-            section["claims"]["twin_lightmap.exr"],
-            [f"{BlenderBridge._FOREIGN_READER}{b}"],
-        )
+        self.assertEqual(section["exclude"], [a])
+        self.assertEqual(section["claims"]["twin_lightmap.exr"], [b])
 
-    def test_a_mesh_sharing_its_leaf_name_with_a_group_is_never_guessed(self):
-        """Blender names every imported OBJECT uniquely: a group and a mesh both
-        called ``shelf`` arrive as ``shelf`` and ``shelf.001``, in the importer's
-        order -- so the mesh's name is as unknowable as a twin mesh's."""
-        from mayatk.mat_utils.bake_sets import LightmapExcludeSet
-
-        root = cmds.group(empty=True, name="lmx_root")
-        mesh = self._cube("lmx_shelf", root)
-        holder = cmds.group(empty=True, name="lmx_holder", parent=root)
-        cmds.rename(cmds.group(empty=True, name="lmx_tmp", parent=holder), "lmx_shelf")
-        LightmapExcludeSet.define([mesh])
-
-        self.assertEqual(self._section([root])["exclude"], [])
+    def test_the_template_finds_each_by_the_node_it_was_made_of(self):
+        """A reader the bake re-bakes goes by its object's name; an excluded one, and
+        one that was not sent, keep Maya's, which no object there has."""
+        source = (_TEMPLATE_DIR / "bake_lightmaps.py").read_text(encoding="utf-8")
+        nodes = [
+            n
+            for n in ast.parse(source).body
+            if isinstance(n, ast.FunctionDef) and n.name == "lightmap_records"
+        ]
+        twins = [types.SimpleNamespace(name=name) for name in ("twin", "twin_1")]
+        section = {"exclude": ["|a|twin"], "claims": {"t.exr": ["|a|twin", "|b|twin", "|gone"]}}
+        namespace = {
+            "SCENE": {"nodes": {"twin": "|a|twin", "twin_1": "|b|twin"}},
+            "payload_manifest": lambda: {"lightmap": section},
+        }
+        exec(compile(ast.Module(nodes, type_ignores=[]), "template", "exec"), namespace)
+        excluded, claims = namespace["lightmap_records"](twins)
+        self.assertEqual(excluded, [twins[0]])
+        self.assertEqual(claims, {"t.exr": frozenset({"|a|twin", "twin_1", "|gone"})})
 
     def test_the_template_rebuilds_materials_without_ambient_occlusion(self):
         """Cycles traces the occlusion an AO map approximates, so the bake
@@ -5708,24 +4823,25 @@ class TestBridgeLightmapSceneRecords(MayaTkTestCase):
         """
         import ast
 
-        tree = ast.parse(
-            (_TEMPLATE_DIR / "bake_lightmaps.py").read_text(encoding="utf-8")
-        )
+        text = (_TEMPLATE_DIR / "bake_lightmaps.py").read_text(encoding="utf-8")
         calls = [
             node
-            for node in ast.walk(tree)
+            for node in ast.walk(ast.parse(text))
             if isinstance(node, ast.Call)
-            and getattr(node.func, "attr", "") == "_apply_texture_manifest"
+            and getattr(node.func, "attr", "") == "land_still"
         ]
-        self.assertTrue(calls, "the template no longer replays the texture manifest")
+        self.assertTrue(calls, "the template no longer lands its scene through blendertk's importer")
         for call in calls:
             kw = {k.arg: k.value for k in call.keywords}
             self.assertIn("ambient_occlusion", kw)
             self.assertIs(kw["ambient_occlusion"].value, False)
+        # One landing: the template reads no scene and sequences no step of its own.
+        for own in ("MaReading(", "MaMaking", "_MaterialLanding(", "_LookLanding("):
+            self.assertNotIn(own, text, f"the bake template lands its payload itself ({own})")
 
     def test_the_template_keeps_hidden_meshes_out_of_render_and_targets(self):
         """A group send carries its hidden descendants -- ``_bakeable`` only
-        filters the meshes it is handed -- and Blender's FBX importer maps the
+        filters the meshes it is handed -- and the import maps the
         hidden flag to ``hide_viewport`` but leaves ``hide_render`` on, so Cycles
         rendered and baked what Arnold never renders. Measured on the production
         office (2026-10-01): the hidden ``|TEMP|PROPS`` figure and spare table
@@ -5752,7 +4868,7 @@ class TestBridgeLightmapSceneRecords(MayaTkTestCase):
 
     def test_the_template_reads_the_records_off_the_imported_meshes(self):
         """Not off every imported object: the light rebuild replaces the lights'
-        FBX nulls, and the first read of a removed one raised ReferenceError --
+        nulls, and the first read of a removed one raised ReferenceError --
         measured on a live round trip, the whole bake died before a ray."""
         import ast
 
@@ -5770,21 +4886,22 @@ class TestBridgeLightmapSceneRecords(MayaTkTestCase):
 
     def test_only_the_bake_send_writes_the_section(self):
         keep = self._cube("lmx_write")
+        bridge = BlenderBridge()
         with tempfile.TemporaryDirectory() as tmp:
-            fbx = os.path.join(tmp, "x.fbx")
-            sidecar = fbx + ".manifest.json"
-            quiet = dict(
-                include_materials=False, include_lights=False, include_scene_data=False
-            )
-            BlenderBridge()._write_manifest([keep], fbx, include_lightmap=True, **quiet)
-            with open(sidecar, encoding="utf-8") as fh:
-                data = json.load(fh)
-            self.assertEqual(
-                data[BlenderBridge.LIGHTMAP_SECTION], {"exclude": [], "claims": {}}
-            )
-            os.remove(sidecar)
-            BlenderBridge()._write_manifest([keep], fbx, **quiet)
-            self.assertFalse(os.path.exists(sidecar), "a plain send has nothing to say")
+            for template, want in (
+                (BlenderLightmapBake.TEMPLATE, {"exclude": [], "claims": {}}),
+                ("import", None),
+            ):
+                with self.subTest(template=template):
+                    path = os.path.join(tmp, f"{template}.ma")
+                    request = ptk.HandoffRequest(
+                        template=template,
+                        params={"LIGHTMAP_DIR": tmp},
+                        extras={"payload_path": path},
+                    )
+                    self.assertTrue(bridge._tool(request).produce([keep], request))
+                    said = ptk.MaReading(path).said
+                    self.assertEqual(dict(said).get(ptk.HandoffManifest.LIGHTMAP), want)
 
     def test_a_send_whose_every_mesh_is_excluded_is_refused_before_the_export(self):
         from mayatk.mat_utils.bake_sets import LightmapExcludeSet
@@ -5792,53 +4909,47 @@ class TestBridgeLightmapSceneRecords(MayaTkTestCase):
         only = self._cube("lmx_only")
         LightmapExcludeSet.define([only])
         bridge = BlenderBridge()
-        self.assertIn("Exclude set", bridge._all_excluded([only]))
-        self.assertIsNone(bridge._all_excluded([only, self._cube("lmx_also")]))
+        self.assertIn("Exclude set", BlenderLightmapBake(bridge)._all_excluded([only]))
+        self.assertIsNone(BlenderLightmapBake(bridge)._all_excluded([only, self._cube("lmx_also")]))
 
         request = mock.Mock(
-            template=BlenderBridge._LIGHTMAP_TEMPLATE, params={"LIGHTMAP_DIR": "C:/lm"}
+            template=BlenderLightmapBake.TEMPLATE, params={"LIGHTMAP_DIR": "C:/lm"}
         )
-        with mock.patch.object(handoff_export.FbxUtils, "export") as exported:
+        with mock.patch.object(BlenderBridge, "scene_payload") as written:
             with self.assertLogs(bridge.logger, level="ERROR"):
-                self.assertIsNone(bridge._produce([only], request))
-        exported.assert_not_called()
+                self.assertIsNone(bridge._tool(request).produce([only], request))
+        written.assert_not_called()
 
-    def test_a_bake_whose_manifest_fails_is_refused(self):
-        """A send goes on without its sidecar; a bake cannot. The bake's
-        manifest carries the claims that keep it off the maps other objects
-        read, the Exclude set and the lights that cross: without it the bake
-        would run unguarded and differently lit, and commit what it made. It
-        stops instead, naming why."""
+    def test_a_send_that_is_all_hidden_is_refused_before_the_export(self):
+        """A hidden mesh ships no geometry, so a send of nothing else has nothing a map
+        could land on: it stops before a file is written, and says why."""
+        only = self._cube("lmx_unseen")
+        cmds.setAttr(f"{only}.visibility", 0)
+        bridge = BlenderBridge()
+        request = ptk.HandoffRequest(template=BlenderLightmapBake.TEMPLATE, params={"LIGHTMAP_DIR": "C:/lm"})
+        with mock.patch.object(BlenderBridge, "scene_payload") as written:
+            with self.assertLogs(bridge.logger, level="ERROR") as caught:
+                self.assertIsNone(bridge._tool(request).produce([only], request))
+        written.assert_not_called()
+        self.assertIn("all of the send is hidden", caught.output[-1])
+
+    def test_a_bake_that_cannot_be_told_what_to_spare_is_refused(self):
+        """What a bake is told beside the scene keeps it off the maps other objects
+        read, and lights it: without that it would run unguarded and differently
+        lit, and commit what it made. It stops instead, naming why; a plain send
+        is told none of it."""
         cube = self._cube("lmx_unguarded")
         bridge = BlenderBridge()
-        with (
-            mock.patch.object(
-                BlenderBridge,
-                "_write_manifest",
-                side_effect=RuntimeError("claims unreadable"),
-            ),
-            mock.patch.object(
-                handoff_export.MayaExportMixin,
-                "_produce",
-                return_value=types.SimpleNamespace(primary="payload.fbx"),
-            ),
-        ):
-            for template, refused in (
-                ("send", False),
-                (BlenderBridge._LIGHTMAP_TEMPLATE, True),
-            ):
-                request = types.SimpleNamespace(
-                    template=template, params={"LIGHTMAP_DIR": "C:/lm"}
-                )
-                with self.assertLogs(bridge.logger, level="WARNING") as caught:
-                    payload = bridge._produce([cube], request)
-                self.assertEqual(payload is None, refused, template)
-            self.assertIn("claims unreadable", caught.output[-1])
+        with mock.patch.object(BlenderLightmapBake, "_manifest_lightmap", side_effect=RuntimeError("claims unreadable")):
+            self.assertTrue(bridge._produce([cube], ptk.HandoffRequest(template="import", params={})))
+            request = ptk.HandoffRequest(template=BlenderLightmapBake.TEMPLATE, params={"LIGHTMAP_DIR": "C:/lm"})
+            with self.assertLogs(bridge.logger, level="ERROR") as caught:
+                self.assertIsNone(bridge._tool(request).produce([cube], request))
+        self.assertIn("claims unreadable", caught.output[-1])
 
     def test_the_return_leg_never_wires_an_excluded_object(self):
-        """The template leaves an excluded mesh out by name; one it could not
-        name (a shared leaf name) comes back baked, and must still keep the map
-        it had."""
+        """One put in the Exclude set since the send comes back baked, and must
+        still keep the map it had."""
         from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
         from mayatk.mat_utils.bake_sets import LightmapExcludeSet
 
@@ -5853,13 +4964,12 @@ class TestBridgeLightmapSceneRecords(MayaTkTestCase):
             Path(manifest).write_text(
                 json.dumps(
                     {
-                        "version": 2,
-                        "mode": "separated",
+                        "version": ptk.LightmapReturn.VERSION,
                         "lighting": {},
                         "meshes": {
                             "Mesh": TestBridgePerInstanceLightmaps._layout_from(shape)
                         },
-                        "objects": {"lmx_back": {"map": exr, "mesh": "Mesh"}},
+                        "objects": {"lmx_back": {"map": exr, "mesh": "Mesh", "node": kept}},
                     }
                 ),
                 encoding="utf-8",
@@ -5868,7 +4978,7 @@ class TestBridgeLightmapSceneRecords(MayaTkTestCase):
             # A seed arrives spelled as its caller wrote it: long, or short.
             for seed in (kept, "lmx_back"):
                 with self.assertLogs(bridge.logger, level="WARNING") as caught:
-                    wired = bridge.reassemble_lightmaps(manifest, [seed])
+                    wired = BlenderLightmapBake(bridge).reassemble(manifest, [seed])
                 self.assertEqual(wired, {}, seed)
                 self.assertTrue(
                     any("Exclude set" in line for line in caught.output), seed
@@ -5897,7 +5007,7 @@ class TestBridgeReturnsWaitForTheSave(MayaTkTestCase):
         returned = os.path.join(LightmapRecords._pending().folder(home), "Room_Lightmap.exr")
         with open(returned, "wb") as fh:
             fh.write(b"ours")
-        out = BlenderBridge._clear_of_strangers({"|a": returned, "|b": returned})
+        out = BlenderLightmapBake()._clear_of_strangers({"|a": returned, "|b": returned})
         self.assertEqual(len(set(out.values())), 1, "one atlas, renamed once")
         (path,) = set(out.values())
         self.assertEqual(os.path.basename(path), "Room_Lightmap_1.exr")
@@ -5909,7 +5019,7 @@ class TestBridgeReturnsWaitForTheSave(MayaTkTestCase):
         again = os.path.join(os.path.dirname(returned), "Room_Lightmap.exr")
         with open(again, "wb") as fh:
             fh.write(b"ours")
-        self.assertEqual(BlenderBridge._clear_of_strangers({"|a": again})["|a"], again)
+        self.assertEqual(BlenderLightmapBake()._clear_of_strangers({"|a": again})["|a"], again)
 
 
 class TestStrangersAreVettedBeforeTheUvWrite(TestBridgeAtlasCells):
@@ -5922,21 +5032,21 @@ class TestStrangersAreVettedBeforeTheUvWrite(TestBridgeAtlasCells):
         from mayatk.uv_utils._uv_utils import UvUtils
 
         order = []
-        real_clear = BlenderBridge._clear_of_strangers.__func__
+        real_clear = BlenderLightmapBake._clear_of_strangers
         real_apply = UvUtils.apply_uv_layout
 
-        def clear(cls, mapping):
+        def clear(tool, mapping):
             order.append("strangers")
-            return real_clear(cls, mapping)
+            return real_clear(tool, mapping)
 
         def apply(*args, **kwargs):
             order.append("uvs")
             return real_apply(*args, **kwargs)
 
         with mock.patch.object(
-            BlenderBridge, "_clear_of_strangers", classmethod(clear)
+            BlenderLightmapBake, "_clear_of_strangers", clear
         ), mock.patch.object(UvUtils, "apply_uv_layout", side_effect=apply):
-            wired = BlenderBridge().reassemble_lightmaps(
+            wired = BlenderLightmapBake().reassemble(
                 self._manifest(), list(self.cubes.values())
             )
         self.assertEqual(set(wired), set(self.cubes.values()))
@@ -5951,12 +5061,12 @@ class TestStrangersAreVettedBeforeTheUvWrite(TestBridgeAtlasCells):
         }
         manifest = self._manifest()
         with mock.patch.object(
-            BlenderBridge,
+            BlenderLightmapBake,
             "_clear_of_strangers",
-            classmethod(lambda cls, mapping: (_ for _ in ()).throw(RuntimeError("x"))),
+            lambda tool, mapping: (_ for _ in ()).throw(RuntimeError("x")),
         ):
             with self.assertRaises(RuntimeError):
-                BlenderBridge().reassemble_lightmaps(manifest, list(self.cubes.values()))
+                BlenderLightmapBake().reassemble(manifest, list(self.cubes.values()))
         after = {
             node: cmds.polyUVSet(node, query=True, allUVSets=True)
             for node in self.cubes.values()
@@ -5985,7 +5095,7 @@ class TestAStrangerMoveThatFailsKeepsItsPath(TestBridgeAtlasCells):
         with mock.patch("os.replace", side_effect=PermissionError("held open")), (
             mock.patch.object(BlenderBridge.logger, "warning")
         ) as warned:
-            out = BlenderBridge._clear_of_strangers({"|a": returned})
+            out = BlenderLightmapBake()._clear_of_strangers({"|a": returned})
         self.assertEqual(out, {"|a": returned})
         self.assertTrue(warned.called)
         self.assertIn("Room_Lightmap.exr", str(warned.call_args))
@@ -6013,7 +5123,7 @@ class TestHandoffWritePlan(MayaTkTestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = tmp.dir_path()
         self.addCleanup(FbxUtils.reset_export)
-        self.addCleanup(TestHandoffShipsOneWholeTake._drop_carrier)
+        self.addCleanup(_drop_carrier)
         cmds.playbackOptions(min=1, max=100, ast=1, aet=100)
 
     def _frozen(self):
@@ -6036,7 +5146,7 @@ class TestHandoffWritePlan(MayaTkTestCase):
     def test_a_static_handoff_ships_each_offset_exactly_and_keyless(self):
         from mayatk.env_utils.webxr_preview import WebXrPreview
 
-        for bridge in (BlenderBridge, WebXrPreview):
+        for bridge in (_FileHandoff, WebXrPreview):
             with self.subTest(bridge=bridge.__name__):
                 cmds.file(new=True, force=True)
                 cube = self._frozen()
@@ -6090,7 +5200,7 @@ class TestHandoffWritePlan(MayaTkTestCase):
 
         frames = (1, 30, 61, 100)
         locked = [f"{a}{x}" for a in ("translate", "rotate", "scale") for x in "XYZ"]
-        for bridge, animated in ((UnityBridge, True), (BlenderBridge, False)):
+        for bridge, animated in ((UnityBridge, True), (_FileHandoff, False)):
             with self.subTest(bridge=bridge.__name__):
                 cmds.file(new=True, force=True)
                 cmds.currentTime(1)

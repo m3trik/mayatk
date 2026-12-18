@@ -1,13 +1,13 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Defects in Maya's USD plugin (mayaUsd) that mayatk corrects, each with the probe
-that retires it.
+"""Defects in Maya's file plug-ins (mayaUsd, fbxmaya) that mayatk corrects, each with
+the probe that retires it.
 
 ONE home per package (the rule in pythontk's AGENTS.md): every entry is a
 :class:`pythontk.UpstreamPatch`, and ``tests/test_upstream_patches.py`` sweeps them,
 so the release that fixes one upstream fails that test and names the entry to delete.
 
-Both defects are in compiled code, so neither entry replaces anything
+Each defect is in compiled code, so no entry replaces anything
 (:meth:`~pythontk.UpstreamPatch.applied` is a no-op): its reason names the code of
 ours that works around the defect, and its probe runs the STOCK plugin. Nothing here
 runs at import.
@@ -20,7 +20,7 @@ import sys
 
 import pythontk as ptk
 
-__all__ = ["DQ_SKIN_READ", "JOINT_PARTS"]
+__all__ = ["DQ_SKIN_READ", "INSTANCE_MATERIALS", "JOINT_PARTS"]
 
 
 JOINT_PARTS = ptk.UpstreamPatch(
@@ -100,6 +100,58 @@ DQ_SKIN_READ = ptk.UpstreamPatch(
     ),
     tracker="https://github.com/Autodesk/maya-usd/issues",
 )
+
+INSTANCE_MATERIALS = ptk.UpstreamPatch(
+    name="fbxmaya: an instance is written in the materials of one whose name starts with its own",
+    target="maya.cmds:FBXExport",
+    reason=(
+        "Maya's FBX plug-in finds the materials of an instance by the start of its "
+        "path, so of two instances of one mesh, bolt_10 and then bolt_1, each in its "
+        "own shader, the second is written in the first's, and its own material, if "
+        "nothing else wears it, is not in the file at all (measured on Maya 2025 / "
+        "FBX 2020.3.6, with Instances on or off, its faces' materials too). In the "
+        "other order both are right. The writer is compiled, so nothing is replaced: "
+        "FbxUtils holds the shorter name before the longer one for the write and puts "
+        "it back (_instances_mistaken, _instances_told_apart). Delete those two, their "
+        "use in FbxUtils.offsets_folded and this entry when a stock write gives each "
+        "its own."
+    ),
+)
+
+
+@INSTANCE_MATERIALS.detects
+def _instance_still_mistaken() -> bool:
+    """Whether a STOCK export of two such instances still gives both the first's
+    material. The scene and its selection are left as they were found."""
+    import maya.cmds as cmds
+    import maya.mel as mel
+
+    selected = cmds.ls(selection=True, long=True) or []
+    made = []
+    try:
+        first = cmds.polyCube(name="upstream_probe_10", constructionHistory=False)[0]
+        pair = [first, cmds.instance(first, name="upstream_probe_1")[0]]
+        made += pair
+        for node in pair:
+            shader = cmds.shadingNode("lambert", asShader=True, name=f"{node}_mat")
+            group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=f"{node}_matSG")
+            made += [shader, group]
+            cmds.connectAttr(f"{shader}.outColor", f"{group}.surfaceShader")
+            cmds.sets(node, edit=True, forceElement=group)
+        with ptk.TempArtifacts.scoped("mtk_fbx_instance_probe") as store:
+            path = store.path(extension=".fbx").replace("\\", "/")
+            cmds.select(pair, replace=True)
+            mel.eval(f'FBXExport -f "{path}" -s')
+            fbx = ptk.FbxFile.load(path)
+            written = [fbx.object_name(r) for r in fbx.iter_objects() if r["name"] == "Material"]
+    finally:
+        cmds.delete([node for node in made if cmds.objExists(node)])
+        if selected:
+            cmds.select(selected, replace=True, noExpand=True)
+        else:
+            cmds.select(clear=True)
+    return len(written) < 2
+
 
 #: What the probe's own mayapy runs: a skinned cylinder set to dual quaternion,
 #: written by a plain mayaUSDExport and read back by a plain mayaUSDImport, in a

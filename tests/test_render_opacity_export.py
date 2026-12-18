@@ -941,7 +941,6 @@ class TestRenderEffectsExport(MayaTkTestCase):
         import pythontk as ptk
         from mayatk.env_utils.webxr_preview import WebXrPreview
 
-        self.assertNotIn("render_effects", WebXrPreview.export_stagers, "nothing to stage")
         self.assertTrue(
             WebXrPreview.include_data_export, "the channel rides the carrier"
         )

@@ -15,8 +15,10 @@ import unittest
 import tempfile
 from unittest.mock import patch
 
+import maya.api.OpenMaya as om
 import maya.cmds as cmds
 import maya.mel as mel
+import numpy as np
 
 import pythontk as ptk
 from mayatk.env_utils.fbx_utils import FbxUtils
@@ -608,6 +610,95 @@ class TestFbxUtilsExport(MayaTkTestCase):
         )
 
 
+class TestASelectionWriteStatesWhatItCarries(MayaTkTestCase):
+    """``file -exportSelected``'s content flags (construction history,
+    channels, constraints, expressions, shaders) persist from the session's
+    last such call. Measured on Maya 2025: after one write with
+    ``constructionHistory=False`` every later FBX selection write shipped no
+    skin (no deformer, no bind pose) until a call turned it back on. A tool's
+    earlier export (a kit's ``.ma`` written without history) sent a Tube Rig
+    hose to Blender without its skin, and its whole rig failed there.
+    Fixed: 2026-12-14."""
+
+    def setUp(self):
+        super().setUp()
+        FbxUtils.load_plugin()
+        self.folder = tempfile.mkdtemp(prefix="fbx_selection_")
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.addCleanup(self._restore_session)
+
+    def _restore_session(self):
+        """Maya's own defaults put back for the tests after this one: the
+        flags this case turns off would outlive it."""
+        cube = cmds.polyCube(name="restore_cube")[0]
+        cmds.select(cube, replace=True)
+        cmds.file(
+            os.path.join(self.folder, "restore.ma"),
+            force=True,
+            type="mayaAscii",
+            exportSelected=True,
+            constructionHistory=True,
+            channels=True,
+            constraints=True,
+            expressions=True,
+            shader=True,
+        )
+        cmds.delete(cube)
+
+    def _strip_session(self):
+        """An earlier selection write that leaves every content flag off."""
+        cube = cmds.polyCube(name="stripped_cube")[0]
+        cmds.select(cube, replace=True)
+        cmds.file(
+            os.path.join(self.folder, "stripped.ma"),
+            force=True,
+            type="mayaAscii",
+            exportSelected=True,
+            constructionHistory=False,
+            channels=False,
+            constraints=False,
+            expressions=False,
+        )
+        cmds.delete(cube)
+
+    @staticmethod
+    def _skinned():
+        limb = cmds.polyCylinder(height=4, subdivisionsHeight=4, name="limb")[0]
+        cmds.select(clear=True)
+        root = cmds.joint(position=(0, -2, 0), name="root_jnt")
+        tip = cmds.joint(position=(0, 2, 0), name="tip_jnt")
+        cmds.skinCluster([root, tip], limb, toSelectedBones=True)
+        return cmds.group(limb, root, name="rig")
+
+    @staticmethod
+    def _deformers(path):
+        with open(path, "rb") as handle:
+            return handle.read().count(b"Deformer")
+
+    def test_an_fbx_write_ships_its_skin_whatever_the_last_selection_write_left(self):
+        self._strip_session()
+        rig = self._skinned()
+        written = FbxUtils.export(
+            os.path.join(self.folder, "rig.fbx"), objects=[rig], selection_only=True
+        )
+        self.assertGreater(self._deformers(written), 0, "the skin was not written")
+
+    def test_a_selection_write_states_mayas_defaults_and_takes_an_override(self):
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        self._strip_session()
+        rig = self._skinned()
+        cmds.select(rig, replace=True)
+        full = os.path.join(self.folder, "full.fbx")
+        CoreUtils.export_selected(full, "FBX export", options="v=0;")
+        self.assertGreater(self._deformers(full), 0, "the skin was not written")
+        bare = os.path.join(self.folder, "bare.fbx")
+        CoreUtils.export_selected(
+            bare, "FBX export", options="v=0;", constructionHistory=False
+        )
+        self.assertEqual(self._deformers(bare), 0, "the override was not honored")
+
+
 class TestAWrittenFbxStatesItsLights(MayaTkTestCase):
     """Maya's FBX writer states a plain light's type, intensity and cone by
     the reading the stock FBX importers share (``ptk.MeshConvert.
@@ -853,7 +944,7 @@ class TestDropRigApparatus(MayaTkTestCase):
 
     def setUp(self):
         super().setUp()
-        from test_rig_graph_extract import _apparatus_scene
+        from test_rig_census import _apparatus_scene
 
         FbxUtils.load_plugin()
         _apparatus_scene()
@@ -1433,6 +1524,35 @@ class TestFbxUtilsImport(MayaTkTestCase):
         times = cmds.keyframe(f"{cube}.translateX", q=True, timeChange=True) or []
         # Last take (TakeB, 20-30) — the same take a fresh session imports.
         self.assertEqual((min(times), max(times)), (20.0, 30.0), times)
+
+
+class TestImportSceneSkinsAStretchedJoint(MayaTkTestCase):
+    """A dual quaternion holds no scale, and no FBX states Maya's switch for it.
+
+    Added: 2026-12-16 (a hose whose joints stretch, pulled into Blender and back,
+    stood up to 9 cm off its own joints).
+    """
+
+    def points(self, mesh):
+        return np.array(om.MFnMesh(om.MSelectionList().add(mesh).getDagPath(0)).getPoints(om.MSpace.kWorld))[:, :3]
+
+    def test_a_dual_quaternion_skin_follows_its_joints_scale(self):
+        cmds.select(clear=True)
+        joints = [cmds.joint(name=f"limb_{i}", position=(0, 5 * i, 0)) for i in range(3)]
+        limb = cmds.polyCylinder(name="limb", height=10, subdivisionsY=8, ch=False)[0]
+        cmds.move(0, 5, 0, limb)
+        cmds.makeIdentity(limb, apply=True)
+        cluster = cmds.skinCluster(joints, limb, toSelectedBones=True)[0]
+        cmds.setAttr(f"{cluster}.skinningMethod", 1)
+        cmds.setAttr(f"{cluster}.dqsSupportNonRigid", 1)
+        cmds.setAttr("limb_1.scale", 1.0, 1.4, 1.0)  # along the limb
+        cmds.setAttr("limb_1.rotate", 0, 0, 50)
+        want = self.points(limb)
+        path = self.temp_path("stretched.fbx")
+        FbxUtils.export(path, objects=["limb_0", limb], selection_only=True)
+        cmds.file(new=True, force=True)
+        FbxUtils.import_scene(path)
+        self.assertLess(np.abs(self.points("limb") - want).max(), 1e-3)
 
 
 class TestBakeRange(MayaTkTestCase):
@@ -2533,6 +2653,87 @@ class TestAWriteShipsTheMeshDrawn(MayaTkTestCase):
                 cmds.delete("edited_a")
                 raise RuntimeError("the write's own")
         self.assertEqual(cmds.listRelatives("edited_b", children=True), order)
+
+
+class TestAnInstanceShipsItsOwnMaterial(MayaTkTestCase):
+    """Maya's plug-in finds an instance's material by the start of its path, so one
+    whose name begins an earlier instance's of the same mesh (``bolt_10``, then
+    ``bolt_1``) shipped in that one's, its own left out of the file. Fixed: 2026-12-15.
+    """
+
+    def setUp(self):
+        super().setUp()
+        store = ptk.TempArtifacts("fbx_instance_material", policy="scoped")
+        self.addCleanup(store.cleanup)
+        self.path = store.path(extension=".fbx")
+
+    def _instances(self, *names):
+        """One cube's instances in this order, each in a lambert of its own."""
+        first = cmds.polyCube(name=names[0], constructionHistory=False)[0]
+        made = [first] + [cmds.instance(first, name=name)[0] for name in names[1:]]
+        for node in made:
+            self._wear(node, f"{node}_mat")
+        return made
+
+    @staticmethod
+    def _wear(members, material):
+        cmds.shadingNode("lambert", asShader=True, name=material)
+        group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=f"{material}SG")
+        cmds.connectAttr(f"{material}.outColor", f"{group}.surfaceShader")
+        cmds.sets(members, edit=True, forceElement=group)
+
+    def _worn(self, *objects):
+        """``{model: its materials}`` in the file a write of *objects* makes."""
+        FbxUtils.export(self.path, objects=list(objects))
+        fbx = ptk.FbxFile.load(self.path)
+        named = {r["props"][0]: (r["name"], fbx.object_name(r)) for r in fbx.iter_objects()}
+        worn = {}
+        for _kind, child, parent, _prop in fbx.connections():
+            if named.get(child, ("",))[0] == "Material":
+                worn.setdefault(named[parent][1], []).append(named[child][1])
+        return {model: sorted(materials) for model, materials in worn.items()}
+
+    def test_each_ships_its_own_whatever_the_order_and_the_scene_is_put_back(self):
+        for names in (
+            ("bolt_10", "bolt_1"),
+            ("bolt_11", "bolt_10", "bolt_1"),
+            ("bolt_100", "bolt_1", "bolt_10", "nut"),
+        ):
+            with self.subTest(names):
+                cmds.file(new=True, force=True)
+                cmds.group([*self._instances(*names), cmds.group(empty=True, name="last")], name="bolts")
+                order = cmds.listRelatives("bolts", children=True)
+                self.assertEqual(self._worn("bolts"), {name: [f"{name}_mat"] for name in names})
+                self.assertEqual(cmds.listRelatives("bolts", children=True), order)
+                self.assertEqual(cmds.listSets(object="bolts|bolt_1", extendToShape=True), ["bolt_1_matSG"])
+
+    def test_at_the_top_of_the_scene_with_only_one_of_them_handed_over(self):
+        """The plug-in ships every instance of a mesh it is handed one of."""
+        self._instances("bolt_10", "bolt_1")
+        order = cmds.ls(assemblies=True)
+        self.assertEqual(self._worn("bolt_1"), {"bolt_1": ["bolt_1_mat"], "bolt_10": ["bolt_10_mat"]})
+        self.assertEqual(cmds.ls(assemblies=True), order)
+
+    def test_where_the_longer_name_is_a_group_holding_the_other(self):
+        first, second = self._instances("inner", "bolt")
+        cmds.group(first, name="bolts")
+        cmds.reorder(second, back=True)
+        cmds.group(["bolts", second], name="rig")
+        self.assertEqual(self._worn("rig"), {"inner": ["inner_mat"], "bolt": ["bolt_mat"]})
+
+    def test_the_materials_of_its_faces(self):
+        self._instances("bolt_10", "bolt_1")
+        self._wear(["bolt_1.f[0:2]"], "faces_mat")
+        self.assertEqual(
+            self._worn("bolt_10", "bolt_1"), {"bolt_10": ["bolt_10_mat"], "bolt_1": ["bolt_1_mat", "faces_mat"]}
+        )
+
+    def test_instances_in_one_material_are_left_where_they_stand(self):
+        first = cmds.polyCube(name="bolt_10", constructionHistory=False)[0]
+        cmds.instance(first, name="bolt_1")
+        order = cmds.ls(assemblies=True)
+        with FbxUtils._instances_told_apart([first]):
+            self.assertEqual(cmds.ls(assemblies=True), order)
 
 
 class TestAShotlessTakeDeclaresWhatItHolds(MayaTkTestCase):

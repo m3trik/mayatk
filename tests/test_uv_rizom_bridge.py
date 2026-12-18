@@ -2062,7 +2062,7 @@ class TestRizomBridgeNonAsciiPaths(MayaTkTestCase):
             with self.assertRaisesRegex(RuntimeError, "stop before RizomUV"):
                 bridge._execute_uv_script()
         arg = seen["args"][1]
-        arg.encode(AppLauncher._ansi_codec())  # raises when the code page can't
+        arg.encode(AppLauncher.ansi_codec())  # raises when the code page can't
         self.assertTrue(os.path.samefile(arg, bridge.script_path), arg)
 
     def test_a_send_names_its_fbx_and_textures_in_ascii(self):

@@ -165,6 +165,11 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
                     chars* - starts with chars (e.g., 'Cube*' matches 'Cube1', 'CubeGroup').
                     chars|chars - matches any of the specified patterns (e.g., 'Cube|Sphere').
                         Each term also supplies the "from" text for the names it matched.
+                    ns:chars - a ':' names a namespace (as in :meth:`select_by_name`): the
+                        name matched and edited is then the whole 'ns:name', so what 'to'
+                        keeps keeps its namespace, one it drops is dropped (the node moves
+                        to the root), and one it writes is where the node moves (a missing
+                        one is made). Any other filter leaves each node in its namespace.
                     "" (empty) - matches all objects when used with formatting patterns.
             regex (bool): Use regular expressions if True, else use default '*' and '|' modifiers for pattern matching.
                     The pattern drives the substitution as well as the search, and its capture
@@ -182,8 +187,9 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
             collapse_padding (bool): Collapse runs of 2+ underscores in the result and strip
                 trailing ones — the separator residue strip/replace formatting leaves behind
                 (removing a token from 'a__tok__tokB' yields 'a____B' -> 'a_B'). Skipped
-                automatically when the 'to' pattern itself contains '__'. Pass False to
-                preserve every underscore run in names the operation touches.
+                automatically when the 'to' pattern itself contains '__', and for a name
+                the pattern left as it was. Pass False to preserve every underscore run
+                in names the operation touches.
             dry_run (bool): Plan and report the renames without changing the scene.
 
         Returns:
@@ -196,12 +202,17 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
             rename(['pCube1'], '**001', '*Cube*') # Matches objects containing 'Cube', appends suffix: 'pCube1' becomes 'pCube1001'.
             rename(['polyCube'], 'newName', 'Cube') # Exact match required: 'polyCube' won't match, 'Cube' would match.
             rename(['pCube1'], '*GEO', retain_suffix=True) # Appends the original suffix (e.g. _GEO) to the new name.
+            rename(['ns:arm','ns:leg'], '', 'ns:*') # Strips the namespace: 'ns:arm' becomes 'arm'.
             rename(['arm_L','arm_R'], '*_lt|*_rt', '*_L|*_R') # Paired terms: 'arm_L' becomes 'arm_lt', 'arm_R' becomes 'arm_rt'.
             rename(['pCube1'], r'*\\1_GEO', r'Cube(\\d+)', regex=True) # Backref: 'pCube1' becomes 'p1_GEO'.
         """
         objects = cmds.ls(CoreUtils.as_strings(objects), flatten=True, long=True)
         if "#" in to:
             cls.logger.warning(cls.HASH_NOTE)
+
+        # A filter that names a namespace matches and edits 'ns:name' (as Find
+        # does); any other works on the leaf, and each node keeps its namespace.
+        qualified = cls._names_namespace(fltr, regex)
 
         # Map each short name to a LIST of (original_long_path, uuid) pairs.
         # The short-name key must match ``find_str_and_format``'s oldName output
@@ -213,7 +224,7 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
         short_names = []
         obj_keys = []
         for obj in objects:
-            short_name = cls._leaf(obj)
+            short_name = obj.split("|")[-1] if qualified else cls._leaf(obj)
             key = cls._key(obj)
             short_name_to_objs.setdefault(short_name, []).append(key)
             short_names.append(short_name)
@@ -247,20 +258,27 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
 
         plan = []
         for oldName, newName in names:
-            if retain_suffix:
-                newName = ptk.retain_suffix(oldName, newName, valid_suffixes)
+            # The name's own part is tidied; a namespace passes to the plan step.
+            namespace, _, newLeaf = (
+                newName.rpartition(":") if qualified else ("", "", newName)
+            )
+            oldLeaf = cls._leaf(oldName)
+            if newLeaf != oldLeaf:  # a name the pattern left alone stays as it is
+                if retain_suffix:
+                    newLeaf = ptk.retain_suffix(oldLeaf, newLeaf, valid_suffixes)
 
-            # Strip illegal characters from newName
-            newName = cls.strip_illegal_chars(newName)
+                # Strip illegal characters from the new name
+                newLeaf = cls.strip_illegal_chars(newLeaf)
 
-            # Collapse the separator residue that strip/replace formatting
-            # leaves behind (removing a token from 'a__tok__tokB' yields
-            # 'a____B'). An explicit '__' typed in the pattern is honored.
-            # Mirrors blendertk's Naming.rename.
-            if collapse_padding and "__" not in to:
-                collapsed = ptk.collapse_delimiter_runs(newName)
-                if collapsed:
-                    newName = collapsed
+                # Collapse the separator residue that strip/replace formatting
+                # leaves behind (removing a token from 'a__tok__tokB' yields
+                # 'a____B'). An explicit '__' typed in the pattern is honored.
+                # Mirrors blendertk's Naming.rename.
+                if collapse_padding and "__" not in to:
+                    collapsed = ptk.collapse_delimiter_runs(newLeaf)
+                    if collapsed:
+                        newLeaf = collapsed
+            newName = f"{namespace}:{newLeaf}" if namespace else newLeaf
 
             bucket = short_name_to_objs.get(oldName)
             if not bucket:
@@ -271,11 +289,12 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
             plan.append((bucket.pop(0), oldName, newName))
 
         if not plan and objects:
-            cls.logger.warning(f"No objects matched '{fltr}'.")
+            # No period: after a pattern it reads as part of it.
+            cls.logger.warning(f"No objects matched '{fltr}'")
             return list(objects)
 
         title = f"Rename{f' — matching {fltr!r}' if fltr else ''}"
-        finals = cls._apply_plan(plan, title, dry_run)
+        finals = cls._apply_plan(plan, title, dry_run, qualified=qualified)
         renamed = {key: name for (key, _o, _n), name in zip(plan, finals)}
         return [renamed.get(key, obj) for key, obj in zip(obj_keys, objects)]
 
@@ -318,14 +337,19 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
     @classmethod
     def scope_objects(cls, scene: bool = False) -> List[str]:
         """What a naming operation acts on in a scene scope: every renameable
-        node (*scene*, :meth:`scene_objects`), else the current selection.
+        node (*scene*, :meth:`scene_objects`), else the current selection (a
+        selected component, a face or a vertex, stands for its object).
 
         Returns:
             list[str]: Node UUIDs, which every operation takes as it takes a
             name: a plan frozen now (a dry run's Apply) still finds each node
             after a rename moved its path -- a parent's included.
         """
-        nodes = cls.scene_objects() if scene else cmds.ls(selection=True, long=True)
+        if scene:
+            nodes = cls.scene_objects()
+        else:
+            selected = cmds.ls(selection=True, long=True) or []
+            nodes = list(dict.fromkeys(n.split(".", 1)[0] for n in selected))
         return list(dict.fromkeys(cmds.ls(nodes, uuid=True) or [])) if nodes else []
 
     @classmethod
@@ -370,16 +394,14 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
             )
         else:
             objects = cls._user_nodes()
-        # A namespace named: match it too ('ns:*'). A regex group's '(?:' or
-        # '(?i:' names none.
-        if ":" in (re.sub(r"\(\?[A-Za-z-]*:", "(", pattern) if regex else pattern):
+        if cls._names_namespace(pattern, regex):  # 'ns:*': match it too
             names = [o.split("|")[-1] for o in objects]
         else:
             names = [cls._leaf(o) for o in objects]
         hits = set(ptk.find_str(pattern, names, regex=regex, ignore_case=ignore_case))
         found = [o for o, name in zip(objects, names) if name in hits]
-        if found:
-            cmds.select(found)
+        if found:  # noExpand: a set is selected itself, never its members
+            cmds.select(found, noExpand=True)
         return found, len(objects)
 
     @classmethod
@@ -985,6 +1007,13 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
         return path.split("|")[-1].rpartition(":")[0]
 
     @staticmethod
+    def _names_namespace(pattern: str, regex: bool = False) -> bool:
+        """True when *pattern* names a namespace (``ns:*``), so Find and Rename
+        compare it with ``ns:name`` and not the leaf alone. A regular
+        expression's group (``(?:``, ``(?i:``) names none."""
+        return ":" in (re.sub(r"\(\?[A-Za-z-]*:", "(", pattern) if regex else pattern)
+
+    @staticmethod
     def _in_namespace(namespace: str, name: str) -> str:
         """*name* spelled absolute in *namespace* -- what ``cmds.rename`` needs
         to keep a node where it is: a bare name lands in the CURRENT namespace
@@ -1020,12 +1049,42 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
         return legal if legal.strip("_") else ""
 
     @classmethod
+    def _legalize_qualified(cls, name: str) -> str:
+        """:meth:`legalize` for a name carrying its namespace (``a:b:box``): the
+        leaf by that rule, each namespace as an identifier (an empty one is
+        dropped), or ``""`` when the leaf holds no name."""
+        *namespaces, leaf = name.split(":")
+        legal = cls.legalize(leaf)
+        if not legal:
+            return ""
+        parts = [ptk.StrUtils.to_identifier(ns) for ns in namespaces if ns]
+        return ":".join(parts + [legal])
+
+    @classmethod
     def _rename_node(cls, key: str, new_name: str) -> str:
         """The :class:`pythontk.RenamePlan` strategy: rename one node, in its
         own namespace, and return its new leaf."""
         path = cls._path(key)
         target = cls._in_namespace(cls._namespace(path), new_name)
         return cls._leaf(str(cmds.rename(path, target)))
+
+    @classmethod
+    def _rename_qualified(cls, key: str, new_name: str) -> str:
+        """:meth:`_rename_node` for a plan whose names carry their namespace:
+        *new_name* is where the node goes (Maya makes a missing namespace), its
+        shapes with it. Returns the name it got."""
+        path = cls._path(key)
+        left = cls._namespace(path)
+        renamed = str(cmds.rename(path, f":{new_name}")).split("|")[-1]
+        namespace = cls._namespace(renamed)
+        if namespace != left:
+            # Maya takes along only the shapes named after the transform.
+            shapes = cmds.listRelatives(cls._path(key), shapes=True, fullPath=True)
+            for shape in shapes or []:
+                if cls._namespace(shape) == left:
+                    target = cls._in_namespace(namespace, cls._leaf(shape))
+                    cmds.rename(shape, target)
+        return renamed
 
     @classmethod
     def _park(cls, key: str, index: int) -> None:
@@ -1054,15 +1113,23 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
         return f"{base}{str(top + 1).zfill(len(digits))}"
 
     @classmethod
-    def _predict(cls, plan) -> List[str]:
+    def _predict(cls, plan, qualified: bool = False) -> List[str]:
         """The names Maya gives *plan*'s entries on collision, in order
         (:meth:`pythontk.RenamePlan.predict`), so a dry run previews the live
         run. Maya's pools, measured: a DAG node's name must be free among its
         siblings and among every DG node's; a DG node's among every node's
-        (DAG nodes included, at any depth); each namespace is its own."""
+        (DAG nodes included, at any depth); each namespace is its own.
+        *qualified*: the plan's names carry their namespace, so each is
+        predicted in the one it moves to."""
         if not plan:
             return []
         paths = {key: cls._path(key) for key, _old, _new in plan}
+        spaces = {} if qualified else {k: cls._namespace(p) for k, p in paths.items()}
+
+        def spelled(key, name):
+            """*name* with its namespace, as the pools hold every name."""
+            return f"{spaces[key]}:{name}" if spaces.get(key) else name
+
         dag = set(cmds.ls(list(paths.values()), dag=True, long=True) or [])
         scene = {}
 
@@ -1074,14 +1141,13 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
 
         def scopes(key):
             path = paths[key]
-            ns = cls._namespace(path)
             if path in dag:
-                siblings = ("siblings", path.rpartition("|")[0], ns)
-                return [siblings, ("dg", ns)], [siblings, ("all", ns)]
-            return [("all", ns)], [("dg", ns), ("all", ns)]
+                siblings = ("siblings", path.rpartition("|")[0])
+                return [siblings, ("dg",)], [siblings, ("all",)]
+            return [("all",)], [("dg",), ("all",)]
 
         def names(pool):
-            kind, ns = pool[0], pool[-1]
+            kind = pool[0]
             if kind == "siblings":
                 parent = pool[1]
                 members = (
@@ -1092,9 +1158,11 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
             else:
                 nodes, dag_nodes = every()
                 members = nodes if kind == "all" else [n for n in nodes if n not in dag_nodes]
-            return [cls._leaf(m) for m in members if cls._namespace(m) == ns]
+            return [m.split("|")[-1] for m in members]
 
-        return ptk.RenamePlan.predict(plan, scopes, names, cls._uniquify)
+        entries = [(k, spelled(k, old), spelled(k, new)) for k, old, new in plan]
+        predicted = ptk.RenamePlan.predict(entries, scopes, names, cls._uniquify)
+        return predicted if qualified else [cls._leaf(name) for name in predicted]
 
     @classmethod
     def _followers(cls, plan) -> set:
@@ -1141,8 +1209,14 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
         return f"{shown}, …" if len(items) > limit else shown
 
     @classmethod
-    def _apply_plan(cls, plan, title: str, dry_run: bool) -> List[str]:
+    def _apply_plan(
+        cls, plan, title: str, dry_run: bool, qualified: bool = False
+    ) -> List[str]:
         """Apply ``(key, old_leaf, new_leaf)`` entries and report; returns the resulting node names.
+
+        A plan's names are leaves, and each node stays in its own namespace;
+        with *qualified* they carry their namespace (``ns:box``, a bare name
+        the root's), and a node moves to the one its new name names.
 
         The plan step every operation shares, so each behaves the same:
 
@@ -1170,7 +1244,7 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
             if key in followers:
                 continue
             if new != old:
-                legal = cls.legalize(new)
+                legal = (cls._legalize_qualified if qualified else cls.legalize)(new)
                 if not legal:
                     nameless.append(f"{old} → '{new}'")
                     continue
@@ -1189,7 +1263,7 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
                 f"locked or read-only): {cls._listed(names)}"
             )
         live = [entry for entry in staged if entry[0] not in locked]
-        predicted = cls._predict(live)
+        predicted = cls._predict(live, qualified)
         numbered = [
             f"{old} → {got}"
             for (_key, old, new), got in zip(live, predicted)
@@ -1203,7 +1277,7 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
         live = [(key, old, got) for (key, old, _new), got in zip(live, predicted)]
         ptk.RenamePlan.apply(
             live,
-            cls._rename_node,
+            cls._rename_qualified if qualified else cls._rename_node,
             title=title,
             dry_run=dry_run,
             logger=cls.logger,

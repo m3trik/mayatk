@@ -292,7 +292,7 @@ class MayaTkTestCase(unittest.TestCase):
 
             active = cmds.workspace(q=True, rd=True) or ""
             root = os.path.realpath(ptk.TempArtifacts.root())
-            if active and ptk.FileUtils.is_under(os.path.realpath(active), root):
+            if os.path.isdir(active) and ptk.FileUtils.is_under(os.path.realpath(active), root):
                 return
             if _project_store is None:
                 _project_store = ptk.TempArtifacts(

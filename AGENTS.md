@@ -30,7 +30,7 @@ except Exception:
 ```
 
 - The try-guard is the house policy (a heavy `om`-only module may import it inside the method instead). **No PyMEL** — `maya.cmds` / `maya.mel` only (`import pymel.core` at module top blocks Maya's UI for minutes during init).
-- Use `cmds.*` directly; a few names don't exist — `om.MGlobal.displayInfo` (no `cmds.displayInfo`), `cmds.file(query=True, sceneName=True)` (no `cmds.sceneName`).
+- Use `cmds.*` directly; a few names don't exist — `om.MGlobal.displayInfo` (no `cmds.displayInfo`), `cmds.file(query=True, sceneName=True)` (no `cmds.sceneName`). A selection write is `CoreUtils.export_selected`, never a bare `cmds.file(exportSelected=True)`: that call's content flags (history, channels, constraints) persist from the session's last one.
 - Node helpers live on canonical classes — `CoreUtils` (`short_name`/`leaf_name`/`as_strings`, `BoundingBox`), `NodeUtils` (`get_parent`/`get_children`/`get_shapes`/`node_is`…), `Attributes` (`has_attr`/`set_plug`), `XformUtils` + `xform_utils/matrices.py` — call them via the class (`mtk.CoreUtils.short_name`; the wildcard-flat `mtk.short_name` is the same object, legacy). Search (`api.search`) before adding one.
 - Coerce inputs to strings at production entry points: `cmds.X(str(node), ...)` — Maya 2025 cmds reject some non-string node args.
 - Use type hints (essential for OpenMaya interop).

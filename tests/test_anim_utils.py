@@ -3376,6 +3376,48 @@ class TestAnimUtils(MayaTkTestCase):
             f"Stepped tangents corrupted after tie_keyframes: {out_after}",
         )
 
+    def test_optimize_keys_baked_only_leaves_an_authors_keys(self):
+        """``baked_only``: what thins a bake leaves an author's keys as set.
+
+        Bug: an import thinned every curve it landed, so hand-set keys came out
+        moved, merged or dropped (a production module pulled into Blender: 75
+        hand-set channels lost keys). The bake (a key per frame, its still
+        frames dropped or not) is still thinned, by every pass.
+        Fixed: 2026-12-14
+        """
+        authored = cmds.polyCube(name="authored")[0]
+        for t, v in ((1, 0.0), (12, 0.0), (40, 0.0), (90, -6.5), (110, -3.0)):
+            cmds.setKeyframe(authored, attribute="translateZ", time=t, value=v)
+        for t in (1, 30):
+            cmds.setKeyframe(authored, attribute="translateX", time=t, value=2.0)
+        baked = cmds.polyCube(name="baked")[0]
+        for t in range(1, 61):
+            v = math.sin(t * 0.1) * 3.0 if t < 40 or t > 50 else 0.5
+            cmds.setKeyframe(baked, attribute="translateX", time=t, value=v)
+            cmds.setKeyframe(baked, attribute="translateY", time=t, value=4.0)
+
+        def counts(node):
+            return {
+                attr: cmds.keyframe(f"{node}.{attr}", q=True, keyframeCount=True)
+                for attr in ("translateX", "translateY", "translateZ")
+            }
+
+        before = counts(authored)
+        for level in (-1, 0.001):  # extremes, then the flat and static passes
+            AnimUtils.optimize_keys(
+                [authored, baked], value_tolerance=level, baked_only=True, quiet=True
+            )
+            self.assertEqual(counts(authored), before, level)
+        left = counts(baked)
+        self.assertLessEqual(left["translateY"], 2)  # a held bake: its ends at most
+        self.assertTrue(2 < left["translateX"] < 60, left)
+        # reduce_to_extremes alone, too.
+        for t in range(1, 61):
+            cmds.setKeyframe(authored, attribute="translateY", time=t, value=t * 0.1)
+        reduced = AnimUtils.reduce_to_extremes([authored], baked_only=True, quiet=True)
+        self.assertEqual(counts(authored)["translateZ"], before["translateZ"])
+        self.assertEqual(len(reduced), 1, reduced)
+
     def test_optimize_keys_preserves_stepped_keys_in_flat_segments(self):
         """Verify get_redundant_flat_keys removes interior flat keys and
         restores stepped tangent types on the remaining boundary keys.
@@ -7221,6 +7263,42 @@ class TestGetKeyCurves(MayaTkTestCase):
             self.assertEqual(
                 curve.pre_infinity, {"cycleRelative": "cycle_offset"}.get(mode, mode)
             )
+
+    def _assert_written_back(self, crv):
+        """*crv* read, written onto a fresh curve of other keys, read again:
+        the same keys, steps and breaks, playing as Maya plays *crv*."""
+        curve = mtk.AnimUtils.get_key_curves([crv])[0]
+        attr = curve.label.rsplit(".", 1)[1]
+        other = self._curve(attr=attr, keys=((3, 1.0), (8, 9.0), (30, 0.0)))
+        self.assertEqual(mtk.AnimUtils.set_key_curves({other: curve}), [])
+        back = mtk.AnimUtils.get_key_curves([other])[0]
+        self.assertEqual(back.times(), curve.times())
+        self.assertEqual([k.interpolation for k in back.keys], [k.interpolation for k in curve.keys])
+        self.assertEqual([k.broken for k in back.keys], [k.broken for k in curve.keys])
+        self.assertEqual((back.pre_infinity, back.post_infinity), (curve.pre_infinity, curve.post_infinity))
+        t = -6.0
+        while t <= 40.0:
+            want = cmds.keyframe(crv, query=True, eval=True, time=(t, t))[0]
+            got = cmds.keyframe(other, query=True, eval=True, time=(t, t))[0]
+            self.assertAlmostEqual(got, want, places=4, msg=f"{crv} at {t}")
+            t += 0.25
+        return back
+
+    def test_a_curve_written_back_plays_and_keys_as_it_was(self):
+        """``set_key_curves`` is the reader's inverse, curve for curve."""
+        for out_type in ("spline", "linear", "flat", "step", "stepnext"):
+            crv = self._curve()
+            cmds.keyTangent(crv, edit=True, time=(8, 8), outTangentType=out_type)
+            self.assertFalse(self._assert_written_back(crv).weighted)
+        crv = self._curve(attr="rotateY")
+        cmds.keyTangent(crv, edit=True, weightedTangents=True)
+        cmds.keyTangent(crv, edit=True, weightLock=False, lock=False)
+        cmds.keyTangent(crv, edit=True, time=(8, 8), outAngle=40, outWeight=6)
+        cmds.keyTangent(crv, edit=True, time=(15, 15), inAngle=-25, inWeight=2.5)
+        self.assertTrue(self._assert_written_back(crv).weighted)
+        crv = self._curve()
+        cmds.setInfinity(cmds.listConnections(f"{crv}.output", plugs=True)[0], preInfinite="cycle", postInfinite="cycleRelative")
+        self._assert_written_back(crv)
 
     def test_an_ntsc_scene_reads_the_same_way(self):
         cmds.currentUnit(time="ntsc")

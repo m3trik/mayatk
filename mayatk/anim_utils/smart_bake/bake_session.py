@@ -267,10 +267,16 @@ class _BakeSessionStoreInternal(object):
         redo)."""
         from mayatk.core_utils._core_utils import CoreUtils
 
-        marker = _BakeSessionStoreInternal._REGISTRY_MARKER
-        for node in cmds.ls(f"{BakeSessionStore.REGISTRY_NODE}*", type="network") or []:
-            if cmds.attributeQuery(marker, node=node, exists=True):
-                return node
+        marker, name = (
+            _BakeSessionStoreInternal._REGISTRY_MARKER,
+            BakeSessionStore.REGISTRY_NODE,
+        )
+        # By its own name first: a pattern is matched against every node of the
+        # scene, once for each curve a stash parks.
+        for pattern in (name, f"{name}*"):
+            for node in cmds.ls(pattern, type="network") or []:
+                if cmds.attributeQuery(marker, node=node, exists=True):
+                    return node
         with CoreUtils.undo_disabled():
             node = cmds.createNode(
                 "network", name=BakeSessionStore.REGISTRY_NODE, skipSelect=True

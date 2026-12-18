@@ -7,13 +7,13 @@ in the scene; a **deliverable** record rides every export.
 
 | Part | Where | What it decides |
 |---|---|---|
-| **The declaration** | `ptk.SceneRecords` ([`scene_records.py`](https://github.com/m3trik/pythontk/blob/main/pythontk/core_utils/engines/scene_export/scene_records.py)) | a record's key, scope, version, kind, owner, readers and description -- once, for both DCCs, the GLB build and the Unity importers |
+| **The declaration** | `ptk.SceneRecords` ([`scene_records.py`](https://github.com/m3trik/pythontk/blob/main/pythontk/core_utils/engines/scene_export/scene_records.py)) | a record's key, scope, version, kind, owner, readers and description -- once, for both DCCs, the GLB build and the Unity importers; a private record only its own tool reads is declared on that tool's class instead (`DataNodes.OWNERS`) |
 | **The store** | `mtk.DataNodes` (this page) / `btk.DataNodes` ([Blender](https://github.com/m3trik/blendertk/blob/main/docs/reference/data_nodes.md)) | where a record's text lives -- strings only |
 | **The producers** | `FbxUtils.PRODUCERS` (one row per deliverable per DCC) | how a deliverable is computed from the live scene -- returned, never written |
 
 Encoding, the version envelope, tolerant decoding and clear-on-empty belong to
 the record (`RecordSpec.load` / `save` / `make`), so the two DCC stores cannot
-diverge on semantics. Nothing outside `ptk.SceneRecords` spells a record key.
+diverge on semantics. Nothing outside a record's declaration spells its key.
 
 ```python
 import pythontk as ptk
@@ -128,7 +128,8 @@ deliverable's fields, in the FBX and the GLB:
 Never carried: `data_internal` (a `network` node never serializes into an
 FBX). The Scene Exporter and hand-offs narrow the `export_scoped` records
 (`materials`, `lightmaps`, `shadows`) to the nodes the write carries; the
-scene keeps its whole copy.
+scene keeps its whole copy. A hand-off from a scene whose carrier holds nothing
+writes its records for that write alone: the scene is left with no carrier.
 
 **The finishing passes.** The Scene Exporter and the Unity bridge run
 `FbxUtils.finish_deliverable` (`ptk.MeshConvert.finish_fbx_deliverable`) on
@@ -288,7 +289,10 @@ deleted). The carrier's non-record attributes -- an audio track's keyed enum
 
 1. **Declare it** in `ptk.SceneRecords`: key, scope, version, owner, a one-line
    description, `kind` (`derived` if computed from curves an artist edits
-   between pushes), `after` and `consumers`.
+   between pushes), `after` and `consumers`. A private record only its own tool
+   reads goes on the tool's class: a `RECORDS` tuple, and one `DataNodes.OWNERS`
+   row per DCC naming the class (`SubstanceEngine`: the mesh last sent to
+   Painter). It is kept up, merged and handed over the same.
 2. **Deliverable?** Write a pure `export_record(cls, ctx)` -- read the scene,
    return `spec.make(payload)` or `None` -- add one `FbxUtils.PRODUCERS` row
    per DCC, and publish at authoring time with `FbxUtils.publish_authored`.
@@ -329,7 +333,8 @@ deleted). The carrier's non-record attributes -- an audio track's keyed enum
 | `DataNodes.transfer_sections`, `receive_sections` | the portable records as hand-off sections, and landing them |
 | `DataNodes.carriers_in`, `merge_plan`, `merge_carriers`, `discard_carriers` | another scene's carriers: find them, preview a merge, merge or drop them |
 | `DataNodes.project_root`, `rebase_paths`, `install_path_rebase`, `writer_stamp`, `written_here` | path spelling and writer stamps |
-| `DataNodes.OWNERS` | record key to the DCC class keeping state beside it (its crossing hooks) |
+| `DataNodes.OWNERS` | record key to the DCC class keeping state beside it (its crossing hooks), or declaring it (`RECORDS`) |
+| `DataNodes.records` | every record the scene keeps: the library's, then the ones its owners declare |
 
 Older carriers heal on their own: pre-`DataNodes` audio carriers and the single-enum `audio_trigger` schema migrate
 through `mayatk.audio_utils.migrate.Migrate.migrate_legacy_triggers`; a record stored as a `mirror_attr` proxy pair is healed

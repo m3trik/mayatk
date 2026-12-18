@@ -18,10 +18,11 @@ from typing import (
 )
 
 try:
+    import maya.api.OpenMaya as om
     import maya.cmds as cmds
     import maya.mel as mel
 except Exception:
-    cmds = mel = None
+    om = cmds = mel = None
 
 import pythontk as ptk
 
@@ -123,7 +124,9 @@ class FbxUtils(ptk.HelpMixin):
     #: (``ptk.SceneRecords.hook_row``), so these calls never import upward.
     HOOKS: Dict[str, Tuple[str, str, str]] = {
         "take_stash": TAKE_STASH,
+        "deformation": ("mayatk.anim_utils.deformation", "Deformation", "over"),
         "dependency_dirs": ("mayatk.light_utils.lightmap_baker.lightmap_records", "LightmapRecords", "search_dirs"),
+        "mangled_names": ("mayatk.core_utils.diagnostics.scene_diag", "SceneDiagnostics", "repair_mangled_names"),
         "offset_fold": ("mayatk.anim_utils.smart_bake._smart_bake", "SmartBake", "fold_offsets"),
         "withheld_records": ("mayatk.light_utils.lightmap_baker.lightmap_records", "LightmapRecords", "withheld"),
     }
@@ -483,11 +486,7 @@ class FbxUtils(ptk.HelpMixin):
         if options:
             cls.set_fbx_options(options)
 
-        kwargs = {"force": True, "options": "v=0;", "type": "FBX export"}
-        if selection_only:
-            kwargs["exportSelected"] = True
-        else:
-            kwargs["exportAll"] = True
+        from mayatk.core_utils._core_utils import CoreUtils
 
         # Write from the workspace root when embedding media, so
         # project-relative texture paths resolve exactly as Maya resolves
@@ -496,7 +495,12 @@ class FbxUtils(ptk.HelpMixin):
         state = cls._bracket_state()
         state.pop("takes_shipped", None)
         with cls.embed_media_write_cwd(), cls.offsets_folded(shipped, plan):
-            cmds.file(file_path, **kwargs)
+            if selection_only:  # its history and channels stated: see SELECTION_CONTENT
+                CoreUtils.export_selected(file_path, "FBX export", options="v=0;")
+            else:
+                cmds.file(
+                    file_path, force=True, options="v=0;", type="FBX export", exportAll=True
+                )
         cls.finish_write(file_path)
         # The session hook's after-export step ships the takes of a write it
         # saw (outside a bracket); this one does it for the rest, once.
@@ -523,8 +527,10 @@ class FbxUtils(ptk.HelpMixin):
         of a zero-area face (an extrude never moved), and a reader that checks --
         Substance Painter's (Assimp) -- then drops that mesh's whole normal
         layer, every hard edge with it. :meth:`ptk.FbxMedia.repair_null_normals`
-        fills them in the written file; the scene is never touched. Run by
-        :meth:`export` and the Scene Exporter's write, before the GLB build or a
+        fills them in the written file; the scene is never touched. A mesh that
+        deforms by more than a skin or blend shapes then plays in it
+        (:meth:`state_deformation`). Run by :meth:`export`, the Scene Exporter's
+        write and Blender's conversion of a Maya scene, before the GLB build or a
         bridge reads the file.
 
         Parameters:
@@ -547,7 +553,45 @@ class FbxUtils(ptk.HelpMixin):
                 "geometry area, fixes the mesh itself): "
                 + ", ".join(f"{mesh} ({count})" for mesh, count in sorted(filled.items()))
             )
+        FbxUtils.state_deformation(file_path, logger=log)
         return filled
+
+    @classmethod
+    def state_deformation(
+        cls, file_path: str, logger: Optional[logging.Logger] = None
+    ) -> Dict[str, int]:
+        """Make each mesh that deforms by more than a skin or blend shapes play in
+        the FBX just written from this scene, as blend shapes keyed on every frame.
+
+        FBX states no other deformer, so a mesh under a lattice, a wave, a wire or
+        a cache was written once, as it stood, and landed frozen everywhere, with
+        nothing said. Its points are sampled over the frames the write baked
+        (``Deformation``) and stated in the file, or the mesh is named in a warning
+        (``ptk.FbxMedia.play_deformation``). The scene keeps its deformers. A write
+        with no animation is left as it is. Mirror of blendertk's.
+
+        Parameters:
+            file_path: The FBX just written.
+            logger: Where the outcome is said; this module's otherwise.
+
+        Returns:
+            ``{mesh: shapes}`` of the meshes that now play. Never raises: the
+            file is already written.
+        """
+        log = logger or logging.getLogger(__name__)
+        deformation = cls.hook("deformation") if cls.animation_export_enabled() else None
+        if deformation is None:
+            return {}
+        start, end = cls.bake_range() or (
+            cmds.playbackOptions(query=True, minTime=True),
+            cmds.playbackOptions(query=True, maxTime=True),
+        )
+        try:
+            moving, sample = deformation(start, end)
+        except Exception:  # noqa: BLE001 - the write already happened
+            log.warning("The meshes an FBX would freeze could not be looked for.", exc_info=True)
+            return {}
+        return ptk.FbxMedia.play_deformation(file_path, moving, sample, logger=log)
 
     @staticmethod
     def drop_rig_apparatus(
@@ -562,9 +606,7 @@ class FbxUtils(ptk.HelpMixin):
         helpers, dead joints and the groups holding only those -- each still
         animated, and each baked again by FBX2glTF at every frame (measured on a
         production assembly: ~600 of ~2480 GLB nodes, half its animation data).
-        This is the file's half of the rule the Blender bridge applies after its
-        import: :meth:`RigGraphExtractor.machinery` names what this scene's rigs
-        left inert, and ``ptk.FbxMedia.drop_apparatus`` (a USD layer:
+        :meth:`RigCensus.machinery` names what this scene's rigs left inert, and ``ptk.FbxMedia.drop_apparatus`` (a USD layer:
         ``ptk.UsdDelivery.drop_apparatus``) removes what the file agrees on --
         refusing, by name, anything it can see is still load-bearing (a mesh
         below, a live skin influence, a scene-record carrier). The Scene Exporter's Exclude Rig Helpers row and the WebXR
@@ -588,14 +630,12 @@ class FbxUtils(ptk.HelpMixin):
             ``None`` when the pass failed. The file is not rewritten when
             nothing qualifies.
         """
-        from mayatk.rig_utils.rig_graph_extract import RigGraphExtractor
+        from mayatk.env_utils.rig_census import RigCensus
 
         log = logger or logging.getLogger(__name__)
         usd = ptk.UsdFile.is_usd_file(file_path)
         try:
-            section, kept = RigGraphExtractor().machinery(
-                scope=None if scope is None else list(scope)
-            )
+            section, kept = RigCensus().machinery(None if scope is None else list(scope))
             report = (ptk.UsdDelivery if usd else ptk.FbxMedia).drop_apparatus(
                 file_path, section=section
             )
@@ -901,6 +941,14 @@ class FbxUtils(ptk.HelpMixin):
         take selector is sticky, so it is left at :meth:`reset_import`'s
         per-file ``-1``.
 
+        A dual quaternion skin follows its joints' scale
+        (:meth:`_skin_stretched_joints`).
+
+        What the importer leaves wrong of the nodes is put right
+        (:meth:`_repair_read`): the file's name before a name the scene held, the
+        names it escaped, the attributes and remap nodes it adds, and of a file
+        Blender wrote, the groups it read as locators.
+
         Then what a reader says of the file (``ptk.FbxMedia.report``): each
         record its note names and it lacks, or records with no note, a
         warning; a plain file, the usual import, at DEBUG; a file holding all
@@ -980,6 +1028,9 @@ class FbxUtils(ptk.HelpMixin):
             with CoreUtils.undo_disabled():
                 new_nodes, report = cls._import_takes(file_path, load, stash, log)
                 settings = cls._drop_format_settings(new_nodes)
+                new_nodes = cls._drop_deformation_targets(new_nodes)
+                cls._skin_stretched_joints(new_nodes)
+                new_nodes = cls._repair_read(file_path, new_nodes, log)
         finally:
             if restore_ns is not None:
                 cmds.namespace(setNamespace=restore_ns)
@@ -997,6 +1048,287 @@ class FbxUtils(ptk.HelpMixin):
             f"FBX {os.path.basename(file_path)}",
         )
         return new_nodes if return_new_nodes else []
+
+    #: FBX Model properties Blender's exporter writes for EVERY mesh it ships
+    #: (``export_fbx_bin.py``: ``Primary Visibility`` / ``Casts Shadows`` /
+    #: ``Receive Shadows``, unconditional and not artist data). Maya's importer has no
+    #: template for them, so it makes each a KEYABLE user attribute with the space
+    #: FBXASC-escaped: measured on a production module, 3 057 junk channels on the
+    #: transforms of 1 019 meshes after ONE round trip (an FBX Model is the transform),
+    #: all of them in the Channel Box. Stripped by exact name: a custom property an
+    #: artist DID author is content, so this is the three, never a FBXASC032 sweep.
+    _BLENDER_RENDER_STAT_ATTRS = (
+        "PrimaryFBXASC032Visibility",
+        "CastsFBXASC032Shadows",
+        "ReceiveFBXASC032Shadows",
+    )
+
+    #: Utility node types the importer creates that go ANYWHERE among what it read
+    #: once they drive nothing. It builds one ``setRange`` per imported mesh to remap a
+    #: roughness map onto specular power, and a remap with no consumer is the
+    #: importer's leftover -- unlike a ``file`` node reaching no shader, which may be
+    #: an artist's unassigned texture.
+    _IMPORT_UTILITY_NODE_TYPES = ("setRange",)
+    #: What fed one of those goes with it where it feeds nothing else.
+    _IMPORT_FEED_NODE_TYPES = ("file", "place2dTexture")
+
+    @classmethod
+    def _repair_read(cls, file_path: str, nodes: List[str], log: logging.Logger) -> List[str]:
+        """Put right what Maya's importer leaves wrong of *nodes*, which it read from
+        *file_path*; return them as they are named now.
+
+        Each repair is fidelity, after the file landed: one that fails is logged and
+        the nodes stay as they came. Whoever imports an FBX gets them, a file of
+        another program's too: none reads a document or names a caller.
+        """
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        try:
+            fbx = ptk.FbxFile.load(file_path, raw_payloads=False)
+            by_blender = "blender" in fbx.creator().lower()
+        except Exception as error:  # noqa: BLE001 -- a text FBX, or one this cannot parse: nothing is read of it here
+            log.debug(f"The FBX was not read for its repairs ({error}).")
+            fbx, by_blender = None, False
+        # Each step says whether it renamed or removed a node: the names are read again then.
+        steps: List[Tuple[str, Callable[[List[str]], Any]]] = [
+            ("Import name cleanup", lambda live: cls._unprefixed(live, file_path, fbx, log))
+        ]
+        if by_blender:
+            steps.append(("Restoring empty groups", cls._restore_empty_groups))
+        steps.append(("Import name/attribute cleanup", lambda live: cls._clean_import_residue(live, log)))
+        handles = CoreUtils.node_handles(nodes)
+        for what, step in steps:
+            try:
+                if step(nodes):
+                    nodes = CoreUtils.resolve_handles(handles)
+            except Exception as error:  # noqa: BLE001 -- fidelity, never the import
+                log.warning(f"{what} failed ({error}); skipped.")
+        return nodes
+
+    @staticmethod
+    def _unprefixed(nodes: List[str], file_path: str, fbx: Any, log: logging.Logger) -> int:
+        """Take the file's name off those of *nodes* the scene held a name for
+        already; return how many were renamed.
+
+        Maya puts the file's name before every name the scene already holds
+        (``crate_wood`` for a ``wood`` out of ``crate.fbx``): it is taken off, so a
+        clash is numbered (``wood1``) as Maya numbers any other. Not by merging into
+        the namespace (``cmds.file``'s ``mergeNamespacesOnClash``), which numbers them
+        too and wires the texture of a material named ``standardSurface1`` into Maya's
+        own. A name the file states itself keeps it: ``crate.fbx`` may hold a
+        ``crate_lid``.
+        """
+        prefix = re.sub(r"\W", "_", os.path.splitext(os.path.basename(str(file_path)))[0]) + "_"
+
+        def leaf_of(node: str) -> str:
+            return node.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
+
+        clashed = [n for n in nodes if leaf_of(n).startswith(prefix)]
+        if clashed:
+            made = set(cmds.ls(nodes, long=True) or [])
+            held = {leaf_of(n) for n in cmds.ls(long=True) or [] if n not in made}
+            clashed = [n for n in clashed if leaf_of(n)[len(prefix) :] in held]
+        if clashed and fbx is not None:
+            own = {fbx.object_name(record) or "" for record in fbx.iter_objects()}
+            clashed = [n for n in clashed if leaf_of(n) not in own]
+        renamed = 0
+        # Deepest first: a rename changes the path of what is below it.
+        for node in sorted(clashed, key=lambda n: n.count("|"), reverse=True):
+            space, _, leaf = node.rsplit("|", 1)[-1].rpartition(":")
+            wanted = leaf[len(prefix) :]
+            try:
+                cmds.rename(node, f":{space}:{wanted}" if space else wanted, ignoreShape=True)
+                renamed += 1
+            except RuntimeError as error:  # locked: it keeps the name it landed with
+                log.debug(f"{node} keeps its import name: {error}")
+        return renamed
+
+    @staticmethod
+    def _restore_empty_groups(new_nodes: List[str]) -> int:
+        """Turn the Empties of an FBX Blender wrote back into the CORRECT Maya node types.
+
+        Blender Empties travel as FBX nulls, and Maya's FBX importer gives EVERY
+        null a locator shape -- so a Blender scene's whole group hierarchy arrives
+        as locators (live production report). A Blender Empty with children IS a
+        Maya group: drop the locator shape and leave the plain transform. A
+        CHILDLESS Empty stays a locator -- it marks a point, and a shapeless leaf
+        transform would be invisible and unpickable.
+        For a file Blender wrote alone (``ptk.FbxFile.creator``): a locator another
+        program wrote, with what it holds, is the locator its author made.
+
+        Scoped to *new_nodes* so a pre-existing user locator is never touched.
+        Skips transforms with any non-locator shape (not a null translation).
+        Returns the number of shapes stripped.
+        """
+        stripped = 0
+        for shape in cmds.ls(new_nodes, exactType="locator", long=True) or []:
+            transform = (
+                cmds.listRelatives(shape, parent=True, fullPath=True) or [None]
+            )[0]
+            if not transform:
+                continue
+            shapes = cmds.listRelatives(transform, shapes=True, fullPath=True) or []
+            if len(shapes) != 1:
+                continue
+            if cmds.listRelatives(transform, children=True, type="transform", fullPath=True):
+                cmds.delete(shape)
+                stripped += 1
+        return stripped
+
+    @classmethod
+    def _clean_import_residue(cls, new_nodes: List[str], log: logging.Logger) -> int:
+        """Undo what Maya's FBX importer escaped or added in *new_nodes*; return how
+        many nodes and attributes were renamed or removed (the renames make the
+        paths handed in stale).
+
+        Three kinds of residue, all measured on a production module over a
+        ``.ma -> .blend -> .ma`` round trip by FBX, the first two COMPOUNDING (the
+        source scene contained no ``FBXASC`` at all; one round trip produced
+        13 063 occurrences and two produced 13 683):
+
+        * **Names.** A character Maya's names cannot hold is spelled ``FBXASC<nnn>``:
+          Blender's duplicate suffix, a dot, came back as ``FBXASC046`` on 786 DAG
+          nodes. The repair is the one the Scene Exporter's ``check_mangled_names``
+          already demands
+          (:meth:`mayatk.core_utils.diagnostics.SceneDiagnostics.repair_mangled_names`,
+          whose ``MANGLED_NAME_RE`` matches ``FBXASC\\d{3}``; reached by its
+          :attr:`HOOKS` row, as it sits in a layer above this one). Scoped to the escape,
+          NOT to everything that repair can rename (see below).
+        * **Attributes.** :attr:`_BLENDER_RENDER_STAT_ATTRS` -- see there -- and the
+          stamp a Blender scene keeps on each Empty for the Maya node it stands for
+          (``ptk.HandoffManifest.NODE_TYPE_KEY``), which Blender's writer ships as a
+          custom property. Here the node IS that type; left on a returning records
+          carrier, the carrier held more than the scene's own and stayed beside it.
+        * **Dead utility nodes.** The importer builds a ``setRange`` per imported
+          mesh to remap roughness onto specular power, and most are born reaching no
+          shader at all. Swept, scoped to this import's own nodes and only where
+          ``NodeUtils.drives`` says nothing is left downstream, with the textures
+          that fed nothing else.
+
+        Best-effort by contract: a scene whose geometry landed must never be lost
+        to cosmetics.
+        """
+        from mayatk.node_utils._node_utils import NodeUtils
+
+        # ONE walk of what was read: a production file carries thousands of nodes
+        # and both questions below are asked of each of them.
+        #
+        # The rename scope is what the IMPORTER mangled, not everything the repair CAN
+        # rename. ``MANGLED_NAME_RE`` also matches ``__uninst`` / ``__RZTMP`` (Maya
+        # scratch tokens) and ``_{3,}`` -- and that last one is authored content: an
+        # object an artist named ``FOO___BAR`` is not mangled, and an import must not
+        # quietly rewrite it. So only nodes carrying the importer's own escape are
+        # handed over, a mangled shape through its TRANSFORM (the repair derives
+        # shape names from there).
+        ours = cmds.ls(new_nodes, long=True) or []
+
+        # Names the importer escaped. A string walk: the Maya calls below are asked
+        # only of the few that match.
+        offenders, seen = [], set()
+        for node in ours:
+            if "FBXASC" not in node.rsplit("|", 1)[-1]:
+                continue
+            owner = node
+            if cmds.ls(node, shapes=True):
+                owner = (
+                    cmds.listRelatives(node, parent=True, fullPath=True) or [node]
+                )[0]
+            if owner not in seen:
+                seen.add(owner)
+                offenders.append(owner)
+
+        # The render-stat attributes, found by PLUG PATTERN rather than by asking
+        # every node about every one of them: three `ls` calls instead of one
+        # `attributeQuery` per node per attribute. Measured on a production
+        # file, which carries 3 057 of them across 4 742 new nodes: 14 226 calls
+        # and 1.178s became 3 calls and 0.031s, for the identical set of plugs.
+        # Scene-wide, so the result is intersected with what this import created --
+        # a pre-existing node wearing the same attribute is not ours to strip.
+        stripped = 0
+        imported_nodes = set(ours)
+        for attr in (*cls._BLENDER_RENDER_STAT_ATTRS, ptk.HandoffManifest.NODE_TYPE_KEY):
+            # ``recursive`` is what makes ``*`` reach into namespaces: without it the
+            # pattern matches the root namespace only, so an import that landed in
+            # one would keep every attribute -- silently, and faster, which is how a
+            # sweep that stops working looks exactly like one that had nothing to do.
+            for plug in cmds.ls(f"*.{attr}", long=True, recursive=True) or []:
+                if plug.rsplit(".", 1)[0] not in imported_nodes:
+                    continue
+                try:
+                    cmds.setAttr(plug, lock=False)
+                    cmds.deleteAttr(plug)
+                    stripped += 1
+                except RuntimeError as e:  # locked/referenced -- never fatal
+                    log.debug(f"Could not strip {plug}: {e}")
+        if stripped:
+            log.info(f"Stripped {stripped} attribute(s) Blender's FBX writer added.")
+
+        removed = 0
+        dead = [
+            n
+            for n in (cmds.ls(new_nodes, type=cls._IMPORT_UTILITY_NODE_TYPES) or [])
+            if not NodeUtils.drives(n)
+        ]
+        if dead:
+            # Nearest first: a texture, then what places it.
+            fed = [
+                n
+                for n in cmds.listHistory(dead) or []
+                if n not in dead and n in imported_nodes and cmds.nodeType(n) in cls._IMPORT_FEED_NODE_TYPES
+            ]
+            try:
+                cmds.delete(dead)
+                removed = len(dead)
+                for node in fed:
+                    if cmds.objExists(node) and not NodeUtils.drives(node):
+                        cmds.delete(node)
+                log.info(f"Removed {len(dead)} utility node(s) the importer left driving nothing.")
+            except RuntimeError as e:  # referenced/locked -- never fatal
+                log.debug(f"Could not remove dead utility nodes: {e}")
+
+        # Exactly the escaped nodes, decoded rather than cleaned: as roots with
+        # descendants the repair renamed an authored ``Sword___Blade`` under an
+        # escaped bone, and cleaning collapsed ``DEF__spine`` to ``DEF_spine``.
+        repair = cls.hook("mangled_names") if offenders else None
+        repaired = repair(offenders, descend=False, decode_only=True) if repair is not None else {}
+        if repaired.get("renamed"):
+            log.info(
+                f"Repaired {len(repaired['renamed'])} name(s) the FBX importer "
+                f"escaped, and conformed {repaired.get('shapes_conformed', 0)} shape(s)."
+            )
+        return stripped + removed + len(repaired.get("renamed") or ())
+
+    @staticmethod
+    def _drop_deformation_targets(nodes: List[str]) -> List[str]:
+        """*nodes* less the meshes Maya's importer makes for shapes a write made
+        (``ptk.FbxMedia.state_deformation``): a hidden one per shape, dozens for a
+        wave, which nobody modeled. Each blendShape keeps its shapes without them.
+        A person's own targets stay.
+        """
+        targets = [
+            target
+            for node in cmds.ls(nodes, type="blendShape") or []
+            if node.endswith(ptk.FbxMedia.DEFORMATION)
+            for target in cmds.blendShape(node, query=True, target=True) or []
+        ]
+        # A target with no mesh left answers its weight's name instead, which a mesh
+        # of the scene's own may have: only what arrived goes.
+        meshes = cmds.ls(targets, type="mesh", dagObjects=True, long=True) if targets else None
+        meshes = set(meshes or ()) & set(cmds.ls(nodes, type="mesh", long=True) or ())
+        if not meshes:
+            return nodes
+        cmds.delete(cmds.listRelatives(sorted(meshes), parent=True, fullPath=True))
+        return [node for node in nodes if cmds.objExists(node)]
+
+    @staticmethod
+    def _skin_stretched_joints(nodes: List[str]) -> None:
+        """Let each dual quaternion skin of *nodes* follow its joints' scale, as
+        Blender's does and no FBX states: without Maya's switch for it, a mesh on a
+        joint that stretches leaves its rig (9 cm on a hose, 126 on a production
+        module)."""
+        for skin in cmds.ls(nodes, type="skinCluster") or []:
+            if cmds.getAttr(f"{skin}.skinningMethod"):  # dual quaternion, or a blend with it
+                cmds.setAttr(f"{skin}.dqsSupportNonRigid", True)
 
     @staticmethod
     def _drop_format_settings(nodes: Iterable[str]) -> int:
@@ -1264,11 +1596,7 @@ class FbxUtils(ptk.HelpMixin):
         ones the importer itself reports (``FBXGetTakeLocalTimeSpan``), and a
         whole-timeline take beside its shot slices -- Maya's ``Take 001``, a
         Blender push's scene stack -- covers them. ``FBXRead`` parses the file
-        once more to say so. The bake template
-        (``blender_bridge/templates/_bake_scene.py``) carries this body
-        token-for-token as ``covering_take``, for a child without mayatk; a
-        test holds the two equal. blendertk's Maya-bridge templates vendor it
-        too, held to this body by blendertk's ``test_maya_bridge``.
+        once more to say so.
         """
         mel.eval('FBXRead -f "{}"'.format(path.replace("\\", "/")))
         try:
@@ -1491,7 +1819,7 @@ class FbxUtils(ptk.HelpMixin):
                 )
             if not plan:
                 return False
-            return cls._stash_take_curves(store, file_path, take, plan)
+            return cls.stash_curves(store, file_path, take, plan)
         finally:
             if cmds.namespace(exists=f":{sandbox}"):
                 cmds.namespace(
@@ -1499,10 +1827,11 @@ class FbxUtils(ptk.HelpMixin):
                 )
 
     @staticmethod
-    def _stash_take_curves(
+    def stash_curves(
         store: Any, file_path: str, take: str, plan: List[Tuple[str, str, str]]
     ) -> bool:
-        """Store a take's curves as ONE Key Stash clip on the imported nodes.
+        """Store the curves of one take of *file_path* as ONE Key Stash clip on the
+        imported nodes; whether it was stored. *store*: :attr:`TAKE_STASH`'s.
 
         Each ``(curve, node, attr)`` of *plan* drives ``node.attr`` for the
         stash, under the name of the live curve it stands in for -- so the
@@ -1539,7 +1868,7 @@ class FbxUtils(ptk.HelpMixin):
                 }
                 swaps.append(swap)
                 if live:
-                    cmds.rename(live, f"{live}_fbxTakeLive")
+                    cmds.rename(live, f"{live}_takeLive")
                     curve = cmds.rename(curve, live)
                 else:
                     space = node.rsplit("|", 1)[-1].rpartition(":")[0]
@@ -1561,7 +1890,7 @@ class FbxUtils(ptk.HelpMixin):
                 ],
                 label=take,
                 metadata={
-                    "source": "fbx",
+                    "source": os.path.splitext(file_path)[1][1:].lower(),
                     "path": os.path.basename(file_path),
                     "take": take,
                 },
@@ -1916,7 +2245,9 @@ class FbxUtils(ptk.HelpMixin):
 
         Of a node's meshes the plug-in writes the first, construction history or
         not: the one Maya draws is put before it, and back
-        (:meth:`_drawn_meshes_first`).
+        (:meth:`_drawn_meshes_first`). And it can write an instance in another's
+        materials: what stands in its way is put after it, and back
+        (:meth:`_instances_told_apart`).
 
         Undo is not recorded, and the selection (the export set), the current
         frame and a held viewport are kept.
@@ -1992,7 +2323,7 @@ class FbxUtils(ptk.HelpMixin):
                 if declined:
                     cls._warn_offsets_dropped(declined, plan, log)
         try:
-            with cls._drawn_meshes_first(roots):
+            with cls._drawn_meshes_first(roots), cls._instances_told_apart(roots):
                 yield folded
         finally:
             if restore is not None:
@@ -2041,6 +2372,91 @@ class FbxUtils(ptk.HelpMixin):
                         cmds.reorder(drawn, relative=place)
                     except Exception as error:  # noqa: BLE001 -- never masks the write's
                         logger.warning(f"{drawn}: not put back among its siblings ({error}).")
+
+    @staticmethod
+    def _instances_mistaken(roots: Iterable[str]) -> List[Tuple[str, str]]:
+        """``(node, place)`` for each instance the plug-in would write in another's
+        materials: a write of *roots* ships it or one it shares its mesh with, and
+        *place*, its sibling, is or holds an earlier instance whose path starts
+        with its own (``|bolt_10`` before ``|bolt_1``). The shorter names first."""
+        roots = list(roots)  # handed nothing, ``ls`` reads the whole scene
+        meshes = cmds.ls(roots, dag=True, type="mesh", noIntermediate=True, long=True) or [] if roots else []
+        selection = om.MSelectionList()
+        for mesh in meshes:
+            selection.add(mesh)
+        found: List[Tuple[str, str]] = []
+        seen = set()
+        for path in (selection.getDagPath(i) for i in range(selection.length())):
+            if not path.isInstanced():
+                continue
+            placed = sorted(om.MDagPath.getAllPathsTo(path.node()), key=lambda p: p.instanceNumber())
+            shape = placed[0].fullPathName()
+            if shape in seen:
+                continue
+            seen.add(shape)
+            paths = [p.fullPathName().rsplit("|", 1)[0] for p in placed]
+            pairs = [
+                (later, earlier) for i, later in enumerate(paths) for earlier in paths[:i] if earlier.startswith(later)
+            ]
+            if not pairs:
+                continue
+            mesh = om.MFnMesh(path)
+            worn = {}
+            for node, p in zip(paths, placed):
+                groups, faces = mesh.getConnectedShaders(p.instanceNumber())
+                worn[node] = [om.MFnDependencyNode(g).name() for g in groups], list(faces)
+            if any(worn[later] != worn[earlier] for later, earlier in pairs):
+                # All of its names that start alike, so a move undoes no other's.
+                found += [
+                    (a, a + b[len(a) :].split("|", 1)[0]) for a in paths for b in paths if a != b and b.startswith(a)
+                ]
+        return sorted(dict.fromkeys(found), key=lambda pair: len(pair[0]))
+
+    @classmethod
+    @contextlib.contextmanager
+    def _instances_told_apart(cls, roots: Iterable[str]):
+        """Hold each instance the plug-in mistakes for another
+        (:meth:`_instances_mistaken`) before that one; put each back on the way out.
+
+        Maya's plug-in finds the materials of an instance by the start of its path,
+        so one whose name begins an earlier instance's of the same mesh shipped in
+        that one's, its own left out of the file
+        (``upstream_patches.INSTANCE_MATERIALS``). In the other order each is found.
+        """
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        def siblings(node: str) -> List[str]:
+            parent = node.rsplit("|", 1)[0]
+            if not parent:
+                return cmds.ls(assemblies=True, long=True) or []
+            return cmds.listRelatives(parent, children=True, fullPath=True) or []
+
+        moved: List[Tuple[str, int]] = []
+        try:
+            with CoreUtils.undo_disabled():
+                for node, other in cls._instances_mistaken(roots):
+                    order = siblings(node)
+                    try:
+                        # A negative step moves it up.
+                        step = order.index(other) - order.index(node)
+                        if not step:
+                            raise ValueError("it holds the other")
+                        if step < 0:
+                            cmds.reorder(node, relative=step)
+                            moved.append((node, -step))
+                    except (RuntimeError, ValueError) as error:
+                        logger.warning(
+                            f"{node}: may ship in the materials of {other}, whose name starts with its own; "
+                            f"a name that starts no other's avoids it ({error})."
+                        )
+            yield
+        finally:
+            with CoreUtils.undo_disabled():
+                for node, step in reversed(moved):
+                    try:
+                        cmds.reorder(node, relative=step)
+                    except Exception as error:  # noqa: BLE001 -- never masks the write's
+                        logger.warning(f"{node}: not put back among its siblings ({error}).")
 
     @staticmethod
     def _shipped_transforms(roots: Iterable[str]) -> List[str]:

@@ -1420,16 +1420,22 @@ class DisplayMacros:
                 position="topCenter",
             )
 
-    # The viewport-background cycle, in display (sRGB) values. The first four steps
-    # ARE Maya's own Alt+B cycle (``cycleBackgroundColor.mel``: gradient -> black ->
-    # 0.36 default gray -> 0.631 light gray); "Mid Gray" and "White" are the added
-    # steps — a value-neutral card for judging materials, and a white backdrop for
-    # reading the silhouette of a dark asset (and for clean screen grabs). ``None``
-    # means "the gradient" rather than a solid color. Retune the table to change the
-    # cycle; nothing below is hard-coded to its length or contents. blendertk's
-    # ``DisplayMacros.BACKGROUND_CYCLE`` mirrors it step for step.
+    # The viewport-background cycle, in display (sRGB) values. Maya's own Alt+B cycle
+    # (``cycleBackgroundColor.mel``: gradient -> black -> 0.36 default gray -> 0.631
+    # light gray) runs through it in order; the added steps are "Gray Gradient" (Maya's
+    # gradient with the hue taken out: the top is the blue top's mean value, the bottom
+    # is unchanged), "Mid Gray" (a value-neutral card for judging materials) and "White"
+    # (a backdrop for reading the silhouette of a dark asset, and for clean screen
+    # grabs). A step's color is one triple for a solid background, or a (top, bottom)
+    # pair of triples for a gradient; "Gradient" is Maya's factory gradient (measured
+    # in a fresh MAYA_APP_DIR, as the "Maya" StyleSetter style records it), written
+    # back when the cycle reaches it so it returns from the gray one. Retune the table
+    # to change the cycle; nothing below is hard-coded to its length or contents.
+    # blendertk's ``DisplayMacros.BACKGROUND_CYCLE`` mirrors it step for step (its
+    # step 0 is the user's theme, and its gray gradient is drawn by the theme).
     BACKGROUND_CYCLE = (
-        ("Gradient", None),
+        ("Gradient", ((0.535, 0.617, 0.702), (0.052, 0.052, 0.052))),
+        ("Gray Gradient", ((0.618, 0.618, 0.618), (0.052, 0.052, 0.052))),
         ("Black", (0.0, 0.0, 0.0)),
         ("Dark Gray", (0.36, 0.36, 0.36)),
         ("Mid Gray", (0.5, 0.5, 0.5)),
@@ -1437,36 +1443,57 @@ class DisplayMacros:
         ("White", (1.0, 1.0, 1.0)),
     )
 
+    @staticmethod
+    def _is_gradient(color) -> bool:
+        """True for a :attr:`BACKGROUND_CYCLE` color that is a (top, bottom) pair of
+        triples, False for one solid triple."""
+        return len(color) == 2
+
     @classmethod
     def _background_index(cls) -> int:
         """Index into :attr:`BACKGROUND_CYCLE` of the background currently shown.
 
-        The gradient wins outright when it is on (the solid color stays stored
-        underneath it, so the color query alone can't tell). Otherwise the nearest
-        step by value is taken, so a background set by something else — Maya's own
-        Alt+B, :class:`~mayatk.ui_utils.style_setter._style_setter.StyleSetter`, a
-        hand-picked color — still resolves onto the cycle and the next press
-        advances from there instead of restarting it.
+        With the gradient on, only the gradient steps are candidates (the solid color
+        stays stored underneath it, so the color query alone can't tell), and the
+        nearest by its top and bottom colors is taken, hue included, since that is all
+        that tells the blue gradient from the gray one. Otherwise the nearest solid
+        step by value is taken. Either way a background set by something else (Maya's
+        own Alt+B, :class:`~mayatk.ui_utils.style_setter._style_setter.StyleSetter`, a
+        hand-picked color) still resolves onto the cycle, and the next press advances
+        from there instead of restarting it.
         """
+        cycle = cls.BACKGROUND_CYCLE
         if cmds.displayPref(query=True, displayGradient=True):
-            return 0
-        rgb = cmds.displayRGBColor("background", query=True)[:3]
-        value = sum(rgb) / 3.0
-        solid = [i for i, (_, c) in enumerate(cls.BACKGROUND_CYCLE) if c is not None]
-        return min(
-            solid, key=lambda i: abs(sum(cls.BACKGROUND_CYCLE[i][1]) / 3.0 - value)
-        )
+            shown = (
+                cmds.displayRGBColor("backgroundTop", query=True)[:3]
+                + cmds.displayRGBColor("backgroundBottom", query=True)[:3]
+            )
+            steps = [i for i, (_, c) in enumerate(cycle) if cls._is_gradient(c)]
+            return min(
+                steps,
+                key=lambda i: sum(
+                    abs(a - b)
+                    for a, b in zip(cycle[i][1][0] + cycle[i][1][1], shown)
+                ),
+            )
+        value = sum(cmds.displayRGBColor("background", query=True)[:3]) / 3.0
+        steps = [i for i, (_, c) in enumerate(cycle) if not cls._is_gradient(c)]
+        return min(steps, key=lambda i: abs(sum(cycle[i][1]) / 3.0 - value))
 
     @classmethod
     def m_cycle_background(cls) -> str:
-        """Cycle the viewport background: Maya's Alt+B cycle plus Mid Gray and White.
+        """Cycle the viewport background: Maya's Alt+B cycle plus a gray gradient,
+        Mid Gray and White.
 
         Extends the built-in ``cycleBackgroundColor`` (gradient / black / dark gray /
-        light gray) with the two steps a modeling or lookdev pass actually reaches
-        for — a value-neutral mid gray, and white for reading silhouettes. Bind it
-        over Alt+B to replace the built-in outright; the two interoperate either way,
-        since both drive the same ``displayRGBColor``/``displayPref`` state and this
-        one resolves whatever is on screen back onto the cycle.
+        light gray) with the steps a modeling or lookdev pass actually reaches for: a
+        hue-free version of Maya's gradient, a value-neutral mid gray, and white for
+        reading silhouettes. Bind it over Alt+B to replace the built-in outright; the
+        two interoperate either way, since both drive the same
+        ``displayRGBColor``/``displayPref`` state and this one resolves whatever is on
+        screen back onto the cycle. The gradient steps write the gradient's colors
+        (``backgroundTop``/``backgroundBottom``), so the "Gradient" step is always
+        Maya's factory blue, whatever gradient colors were set before.
 
         Returns:
             The label of the background that was applied, or ``""`` in batch mode
@@ -1474,14 +1501,17 @@ class DisplayMacros:
         """
         try:
             index = (cls._background_index() + 1) % len(cls.BACKGROUND_CYCLE)
-        except RuntimeError:  # GUI-only commands — unavailable in batch/mayapy
+        except (RuntimeError, TypeError):  # GUI-only: batch raises or returns None
             return ""
 
-        label, rgb = cls.BACKGROUND_CYCLE[index]
-        if rgb is None:
+        label, color = cls.BACKGROUND_CYCLE[index]
+        if cls._is_gradient(color):
+            top, bottom = color
+            cmds.displayRGBColor("backgroundTop", *top)
+            cmds.displayRGBColor("backgroundBottom", *bottom)
             cmds.displayPref(displayGradient=True)
         else:
-            cmds.displayRGBColor("background", *rgb)
+            cmds.displayRGBColor("background", *color)
             cmds.displayPref(displayGradient=False)
         # Maya's own cycle keeps this optionVar in step with the pref; so do we, or
         # the saved preference drifts from what the viewport is actually showing.

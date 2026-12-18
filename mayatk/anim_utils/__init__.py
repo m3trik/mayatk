@@ -8,6 +8,7 @@ Blendshape Animator, playblast.
   ``_curve_optimize``, ``_curve_snapshot``, ``_tangents``, ``_tied_keys``, ``_anim_layers``, ``_timeline``).
 - ``ScaleKeys``, ``StaggerKeys``, ``SegmentKeys``: keys scaled, staggered, and read as segments.
 - ``WorldFitBake``: nodes reparented under a chosen target and keyed to keep their world motion.
+- ``Deformation``: the meshes an FBX would freeze (a lattice, a wave, a cache), found and sampled for the write.
 - ``PlayblastExporter``: playblast capture, encoding and preview-render exports.
 - :mod:`.blendshape_animator`, :mod:`.key_stash`, :mod:`.shots`, :mod:`.smart_bake`: morph animation, parked keys,
   shots, and the bake before export.

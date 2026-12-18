@@ -4,8 +4,9 @@
 
 Which animation curves drive a node (through unitConversion / pairBlend /
 animBlend intermediaries), which keys exist and at what times, and the
-channel-box / ignore-pattern filters every key operation scopes by. Reached
-through :class:`mayatk.AnimUtils`; nothing here is called directly.
+channel-box / ignore-pattern filters every key operation scopes by, and
+the host-free reading of a curve (``ptk.KeyCurve``) with its writing half.
+Reached through :class:`mayatk.AnimUtils`; nothing here is called directly.
 """
 
 import math
@@ -666,6 +667,70 @@ class _KeyQueryInternal:
                 )
             )
         return out
+
+    @classmethod
+    def _set_key_curves(cls, curves):
+        """Body of :meth:`AnimUtils.set_key_curves`."""
+        degrees, atan2, hypot = math.degrees, math.atan2, math.hypot
+        modes = {mode: index for index, mode in cls._KEY_CURVE_INFINITY.items()}
+        left = []
+        for crv, curve in curves.items():
+            keys = curve.keys
+            if not keys or not cmds.objExists(crv) or any(k.samples for k in keys[:-1]):
+                left.append(crv)
+                continue
+            weighted = not cls._at_thirds(curve)
+            old = cmds.keyframe(crv, query=True, timeChange=True) or []
+            cmds.keyTangent(crv, edit=True, weightedTangents=weighted)
+            for k in keys:
+                cmds.setKeyframe(crv, time=k.time, value=k.value)
+            kept = {round(k.time, 6) for k in keys}
+            for t in old:
+                if round(t, 6) not in kept:
+                    cmds.cutKey(crv, time=(t, t), clear=True)
+            for i, k in enumerate(keys):
+                into, out = k.in_handle, k.out_handle
+                # A handle's direction (and, weighted, its length) in frames and
+                # the curve's units: the reader's ``weight * (cos a, sin a)``.
+                flags = dict(
+                    lock=False,
+                    inTangentType="fixed",
+                    outTangentType="fixed",
+                    inAngle=degrees(atan2(-into[1], -into[0])) if into[0] < 0 else 0.0,
+                    outAngle=degrees(atan2(out[1], out[0])) if out[0] > 0 else 0.0,
+                )
+                if weighted:
+                    flags.update(weightLock=False, inWeight=hypot(*into) or 1.0, outWeight=hypot(*out) or 1.0)
+                cmds.keyTangent(crv, edit=True, absolute=True, time=(k.time, k.time), **flags)
+            for i, k in enumerate(keys):
+                t = (k.time, k.time)
+                if k.interpolation in ("step", "stepnext"):
+                    cmds.keyTangent(crv, edit=True, time=t, outTangentType=k.interpolation)
+                elif k.interpolation == "linear" and i + 1 < len(keys):
+                    nxt = (keys[i + 1].time, keys[i + 1].time)
+                    cmds.keyTangent(crv, edit=True, time=t, outTangentType="linear")
+                    cmds.keyTangent(crv, edit=True, time=nxt, inTangentType="linear")
+                if not k.broken:
+                    cmds.keyTangent(crv, edit=True, time=t, lock=True)
+            cmds.setAttr(f"{crv}.preInfinity", modes.get(curve.pre_infinity, 0))
+            cmds.setAttr(f"{crv}.postInfinity", modes.get(curve.post_infinity, 0))
+        return left
+
+    @staticmethod
+    def _at_thirds(curve) -> bool:
+        """Whether every cubic span of *curve* holds its handles a third of the
+        span out, as Maya's unweighted tangents do (its slopes say all)."""
+        if not curve.weighted:
+            return True
+        keys = curve.keys
+        for i in range(len(keys) - 1):
+            if keys[i].interpolation != "bezier":
+                continue
+            third = (keys[i + 1].time - keys[i].time) / 3.0
+            near = 1e-6 * max(1.0, third)
+            if abs(keys[i].out_handle[0] - third) > near or abs(keys[i + 1].in_handle[0] + third) > near:
+                return False
+        return True
 
     @classmethod
     def _has_keyframes(cls, sources):

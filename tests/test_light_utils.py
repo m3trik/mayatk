@@ -6,6 +6,7 @@ import unittest
 
 import maya.cmds as cmds
 import mayatk as mtk
+import pythontk as ptk
 
 from base_test import MayaTkTestCase
 
@@ -843,3 +844,51 @@ class TestSpecularLights(MayaTkTestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestALightsExposure(MayaTkTestCase):
+    """Arnold keeps a light's range in exposure stops, spelled ``aiExposure`` on Maya's
+    own lights and on Arnold's: the level is read by one reader, in one order, by the
+    one rule (``ptk.LightStatement.level``). Two readers once probed the two spellings
+    in opposite orders."""
+
+    def _light(self, intensity, **stops):
+        shape = cmds.pointLight(intensity=intensity)
+        for name, value in stops.items():
+            if not cmds.attributeQuery(name, node=shape, exists=True):  # mtoa, where loaded, added its own
+                cmds.addAttr(shape, longName=name, attributeType="float")
+            cmds.setAttr(f"{shape}.{name}", value)
+        return shape
+
+    def test_a_light_with_no_exposure_is_at_its_intensity(self):
+        self.assertEqual(mtk.LightUtils.exposed_intensity(self._light(2.0)), 2.0)
+
+    def test_each_spelling_is_read(self):
+        self.assertEqual(mtk.LightUtils.exposed_intensity(self._light(2.0, aiExposure=3.0)), 16.0)
+        # A light that goes by the other name alone: read by what it carries, not by its type.
+        other = cmds.createNode("locator")
+        for name, value in (("intensity", 2.0), ("exposure", -1.0)):
+            cmds.addAttr(other, longName=name, attributeType="float")
+            cmds.setAttr(f"{other}.{name}", value)
+        self.assertEqual(mtk.LightUtils.exposed_intensity(other), 1.0)
+
+    def test_the_spellings_are_read_in_the_declared_order(self):
+        self.assertEqual(ptk.MaLightTable.EXPOSURE, ("aiExposure", "exposure"))
+        self.assertEqual(mtk.LightUtils.exposed_intensity(self._light(1.0, aiExposure=2.0, exposure=5.0)), 4.0)
+
+    def test_the_bake_reads_a_light_by_the_same_reader(self):
+        from mayatk.env_utils.blender_bridge.blender_lightmap_bake import BlenderLightmapBake
+
+        self.assertFalse(hasattr(BlenderLightmapBake, "_exposed_intensity"))
+
+
+class TestMayasLightTableIsStatedOnce(unittest.TestCase):
+    """How Maya and Arnold spell a light is one table (``ptk.MaLightTable``): Maya's
+    live reader and the reader of a Maya file both answer from it."""
+
+    def test_the_live_reader_holds_no_table_of_its_own(self):
+        from mayatk.light_utils.light_statements import LightStatements
+
+        for name in ("HOST", "REC709", "CM", "UNSTATED", "MAYA_ATTRS", "NODE_TYPE", "BUILDS", "AI_AREA_SHAPES"):
+            self.assertIs(getattr(LightStatements, name), getattr(ptk.MaLightTable, name), name)
+            self.assertFalse(any(name in vars(kind) for kind in LightStatements.__mro__[:-1] if kind.__module__.startswith("mayatk")), name)

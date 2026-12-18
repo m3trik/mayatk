@@ -5,7 +5,8 @@ hierarchy sync, the DCC Bridge to Blender, the Unity bridge, the live WebXR prev
 
 - ``EnvUtils``: the scene file and its settings (units, frame rate).
 - ``FbxUtils``, ``UsdUtils``: FBX's MEL commands and options, and USD through Maya's ``mayaUsd``, with
-  ``upstream_patches`` (the mayaUsd defects corrected) and ``UsdJointTrees``.
+  ``upstream_patches`` (the defects of both corrected) and ``UsdJointTrees``.
+- ``MaSaving``, ``RigCensus``: objects of the scene as a ``.ma`` whole without Maya, and what of the scene is a rig.
 - ``NamespaceSandbox``: a file imported into a namespace of its own, for analysis, and cleared.
 - ``WorkspaceManager``, ``WorkspaceMap``: workspaces, and Maya's adapter for pythontk's workspace map.
 - ``MaterialRecords``, ``MayaExportMixin``: the ``materials`` record's producer, and the export hooks the hand-off

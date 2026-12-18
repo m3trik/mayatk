@@ -596,7 +596,7 @@ class LightmapBaker(ptk.LoggingMixin):
         map -- which the bake reads as the render having been stopped, ending
         the whole bake at the first such mesh of a Scene-scope bake. The
         Blender bridge's lightmap leg keys on what the FBX carries instead
-        (``BlenderBridge._bakeable``: the visibility flag alone -- a mesh a
+        (``BlenderLightmapBake._bakeable``: the visibility flag alone -- a mesh a
         display layer hides still ships, and Cycles bakes it).
         """
         return cls._targets(objects)[0]
@@ -3186,7 +3186,7 @@ class LightmapBaker(ptk.LoggingMixin):
         why, once). That heals a legacy split, and a legacy atlas baked before
         cells were recorded, once; their next partial re-bake goes in place.
         A Blender-bridge bake records its cells too
-        (``BlenderBridge.reassemble_lightmaps``); one baked by a blendertk too
+        (``BlenderLightmapBake.reassemble``); one baked by a blendertk too
         old to return them re-packs its group the first time, as a legacy
         atlas does.
 

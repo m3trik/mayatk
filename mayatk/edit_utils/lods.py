@@ -260,16 +260,18 @@ class LodUtils(ptk.HelpMixin):
         targets: Any,
         unit: str,
         deviation: Any = ptk.MeshReduction.SHAPE_LIMIT,
+        part_deviation: Any = None,
     ) -> List[tuple]:
         """What each level to make below *mesh* is asked to be
         (``ptk.LodChain.goals``: a triangle count as stated, else the ladder,
-        or none, and the max deviation it is held to)."""
+        or none, the max deviation it is held to and its part deviation)."""
         triangles = cmds.polyEvaluate(mesh, triangle=True)
         return ptk.LodChain.goals(
             triangles if isinstance(triangles, int) else 0,
             targets,
             unit,
             deviation=deviation,
+            part_deviation=part_deviation,
             levels=levels,
             ratio=ratio,
         )
@@ -622,7 +624,6 @@ class LodUtils(ptk.HelpMixin):
         note: Optional[Callable[[str], Any]],
         first: int = 1,
         above: Optional[int] = None,
-        part_deviation: Optional[float] = None,
     ) -> int:
         """The levels below *lod0*: a reduced copy beside it for each of
         *goals* (:meth:`_level_goals`), each held to its max deviation from
@@ -635,15 +636,16 @@ class LodUtils(ptk.HelpMixin):
         of *lod0* once: its spread of points, and whether its normals are
         locked (the levels kept then have theirs rebuilt,
         :meth:`_rebuild_normals`). Goals that state no limit are not
-        measured. With *part_deviation*, each level kept is left without the
-        small parts that broke (:meth:`drop_broken_parts`); each level held
-        to a limit has the large parts that strayed past it made again
-        (:meth:`_mend_parts`). Each is said in one sentence.
+        measured. Each level kept whose goal states a part deviation is left
+        without the small parts that broke past it (:meth:`drop_broken_parts`);
+        each level held to a limit has the large parts that strayed past it
+        made again (:meth:`_mend_parts`). Each is said in one sentence.
 
         Returns:
             How many levels were made.
         """
-        held = any(limit is not None for _count, limit in goals)
+        held = any(limit is not None for _count, limit, _part in goals)
+        parted = any(part is not None for _count, _limit, part in goals)
         lod0_points = Components.get_surface_points([lod0], ptk.MeshReduction.DEVIATION_SAMPLES) if held else None
 
         def measure(level):
@@ -654,9 +656,9 @@ class LodUtils(ptk.HelpMixin):
         dropped: Dict[int, Tuple[int, int]] = {}
         mended: Dict[int, Tuple[int, int]] = {}
 
-        def finish(level, index, limit):
-            if part_deviation is not None:
-                removed = cls.drop_broken_parts(level, lod0, deviation=limit, part_deviation=part_deviation)
+        def finish(level, index, limit, part):
+            if part is not None:
+                removed = cls.drop_broken_parts(level, lod0, deviation=limit, part_deviation=part)
                 if removed[0]:
                     dropped[index] = removed
             if limit is not None:
@@ -680,7 +682,7 @@ class LodUtils(ptk.HelpMixin):
             note=note or logger.warning,
             first=first,
             above=above,
-            finish=finish if part_deviation is not None or held else None,
+            finish=finish if parted or held else None,
         )
         # A level finished as heavy as the one above was not kept: nothing is said of it.
         stand = range(first, first + len(kept))
@@ -708,7 +710,7 @@ class LodUtils(ptk.HelpMixin):
         targets: Any = None,
         unit: str = "percent",
         deviation: Any = ptk.MeshReduction.SHAPE_LIMIT,
-        part_deviation: Optional[float] = None,
+        part_deviation: Any = None,
         note: Optional[Callable[[str], Any]] = None,
     ) -> List[str]:
         """Make a LOD group of each mesh in *objects* (the selection when
@@ -752,18 +754,18 @@ class LodUtils(ptk.HelpMixin):
                 ``"triangles"``.
             deviation: The max deviation each level is held to, as a percent
                 of LOD0's size (``ptk.LodChain.check_deviation``): one for
-                every level, or one per level, the last standing for the
-                levels after it. A large part of a combined mesh is held to
+                every level, or one per level. A large part of a combined mesh is held to
                 it too, of the part's own size: one a level left past it is
                 made again on its own from LOD0 (:meth:`_mend_parts`), so a
                 level can hold more triangles than asked. ``None``: no level
                 is held or measured, and each stands at the count asked.
             part_deviation: How far a small part of a combined mesh may
                 stray from its own form, as a percent of the PART's size
-                (``ptk.MeshReduction.PART_LIMIT``): each level is left without
-                the small parts past it (:meth:`drop_broken_parts`), so it
-                can hold fewer triangles than asked. ``None``: every part
-                stays.
+                (``ptk.MeshReduction.PART_LIMIT``), one for every level or
+                one per level (``ptk.LodChain.check_part_deviation``): each
+                level is left without the small parts past its own
+                (:meth:`drop_broken_parts`), so it can hold fewer triangles
+                than asked. ``None``: every part stays.
             note: Where each sentence goes that says a level is not what was
                 asked (its parts left out too), or why a mesh's chain ended
                 short; the log when ``None``.
@@ -775,8 +777,7 @@ class LodUtils(ptk.HelpMixin):
             ValueError: *targets*, *deviation* or *part_deviation* are out
                 of range or out of order; nothing is changed.
         """
-        ptk.LodChain.check_goals(targets, unit, deviation, levels)
-        part_deviation = ptk.MeshReduction.check_part_deviation(part_deviation)
+        ptk.LodChain.check_goals(targets, unit, deviation, levels, part_deviation)
         preserve = {"borders": preserve_borders, "hard_edges": preserve_hard_edges, "uv_borders": preserve_uv_borders}
         meshes: List[str] = []
         skipped: Dict[str, List[str]] = {}
@@ -792,7 +793,7 @@ class LodUtils(ptk.HelpMixin):
         made = []
         try:
             for mesh in meshes:
-                goals = cls._level_goals(mesh, levels, ratio, targets, unit, deviation)
+                goals = cls._level_goals(mesh, levels, ratio, targets, unit, deviation, part_deviation)
                 if not goals:
                     continue
                 base = mesh.rsplit("|", 1)[-1]
@@ -811,7 +812,7 @@ class LodUtils(ptk.HelpMixin):
                 # keeps its local transform to the digit (absolute re-derives it).
                 cmds.parent(cmds.ls(uuid, long=True)[0], group, relative=True)
                 lod0 = cmds.ls(uuid, long=True)[0]
-                kept = cls._reduce_levels(lod0, base, goals, preserve, note, part_deviation=part_deviation)
+                kept = cls._reduce_levels(lod0, base, goals, preserve, note)
                 if not kept:  # it reduces no further: the mesh goes back as it stood
                     cmds.parent(lod0, parent, relative=True) if parent else cmds.parent(lod0, world=True, relative=True)
                     cmds.delete(group)
@@ -840,7 +841,7 @@ class LodUtils(ptk.HelpMixin):
         targets: Any = None,
         unit: str = "percent",
         deviation: Any = ptk.MeshReduction.SHAPE_LIMIT,
-        part_deviation: Optional[float] = None,
+        part_deviation: Any = None,
         keep: int = 0,
         note: Optional[Callable[[str], Any]] = None,
     ) -> List[str]:
@@ -887,8 +888,7 @@ class LodUtils(ptk.HelpMixin):
             ValueError: *targets*, *deviation* or *part_deviation* are out
                 of range or out of order; nothing is changed.
         """
-        ptk.LodChain.check_goals(targets, unit, deviation, levels)
-        part_deviation = ptk.MeshReduction.check_part_deviation(part_deviation)
+        ptk.LodChain.check_goals(targets, unit, deviation, levels, part_deviation)
         keep = max(int(keep), 0)
         preserve = {"borders": preserve_borders, "hard_edges": preserve_hard_edges, "uv_borders": preserve_uv_borders}
         chosen: List[str] = []
@@ -910,7 +910,11 @@ class LodUtils(ptk.HelpMixin):
                     reason = f"fewer than {keep} levels under LOD0 to keep"
                 else:
                     reason = cls._unfit(lod0)
-                goals = cls._level_goals(lod0, levels, ratio, targets, unit, deviation) if reason is None else []
+                goals = (
+                    cls._level_goals(lod0, levels, ratio, targets, unit, deviation, part_deviation)
+                    if reason is None
+                    else []
+                )
                 if reason is None and not goals:
                     reason = "too few triangles for a lower level"
                 if reason is not None:
@@ -933,7 +937,6 @@ class LodUtils(ptk.HelpMixin):
                     note,
                     keep + 1,
                     above if isinstance(above, int) else None,
-                    part_deviation,
                 )
                 if kept and old:
                     cmds.delete(cmds.ls(old, long=True))
@@ -963,6 +966,7 @@ class LodUtils(ptk.HelpMixin):
         count: int = 1,
         *,
         deviation: Any = ptk.MeshReduction.SHAPE_LIMIT,
+        part_deviation: Any = None,
         note: Optional[Callable[[str], Any]] = None,
         **switches,
     ) -> List[str]:
@@ -978,12 +982,13 @@ class LodUtils(ptk.HelpMixin):
             count: How many levels to add.
             deviation: The max deviation the added levels are held to
                 (:meth:`generate`); of one per level, the last.
+            part_deviation: Their part deviation (:meth:`generate`); of
+                one per level, the last.
             note: Where each sentence goes that says a level is not what was
                 asked, or that fewer levels fit than were asked; the log
                 when ``None``.
             **switches: :meth:`rebuild`'s (``preserve_borders``,
-                ``preserve_hard_edges``, ``preserve_uv_borders``,
-                ``part_deviation``).
+                ``preserve_hard_edges``, ``preserve_uv_borders``).
 
         Returns:
             The group, by path, in a list; empty where LOD0 reduces to no
@@ -992,14 +997,16 @@ class LodUtils(ptk.HelpMixin):
         Raises:
             ValueError: *group* is no group of named levels, each present;
                 *count* is below 1 or past what a group holds; its last
-                level has too few triangles for another; or *deviation* is
-                out of range. Nothing is changed.
+                level has too few triangles for another; or *deviation* or
+                *part_deviation* is out of range. Nothing is changed.
         """
         path = (cmds.ls(group, long=True) or [None])[0]
         row = next((row for row in cls.groups([path]) if row["node"] == path), None) if path else None
         if row is None or row["form"] != "names" or None in row["nodes"]:
             raise ValueError(f"{group} is no LOD group of named levels, each present.")
-        goals = ptk.LodChain.goals_to_add(row["triangles"], count, deviation, name=row["base"], note=note)
+        goals = ptk.LodChain.goals_to_add(
+            row["triangles"], count, deviation, part_deviation=part_deviation, name=row["base"], note=note
+        )
         return cls.rebuild([path], note=note, **goals, **switches)
 
     @classmethod

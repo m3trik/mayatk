@@ -9,41 +9,8 @@ itself stays importable (and testable) without a running Maya.
 
 import math
 from typing import Optional, Tuple, Dict, Any, Callable
-from collections import namedtuple
 
 import pythontk as ptk
-
-# Each slot is: (attribute_name, output_plug)
-# Example: ("TEX_roughness_map", "outColorR")
-ShaderAttrSlot = Optional[Tuple[str, str]]
-
-_CORE_CHANNELS = (
-    "baseColor",  # Albedo/Diffuse/Base Color
-    "emission",  # Emissive/Glow
-    "specular",  # Specular/F0 -- the specular colour (tint) on the PBR surfaces
-    "roughness",  # Roughness/Gloss/Eccentricity
-    "metallic",  # Metalness/Metallic
-    "opacity",  # Opacity/Transparency
-    "normal",  # Normal/Bump
-    "ambientOcclusion",  # Ambient Occlusion
-)
-
-#: The OpenPBR lobe channels: pythontk's ``MapRegistry.LOBE_TYPE_CHANNELS`` (the
-#: shared vocabulary blendertk wires Principled from), less the core channel the
-#: specular tint shares. Derived, not listed, so a lobe pythontk adds is a field
-#: here with no edit. Only the physically-based surfaces declare them, so they
-#: default to None and the classic shaders need not spell them out.
-LOBE_CHANNELS = tuple(
-    channel
-    for channel in dict.fromkeys(ptk.MapRegistry.LOBE_TYPE_CHANNELS.values())
-    if channel not in _CORE_CHANNELS
-)
-
-ShaderAttrs = namedtuple(
-    "ShaderAttrs",
-    [*_CORE_CHANNELS, *LOBE_CHANNELS],
-    defaults=(None,) * len(LOBE_CHANNELS),
-)
 
 
 class _ShaderAttributeMapInternal(object):
@@ -163,7 +130,7 @@ class _ShaderAttributeMapInternal(object):
             pass
 
 
-class ShaderAttributeMap(_ShaderAttributeMapInternal):
+class ShaderAttributeMap(_ShaderAttributeMapInternal, ptk.MaShaders):
     """
     Central mapping of logical texture/material channels to per-shader attribute/plug pairs.
     Extend by adding new shader types or logical channels as needed.
@@ -188,230 +155,11 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
     # constant-1.0 (fully transparent, in its sense) failure.
     ALPHA_DERIVED_PLUGS = ("outAlpha", "outTransparency")
 
-    SHADER_ATTRS: Dict[str, ShaderAttrs] = {
-        # The classic shaders express the channel INVERTED, as ``transparency``
-        # (0 = opaque), so they read ``outTransparency`` -- the file node's own
-        # ``1 - alpha``, already a float3 to match the attribute. Declaring
-        # ``outColor`` here (as this did) wired the image's RGB into
-        # transparency: the alpha was ignored entirely and a white opacity map
-        # made the surface fully SEE-THROUGH rather than fully opaque.
-        #
-        # ``incandescence`` and ``normalCamera`` are lambert's own attributes,
-        # inherited by blinn, phong and phongE: each declares both (a ``None``
-        # here dropped a lambert's normal map on a retype).
-        "lambert": ShaderAttrs(
-            baseColor=("color", "outColor"),
-            emission=("incandescence", "outColor"),
-            specular=None,
-            roughness=None,
-            metallic=None,
-            opacity=("transparency", "outTransparency"),
-            normal=("normalCamera", "outColor"),
-            ambientOcclusion=None,
-        ),
-        "blinn": ShaderAttrs(
-            baseColor=("color", "outColor"),
-            emission=("incandescence", "outColor"),
-            specular=("specularColor", "outColor"),
-            roughness=("eccentricity", "outColorR"),  # expects .outColorR from file
-            metallic=None,
-            opacity=("transparency", "outTransparency"),
-            normal=("normalCamera", "outColor"),
-            ambientOcclusion=None,
-        ),
-        "phong": ShaderAttrs(
-            baseColor=("color", "outColor"),
-            emission=("incandescence", "outColor"),
-            specular=("specularColor", "outColor"),
-            roughness=("cosinePower", "outColorR"),
-            metallic=None,
-            opacity=("transparency", "outTransparency"),
-            normal=("normalCamera", "outColor"),
-            ambientOcclusion=None,
-        ),
-        # Phong E keeps its highlight in its own ``roughness`` (0..1, default
-        # 0.5) -- a width, as blinn's ``eccentricity`` is, so it reads as a
-        # roughness with no transform (``highlightSize`` and ``whiteness`` shape
-        # the highlight; no channel holds them). Undeclared, a textured phongE
-        # named no map: the materials record states the type, and a map it
-        # leaves out is CLEARED from the GLB and the materials Unity's import writes.
-        "phongE": ShaderAttrs(
-            baseColor=("color", "outColor"),
-            emission=("incandescence", "outColor"),
-            specular=("specularColor", "outColor"),
-            roughness=("roughness", "outColorR"),
-            metallic=None,
-            opacity=("transparency", "outTransparency"),
-            normal=("normalCamera", "outColor"),
-            ambientOcclusion=None,
-        ),
-        # The PBR trio reads its scalar maps off ``outColorR``, never the alpha:
-        # a gray map carries its value in every channel, and a PACKED one keeps
-        # the scalar in RGB and something else in A -- Unity's
-        # MetallicSmoothness puts smoothness there, so ``outAlpha`` turned a
-        # non-metal ~78% metal (a transferred table rendered at a third of its
-        # source's brightness). R is also the channel StingrayPBS samples.
-        #
-        # The lobes: Standard Surface (and Arnold's, which shares its names --
-        # probed on Maya 2025.3 + MtoA) carries every OpenPBR lobe but thin
-        # film's weight. ``subsurfaceRadius`` is OpenPBR's SCALAR radius, which
-        # is Standard Surface's ``subsurfaceScale``; its float3
-        # ``subsurfaceRadius`` is OpenPBR's ``subsurfaceRadiusScale``. Thin film
-        # stays undeclared: Standard Surface measures it in nanometers with no
-        # weight (thickness 0 is off), so OpenPBR's default 0.5 um film -- off
-        # only by its weight -- would arrive switched on.
-        "aiStandardSurface": ShaderAttrs(
-            baseColor=("baseColor", "outColor"),
-            emission=("emissionColor", "outColor"),
-            specular=("specularColor", "outColor"),
-            roughness=("specularRoughness", "outColorR"),
-            metallic=("metalness", "outColorR"),
-            opacity=("opacity", "outAlpha"),
-            normal=(
-                "normalCamera",
-                "outColor",
-            ),  # connect to aiNormalMap.outValue, not file.outColor
-            ambientOcclusion=None,
-            diffuseRoughness=("diffuseRoughness", "outColorR"),
-            specularWeight=("specular", "outColorR"),
-            anisotropy=("specularAnisotropy", "outColorR"),
-            transmission=("transmission", "outColorR"),
-            transmissionColor=("transmissionColor", "outColor"),
-            subsurface=("subsurface", "outColorR"),
-            subsurfaceColor=("subsurfaceColor", "outColor"),
-            subsurfaceRadius=("subsurfaceScale", "outColorR"),
-            coat=("coat", "outColorR"),
-            coatColor=("coatColor", "outColor"),
-            coatRoughness=("coatRoughness", "outColorR"),
-            coatNormal=("coatNormal", "outColor"),
-            sheen=("sheen", "outColorR"),
-            sheenColor=("sheenColor", "outColor"),
-            sheenRoughness=("sheenRoughness", "outColorR"),
-        ),
-        "standardSurface": ShaderAttrs(
-            baseColor=("baseColor", "outColor"),
-            emission=("emissionColor", "outColor"),
-            specular=("specularColor", "outColor"),
-            roughness=("specularRoughness", "outColorR"),
-            metallic=("metalness", "outColorR"),
-            opacity=("opacity", "outAlpha"),
-            normal=("normalCamera", "outColor"),
-            ambientOcclusion=None,
-            diffuseRoughness=("diffuseRoughness", "outColorR"),
-            specularWeight=("specular", "outColorR"),
-            anisotropy=("specularAnisotropy", "outColorR"),
-            transmission=("transmission", "outColorR"),
-            transmissionColor=("transmissionColor", "outColor"),
-            subsurface=("subsurface", "outColorR"),
-            subsurfaceColor=("subsurfaceColor", "outColor"),
-            subsurfaceRadius=("subsurfaceScale", "outColorR"),
-            coat=("coat", "outColorR"),
-            coatColor=("coatColor", "outColor"),
-            coatRoughness=("coatRoughness", "outColorR"),
-            coatNormal=("coatNormal", "outColor"),
-            sheen=("sheen", "outColorR"),
-            sheenColor=("sheenColor", "outColor"),
-            sheenRoughness=("sheenRoughness", "outColorR"),
-        ),
-        "StingrayPBS": ShaderAttrs(
-            baseColor=("TEX_color_map", "outColor"),
-            emission=("TEX_emissive_map", "outColor"),
-            specular=None,
-            # ``outColor`` (compound), NOT ``outColorR``: a ShaderFX ``TEX_*``
-            # slot only binds a texture sampler when its COMPOUND plug is
-            # driven by the file node. A scalar source can only be wired per
-            # child (``TEX_metallic_mapX/Y/Z``), and VP2 then samples NOTHING
-            # -- probed with ``ogsRender`` on Maya 2025: a per-child wired
-            # colour map renders identically to no map. Grayscale roughness /
-            # metallic maps carry the value in every channel, so the compound
-            # connection reads the same data (and is what GameShader and
-            # Painter-exported scenes wire). A per-child restore is the bug
-            # that made transferred Stingray materials lose their metallic.
-            roughness=("TEX_roughness_map", "outColor"),
-            metallic=("TEX_metallic_map", "outColor"),
-            # NOT "TEX_opacity_map" -- verified live against Maya 2025: neither
-            # ShaderFX graph exposes that attribute. Standard_Transparent.sfx
-            # carries a SCALAR "opacity" (plus the "use_opacity_map" toggle);
-            # Standard.sfx has no opacity slot at all, which get_attr callers
-            # handle as a missing attribute.
-            opacity=("opacity", "outAlpha"),
-            normal=("TEX_normal_map", "outColor"),
-            ambientOcclusion=("TEX_ao_map", "outColor"),
-        ),
-        # Every OpenPBR lobe, named as the spec names it (probed on Maya
-        # 2025.3). ``geometryOpacity`` is a scalar there, not a colour.
-        "openPBRSurface": ShaderAttrs(
-            baseColor=("baseColor", "outColor"),
-            emission=("emissionColor", "outColor"),
-            specular=("specularColor", "outColor"),
-            roughness=("specularRoughness", "outColorR"),
-            metallic=("baseMetalness", "outColorR"),
-            opacity=("geometryOpacity", "outAlpha"),
-            normal=("geometryNormal", "outColor"),
-            ambientOcclusion=None,
-            diffuseRoughness=("baseDiffuseRoughness", "outColorR"),
-            specularWeight=("specularWeight", "outColorR"),
-            anisotropy=("specularRoughnessAnisotropy", "outColorR"),
-            transmission=("transmissionWeight", "outColorR"),
-            transmissionColor=("transmissionColor", "outColor"),
-            subsurface=("subsurfaceWeight", "outColorR"),
-            subsurfaceColor=("subsurfaceColor", "outColor"),
-            subsurfaceRadius=("subsurfaceRadius", "outColorR"),
-            coat=("coatWeight", "outColorR"),
-            coatColor=("coatColor", "outColor"),
-            coatRoughness=("coatRoughness", "outColorR"),
-            coatNormal=("geometryCoatNormal", "outColor"),
-            sheen=("fuzzWeight", "outColorR"),
-            sheenColor=("fuzzColor", "outColor"),
-            sheenRoughness=("fuzzRoughness", "outColorR"),
-            thinFilm=("thinFilmWeight", "outColorR"),
-            thinFilmThickness=("thinFilmThickness", "outColorR"),
-        ),
-        # Maya's unlit model: the colour IS what shows, and transparency is
-        # the inverted channel, as on the classic shaders. Declared so a
-        # texture on it is a base colour to the manifest and the materials
-        # record (which states it unlit -- ``MaterialRecords``).
-        "surfaceShader": ShaderAttrs(
-            baseColor=("outColor", "outColor"),
-            emission=None,
-            specular=None,
-            roughness=None,
-            metallic=None,
-            opacity=("outTransparency", "outTransparency"),
-            normal=None,
-            ambientOcclusion=None,
-        ),
-        # UsdPreviewSurface (mayaUsd's node, what Maya's USD import builds): a
-        # metallic-roughness surface, wired as mayaUsd's import wires it
-        # (probed 2026-12-09): a scalar map off one component, the opacity off
-        # the alpha, the normal off the image's color (TANGENT_NORMAL_INPUTS).
-        # ``specularColor`` is no tint: it is the F0 of its specular workflow
-        # alone (black by default), so it is left undeclared.
-        "usdPreviewSurface": ShaderAttrs(
-            baseColor=("diffuseColor", "outColor"),
-            emission=("emissiveColor", "outColor"),
-            specular=None,
-            roughness=("roughness", "outColorR"),
-            metallic=("metallic", "outColorR"),
-            opacity=("opacity", "outAlpha"),
-            normal=("normal", "outColor"),
-            ambientOcclusion=("occlusion", "outColorR"),
-            coat=("clearcoat", "outColorR"),
-            coatRoughness=("clearcoatRoughness", "outColorR"),
-        ),
-    }
-
     #: ``{(shader type, attribute)}``: a normal input that takes the
     #: tangent-space normal itself, -1..1, never a ``bump2d``'s: the image's
     #: color through the file node's gain 2 and offset -1 (UsdUVTexture's
     #: scale and bias, as mayaUsd's import sets them).
     TANGENT_NORMAL_INPUTS = frozenset({("usdPreviewSurface", "normal")})
-
-    #: Channels whose input is a VECTOR (a tangent-space normal), never a
-    #: value: an undriven one means the surface's own normal, and its literal
-    #: (``normalCamera`` reads (1, 1, 1), ``geometryCoatNormal`` (0, 0, 0)) is
-    #: no tangent-space value. See :meth:`constant_attr`.
-    VECTOR_CHANNELS = ("normal", "coatNormal")
 
     #: ``(shader type, logical channel) -> (map type, gain)``: a map TYPE whose
     #: texels are authored on a different scale from the slot. A
@@ -603,61 +351,6 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
                 names.append(alternate)
         return tuple(dict.fromkeys(names))
 
-    @classmethod
-    def logical_channels(cls) -> Tuple[str, ...]:
-        """Returns the logical channel names as a tuple."""
-        return ShaderAttrs._fields
-
-    @classmethod
-    def get_attr(cls, shader_type: str, logical: str) -> Optional[Tuple[str, str]]:
-        """Return (attribute, plug) tuple for shader type and logical channel, or None."""
-        attrs = cls.SHADER_ATTRS.get(shader_type)
-        if attrs is None or logical not in cls.logical_channels():
-            return None
-        return getattr(attrs, logical)
-
-    # Per shader type, the attribute holding a channel's value when no map is
-    # wired, where that is NOT the slot itself. StingrayPBS keeps its uniforms
-    # apart from its ``TEX_*`` samplers, and a sampler's own literal is no value
-    # at all: an undriven ``TEX_color_map`` reads (0, 0, 0).
-    CONSTANT_ATTRS: Dict[str, Dict[str, str]] = {
-        "StingrayPBS": {
-            "baseColor": "base_color",
-            "emission": "emissive",
-            "roughness": "roughness",
-            "metallic": "metallic",
-            "opacity": "opacity",
-        },
-    }
-
-    @classmethod
-    def constant_attr(cls, shader_type: str, logical: str) -> Optional[str]:
-        """The attribute holding *logical*'s value on an unmapped *shader_type*.
-
-        :attr:`CONSTANT_ATTRS` where the type keeps it apart, else the declared
-        slot. None where no attribute holds a VALUE: a ShaderFX ``TEX_*``
-        sampler with no uniform (``TEX_ao_map``, ``TEX_normal_map``), and the
-        :attr:`VECTOR_CHANNELS` everywhere -- an undriven normal input means the
-        surface's own normal, and its literal (standardSurface's
-        ``normalCamera`` is (1, 1, 1)) is not a tangent-space value.
-
-        Parameters:
-            shader_type (str): Maya node type.
-            logical (str): Logical channel name.
-
-        Returns:
-            str | None: The attribute name.
-        """
-        if logical in cls.VECTOR_CHANNELS:
-            return None
-        attr = cls.CONSTANT_ATTRS.get(shader_type, {}).get(logical)
-        if attr:
-            return attr
-        slot = cls.get_attr(shader_type, logical)
-        if not slot or slot[0].startswith("TEX_"):
-            return None
-        return slot[0]
-
     #: ``(shader type, logical channel) -> f(component)`` for a literal that is
     #: not in the channel's own units. phong's roughness slot is
     #: ``cosinePower``, a Blinn-Phong EXPONENT (default 20): read raw, a phong
@@ -667,30 +360,6 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
     #: ``_roughness_to_cosine_power``, so a roughness survives a phong round trip.
     CONSTANT_TRANSFORMS: Dict[Tuple[str, str], Callable[[float], float]] = {
         ("phong", "roughness"): lambda power: math.sqrt(2.0 / (max(power, 0.0) + 2.0)),
-    }
-
-    # Shaders that scale emission by a SEPARATE scalar, measured on Maya
-    # 2025 + MtoA -- ``{node_type: attribute}``. The scalar times its
-    # :attr:`VALUE_SCALES` scale is the emission weight (OpenPBR's luminance,
-    # in nits, x 0.001).
-    #
-    # This is an explicit table rather than a list of candidate attribute names
-    # tried against every shader, which is what it replaced. Of the three names
-    # guessed there, ``emissionWeight`` and ``emissive_intensity`` matched
-    # nothing at all, and guessing is actively unsafe: a graph-built shader
-    # (StingrayPBS attributes are graph-dependent) can expose a same-named
-    # attribute with different semantics and a 0 default, which would silently
-    # drop a material that had been previewing correctly.
-    EMISSION_WEIGHT_ATTRS: Dict[str, str] = {
-        "aiStandardSurface": "emission",
-        "standardSurface": "emission",
-        "openPBRSurface": "emissionLuminance",
-        # Autodesk's Stingray PBS graph multiplies its emissive by this uniform
-        # (default 0 -- see `open_emission_gate`). Unread, a dimmed fixture
-        # shipped at full glow: moody-room ceiling panels lit WebXR at 1.0
-        # where the scene asked for less (2026-10-16). A graph without the
-        # uniform reads ungated, as before.
-        "StingrayPBS": "emissive_intensity",
     }
 
     @classmethod
@@ -782,18 +451,6 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
             f"{shader}.{attr}", 1.0 / cls.emission_weight_scale(shader_type)
         )
 
-    #: Shaders whose base colour is scaled by a SEPARATE weight --
-    #: ``{node_type: attribute}``: the diffuse albedo is weight x colour.
-    #: Maya's FBX exporter folds the legacy models' ``diffuse`` weight into
-    #: their colour and maps these not at all, so a reader of the colour
-    #: alone ran ``1 / weight`` too bright wherever an artist lowered it (the
-    #: three default to 1.0, over a 0.8 colour).
-    BASE_WEIGHT_ATTRS: Dict[str, str] = {
-        "aiStandardSurface": "base",
-        "standardSurface": "base",
-        "openPBRSurface": "baseWeight",
-    }
-
     @classmethod
     def base_weight(cls, shader: str, shader_type: Optional[str] = None) -> float:
         """The shader's base-colour weight, or 1.0 when it has none.
@@ -827,84 +484,11 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
         except (RuntimeError, ValueError, TypeError):
             return 1.0
 
-    #: The shader types a reading states the values of, in the ``pbr``
-    #: family's vocabulary (``ptk.MaterialFamilies.VALUE_CHANNELS``): the
-    #: surface shaders, and a StingrayPBS by its graph's uniforms. A Lambert,
-    #: a Phong or a Blinn is FBX's own model, whose values the carrier holds
-    #: as they are; the unlit model holds none of the family's.
-    VALUE_TYPES = (
-        "standardSurface",
-        "aiStandardSurface",
-        "openPBRSurface",
-        "StingrayPBS",
-        "usdPreviewSurface",
-    )
-
-    #: ``{shader type: {attribute: value}}`` for the values no channel's slot
-    #: and no weight table holds: the indices of refraction. A
-    #: UsdPreviewSurface's one ``ior`` is its specular's (its coat's is 1.5).
-    INDEX_ATTRS: Dict[str, Dict[str, str]] = {
-        **{
-            shader_type: {"specularIOR": "specular_ior", "coatIOR": "coat_ior"}
-            for shader_type in ("standardSurface", "aiStandardSurface", "openPBRSurface")
-        },
-        "usdPreviewSurface": {"ior": "specular_ior"},
-    }
-
     #: ``{shader type: attribute}``: what makes a shader's opacity a cutout.
     #: Above 0 it is the cutoff -- a pixel whose opacity is below it is cut, any
     #: other opaque, as glTF's MASK cuts -- and 0 leaves the opacity a blend
     #: (UsdPreviewSurface's ``opacityThreshold``).
     OPACITY_THRESHOLD_ATTRS: Dict[str, str] = {"usdPreviewSurface": "opacityThreshold"}
-
-    #: ``{shader type: {value: scale}}``: a value the shader keeps in another
-    #: unit than the family's, by what its number is multiplied by to state
-    #: it. OpenPBR's emission luminance is in nits, and Arnold renders 1000 of
-    #: them as a Standard Surface's emission weight of 1 (measured 2026-12-03,
-    #: mtoa 5.4.5, a white emitter baked to a texture: 0.979 at luminance 1000
-    #: and at weight 1, 0.00098 at luminance 1; linear between). MaterialX's
-    #: OpenPBR declares the luminance in nits, 1000 its soft maximum, and its
-    #: translation to Standard Surface copies the number as it is, which
-    #: Arnold does not render alike; what the artist sees is what crosses.
-    VALUE_SCALES: Dict[str, Dict[str, float]] = {"openPBRSurface": {"emission_weight": 0.001}}
-
-    @classmethod
-    def value_attrs(cls, shader_type: str) -> Dict[str, str]:
-        """The attribute of a *shader_type* that holds each value a hand-off
-        carries: ``{attribute: value}``, the value by its name in the ``pbr``
-        family (``ptk.MaterialFamilies.VALUE_CHANNELS``).
-
-        Nothing here is named twice: a value with a channel is on that
-        channel's :meth:`constant_attr`, the weights on
-        :attr:`BASE_WEIGHT_ATTRS` and :attr:`EMISSION_WEIGHT_ATTRS`, and the
-        indices on :attr:`INDEX_ATTRS`. Each is the number as the attribute
-        holds it, which is OpenPBR's (MaterialX's own translation between
-        Standard Surface and OpenPBR copies each of them across), but one a
-        shader keeps in another unit, which :attr:`VALUE_SCALES` states: an
-        OpenPBR surface's emission luminance (a delivery reads it through
-        the same scale, :meth:`emission_weight`).
-
-        Parameters:
-            shader_type (str): Maya node type.
-
-        Returns:
-            dict: Empty for a type outside :attr:`VALUE_TYPES`.
-        """
-        if shader_type not in cls.VALUE_TYPES:
-            return {}
-        held: Dict[str, str] = {}
-        for value, channel in ptk.MaterialFamilies.VALUE_CHANNELS["pbr"].items():
-            attr = cls.constant_attr(shader_type, channel) if channel else None
-            if attr:
-                held[attr] = value
-        base = cls.BASE_WEIGHT_ATTRS.get(shader_type)
-        if base:
-            held[base] = "base_weight"
-        emission = cls.EMISSION_WEIGHT_ATTRS.get(shader_type)
-        if emission:
-            held[emission] = "emission_weight"
-        held.update(cls.INDEX_ATTRS.get(shader_type, {}))
-        return held
 
     @classmethod
     def read_constant(
@@ -1084,26 +668,6 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
         cls._enable_map_toggle(shader, attr)
         return True
 
-    # Fallback slots for a logical channel when the DECLARED one is absent from
-    # the live node. StingrayPBS: its attributes come from the loaded ShaderFX
-    # graph, so one node type has three different opacity answers --
-    # `Standard_Transparent.sfx` the scalar `opacity` declared above,
-    # `Standard_Masked.sfx` a float3 `TEX_mask_map` (alpha cutout), and
-    # `Standard.sfx` neither. Declaring only the first silently dropped the
-    # channel on every masked material.
-    # ``outColor``, the COMPOUND plug: a ShaderFX sampler binds only through
-    # it. The scalar ``outAlpha`` this used to declare can only land per child
-    # (``TEX_mask_mapX/Y/Z``), and VP2 then reads an UNBOUND sampler -- 0 --
-    # and discards every fragment. The masked graph reads the RED channel of
-    # the bound texture (a grayscale opacity map carries its value there).
-    # openPBRSurface: the spec's ``geometryNormal`` is what a newer Maya may
-    # expose; Maya 2025's node has the classic ``normalCamera`` instead (probed
-    # -- GameShader tries both), so the declaration alone dropped every normal.
-    SLOT_ALTERNATES: Dict[Tuple[str, str], Tuple[Tuple[str, str], ...]] = {
-        ("StingrayPBS", "opacity"): (("TEX_mask_map", "outColor"),),
-        ("openPBRSurface", "normal"): (("normalCamera", "outColor"),),
-    }
-
     # Slots that are shader UNIFORMS, never samplers. A texture connected to
     # ``Standard_Transparent.sfx``'s ``opacity`` evaluates to ONE value (the DG
     # samples the file node once), never per pixel -- and the graph's
@@ -1125,21 +689,10 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
     # cutout connected, and every fragment kept.
     _TOGGLE_OVERRIDES = {"TEX_mask_map": ("use_opacity_map", 0)}
 
-    #: A channel a shader samples off ANOTHER slot's image, by a selector and
-    #: with no plug of its own: ``{(shader type, channel): (the selector, the
-    #: value that selects it, the slot whose image is read, the output read)}``.
-    #: Both ShaderFX opacity graphs read the color map's alpha while
-    #: ``use_opacity_map`` is 1, and pass their own opacity slots by (above).
-    #: The one statement of it: a reader's table states the channel by this
-    #: row (``MatManifest.NODE_TABLE``) and :meth:`select_color_alpha` sets it.
-    SELECTED_SOURCES: Dict[Tuple[str, str], Tuple[str, int, str, str]] = {
-        ("StingrayPBS", "opacity"): ("use_opacity_map", 1, "TEX_color_map", "a"),
-    }
-
     @classmethod
     def resolve_live_slot(
         cls, shader: str, logical: str, shader_type: Optional[str] = None
-    ) -> ShaderAttrSlot:
+    ) -> Optional[Tuple[str, str]]:
         """The ``(attribute, plug)`` for *logical* that this NODE actually has.
 
         :meth:`get_attr` answers per shader TYPE, which is enough for every
@@ -1316,8 +869,8 @@ class ShaderAttributeMap(_ShaderAttributeMapInternal):
             return False
 
     @classmethod
-    def add_shader_type(cls, shader_type: str, attrs: ShaderAttrs) -> None:
-        """Add a new shader type mapping."""
+    def add_shader_type(cls, shader_type: str, attrs: Tuple) -> None:
+        """Add a new shader type mapping (an :attr:`Attrs`)."""
         cls.SHADER_ATTRS[shader_type] = attrs
 
     @classmethod

@@ -138,7 +138,7 @@ class TestAudioCacheLocation(MayaTkTestCase):
             os.path.normcase(os.path.join(self.tmp, "cache", "audio")),
         )
         cached = self._wav_at(cache, "clip_0123abcd.wav")
-        frames, resolved = AudioUtils._read_duration_frames(source, 24.0)
+        frames, resolved = AudioUtils.audio_duration_frames(source, 24.0)
         self.assertAlmostEqual(frames, 12.0, places=1)
         self.assertEqual(os.path.normcase(resolved), os.path.normcase(cached))
 
@@ -151,7 +151,7 @@ class TestAudioCacheLocation(MayaTkTestCase):
         for legacy in ("_maya_audio_cache", "_audio_cache"):
             folder = os.path.join(self.sound, legacy)
             cached = self._wav_at(folder, "old.wav")
-            frames, resolved = AudioUtils._read_duration_frames(source, 24.0)
+            frames, resolved = AudioUtils.audio_duration_frames(source, 24.0)
             self.assertAlmostEqual(frames, 12.0, places=1, msg=legacy)
             self.assertEqual(
                 os.path.normcase(resolved), os.path.normcase(cached), legacy

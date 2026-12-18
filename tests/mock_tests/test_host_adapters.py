@@ -46,6 +46,10 @@ ADAPTERS = (
     ("EmissiveGroupsHost", _adapter("mayatk.mat_utils.emissive_groups", "MayaEmissiveGroups")),
     ("CollectHost", _adapter("mayatk.mat_utils.texture_path_editor", "TexturePathEditor")),
     (
+        "ForeignSceneHost",  # BlenderSceneImport.SCENE_HOST
+        _adapter("mayatk.env_utils.blender_bridge._scene_import", "_SceneHost"),
+    ),
+    (
         "TransferHost",
         _adapter("mayatk.uv_utils.texture_combine._transfer_host", "MayaTransferHost"),
     ),

@@ -828,8 +828,6 @@ class SceneExporter(ptk.SceneExporterBase):
                     stage_dir, os.path.basename(self.export_path)
                 )
 
-                # Use cmds.file for export to avoid object-wrapper overhead
-                # cmds.exportSelected wraps cmds.file(..., exportSelected=True)
                 # Written from the workspace root when the FBX settings embed
                 # media (the plugin locates textures against the process CWD,
                 # never the workspace) — set_workspace already aligns the CWD
@@ -857,12 +855,10 @@ class SceneExporter(ptk.SceneExporterBase):
                             shipped, write_plan, logger=self.logger
                         ),
                     ):
-                        cmds.file(
-                            fbx_write_path,
-                            force=True,
-                            options="v=0;",
-                            type=file_format,
-                            exportSelected=True,
+                        # Its history and channels stated, not the session's
+                        # last selection export's (CoreUtils.SELECTION_CONTENT).
+                        CoreUtils.export_selected(
+                            fbx_write_path, file_format, options="v=0;"
                         )
                     FbxUtils.finish_write(fbx_write_path, logger=self.logger)
                     if drop_rig_apparatus:

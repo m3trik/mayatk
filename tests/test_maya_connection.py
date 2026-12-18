@@ -386,6 +386,30 @@ class TestMayaConnectionMocked(unittest.TestCase):
             # Verify connect called twice (fail -> launch -> succeed)
             self.assertEqual(mock_connect_port.call_count, 2)
 
+    def test_an_existing_session_is_joined_only_on_connect(self):
+        """The prompt a person's open Maya gets: the button names what it does,
+        and Enter, Esc or a closed window keep the session to themselves."""
+        from uitk import MessageBox
+
+        for answer, joined in (("Connect", True), ("Cancel", False), (None, False)):
+            asked = {}
+
+            def answered(box):
+                asked["buttons"] = [b.text() for b in box.buttons()]
+                asked["default"] = box.defaultButton().text()
+                asked["text"] = box.text()
+                return answer
+
+            with (
+                self.subTest(answer=answer),
+                patch.object(MessageBox, "exec_", new=answered),
+                patch("builtins.input", side_effect=AssertionError("console")),
+            ):
+                self.assertIs(MayaConnection._confirm_existing_session(7002), joined)
+                self.assertCountEqual(asked["buttons"], ["Connect", "Cancel"])
+                self.assertEqual(asked["default"], "Cancel")
+                self.assertIn("7002", asked["text"])
+
     def test_connect_force_new_instance_never_probes_to_attach(self):
         """force_new_instance=True must not try to connect before launching.
 

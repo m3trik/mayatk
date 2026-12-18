@@ -615,38 +615,56 @@ class TestCycleBackground(MayaTkTestCase):
     """m_cycle_background walks BACKGROUND_CYCLE and resolves whatever is on screen
     back onto it.
 
-    The background color and gradient pref are application state, not scene state, so
+    The background colors and gradient pref are application state, not scene state, so
     they survive ``file(new=True)`` — tearDown puts the session back where it started.
     GUI-only: ``displayRGBColor``/``displayPref`` are unavailable under mayapy/batch.
     """
 
+    COLOR_KEYS = ("background", "backgroundTop", "backgroundBottom")
+    BLUE = DisplayMacros.BACKGROUND_CYCLE[0][1]  # Maya's factory gradient (top, bottom)
+
     def setUp(self):
         super().setUp()
         self._gradient = cmds.displayPref(query=True, displayGradient=True)
-        self._background = cmds.displayRGBColor("background", query=True)
+        self._colors = {k: cmds.displayRGBColor(k, query=True) for k in self.COLOR_KEYS}
 
     def tearDown(self):
         try:
-            cmds.displayRGBColor("background", *self._background[:3])
+            for key, rgb in self._colors.items():
+                cmds.displayRGBColor(key, *rgb[:3])
             cmds.displayPref(displayGradient=self._gradient)
         except Exception:
             pass
         super().tearDown()
 
+    @staticmethod
+    def _show_gradient(top, bottom):
+        cmds.displayRGBColor("backgroundTop", *top)
+        cmds.displayRGBColor("backgroundBottom", *bottom)
+        cmds.displayPref(displayGradient=True)
+
+    @staticmethod
+    def _shown_gradient():
+        return tuple(
+            tuple(round(v, 3) for v in cmds.displayRGBColor(k, query=True)[:3])
+            for k in ("backgroundTop", "backgroundBottom")
+        )
+
     def _labels_for_a_full_lap(self):
         cycle = DisplayMacros.BACKGROUND_CYCLE
-        cmds.displayPref(displayGradient=True)  # start on step 0
+        self._show_gradient(*self.BLUE)  # start on step 0
         return [Macros.m_cycle_background() for _ in cycle]
 
     def test_cycle_table_is_blendertks_step_for_step(self):
-        """blendertk's ``DisplayMacros.BACKGROUND_CYCLE`` mirrors this table (only step
-        0's label differs — Blender shows the theme background where Maya shows its
-        gradient). Pinned on both sides so a change to one shows up as a failing parity
-        test rather than the two DCCs quietly drifting apart."""
+        """blendertk's ``DisplayMacros.BACKGROUND_CYCLE`` mirrors this table step for
+        step (only step 0 differs: Blender shows the user's theme background where Maya
+        shows its factory gradient). Pinned on both sides so a change to one shows up
+        as a failing parity test rather than the two DCCs quietly drifting apart."""
         self.assertEqual(
             DisplayMacros.BACKGROUND_CYCLE,
             (
-                ("Gradient", None),
+                ("Gradient", ((0.535, 0.617, 0.702), (0.052, 0.052, 0.052))),
+                ("Gray Gradient", ((0.618, 0.618, 0.618), (0.052, 0.052, 0.052))),
                 ("Black", (0.0, 0.0, 0.0)),
                 ("Dark Gray", (0.36, 0.36, 0.36)),
                 ("Mid Gray", (0.5, 0.5, 0.5)),
@@ -654,6 +672,15 @@ class TestCycleBackground(MayaTkTestCase):
                 ("White", (1.0, 1.0, 1.0)),
             ),
         )
+
+    def test_gray_gradient_is_the_blue_one_without_its_hue(self):
+        (blue_top, blue_bottom), (gray_top, gray_bottom) = (
+            DisplayMacros.BACKGROUND_CYCLE[0][1],
+            DisplayMacros.BACKGROUND_CYCLE[1][1],
+        )
+        self.assertEqual(len(set(gray_top)), 1, "the gray top is neutral")
+        self.assertAlmostEqual(gray_top[0], sum(blue_top) / 3.0, places=3)
+        self.assertEqual(gray_bottom, blue_bottom)
 
     @skipIfBatch()
     def test_a_full_lap_visits_every_step_and_returns_to_the_start(self):
@@ -664,6 +691,28 @@ class TestCycleBackground(MayaTkTestCase):
             cmds.displayPref(query=True, displayGradient=True),
             "the lap must land back on the gradient it started from",
         )
+        self.assertEqual(
+            self._shown_gradient(),
+            self.BLUE,
+            "the lap passed through the gray gradient; the blue one must come back",
+        )
+
+    @skipIfBatch()
+    def test_gray_gradient_writes_its_colors_and_turns_the_gradient_on(self):
+        self._show_gradient(*self.BLUE)
+        self.assertEqual(Macros.m_cycle_background(), "Gray Gradient")
+        self.assertTrue(cmds.displayPref(query=True, displayGradient=True))
+        self.assertEqual(self._shown_gradient(), DisplayMacros.BACKGROUND_CYCLE[1][1])
+        self.assertEqual(cmds.optionVar(query="displayViewportGradient"), 1)
+
+    @skipIfBatch()
+    def test_a_gradient_resolves_by_its_colors(self):
+        # Gray gradient on screen (Maya's own Alt+B can turn it back on) -> next is Black.
+        self._show_gradient(*DisplayMacros.BACKGROUND_CYCLE[1][1])
+        self.assertEqual(Macros.m_cycle_background(), "Black")
+        # A hand-tuned blue gradient is still the blue step -> next is the gray one.
+        self._show_gradient((0.5, 0.6, 0.72), (0.06, 0.06, 0.06))
+        self.assertEqual(Macros.m_cycle_background(), "Gray Gradient")
 
     @skipIfBatch()
     def test_extends_mayas_own_cycle_rather_than_replacing_it(self):
@@ -675,8 +724,8 @@ class TestCycleBackground(MayaTkTestCase):
 
     @skipIfBatch()
     def test_solid_color_turns_the_gradient_off(self):
-        cmds.displayPref(displayGradient=True)
-        Macros.m_cycle_background()  # -> Black
+        self._show_gradient(*DisplayMacros.BACKGROUND_CYCLE[1][1])
+        Macros.m_cycle_background()  # Gray Gradient -> Black
         self.assertFalse(cmds.displayPref(query=True, displayGradient=True))
         self.assertEqual(
             cmds.optionVar(query="displayViewportGradient"),
@@ -696,9 +745,15 @@ class TestCycleBackground(MayaTkTestCase):
     def test_gradient_wins_over_the_stored_color(self):
         # The solid color stays stored under the gradient, so the color query alone
         # would report the wrong step.
-        cmds.displayRGBColor("background", 0.0, 0.0, 0.0)
-        cmds.displayPref(displayGradient=True)
-        self.assertEqual(Macros.m_cycle_background(), "Black")
+        cmds.displayRGBColor("background", 0.0, 0.0, 0.0)  # Black, were it shown
+        self._show_gradient(*self.BLUE)
+        self.assertEqual(Macros.m_cycle_background(), "Gray Gradient")
+
+    def test_batch_mode_is_a_no_op(self):
+        # Under mayapy the display commands answer None rather than raising.
+        if not cmds.about(batch=True):
+            self.skipTest("batch-only")
+        self.assertEqual(Macros.m_cycle_background(), "")
 
 
 class TestMacroDiscovery(QuickTestCase):
