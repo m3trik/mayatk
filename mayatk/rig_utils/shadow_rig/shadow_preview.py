@@ -20,9 +20,10 @@ when it needs the shader, so it carries no mirror.
 shading-group *membership*: the real ``standardSurface`` network stays intact
 and connected, so every accessor that walks it (the silhouette's file node,
 the opacity chain, the rebuild's shader sniff) keeps resolving through the
-stored snapshot. Nothing about it is exported -- the ``"shadow"`` export
-preparer detaches every preview before an FBX is written and republishes the
-metadata afterwards -- and a scene reopened with a preview on rebinds the
+stored snapshot. Nothing about it is exported -- the ``"shadow_preview"``
+export stager gives every plane its own material for the write and the same
+preview back after it, whichever session turned it on: that a plane wears one
+is read off the scene -- and a scene reopened with a preview on rebinds the
 effect from its file in the scene project's ``cache/preview`` folder
 (:meth:`ShadowPreview.preview_dir`), where the 16-bit texture lives too:
 viewport-only files never sit in the texture folder beside the maps.
@@ -44,7 +45,7 @@ import json
 import math
 import os
 import re
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 try:
     import maya.cmds as cmds
@@ -54,6 +55,7 @@ import pythontk as ptk
 
 from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.core_utils.plugins._plugins import Plugins
+from mayatk.core_utils.units import Units
 from mayatk.mat_utils._mat_utils import MatUtils
 
 __all__ = ["ShadowPreview"]
@@ -385,8 +387,9 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
 
     #: Message attr on the plane that owns the preview shader node.
     SHADER_ATTR = "horizonPreviewShader"
-    #: JSON snapshot of the plane's real shading assignment while a preview
-    #: stands in for it (``MatUtils.get_shading_assignments``).
+    #: On that node, the JSON snapshot of the shading assignment it stands in
+    #: for (``MatUtils.get_shading_assignments``): on the plane, where a scene
+    #: saved before 2026-12-24 holds it, an FBX ships it as a property.
     RESTORE_ATTR = "horizonPreviewRestore"
     #: Name infix of every node a preview builds: ``<plane>_hzpv_<role>``.
     INFIX = "_hzpv_"
@@ -399,7 +402,7 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
     NODE_TYPES = (
         "file",
         "place2dTexture",
-        "decomposeMatrix",
+        "decomposeMatrix",  # in a scene saved with a preview made before 2026-12-29
         "vectorProduct",
         "plusMinusAverage",
         "shadingEngine",
@@ -445,26 +448,63 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
     @classmethod
     def attached_planes(cls) -> List[str]:
         """Every plane in the scene wearing a preview."""
-        return sorted(
-            {
-                p.split(".")[0]
-                for p in cmds.ls(f"*.{cls.SHADER_ATTR}", recursive=True) or []
-                if cls.is_attached(p.split(".")[0])
-            }
-        )
+        return [plane for plane in cls._marked_planes() if cls.is_attached(plane)]
+
+    @classmethod
+    def _marked_planes(cls) -> List[str]:
+        """Every plane with a preview's link, connected or not. A preview's nodes
+        are looked for first, by name: a wildcard over attributes reads every
+        node (0.3 s for 20,000), at each export and each scene opened."""
+        if not cmds.ls(f"*{cls.INFIX}*", recursive=True):
+            return []
+        plugs = cmds.ls(f"*.{cls.SHADER_ATTR}", recursive=True) or []
+        return sorted({plug.split(".")[0] for plug in plugs})
+
+    @classmethod
+    def _copies(cls, fx: Optional[str] = None) -> Iterator[Tuple[str, str]]:
+        """``(plane, shader)`` of each plane that wears a preview (*fx*'s, or
+        any) it is not linked to: Maya's Duplicate takes the shading group
+        along and not the link."""
+        for plane in cls._marked_planes():
+            if cls.is_attached(plane):
+                continue
+            for shader in cls._worn_shaders(plane):
+                if fx in (None, shader) and cmds.attributeQuery(
+                    cls.RESTORE_ATTR, node=shader, exists=True
+                ):
+                    yield plane, shader
+                    break
 
     @classmethod
     def restore_snapshot(cls, plane) -> Dict[str, Optional[List[int]]]:
-        """The real shading assignment a preview stands in for (``{}`` when
-        none is attached). What the rig's accessors read while the plane's
-        live membership is the preview's."""
-        if not cmds.attributeQuery(cls.RESTORE_ATTR, node=plane, exists=True):
-            return {}
-        raw = cmds.getAttr(f"{plane}.{cls.RESTORE_ATTR}") or ""
-        try:
-            return json.loads(raw) if raw else {}
-        except ValueError:
-            return {}
+        """The real shading assignment the preview *plane* wears stands in for
+        (``{}`` when it wears none: a material assigned over a preview is the
+        plane's own). What the rig's accessors read while the plane's live
+        membership is the preview's, under the names a reference or an import
+        gave the shading groups."""
+        for node in (*cls._worn_shaders(plane), plane):
+            if not cmds.attributeQuery(cls.RESTORE_ATTR, node=node, exists=True):
+                continue
+            raw = cmds.getAttr(f"{node}.{cls.RESTORE_ATTR}") or ""
+            try:
+                snapshot = json.loads(raw) if raw else {}
+            except ValueError:
+                return {}
+            space = CoreUtils.leaf_name(node).rpartition(":")[0]
+            named = {group: f"{space}:{group}" if space else group for group in snapshot}
+            return {
+                named[group] if cmds.objExists(named[group]) else group: faces
+                for group, faces in snapshot.items()
+            }
+        return {}
+
+    @staticmethod
+    def _worn_shaders(plane) -> List[str]:
+        """The surface shaders of the shading groups *plane* is in now."""
+        shapes = cmds.listRelatives(plane, shapes=True, fullPath=True) or []
+        groups = shapes and cmds.listConnections(shapes, type="shadingEngine")
+        plugs = [f"{group}.surfaceShader" for group in groups or ()]
+        return (cmds.listConnections(plugs) or []) if plugs else []
 
     # ------------------------------------------------------------ attach/detach
     @classmethod
@@ -519,7 +559,7 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
             # The swap: membership only. The real network is untouched and
             # the snapshot lets the rig's accessors keep reading it.
             sg = MatUtils.create_shading_group(fx, name=f"{base}{cls.INFIX}SG")
-            cls._ensure_string_attr(plane, cls.RESTORE_ATTR, json.dumps(snapshot))
+            cls._ensure_string_attr(fx, cls.RESTORE_ATTR, json.dumps(snapshot))
             if not cmds.attributeQuery(cls.SHADER_ATTR, node=plane, exists=True):
                 cmds.addAttr(plane, ln=cls.SHADER_ATTR, at="message")
             cmds.connectAttr(f"{fx}.message", f"{plane}.{cls.SHADER_ATTR}", force=True)
@@ -530,7 +570,7 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
             # attributes back, and the error still reaches the caller.
             cls._teardown(plane, fx, snapshot)
             raise
-        cls._register_export_preparer()
+        cls._opt_in()
         cls.logger.info(f"{plane}: horizon preview on ({language}, {techniques[0]}).")
         return fx
 
@@ -567,12 +607,15 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
 
     @classmethod
     def _teardown(cls, plane, fx: Optional[str], snapshot) -> None:
-        """Restore the plane's real material and remove every preview node
-        and attribute -- the one path both ``detach`` and a failed ``attach``
-        take, so neither can leave a different kind of remainder."""
+        """Restore the plane's real material, and that of every copy wearing
+        the same preview, and remove every preview node and attribute -- the
+        one path both ``detach`` and a failed ``attach`` take, so neither can
+        leave a different kind of remainder."""
         if snapshot:
             MatUtils.apply_shading_assignments(plane, snapshot)
         if fx and cmds.objExists(fx):
+            for copy, _ in list(cls._copies(fx)):
+                MatUtils.apply_shading_assignments(copy, cls.restore_snapshot(copy))
             cmds.delete(cls._preview_nodes(fx))
         for attr in (cls.SHADER_ATTR, cls.RESTORE_ATTR):
             if cmds.attributeQuery(attr, node=plane, exists=True):
@@ -605,60 +648,170 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
     # ----------------------------------------------------------------- export
     @classmethod
     def prepare_for_export(cls) -> None:
-        """Stand every preview down, then republish the shadow record: no
+        """Detach every preview, then republish the shadow record: no
         preview reaches an FBX, and the metadata is republished after the
         real materials are back.
 
         A convenience for a hand-driven write.  What an export actually runs
-        is the pair :meth:`_register_export_preparer` installs: the
-        ``"shadow_preview"`` stager (every preview detached before any
-        producer, re-attached after the write) plus the
+        is the ``"shadow_preview"`` stager (:meth:`hold_previews` before any
+        producer, :meth:`release_previews` after the write) and the
         ``ptk.SceneRecords.SHADOWS`` producer (``ShadowRig.export_record``), so
-        the record is always produced with the previews detached.
+        the record is always produced with the previews down.
         """
         from mayatk.rig_utils.shadow_rig._shadow_rig import ShadowRig
 
         cls.detach_all()
         ShadowRig.refresh_export_metadata()
 
-    #: Planes an export detached; :meth:`_reattach_after_export` re-attaches
-    #: them once the write is done.
-    _detached_for_export: List[str] = []
+    #: What a write took off (:meth:`hold_previews`): each plane, its preview's
+    #: shader and the shading group it wore, as ``CoreUtils.node_handles`` (two
+    #: references of one file share their uuids), and whether it was linked to
+    #: the shader. No group where a material assigned since is what it wears.
+    _held: List[Tuple[list, bool]] = []
 
     @classmethod
-    def _detach_for_export(cls) -> None:
-        """The ``"shadow_preview"`` stager's prepare: detach every preview so
-        none reaches the FBX, remembering the planes.  Idempotent: a second
-        stage (the exporter's task, then its bracket) finds none attached."""
-        cls._detached_for_export = list(
-            dict.fromkeys(cls._detached_for_export + cls.detach_all())
-        )
+    def hold_previews(cls) -> None:
+        """The ``"shadow_preview"`` stager's prepare: every previewed plane,
+        and every copy of one, wears its own material for the write.
 
-    @classmethod
-    def _reattach_after_export(cls) -> None:
-        """The stager's finish: re-attach what :meth:`_detach_for_export` took off.
-
-        The preview is display state and the export has landed: a plane that
-        is gone is skipped, and one that cannot take it back (a session with
-        no viewport) only warns.
+        The preview's nodes stay in the scene, off the plane, and nothing is
+        recorded: turning the preview on is a step the undo queue holds, and
+        undoing it onto nodes a write had deleted and built again crashed
+        Maya (measured 2026-12-24, ``TsetCmd::undoIt``). Idempotent: a second
+        stage (the exporter's task, then its bracket) finds none attached.
+        One plane that cannot be taken out of its preview only warns.
         """
-        planes, cls._detached_for_export = cls._detached_for_export, []
-        _, failed = cls.toggle([p for p in planes if cmds.objExists(p)], True)
-        for failure in failed:
-            cls.logger.warning(f"Preview not restored after the export: {failure}")
+        with CoreUtils.undo_disabled():
+            linked = [(plane, cls.shader_node(plane)) for plane in cls.attached_planes()]
+            # The copies after: an older scene's shader has its snapshot by then.
+            for planes, link in ((linked, True), (cls._copies(), False)):
+                for plane, fx in planes:
+                    try:
+                        cls._hold(plane, fx, link)
+                    except Exception as error:  # noqa: BLE001 -- one plane never blocks the rest
+                        cls.logger.warning(
+                            f"Preview not taken off for the write: {plane}: {error}"
+                        )
 
     @classmethod
-    def _register_export_preparer(cls) -> None:
-        """Wire the export: stand the previews down for the write (and back up
-        after it), produce the record fresh."""
+    def _hold(cls, plane, fx: str, linked: bool) -> None:
+        """Take *plane* out of the preview *fx*, noted in :attr:`_held` first: a
+        cancel halfway leaves it to :meth:`release_previews`."""
+        snapshot, worn = cls.restore_snapshot(plane), []
+        if snapshot:
+            worn = (cmds.listConnections(fx, type="shadingEngine") or [])[:1]
+        cls._held.append((CoreUtils.node_handles([plane, fx, *worn]), linked))
+        if snapshot:
+            MatUtils.apply_shading_assignments(plane, snapshot)
+            if not cmds.attributeQuery(cls.RESTORE_ATTR, node=fx, exists=True):
+                cls._ensure_string_attr(fx, cls.RESTORE_ATTR, json.dumps(snapshot))
+        if cmds.attributeQuery(cls.RESTORE_ATTR, node=plane, exists=True):
+            cmds.deleteAttr(f"{plane}.{cls.RESTORE_ATTR}")
+        if linked:
+            cmds.disconnectAttr(f"{fx}.message", f"{plane}.{cls.SHADER_ATTR}")
+
+    @classmethod
+    def release_previews(cls) -> None:
+        """The stager's finish: each plane :meth:`hold_previews` took a preview
+        off wears it again, showing the map as the write left it (an export
+        bakes a stale one again). A plane or a preview that is gone since is
+        skipped, and one that cannot take it back only warns: the export has
+        landed, and a preview is display state. Each leaves :attr:`_held` once
+        it is back, so a run a cancel stopped goes on where it was."""
+        with CoreUtils.undo_disabled():
+            while cls._held:
+                handles, linked = cls._held[0]
+                plane, fx, *worn = CoreUtils.resolve_handles(handles, drop_dead=False)
+                try:
+                    if plane and fx:
+                        cls._wear(plane, fx, worn, linked)
+                except Exception as error:  # noqa: BLE001 -- one plane never blocks the rest
+                    cls.logger.warning(
+                        f"Preview not restored after the export: {plane}: {error}"
+                    )
+                cls._held.pop(0)
+
+    @classmethod
+    def _wear(cls, plane, fx: str, worn: Sequence[Optional[str]], linked: bool) -> None:
+        """Put *plane* back in the preview *fx* and its shading group *worn*."""
+        if linked and cls.shader_node(plane) != fx:
+            cmds.connectAttr(f"{fx}.message", f"{plane}.{cls.SHADER_ATTR}", force=True)
+        for group in filter(None, worn):
+            cmds.sets(plane, edit=True, forceElement=group)
+        # A referenced preview's map is its own file's to show.
+        if linked and not cmds.referenceQuery(fx, isNodeReferenced=True):
+            cls._show_map(plane, fx)
+
+    #: The owner of the scene event :meth:`install` listens to.
+    _OWNER = "shadow_preview"
+
+    @classmethod
+    def install(cls) -> bool:
+        """Have Maya's own File > Export ship the planes of a scene saved with
+        a preview on as every other export does: its hook runs once something in
+        the session asked for it, which turning a preview on does, and opening
+        such a scene does from here (:meth:`_opt_in`), the one open now
+        included. A preview whose plane is gone goes too, as a scene is opened.
+        The UI handler installs it at startup. Idempotent."""
+        import maya.api.OpenMaya as om
+        from mayatk.core_utils.script_job_manager import ScriptJobManager
+
+        mgr = ScriptJobManager.instance()
+        mgr.unsubscribe_all(cls._OWNER)
+        # OpenMaya's event: a batch session fires it too, a scriptJob's it does not.
+        mgr.add_om_callback(
+            om.MSceneMessage.addCallback,
+            om.MSceneMessage.kAfterOpen,
+            cls._after_open,
+            owner=cls._OWNER,
+        )
+        cls._stage_standing()
+        return True
+
+    @classmethod
+    def _after_open(cls, *_) -> None:
+        cls._drop_orphans()
+        cls._stage_standing()
+
+    @classmethod
+    def _stage_standing(cls) -> None:
+        if cls.attached_planes() or any(cls._copies()):
+            cls._opt_in()
+
+    @classmethod
+    def _drop_orphans(cls) -> None:
+        """Delete the previews no plane has any more: Maya's Delete takes the
+        plane alone, and every save kept its preview's nodes. Only as a scene is
+        opened, where no undo step is left to need them, and it is no change to
+        save. One something still wears stays, and so does a referenced one."""
+        doomed = set()
+        for fx in cmds.ls(f"*{cls.INFIX}fx*", recursive=True) or []:
+            plugs = cmds.listConnections(f"{fx}.message", source=False, plugs=True) or []
+            groups = cmds.listConnections(fx, type="shadingEngine") or []
+            if not (
+                cmds.referenceQuery(fx, isNodeReferenced=True)
+                or any(plug.endswith(f".{cls.SHADER_ATTR}") for plug in plugs)
+                or any(cmds.sets(group, query=True) for group in groups)
+            ):
+                doomed.update(cls._preview_nodes(fx))
+        if doomed:
+            unchanged = not cmds.file(query=True, modified=True)
+            with CoreUtils.undo_disabled():
+                cmds.delete(sorted(doomed))
+            if unchanged:
+                cmds.file(modified=False)
+            cls.logger.info(f"Removed {len(doomed)} nodes of previews whose planes are gone.")
+
+    @classmethod
+    def _opt_in(cls) -> None:
+        """Have every export of the session, File > Export included, stage the
+        previews (``FbxUtils.STAGERS``) and produce the record fresh, and with
+        it the one that says when each plane is there: an old bake's fade is
+        stated by the two together (``ShadowRig.stated_fades``)."""
         from mayatk.env_utils.fbx_utils import FbxUtils
 
-        FbxUtils.register_export_stager(
-            "shadow_preview",
-            prepare=cls._detach_for_export,
-            finish=cls._reattach_after_export,
-        )
-        FbxUtils.enable_export_producer(ptk.SceneRecords.SHADOWS)
+        for record in (ptk.SceneRecords.SHADOWS, ptk.SceneRecords.VISIBILITY):
+            FbxUtils.enable_export_producer(record)
 
     # --------------------------------------------------------------- building
     @staticmethod
@@ -726,11 +879,12 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
     @staticmethod
     def _layout_constants(horizon: Dict) -> Dict[str, float]:
         """The map's layout as the effect's constants, from the record's
-        ``horizon`` block (DCC units: no unit scale). The pyramid's levels
+        ``horizon`` block: its meters in Maya's internal unit, which the world
+        matrices the effect is wired to are in. The pyramid's levels
         follow from its size, log2 (``ptk.HeightFieldMap.levels``), as every
         reader derives them: the record states the layout alone."""
         rect = horizon.get("rect") or [1.0, 1.0, 0.0, 0.0]
-        bounds = horizon.get("bounds") or [-1.0, 1.0, -1.0, 1.0]
+        bounds = Units.convert(horizon.get("bounds") or [-1.0, 1.0, -1.0, 1.0], "m", "internal")
         size = int(horizon.get("size", ptk.ShadowHorizon.DEFAULT_SIZE))
         return {
             "gSize": size,
@@ -740,7 +894,7 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
             "gBoundsA1": bounds[1],
             "gBoundsB0": bounds[2],
             "gBoundsB1": bounds[3],
-            "gHeightScale": horizon.get("height_scale", 1.0),
+            "gHeightScale": Units.convert(horizon.get("height_scale", 1.0), "m", "internal"),
             "gRectSX": rect[0],
             "gRectSY": rect[1],
             "gRectOX": rect[2],
@@ -770,11 +924,11 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
             cls._write_texture(png), name=f"{base}{cls.INFIX}map", color_space="Raw"
         )
         cmds.connectAttr(f"{file_node}.outColor", f"{fx}.gHorizonTex", force=True)
+        cls._set_layout(fx, horizon)
 
         # The frame: origin and three world axes off the contact's matrix.
-        dm = cls._node("decomposeMatrix", f"{base}{cls.INFIX}contact_dm")
-        cmds.connectAttr(f"{contact}.worldMatrix[0]", f"{dm}.inputMatrix")
-        cmds.connectAttr(f"{dm}.outputTranslate", f"{fx}.gOrigin", force=True)
+        origin = cls._point(base, "contact", contact)
+        cmds.connectAttr(origin, f"{fx}.gOrigin", force=True)
         axis_a = cls._axis(base, "axisA", contact, ShadowRig.HORIZON_FRAME[0])
         axis_b = cls._axis(base, "axisB", contact, ShadowRig.HORIZON_FRAME[1])
         cmds.connectAttr(f"{axis_a}.output", f"{fx}.gAxisA", force=True)
@@ -793,8 +947,8 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
         pma = cls._node("plusMinusAverage", f"{base}{cls.INFIX}ground_pma")
         cmds.setAttr(f"{pma}.operation", 2)  # subtract
         cmds.setAttr(f"{pma}.input3D[0]", 0.0, 0.0, 0.0, type="double3")
-        cmds.connectAttr(f"{plane}.groundHeight", f"{pma}.input3D[0].input3Dy")
-        cmds.connectAttr(f"{dm}.outputTranslate", f"{pma}.input3D[1]")
+        cmds.connectAttr(cls._length(plane, "groundHeight"), f"{pma}.input3D[0].input3Dy")
+        cmds.connectAttr(origin, f"{pma}.input3D[1]")
         dot = cls._node("vectorProduct", f"{base}{cls.INFIX}ground_vp")
         cmds.setAttr(f"{dot}.operation", 1)  # dot product
         cmds.connectAttr(f"{pma}.output3D", f"{dot}.input1")
@@ -813,9 +967,7 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
                 cmds.connectAttr(f"{vp}.output", f"{fx}.gSource", force=True)
                 cmds.setAttr(f"{fx}.gSourceW", 0.0)
             else:
-                sdm = cls._node("decomposeMatrix", f"{base}{cls.INFIX}source_dm")
-                cmds.connectAttr(f"{source}.worldMatrix[0]", f"{sdm}.inputMatrix")
-                cmds.connectAttr(f"{sdm}.outputTranslate", f"{fx}.gSource", force=True)
+                cmds.connectAttr(cls._point(base, "source", source), f"{fx}.gSource", force=True)
                 cmds.setAttr(f"{fx}.gSourceW", 1.0)
         # The source's size rides the plane's stamp LIVE (the panel's Softness
         # restamps it through Recalculate), in the record's split: a
@@ -825,13 +977,13 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
         diameter, angle = "gSourceDiameter", "gSourceAngle"
         live, fixed = (angle, diameter) if directional else (diameter, angle)
         if stamped:
-            cmds.connectAttr(f"{plane}.sourceSize", f"{fx}.{live}", force=True)
+            size = f"{plane}.sourceSize" if directional else cls._length(plane, "sourceSize")
+            cmds.connectAttr(size, f"{fx}.{live}", force=True)
         else:
-            cmds.setAttr(f"{fx}.{live}", float(record.get("source_size", 0.0)))
+            size = float(record.get("source_size", 0.0))
+            cmds.setAttr(f"{fx}.{live}", size if directional else Units.convert(size, "m", "internal"))
         cmds.setAttr(f"{fx}.{fixed}", 0.0)
 
-        for name, value in cls._layout_constants(horizon).items():
-            cmds.setAttr(f"{fx}.{name}", float(value))
         # The material's drawn fade: the plane's authored opacity times the
         # expression's fade, which carries the artist's intensity dial (the
         # expression multiplies shadowIntensity in), as every engine reads it:
@@ -842,6 +994,58 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
             f"{fx}.gOpacity",
             force=True,
         )
+
+    @classmethod
+    def _set_layout(cls, fx: str, horizon: Dict) -> None:
+        """Write the layout of the bound map, the record's ``horizon`` block,
+        as the constants of the effect on *fx*."""
+        for name, value in cls._layout_constants(horizon).items():
+            cmds.setAttr(f"{fx}.{name}", float(value))
+
+    @classmethod
+    def _show_map(cls, plane, fx: str) -> None:
+        """Have the bound effect *fx* sample the horizon map of *plane* as it
+        is on disk now, laid out as its record says."""
+        from mayatk.rig_utils.shadow_rig._shadow_rig import ShadowRig
+
+        png = ShadowRig._plane_horizon_path(plane)
+        if not png or not os.path.exists(png):
+            raise ValueError(f"its horizon map is missing ({png!r}).")
+        path = cls._write_texture(png)
+        for node in cmds.listConnections(f"{fx}.gHorizonTex", type="file") or []:
+            # VP2 caches by path and ignores a set to the same value.
+            for value in ("", path):
+                cmds.setAttr(f"{node}.fileTextureName", value, type="string")
+            # Data, as bound: Maya's color rules answer each path set with sRGB.
+            cmds.setAttr(f"{node}.colorSpace", "Raw", type="string")
+        cls._set_layout(fx, ShadowRig.plane_record(plane).get("horizon") or {})
+
+    @classmethod
+    def _point(cls, base: str, name: str, node: str) -> str:
+        """The plug that says where *node* stands, in Maya's internal unit in
+        any scene, as the effect draws: a translation (``decomposeMatrix``)
+        reaches a plain number in the scene's working unit."""
+        product = cls._node("vectorProduct", f"{base}{cls.INFIX}{name}_point")
+        cmds.setAttr(f"{product}.operation", 4)  # point x matrix
+        cmds.connectAttr(f"{node}.worldMatrix[0]", f"{product}.matrix")
+        return f"{product}.output"
+
+    @classmethod
+    def _length(cls, plane, attr: str) -> str:
+        """The plug that says the length stamp *attr* of *plane* in Maya's
+        internal unit, as the world matrices it is read beside: the stamp's
+        own where the rig was built in that unit (``ShadowRig.rig_unit``),
+        else that of a node which multiplies it."""
+        from mayatk.rig_utils.shadow_rig._shadow_rig import ShadowRig
+
+        scale = Units.convert(1.0, ShadowRig.rig_unit(plane), "internal")
+        if math.isclose(scale, 1.0):
+            return f"{plane}.{attr}"
+        dot = cls._node("vectorProduct", f"{CoreUtils.leaf_name(plane)}{cls.INFIX}{attr}")
+        cmds.setAttr(f"{dot}.operation", 1)  # dot product
+        cmds.connectAttr(f"{plane}.{attr}", f"{dot}.input1X")
+        cmds.setAttr(f"{dot}.input2", scale, 0.0, 0.0, type="double3")
+        return f"{dot}.outputX"
 
     @staticmethod
     def _node(node_type: str, name: str) -> str:

@@ -11,6 +11,7 @@ import pythontk as ptk
 from mayatk.display_utils._display_utils import DisplayUtils
 from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.edit_utils.naming._naming import Naming
+from mayatk.node_utils._node_utils import NodeUtils
 
 
 class DuplicateGrid(ptk.LoggingMixin):
@@ -23,6 +24,7 @@ class DuplicateGrid(ptk.LoggingMixin):
     MODES = ("combine", "instance", "copy")
 
     @classmethod
+    @CoreUtils.undoable
     def duplicate_grid(
         cls,
         objects: List[str],
@@ -75,10 +77,9 @@ class DuplicateGrid(ptk.LoggingMixin):
             f"({space_x}, {space_y}, {space_z}), mode: {mode}"
         )
 
+        objects = list(NodeUtils.resolve_transforms(objects or []))
         if not objects:
             return []
-
-        objects = cmds.ls(objects, long=True) or []
 
         # A zero dimension produces no volume — bail before any scene mutation
         # (also matches the documented early-out the slots rely on).

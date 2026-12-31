@@ -5,8 +5,8 @@ Run mayatk's suites in a Maya of the tooling's own, and write a new one.
 ## Before you start
 
 - **Never a Maya a person opened** ([AGENTS.md](../AGENTS.md)): a run uses fresh `mayapy` processes, and its GUI
-  pass launches a new, hidden Maya; with `--reuse`, mayapys this tooling launched and keeps. `force_new_instance=False`
-  is for mock-only tests alone.
+  pass launches a new, hidden Maya; with `--reuse`, mayapys this tooling launched and keeps. Nothing here connects to a
+  command port: what answers on one is a person's session.
 - **A Maya install.** `mayapy` comes from `--mayapy`, else `MAYATK_MAYAPY`, else the newest install, else `PATH`. The
   GUI pass needs `mayatk` importable by the runner's own Python (the repo roots on `PYTHONPATH`).
 - **`MAYATK_TEST_ASSETS`** for the extended suites' scene assets; unset, they skip.
@@ -38,8 +38,9 @@ python run_tests.py --help                   # every flag
 
 Modules run headless under `mayapy` in chunks (`--chunk-size`, `--jobs`), each in a fresh process, since one long
 standalone session gathers native state and crashes. A module listed in `GUI_REQUIRED`, or one that crashes or hangs
-headless (`--module-timeout`), is deferred to one GUI pass at the end, in a new Maya over the command port
-(`--no-gui-pass` skips it; `--keep-maya` and `--show` show it). Both paths run the same harness, `_suite_driver.py`.
+headless (`--module-timeout`), is deferred to one GUI pass at the end, in a new Maya
+(`--no-gui-pass` skips it; `--show` shows it, and `--keep-maya` shows it and leaves it open until you close it). Both
+paths run the same harness, `_suite_driver.py`.
 
 **The static checks**, no Maya session: `test_static_analysis.py` (pyflakes over `mayatk/`, skipped without
 pyflakes); `check_cmds_syntax.py` (every `cmds.*` and `mel.eval` command and flag against Maya's registry, needs
@@ -60,7 +61,7 @@ class TestSomething(MayaTkTestCase):
 
 | Base | For |
 |:---|:---|
-| `MayaTkTestCase` | anything that touches the scene: a new scene in `setUp` (the driver also resets between modules) |
+| `MayaTkTestCase` | anything that touches the scene: a new scene in `setUp` (the driver also resets between modules). `assertMoves(original)`: objects still move as `AnimUtils.get_motion_check` read them |
 | `QuickTestCase` | tests that need no clean scene |
 | `skipUnlessExtended` | a test behind `MAYATK_EXTENDED_TESTS=1`, which `--extended` sets |
 | `skipIfBatch` | a test that runs only in the GUI pass |
@@ -76,8 +77,9 @@ through `addCleanup`, the temp delete registered first so it runs last), never t
 - A one-off `mayapy` script leaves through `ptk.ProcessExit.hard_exit`: `os._exit` still runs Maya's faulting DLL
   detach, which files a crash dump and an `untitled[Recovered]` scene. A GUI Maya's `-command` script leaves the same
   way: after `os._exit(0)` a hidden Maya sat in its own exit until its launcher's timeout.
-- A command-port payload runs with separate globals and locals: wrap its body in one function, send it with
-  `wait_for_response=True` before anything that quits Maya, and have it write a UTF-8 file rather than print.
+- A probe that needs a window runs in a Maya of its own: `ptk.PythonConsole.run_in` over
+  `mtk.MayaWindowSceneFiles.operation_host()`, hidden unless `show=True`. One that waits on Maya's events (a playback,
+  a panel's timers) holds a `QtCore.QEventLoop` until it is done, since Maya ends with the script.
 - A panel probe that edits widgets sandboxes first: launch with `MAYA_SKIP_USERSETUP_PY=1` and call
   `uitk.testing.TestSandbox.activate()` before opening the panel.
 - A visual or material claim needs pixels: grab the widget (`viewport().grab()`), or playblast with a marker object
@@ -85,7 +87,7 @@ through `addCleanup`, the temp delete registered first so it runs last), never t
 
 ## Check it worked
 
-- **The results** append to `test_results_<port>_<pid>.txt` in the run's own folder,
+- **The results** append to `test_results_<pid>.txt` in the run's own folder,
   `<temp root>/mayatk_runs/mayatk_runs_<tag>/` (`MayaTestRunner.run_dir`), kept `RUN_DAYS` and then swept.
 - **Each module ends** PASS, FAIL or LOAD ERROR, or NATIVE CRASH, TIMEOUT or DEFERRED (not run).
 - **The badge** in `docs/README.md` moves only on a full `--all` run where every module ran.

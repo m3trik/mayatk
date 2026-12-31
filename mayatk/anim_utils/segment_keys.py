@@ -1,5 +1,6 @@
 # coding=utf-8
 import html as _html
+import itertools
 import logging
 import math
 from typing import List, Dict, Optional, Union, Any, Tuple, Callable
@@ -319,6 +320,7 @@ class SegmentKeys(SegmentKeysInfo):
         motion_only: bool = False,
         motion_rate: float = 1e-3,
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
+        editing: bool = False,
     ) -> List[Dict[str, Any]]:
         """Collect animation segments from objects.
 
@@ -343,6 +345,9 @@ class SegmentKeys(SegmentKeysInfo):
                 operations like stagger where gaps should be collapsible. If False,
                 the segment absorbs keys up to and including the next start, which
                 is useful for scaling to preserve continuity.
+            editing: The caller writes the curves it is given: those on a locked
+                animation layer are left out and warned of, as Maya's own edit of
+                a node passes them over.
 
         Returns:
             List of segment dictionaries.
@@ -362,6 +367,15 @@ class SegmentKeys(SegmentKeysInfo):
 
         import maya.cmds as cmds
 
+        held: Dict[str, str] = {}  # left out: {curve: its locked layer}
+
+        def taken(curves):
+            """Those of an object's *curves* this pass is about."""
+            curves = cls._filter_curves_by_ignore(curves, ignore)
+            on_locked = AnimUtils._locked_layer_curves(curves) if editing else {}
+            held.update(on_locked)
+            return [c for c in curves if c not in on_locked]
+
         total_objs = len(objects)
         for i, obj in enumerate(objects):
             obj_str = str(obj)
@@ -376,17 +390,14 @@ class SegmentKeys(SegmentKeysInfo):
                 )
                 if not selected_curves:
                     continue
-                selected_curves = AnimUtils._filter_time_curves(selected_curves)
-                curves_to_use = cls._filter_curves_by_ignore(selected_curves, ignore)
+                curves_to_use = taken(AnimUtils._filter_time_curves(selected_curves))
                 keyframes = AnimUtils.get_keyframe_times(
                     curves_to_use, mode="selected", from_curves=True
                 )
             else:
-                all_curves = AnimUtils._filter_time_curves(
-                    cmds.listConnections(obj_str, type="animCurve", s=True, d=False)
-                    or []
+                curves_to_use = taken(
+                    list(dict.fromkeys(c for _p, c in AnimUtils.channel_curves(obj_str)))
                 )
-                curves_to_use = cls._filter_curves_by_ignore(all_curves, ignore)
                 # When split_static is requested, _get_active_animation_segments
                 # already queries all keyframe times internally.  Defer the
                 # get_keyframe_times call to avoid duplicating that work.
@@ -554,6 +565,11 @@ class SegmentKeys(SegmentKeysInfo):
 
         if progress_callback and total_objs:
             progress_callback(total_objs, total_objs, "Done")
+        if held:
+            cmds.warning(
+                f"{len(held)} curve(s) left as they are, on a locked animation layer: "
+                f"{', '.join(sorted(set(held.values())))}"
+            )
         return segments
 
     @classmethod
@@ -938,53 +954,24 @@ class SegmentKeys(SegmentKeysInfo):
                     curve_to_indices[curve_id] = []
                 curve_to_indices[curve_id].append(i)
 
-        # Find connected components using Union-Find
-        parent = list(range(len(groups)))
-
-        def find(i):
-            if parent[i] != i:
-                parent[i] = find(parent[i])
-            return parent[i]
-
-        def union(i, j):
-            root_i = find(i)
-            root_j = find(j)
-            if root_i != root_j:
-                parent[root_i] = root_j
-
-        def ranges_overlap(r1, r2):
+        def ranges_overlap(i, j):
+            r1, r2 = (
+                g.get("segment_range", (g["start"], g["end"]))
+                for g in (groups[i], groups[j])
+            )
             return max(r1[0], r2[0]) < min(r1[1], r2[1])
 
-        for indices in curve_to_indices.values():
-            if len(indices) > 1:
-                for k in range(len(indices)):
-                    for m in range(k + 1, len(indices)):
-                        idx1 = indices[k]
-                        idx2 = indices[m]
-
-                        r1 = groups[idx1].get(
-                            "segment_range",
-                            (groups[idx1]["start"], groups[idx1]["end"]),
-                        )
-                        r2 = groups[idx2].get(
-                            "segment_range",
-                            (groups[idx2]["start"], groups[idx2]["end"]),
-                        )
-
-                        if ranges_overlap(r1, r2):
-                            union(idx1, idx2)
-
-        # Group indices by root
-        root_to_indices = {}
-        for i in range(len(groups)):
-            root = find(i)
-            if root not in root_to_indices:
-                root_to_indices[root] = []
-            root_to_indices[root].append(i)
+        # Groups that share a curve merge where their ranges overlap
+        links = (
+            pair
+            for indices in curve_to_indices.values()
+            for pair in itertools.combinations(indices, 2)
+            if ranges_overlap(*pair)
+        )
 
         # Build merged groups
         merged_groups = []
-        for indices in root_to_indices.values():
+        for indices in ptk.IterUtils.group_linked(range(len(groups)), links):
             if len(indices) == 1:
                 merged_groups.append(groups[indices[0]])
             else:
@@ -1090,15 +1077,9 @@ class SegmentKeys(SegmentKeysInfo):
 
         filtered = []
         for curve in curves:
-            connections = (
-                cmds.listConnections(
-                    str(curve), plugs=True, destination=True, source=False
-                )
-                or []
-            )
             if any(
                 not AnimUtils._plug_attr_names(p).isdisjoint(attr_set)
-                for p in connections
+                for p in AnimUtils.driven_plugs(curve)
             ):
                 filtered.append(curve)
 
@@ -1319,7 +1300,8 @@ class SegmentKeys(SegmentKeysInfo):
             time_range: Optional (start, end) tuple to limit the shift to specific keys.
             remove_flat_at_dest: If True, remove static (flat/hold) keys at the
                 destination range before moving.  This prevents collisions with
-                keys that aren't part of active animation.
+                keys that aren't part of active animation.  They stay on a
+                curve :meth:`AnimUtils.optimize_keys` leaves as it is.
             on_replace: ``on_replace(curve, frames)`` hears the keys the shift
                 replaced -- an unmoved key a moved one lands on, and the flat
                 keys the pre-clean cut at the destination -- what the shot
@@ -1358,7 +1340,7 @@ class SegmentKeys(SegmentKeysInfo):
             dst_start = src_start + offset
             dst_end = src_end + offset
             dst_range = (dst_start - eps, dst_end + eps)
-            for curve in curves:
+            for curve in AnimUtils._free_curves(curves, curves):
                 cut = []  # reported once per curve, outside the guards below
                 try:
                     dest_keys = cmds.keyframe(

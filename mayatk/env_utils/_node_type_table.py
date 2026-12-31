@@ -19,7 +19,8 @@ import pythontk as ptk
 class NodeTypeTable:
     """The table :class:`pythontk.MaNodeTypes` reads:
     ``{type: [parent type, classification, {attribute: [short name, type, flags, parent,
-    default, enum fields?]}]}``, each type with what its parent does not declare alike.
+    default, enum fields?]}, [plug-in, version]?]}``, each type with what its parent does not
+    declare alike, and the plug-in that gives it where Maya itself does not.
 
     The flags: ``k`` keyable, ``a`` array, ``h`` hidden, ``c`` in the channel box, ``r``
     readable, ``w`` writable, ``u`` used as a color. Defaults are in degrees, centimeters
@@ -60,11 +61,16 @@ class NodeTypeTable:
 
         from mayatk.core_utils.plugins._plugins import Plugins
 
+        given = {}
         for plugin in self.PLUGINS:
             try:
                 Plugins.load(plugin)
             except Plugins.LoadError:
                 print(f"{plugin} is not installed: its nodes are left out")
+                continue
+            if cmds.pluginInfo(plugin, query=True, loaded=True):  # one that finds no graphics card lets go
+                by = [plugin, cmds.pluginInfo(plugin, query=True, version=True)]
+                given.update(dict.fromkeys(cmds.pluginInfo(plugin, query=True, dependNode=True) or (), by))
         rows, chains, kinds = {}, {}, {}
         for name in cmds.allNodeTypes(includeAbstract=True):
             name = name.replace(" (abstract)", "")
@@ -82,7 +88,7 @@ class NodeTypeTable:
             for up in chains.get(name, [name])[:-1]:
                 held.update(rows.get(up) or {})
             own = {attr: row for attr, row in (rows.get(name) or {}).items() if held.get(attr) != row}
-            table[name] = [above.get(name), kinds.get(name, ""), own]
+            table[name] = [above.get(name), kinds.get(name, ""), own, *([given[name]] if name in given else [])]
         return table
 
     def rows(self, node_type: str) -> Optional[Dict[str, list]]:

@@ -258,6 +258,41 @@ class TestShiftKeysInRange(MayaTkTestCase):
         frames = sorted(f for f, _ in _events.read_keys("footstep"))
         self.assertEqual(frames, [10.0, 20.0, 30.0])
 
+    def _clips(self, *clips):
+        for on, off in clips:
+            _events.write_key("voice", on, 1)
+            _events.write_key("voice", off, 0)
+
+    def _shift(self, lo, hi, delta, **kwargs):
+        _events.shift_keys_in_range(lo, hi, delta, **kwargs)
+        return [(e.start, e.stop) for e in _events.read_events("voice")]
+
+    def test_a_clip_moves_with_its_start(self):
+        """Bug (2026-12-26): the end of a clip that reached into the range
+        moved alone, so the clip was cut short, drawn out, or gone."""
+        self._clips((60, 71))
+        self.assertEqual(self._shift(71, 101, -4), [(60.0, 71.0)])
+        self.assertEqual(self._shift(71, 101, -11), [(60.0, 71.0)])
+        self.assertEqual(self._shift(50, 65, 10), [(70.0, 81.0)], "its end too")
+
+    def test_a_clip_landing_in_another_keeps_its_own_end(self):
+        """The one that starts later cuts the other short, as a key does."""
+        self._clips((60, 75), (80, 90))
+        ledger = ptk.ShotEditLedger()
+        curve = _events.track_curve("voice")
+        for t in (75, 80, 90):
+            ledger.record_authored(curve, t, 1, "set_clip", "voice")
+        self.assertEqual(
+            self._shift(80, 101, -10, ledger=ledger), [(60.0, None), (70.0, 80.0)]
+        )
+        self.assertEqual(ledger.authored(), [(curve, 70.0), (curve, 80.0)])
+        self._clips((100, 120))
+        self.assertEqual(self._shift(70, 75, 25)[1:], [(95.0, None), (100.0, 120.0)])
+
+    def test_a_clip_landing_on_anothers_end_starts_there(self):
+        self._clips((60, 75), (80, 90))
+        self.assertEqual(self._shift(80, 101, -5), [(60.0, None), (75.0, 85.0)])
+
 
 class TestKeyClip(MayaTkTestCase):
     """``key_clip``: the one audio key writer -- the Audio Clips panel's Key and

@@ -45,7 +45,6 @@ import pythontk as ptk
 
 from mayatk.env_utils.blender_bridge._blender_bridge import BlenderBridge
 from mayatk.env_utils.blender_bridge._carrier_landing import _CarrierLanding
-from mayatk.env_utils.blender_bridge._light_landing import _LightLanding
 from mayatk.env_utils.blender_bridge._material_landing import _MaterialLanding
 from mayatk.env_utils.blender_bridge._landed_names import _LandedNames
 from mayatk.env_utils.scene_import import SceneImport
@@ -82,10 +81,6 @@ CONVERTIBLE_EXTENSIONS = SUPPORTED_EXTENSIONS + GLTF_EXTENSIONS
 
 # Read as it is, with no conversion: the neutral importer's (``SceneImport``).
 _DIRECT_EXTENSIONS = SceneImport.FBX_EXTENSIONS
-
-# Sources bake_scene turns into a referenceable .ma. A .blend needs the headless-Blender
-# conversion first; the rest are baked as they are.
-BAKE_SOURCE_EXTENSIONS = SUPPORTED_EXTENSIONS + _DIRECT_EXTENSIONS
 
 # USD sources short-circuit the whole pipeline: both DCCs speak USD natively,
 # so there is no conversion (and no Blender install) involved at all.
@@ -127,12 +122,6 @@ class _SceneHost(ptk.PureForeignSceneHost):
         from mayatk.node_utils.data_nodes import DataNodes
 
         return DataNodes.scene_project_root()
-
-    @staticmethod
-    def land_channels(section: Mapping[str, Any], resolve: Callable[[str], Optional[str]]) -> int:
-        from mayatk.anim_utils.shots._shots import ShotStore
-
-        return ShotStore.land_channels(section, resolve=resolve)
 
     @staticmethod
     def receive_sections(manifest: Any, **adapters: Any) -> Any:
@@ -211,6 +200,7 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
     HOST, APP = "Maya", "Blender"
     SCENE_HOST = _SceneHost()
     HOST_PACKAGE, APP_PACKAGE = "mayatk", "blendertk"
+    APP_KEY = BlenderBridge.spec.app.key
     # Headless, factory settings (no user add-ons or config: deterministic, and no
     # startup toolkit the user's Blender autoloads).
     APP_ARGS = ("--background", "--factory-startup", "--python")
@@ -260,8 +250,15 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
         it into the transfer file: never an 8.3 form."""
         return str(path).replace("\\", "/")
 
-    def _bake_options(self, src: str, project: str) -> Dict[str, Any]:
-        return {"media_home": self._media_home(src, project), "project": project}
+    def _bake_options(self, media: str, project: str) -> Dict[str, Any]:
+        return {"media_home": media, "project": project}
+
+    def _media_options(self, media: str) -> Dict[str, Any]:
+        return {"texture_dir": media}
+
+    def _host_makes(self, path: str) -> List[str]:
+        """What stands for a shader only a running Maya makes (``_MaterialLanding.stood_for``)."""
+        return [f"the {kind} {', '.join(names)}" for kind, names in _MaterialLanding.stood_for(path).items()]
 
     def _bake_path(self, slot: str) -> str:
         """Maya opens files through the ANSI code page: a project path it cannot
@@ -354,7 +351,7 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
         return got
 
     def _cached_gltf_conversion(
-        self, src: str, *, use_cache: bool, script_opts: Dict[str, Any], up_axis: str
+        self, src: str, *, use_cache: bool, options: Mapping[str, Any], up_axis: str
     ) -> "ptk.CachedArtifact.Result":
         """The conversion of glTF *src*, its one way into Maya (no Blender):
         ``ptk.MeshConvert.gltf_to_ma``.
@@ -364,7 +361,7 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
         the code that converts joins the identity (:meth:`conversion_code`, no
         Blender in it), so a converter fix invalidates what it wrote.
         """
-        include_animation = bool(script_opts.get("include_animation", True))
+        include_animation = bool(options["include_animation"])
         key = ptk.CachedArtifact.key(
             ("gltf_to_ma", include_animation, up_axis, self.conversion_code(app=False)),
             files=[src],
@@ -397,9 +394,9 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
         scene_settings: Any = "auto",
         scene_data: bool = True,
         progress: Optional[Callable[..., Optional[bool]]] = None,
-        rig_mode: str = "auto",
+        rig_mode: str = "rig",
         reduce_keys: Union[bool, str, None] = REDUCE_KEYS_DEFAULT,
-        **script_opts: Any,
+        **options: Any,
     ) -> List[str]:
         """Import the Blender scene at *src_path*; return the transforms created.
 
@@ -432,18 +429,18 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
             timeout: Max seconds for the Blender-side conversion; unset by default
                 (see :meth:`convert`).
             fbx_options: Forwarded to ``cmds.file`` for the FBX import.
-            shader_type: Which shader the manifest rebuild targets: ``auto``
-                (each material's own, the one that names the source's images
-                as they are: ``MatManifest.shader_for``), or one for all in
+            shader_type: Which shader the materials arrive as: ``auto``
+                (each as the file holds it, a StingrayPBS that went out as
+                one again), or one for all in
                 ``GameShader``'s own vocabulary (``stingray`` / ``open_pbr`` /
                 ``standard_surface``). Same knob, same default and same
                 fallback as the Blender-side send panel's "Rebuild Shader":
                 pulling a .blend and being sent one run the identical rebuild,
                 so they must not disagree.
             scene_settings: Adopt the source scene's time setup — fps, playback
-                + animation ranges, current frame (the manifest's ``scene``
-                section, :meth:`_apply_scene_manifest`; a file Maya reads itself
-                states its own, ``SceneImport.adopt_clock``). ``"auto"`` (default) adopts it
+                + animation ranges, current frame, each as the file itself states it
+                (``SceneImport.stated_settings``: Maya takes a clock only from a file
+                it opens). ``"auto"`` (default) adopts it
                 only into a scene with no content of its own (a fresh file
                 takes the source's clock; a populated scene keeps its own —
                 retiming someone's existing animation is never implicit);
@@ -461,17 +458,20 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
                 conversion decides what travels). Was ``shots``.
             rig_mode: How the source's rig logic travels
                 (:data:`pythontk.RIG_MODES`). Motion a rig makes is written as
-                keys, so ``"auto"`` (default), ``"bake"`` and ``"raw"`` are one on
-                this direction; ``"rig"`` also writes the rig, as Maya's own
+                keys, so ``"bake"`` and ``"raw"`` are one on this direction;
+                ``"rig"`` (default) also writes the rig, as Maya's own
                 constraints and nodes, each checked against the source's motion
                 and left to its keys on a miss. Mirror of blendertk's.
             reduce_keys: How the imported (baked, per-frame) animation is reduced
                 before it is yours to edit: an ``AnimUtils.OPTIMIZE_LEVELS`` key
-                (``True`` = the default level, falsy = keep every key); the default
+                (``True`` = the default level; falsy, the default, keeps every key).
                 ``"extremes"`` holds each curve's shape within
                 :attr:`KEY_REDUCTION_MAX_ERROR`. An unknown level raises before
                 anything runs. Mirror of blendertk's. A USD *source* imports as it is.
-            **script_opts: ``include_animation`` (its motion, on by default).
+            **options: Any other of the transfer's (``ptk.TransferOptions``:
+                ``include_animation``, ``materials``, ``lights``, ``triangulate``,
+                ``unit_scale``), of a ``.blend``; a glTF takes ``include_animation``
+                alone. One there is not raises before anything runs.
         """
         src = self._absolute(src_path)
         takes = CONVERTIBLE_EXTENSIONS + _DIRECT_EXTENSIONS + USD_EXTENSIONS
@@ -480,6 +480,9 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
             raise ValueError(
                 f"Unsupported scene format: {src} (import_scene takes {', '.join(takes)})"
             )
+        options = self._options(
+            rig_mode=rig_mode, reduce_keys=reduce_keys, shader_type=shader_type, scene_data=scene_data, **options
+        )
         if os.path.splitext(src)[1].lower() in USD_EXTENSIONS:
             # A file Maya reads itself: the neutral importer's, with no Blender, cache
             # or document.
@@ -488,8 +491,6 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
                 src, scene_settings=scene_settings, progress=self._stage_progress(relay, 0, "Maya")
             )
 
-        reduce_keys = self.SCENE_HOST.normalize_optimize_level(reduce_keys)
-        self._rig_mode_opts(script_opts, rig_mode)
         # The textures a glTF's conversion unpacked (or an FBX's extracted media)
         # sit in temp: the imported nodes are moved onto a project copy.
         project = self.SCENE_HOST.scene_project_root()
@@ -499,7 +500,7 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
             scene_settings=scene_settings,
             scene_data=scene_data,
             media_home=self._media_home(src, project) if project else None,
-            reduce_keys=reduce_keys,
+            reduce_keys=options["reduce_keys"],
         )
         if src.lower().endswith(_DIRECT_EXTENSIONS):
             if not os.path.isfile(src):
@@ -516,16 +517,16 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
             if not os.path.isfile(src):
                 raise FileNotFoundError(f"glTF not found: {src}")
             self._step(relay, 0, 0, 1, "Converting the glTF")
-            got = self._cached_gltf_conversion(src, use_cache=use_cache, script_opts=script_opts, up_axis=up_axis)
+            got = self._cached_gltf_conversion(src, use_cache=use_cache, options=options, up_axis=up_axis)
             converter = "pythontk"
         else:
-            script_opts["up_axis"] = up_axis
             got = self._cached_conversion(
                 src,
                 use_cache=use_cache,
                 timeout=timeout,
-                script_opts=script_opts,
+                options=options,
                 on_output=relay.reader(0, "Blender"),
+                up_axis=up_axis,
             )
             converter = "Blender"
         imported = self._import_converted(got, relay, by=converter, cleanup=cleanup, **landing)
@@ -555,7 +556,6 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
         * a ``.ma``, blendertk's of a Blender scene or ``ptk.MeshConvert.gltf_to_ma``'s of
           a glTF, whose nodes are Maya's own. What is left to do for it is what needs this
           scene or Maya itself, said in its manifest (``ptk.HandoffManifest``): the clock,
-          the settings of a light only its renderer has,
           the custom attributes with a way of their own to be made, a material that asks
           for another shader, the clips that do not play, and the scene's shots and
           emissive groups;
@@ -609,8 +609,8 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
         # First: an unknown level is a setup to fix, before anything is imported.
         level = self.SCENE_HOST.normalize_optimize_level(reduce_keys)
         adopt_scene = self._adopts(scene_settings)
-        its_place = adopt_scene or self._adopts("auto")  # this scene takes the sender's place
-        manifest = self._read_manifest(payload_path)
+        its_place = self._takes_place(scene_settings)
+        manifest = self._said(payload_path)
         # Every node from before the pull, so the records land on what it made.
         nodes_before = self._standing()
         # What Maya's importer is handed: Maya opens files through the
@@ -621,15 +621,17 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
 
         def scene(landing: Any) -> None:
             nodes = self._import_ma(maya_path, fbx_options)
-            # Its housekeeping is this step's: a carrier taken or a clip parked removes
-            # nodes, so both are done before a path or a name is read off what landed.
+            # Its housekeeping is this step's: a carrier taken removes nodes, so that is
+            # done before a path or a name is read off what landed.
+            if landing.options["parked"]:
+                landing.kept["parked"] = landing.attempt("Reading its parked keys", lambda: carriers.clips(nodes))
             nodes = landing.attempt("Taking its records", lambda: carriers.take(nodes, its_place)) or nodes
-            nodes = landing.attempt("Parking its other clips", lambda: carriers.park(nodes, payload_path)) or nodes
             landing.kept["nodes"] = nodes
-            # Each transform by its path as the importer made it (``_landed_paths``):
-            # what the lights section's paths name, read before a later step renames.
-            landing.kept["paths"] = self._landed_paths(nodes)
             landing.objects = self._transforms(nodes)
+
+        def records(landing: Any) -> None:
+            ctx = self._apply_scene_data(landing.manifest, self._landed(nodes_before), place=its_place)
+            landing.kept["shots"] = ctx.remaps.get("shot_id") or {}
 
         def media(landing: Any) -> None:
             fresh = [n for n in cmds.ls(type="file") or [] if n not in files_before]
@@ -646,13 +648,13 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
                 "materials": lambda landing: _MaterialLanding(self.logger).rebuild(
                     landing.manifest, landing.kept["nodes"], shader_type=shader_type, media_home=media_home
                 ),
-                # A document with no ``scene`` section leaves the clock as it is.
-                "clock": lambda landing: self._adopt_scene(landing.manifest, maya_path),
-                "lights": lambda landing: _LightLanding(self.logger).build(landing.manifest, landing.kept["paths"]),
-                "channels": lambda landing: self._key_custom_attributes(landing.manifest, landing.objects),
+                # The clock the ``.ma`` states, read of the file: no section restates it.
+                "clock": lambda landing: self._adopt_scene(maya_path),
                 "keys": lambda landing: SceneImport.thin_keys(landing.objects, level, self.logger),
                 # Onto every node the pull added.
-                "records": lambda landing: self._apply_scene_data(landing.manifest, self._landed(nodes_before)),
+                "records": records,
+                # After the shots landed: a clip follows the one it was parked from.
+                "parked": lambda landing: carriers.park(landing.kept.get("parked"), landing.kept.get("shots") or {}),
                 # A records carrier the import left beside the scene's own (the one a
                 # send took there, come home) is settled as an open settles it -- one
                 # holding nothing the scene's own lacks goes, another is named.
@@ -662,8 +664,7 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
             options={
                 "adopt_clock": adopt_scene,
                 "scene_data": scene_data,
-                "channels": scene_data
-                and bool((manifest.get(ptk.HandoffManifest.SHOTS) or {}).get(ptk.ShotTransfer.CHANNELS_KEY)),
+                "parked": scene_data and ptk.MaKeyStash.is_in(payload_path),
                 "reduce_keys": level,
                 "media_home": media_home,
             },
@@ -737,25 +738,6 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
         ids = sorted(cls._standing(type="transform") - set(before))
         return sorted(set(cmds.ls(ids, long=True) or [])) if ids else []
 
-    @staticmethod
-    def _landed_paths(nodes: List[str]) -> List[Tuple[Any, Tuple[str, ...]]]:
-        """``(handle, path)`` for each transform among *nodes*: its DAG path as
-        the importer landed it, each name's namespace dropped (an import
-        namespace never travels), its handle
-        (``CoreUtils.node_handles``) tracking it through the renames, merges and
-        collapses the replay makes after."""
-        import maya.cmds as cmds
-
-        from mayatk.core_utils._core_utils import CoreUtils
-
-        out = []
-        for node in cmds.ls(nodes, long=True, type="transform") or []:
-            handles = CoreUtils.node_handles([node])
-            if handles:
-                path = tuple(n.rsplit(":", 1)[-1] for n in node.split("|") if n)
-                out.append((handles[0], path))
-        return out
-
     # ------------------------------------------------------------------ bake
     @property
     def mayapy_path(self) -> Optional[str]:
@@ -804,15 +786,17 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
         info: Optional[Mapping[str, str]] = None,
         media_home: Optional[str] = None,
         project: Optional[str] = None,
-        reduce_keys: Union[bool, str, None] = None,
+        **options: Any,
     ) -> str:
         """Render the Maya-side bake script (exposed for tests/preview). *info* is written into the bake as ``fileInfo``
         (:data:`BAKE_INFO_SOURCE` / :data:`BAKE_INFO_KEY`); *media_home* is where
         the bake's textures that live in temp are copied (``import_payload``);
         *project* is the host project the child opens before it imports, so
         what it resolves from "the scene's project" lands there, never in the
-        user's default Maya project; *reduce_keys* as :meth:`bake_scene`, resolved
-        to its level's name here."""
+        user's default Maya project; *options* are what Maya alone makes
+        (``ptk.TransferOptions.made``), a key reduction resolved to its level's name here."""
+        options = ptk.TransferOptions.read(options, ptk.TransferOptions.made())
+        options["reduce_keys"] = self.SCENE_HOST.normalize_optimize_level(options["reduce_keys"])
         return ptk.ScriptTemplate.render_template(
             _BAKE_TEMPLATE,
             {
@@ -829,7 +813,7 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
                     ptk.ScriptTemplate.child_path(media_home) if media_home else ""
                 ),
                 "PROJECT": ptk.ScriptTemplate.child_path(project) if project else "",
-                "REDUCE_KEYS": repr(self.SCENE_HOST.normalize_optimize_level(reduce_keys)),
+                "OPTIONS": repr(options),
                 # The child is the same Maya build, so the parent's importable set
                 # is valid there -- this is what makes the shared manifest replay
                 # (mayatk in the child) reliable rather than best-effort.
@@ -853,41 +837,34 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
 
     @classmethod
     def _media_home(cls, src: str, project: str) -> str:
-        """Where the textures an import or bake of *src* would read from temp go:
-        the project's texture folder, ``<sourceimages>/<source stem>/``
-        (``FbxUtils._source_media_dir``, the one convention for a source's
-        media)."""
-        from mayatk.env_utils.fbx_utils import FbxUtils
+        """Where the textures an import or bake of *src* would read from temp go
+        (``ptk.Workspace.media_dir``)."""
+        return ptk.Workspace.load(project).media_dir(src)
 
-        return FbxUtils._source_media_dir(src, project)
+    @staticmethod
+    def _said(payload_path: str) -> "ptk.Sidecar":
+        """What is said of the scene of the ``.ma`` at *payload_path* beside its nodes: its
+        shots and other records and its materials, read of the file itself, whoever wrote it
+        (``ptk.MaReading.manifest``). Its lights, its clock and what plays an attribute are
+        the file's own nodes, which land with it. A note in its header adds where the file
+        came from alone, so one of another release is left unread, whole, and said."""
+        said = ptk.HandoffManifest
+        read = ptk.MaReading(payload_path).manifest(lights=False)
+        held = {name: section for name, section in read.items() if name != said.SCENE}
+        shots = held.pop(said.SHOTS, None) or {}
+        shots = {name: value for name, value in shots.items() if name != ptk.ShotTransfer.CHANNELS_KEY}
+        if any(shots.get(name) for name in (ptk.ShotTransfer.AUDIO_KEY, "store")):
+            held[said.SHOTS] = shots
+        return said.build(**held)
 
-    @classmethod
-    def _current_bake(
-        cls,
-        src_path: str,
-        project: Optional[str] = None,
-        reduce_keys: Union[bool, str, None] = REDUCE_KEYS_DEFAULT,
-        **script_opts: Any,
-    ) -> Optional[str]:
-        """The project's bake of *src_path* when it holds the source as it is NOW
-        (what :meth:`bake_scene` would reuse), else None. A reference reading any
-        other version reads an old file, or one an older bake format made."""
-        src = cls._absolute(src_path)
-        if not os.path.isfile(src):
-            return None
-        try:
-            root = cls._bake_project(project)
-        except RuntimeError:
-            return None
-        level = cls.SCENE_HOST.normalize_optimize_level(reduce_keys)
-        return cls._bakes().current(src, root, cls._bake_key(src, script_opts, level))
-
-    def _adopt_scene(self, manifest: Any, payload_path: str) -> None:
-        """Take the source's clock, and the up axis a ``.ma`` says it was written in: Maya
-        turns none it opens, so a Y-up scene would lie down in a Z-up session."""
+    def _adopt_scene(self, payload_path: str) -> None:
+        """Take the clock the ``.ma`` at *payload_path* states and the up axis it says it
+        was written in, each read of the file (``SceneImport.stated_settings``, its
+        header's record): Maya takes neither from a file it adds to a scene, so the range
+        would stay the open scene's and a Y-up scene would lie down in a Z-up session."""
         import maya.cmds as cmds
 
-        self._apply_scene_manifest(manifest)
+        self._apply_scene_manifest({self.SCENE_SECTION: SceneImport.stated_settings(payload_path)})
         up = self.bake_info(payload_path).get(ptk.MaEval.UP)
         if up and up != cmds.upAxis(query=True, axis=True):
             cmds.upAxis(axis=up, rotateView=True)
@@ -979,6 +956,7 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
         import maya.cmds as cmds
 
         from mayatk.env_utils.ma_saving import MaSaving
+        from mayatk.node_utils.data_nodes import DataNodes
 
         flags = {"type": "mayaAscii", "ignoreVersion": True, "namespace": ":", "mergeNamespacesOnClash": True, **(options or {})}
         nodes = cmds.file(ma_path, i=True, returnNewNodes=True, **flags) or []
@@ -990,6 +968,7 @@ class BlenderSceneImport(_BlenderSceneImportInternal, ptk.ForeignSceneImport):
         if left:
             self.logger.warning(" ".join(left))
             nodes = cmds.ls(nodes) or []
+        DataNodes.note_nodes(brought=nodes)
         return nodes
 
     @classmethod

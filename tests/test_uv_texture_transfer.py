@@ -10,6 +10,7 @@ naming, normal-map convention sniffing, and assign-on-finish.
 
 import os
 import unittest
+from unittest import mock
 
 import numpy as np
 import maya.cmds as cmds
@@ -106,6 +107,41 @@ class TestTextureTransfer(MayaTkTestCase):
         # map2 is map1 rotated 90 CCW about the tile center: the stored image
         # rotates CCW with it (red corner moves top-left -> bottom-left).
         self.assertLess(np.abs(got - np.rot90(src, 1)).max(), 2.0)
+
+    def test_a_source_past_the_tile_is_read_as_its_file_node_goes_on(self):
+        # Half the plane's UVs lie in the next tile: what it shows there is
+        # what the file node's wrap and mirror say, and the result must be it.
+        src = _checker().astype(np.float32)
+        past = {
+            "repeat": src[:, :32],
+            "mirror": src[:, :31:-1],
+            "clamp": np.repeat(src[:, -1:], 32, axis=1),
+        }
+        for mode, expected in past.items():
+            with self.subTest(mode=mode):
+                cmds.file(new=True, force=True)
+                plane = self._plane()
+                _mat, sg = self._lambert("wrapMat", texture=self.checker_path)
+                cmds.sets(plane, e=True, forceElement=sg)
+                placed = cmds.shadingNode("place2dTexture", asUtility=True)
+                for plug in ("wrapU", "mirrorU"):
+                    cmds.connectAttr(f"{placed}.{plug}", f"wrapMat_file.{plug}")
+                cmds.setAttr(f"{placed}.wrapU", mode != "clamp")
+                cmds.setAttr(f"{placed}.mirrorU", mode == "mirror")
+                cmds.polyUVSet(plane, copy=True, uvSet="map1", newUVSet="map2")
+                cmds.polyEditUV(f"{plane}.map[*]", uvSetName="map1", uValue=0.5)
+                out = TextureTransfer().transfer(
+                    plane,
+                    source_uv_set="map1",
+                    target_uv_set="map2",
+                    size=64,
+                    supersample=1,
+                    padding=0,
+                    output_dir=os.path.join(self.out_dir, mode),
+                )
+                got = self._load(out["wrapMat"]["baseColor"])
+                self.assertLess(np.abs(got[:, :32] - src[:, 32:]).max(), 2.0)
+                self.assertLess(np.abs(got[:, 32:] - expected).max(), 2.0)
 
     def test_mesh_to_mesh_pairs_by_name_and_mirrors(self):
         src = self._plane("partA")
@@ -1526,6 +1562,84 @@ class TestTextureTransfer(MayaTkTestCase):
         self.assertGreater(right[..., 2].max(), 250)
         self.assertLess(right[..., 0].max(), 5, "the left material's texels")
 
+    # ------------------------------------------------ a caller's own jobs
+    def _jobs(self, name="runPlane"):
+        """``(mesh, its material, the job of writing its map1 look for map2)``."""
+        plane = self._plane(name)
+        mat, sg = self._lambert(f"{name}Mat", texture=self.checker_path)
+        cmds.sets(plane, e=True, forceElement=sg)
+        self._rotate_uv_set_copy(plane, "map2", 90)
+        tool = TextureTransfer()
+        with mock.patch.object(tool, "run", return_value={}) as run:
+            tool.transfer(plane, source_uv_set="map1", target_uv_set="map2")
+        (job,) = run.call_args.args[0].values()
+        return plane, mat, job
+
+    def _run(self, jobs, **options):
+        defaults = {"size": 64, "supersample": 1, "padding": 0, "assign": True}
+        return TextureTransfer().run(
+            jobs, output_dir=self.out_dir, **{**defaults, "output_name": "run", **options}
+        )
+
+    def _number(self, mat):
+        plug = f"{mat}.{TextureTransfer.LAYOUT_STAMP}"
+        return cmds.getAttr(plug) if cmds.objExists(plug) else None
+
+    def test_a_run_for_owners_makes_the_material_and_gives_it_to_no_face(self):
+        """A caller that dresses the faces itself: the material is made, wired and
+        numbered; the mesh wears what it wore. A run that gives it no number takes
+        the old one off."""
+        plane, mat, job = self._jobs()
+        job.pop("members")
+        job["owners"] = [plane]
+        out = self._run({"any": {**job, "number": "L1"}})
+        self.assertEqual(out["any"]["material"], "run")
+        self.assertEqual(
+            self._color_map("run")[1], self._norm(out["any"]["maps"]["baseColor"])
+        )
+        self.assertEqual(self._number("run"), "L1")
+        self.assertEqual(TextureTransfer().face_materials(plane)[0], [mat])
+
+        self.assertEqual(self._run({"any": job})["any"]["material"], "run")
+        self.assertIsNone(self._number("run"))
+
+    def test_a_run_replaces_no_material_it_is_told_to_keep(self):
+        plane, _mat, job = self._jobs()
+        self.assertEqual(self._run({"any": job})["any"]["material"], "run")
+        kept = self._run({"any": job}, keep=["run"])["any"]
+        self.assertEqual(kept["material"], "run_1")
+        self.assertTrue(cmds.objExists("run"))
+        self.assertEqual(os.path.basename(kept["maps"]["baseColor"]), "run_1_BaseColor.png")
+
+    def test_a_run_writes_beside_a_file_that_is_not_writable(self):
+        """Asked only of a file that is there."""
+        _plane, _mat, job = self._jobs()
+        os.makedirs(self.out_dir, exist_ok=True)
+        theirs = os.path.join(self.out_dir, "run_BaseColor.png")
+        Image.fromarray(np.full((4, 4, 3), 9, np.uint8)).save(theirs)
+        asked = []
+        out = self._run({"any": job}, writable=lambda p: bool(asked.append(p)))
+        self.assertEqual({self._norm(p) for p in asked}, {self._norm(theirs)})
+        self.assertEqual(
+            os.path.basename(out["any"]["maps"]["baseColor"]), "run_1_BaseColor.png"
+        )
+        self.assertEqual(self._load(theirs).max(), 9)
+
+    def test_a_run_paints_the_materials_and_files_it_is_given_in_place(self):
+        """Nothing is planned: the job says which materials show the picture and
+        which file is written over."""
+        tga = self._target_map()
+        plane, _mat, job = self._jobs()
+        theirs, _sg = self._lambert("runTgtMat", texture=tga)
+        job.update(in_place=[theirs], paths={"baseColor": [tga]}, number="L2")
+        out = self._run({"any": job}, assign_from="in_place")
+        self.assertEqual(out["any"]["material"], theirs)
+        self.assertEqual(self._norm(out["any"]["maps"]["baseColor"]), self._norm(tga))
+        self.assertEqual(self._color_map(theirs)[1], self._norm(tga))
+        self.assertEqual(self._number(theirs), "L2")
+        want = np.rot90(_checker().astype(np.float32), 1)
+        self.assertLess(np.abs(self._load(tga) - want).max(), 2.0)
+
     def test_a_copy_samples_the_uv_set_its_maps_were_written_for(self):
         """A new file texture binds to the mesh's FIRST set whatever is current
         (measured 2026-10-17), so a ``map1`` -> ``map2`` result rendered its
@@ -1684,7 +1798,7 @@ class TestLightmapTransfer(MayaTkTestCase):
         plane = cmds.polyPlane(name=name, sx=2, sy=2, w=1, h=1, ch=False)[0]
         cmds.polyUVSet(plane, copy=True, uvSet="map1", newUVSet="lightmap")
         path = os.path.join(self.tmp, f"{name}_Lightmap.exr").replace("\\", "/")
-        LightmapRecords._write_lightmap(path, self.hdr if image is None else image)
+        LightmapRecords.HOST.write_map(path, self.hdr if image is None else image)
         self.records.commit(
             {plane: path},
             {plane: rect} if rect else None,
@@ -1715,7 +1829,7 @@ class TestLightmapTransfer(MayaTkTestCase):
 
     @staticmethod
     def _read(path):
-        return LightmapRecords._read_lightmap(path)
+        return LightmapRecords.HOST.read_map(path)
 
     # -------------------------------------------------------------- tests
     def test_a_matching_lightmap_layout_is_rebound_not_resampled(self):

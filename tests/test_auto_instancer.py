@@ -3,6 +3,7 @@ import sys
 import os
 import random
 from collections import defaultdict
+from unittest import mock
 
 # Add test directory to path to import base_test
 test_dir = os.path.dirname(__file__)
@@ -18,6 +19,7 @@ try:
 except ImportError:
     QApplication = None
 
+import numpy as np
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
 
@@ -49,6 +51,9 @@ def _pm_undo_chunk():
 
 
 # --- end shims ---
+import pythontk as ptk
+from PIL import Image
+
 from base_test import MayaTkTestCase
 
 
@@ -60,7 +65,26 @@ def skipUnlessExtended(func):
     )(func)
 
 
-from mayatk import AutoInstancer
+from mayatk import AutoInstancer, CoreUtils, TextureCombine, XformUtils
+from mayatk.core_utils.auto_instancer.geometry_matcher import GeometryMatcher
+
+
+def _sharers(node: str) -> int:
+    """How many transforms draw the shape of *node*, itself included."""
+    shapes = cmds.listRelatives(node, shapes=True, noIntermediate=True, fullPath=True)
+    return len(cmds.listRelatives(shapes[0], allParents=True)) if shapes else 0
+
+
+def _mesh(name: str, points, faces) -> str:
+    """A mesh of *points* and *faces* (the vertices of each), with no UVs."""
+    made = om.MFnMesh().create(
+        [om.MPoint(*map(float, point)) for point in points],
+        [len(face) for face in faces],
+        [vertex for face in faces for vertex in face],
+    )
+    node = cmds.rename(om.MFnDagNode(made).fullPathName(), name)
+    cmds.sets(node, forceElement="initialShadingGroup")
+    return node
 
 
 class TestAutoInstancerHierarchy(MayaTkTestCase):
@@ -97,17 +121,10 @@ class TestAutoInstancerHierarchy(MayaTkTestCase):
         # But its children should be instances.
 
         inst_group = instances[1]
-        children = cmds.listRelatives(str(inst_group), children=True) or []
-        self.assertTrue(len(children) > 0)
-        child_shape = (cmds.listRelatives(children[0], shapes=True, ni=True) or [None])[
-            0
-        ]
-        self.assertTrue(len(cmds.ls(child_shape, allPaths=True)) > 1)
-
-        # Verify that the original Group2 is gone (replaced)
-        # The new instance might be named Group2, so we check if it's a different object?
-        # AutoInstancer renames the instance to match the target.
-        # So "Group2" still exists, but it's a new node.
+        # The copy stays, its child under the name it had: only the mesh is exchanged.
+        children = cmds.listRelatives(inst_group, children=True, fullPath=True)
+        self.assertEqual(children, ["|Group2|Cube1"])
+        self.assertEqual(_sharers(children[0]), 2)
 
     def test_nested_hierarchy(self):
         """Test nested hierarchy (Group -> SubGroup -> Cube)."""
@@ -128,41 +145,13 @@ class TestAutoInstancerHierarchy(MayaTkTestCase):
         instancer = AutoInstancer(check_hierarchy=True, verbose=True, is_static=False)
         instances = instancer.run()
 
-        # Should find 1 group (Root1/Root2) and instance it.
-        # Sub1/Sub2 and Cube1/Cube2 are inside, so they should be handled by the root instance.
-
-        # We expect 2 items in result (Prototype + Instance)
-        # But wait, find_instance_groups might find Sub1/Sub2 as a separate group?
-        # And Cube1/Cube2 as a separate group?
-        # Yes.
-        # But run() sorts by depth. Root is depth 0. Sub is depth 1. Cube is depth 2.
-        # So Root is processed first. Root2 is replaced.
-        # Sub2 (child of Root2) is deleted.
-        # Cube2 (child of Sub2) is deleted.
-        # When loop reaches Sub group, Sub2 is gone. Skipped.
-        # When loop reaches Cube group, Cube2 is gone. Skipped.
-
-        # So we should get exactly 2 items in the returned list (Root1, Root2_instance).
-        # Wait, run() accumulates all_instances.
-        # If Sub/Cube groups are skipped, they add nothing to all_instances.
+        # Two groups that match are one match: what is beneath them is not told again.
 
         self.assertEqual(len(instances), 2)
         # ``instances`` may contain long DAG paths; compare on the leaf.
         self.assertEqual(instances[0].split("|")[-1].split(":")[-1], "Root1")
-        # instances[1] should be the new instance named Root2
-
-        # Verify children are instanced
-        root2 = instances[1]
-        sub2 = (cmds.listRelatives(str(root2), children=True) or [])[0]
-        cube2 = (cmds.listRelatives(str(sub2), children=True) or [])[0]
-        self.assertTrue(
-            len(
-                cmds.ls(
-                    cmds.listRelatives(cube2, shapes=True, ni=True)[0], allPaths=True
-                )
-            )
-            > 1
-        )
+        self.assertEqual(instances[1], "|Root2")
+        self.assertEqual(_sharers("|Root2|Sub1|Cube1"), 2)
 
     def test_partial_match_fails(self):
         """Test that different hierarchies are NOT instanced."""
@@ -319,36 +308,8 @@ class TestAutoInstancerHierarchy(MayaTkTestCase):
         # Verify Root2 exists
         self.assertTrue(cmds.objExists(str(r2)))
 
-        # Verify Sub2 is instanced
-        # Note: Sub2 is a group transform. If it was instanced, it would be replaced by a new transform
-        # that instances Sub1's children?
-        # Wait, Maya cannot instance a group transform directly unless it's a shape instance.
-        # AutoInstancer instances the *transform* by creating a new transform that instances the *shapes*?
-        # No, AutoInstancer instances the *prototype transform*.
-        # If the prototype is a group (transform with no shape), cmds.instance(transform) creates a new transform
-        # that shares the children? No, Maya doesn't work like that.
-        # cmds.instance(group) creates a new transform that instances the *shapes* of the children?
-        # Let's check what cmds.instance(group) does.
-        # If I have Group1 -> Cube1. cmds.instance(Group1) creates Group2 -> Cube1 (instanced).
-        # So Group2 is a new transform, and its child is an instance of Cube1.
-        # Group2 itself is NOT an instance (it has no shape).
-        # But the hierarchy effect is that Group2 is an instance of Group1.
-
-        # So we check if Sub2's child is an instance.
-        sub2_new = [
-            c for c in (cmds.listRelatives(str(r2), children=True) or []) if "Sub" in c
-        ][0]
-        sub2_child = (cmds.listRelatives(str(sub2_new), children=True) or [])[0]
-        self.assertTrue(
-            len(
-                cmds.ls(
-                    cmds.listRelatives(sub2_child, shapes=True, ni=True)[0],
-                    allPaths=True,
-                )
-            )
-            > 1,
-            "Sub-group child should be instanced",
-        )
+        # Sub2 stays, and its child shares the mesh of Sub1's.
+        self.assertEqual(_sharers("|Root2|Sub2|Cube1"), 2)
 
         # Verify Cone2 is NOT instanced
         cone2_new = [
@@ -2055,6 +2016,32 @@ class TestAutoInstancerRunSummary(MayaTkTestCase):
         text = AutoInstancer.format_summary(summary, len(created))
         self.assertIn("too simple", text)
 
+    def test_only_what_the_run_made_is_counted(self):
+        """Groups and meshes that shared theirs before it were counted as new ones.
+        Fixed: 2026-12-26"""
+        for whole in (False, True):
+            for more in (0, 1):
+                with self.subTest(whole=whole, more=more):
+                    cmds.file(new=True, force=True)
+                    first = cmds.polySphere(name="ball0", ch=False)[0]
+                    nodes = [first, *(cmds.instance(first, name=f"ball{i}")[0] for i in (1, 2))]
+                    nodes += [cmds.duplicate(first, name=f"other{i}")[0] for i in range(more)]
+                    if whole:
+                        nodes = [cmds.group(n, name=f"unit{i}") for i, n in enumerate(nodes)]
+                    for i, node in enumerate(nodes):
+                        cmds.setAttr(f"{node}.translateX", 5 * i)
+                    made, summary = AutoInstancer.run_once(
+                        nodes,
+                        return_summary=True,
+                        check_hierarchy=whole,
+                        combine_non_instanced=False,
+                    )
+                    names = ("instances_created", "instanced_groups", "shared_groups")
+                    counts = tuple(summary[name] for name in names)
+                    self.assertEqual(counts, (1, 1, 0) if more else (0, 0, 1))
+                    said = AutoInstancer.format_summary(summary, len(made))
+                    self.assertEqual("share their meshes already" in said, not more)
+
     def test_no_matches_reported_as_such(self):
         a = cmds.polyCube(name="sumUq0")[0]
         b = cmds.polySphere(name="sumUq1")[0]
@@ -2064,7 +2051,7 @@ class TestAutoInstancerRunSummary(MayaTkTestCase):
         )
         self.assertEqual(summary["matched_groups"], 0)
         self.assertIn(
-            "no geometrically identical meshes were found",
+            "no identical meshes were found",
             AutoInstancer.format_summary(summary, 0),
         )
 
@@ -2097,14 +2084,6 @@ class TestAutoInstancerProductionSafety(MayaTkTestCase):
     keep them passing — they guard against data loss and scene corruption.
     """
 
-    def _shape_parent_count(self, node) -> int:
-        shapes = (
-            cmds.listRelatives(str(node), shapes=True, ni=True, fullPath=True) or []
-        )
-        if not shapes:
-            return 0
-        return len(cmds.listRelatives(shapes[0], allParents=True, fullPath=True) or [])
-
     def test_hierarchy_mode_ignores_meshless_transforms(self):
         """Cameras, locators and empty groups must never be 'instanced'.
 
@@ -2133,7 +2112,7 @@ class TestAutoInstancerProductionSafety(MayaTkTestCase):
         self.assertTrue(cmds.listRelatives(cam, shapes=True), "Camera lost its shape")
         self.assertTrue(cmds.listRelatives(loc1, shapes=True), "Locator lost its shape")
         # The mesh pair WAS instanced.
-        self.assertGreater(self._shape_parent_count("MeshCube1"), 1)
+        self.assertGreater(_sharers("|MeshGrp1|MeshCube1"), 1)
 
     def test_locked_nodes_skipped(self):
         """Locked nodes are excluded instead of aborting the run mid-way."""
@@ -2144,8 +2123,8 @@ class TestAutoInstancerProductionSafety(MayaTkTestCase):
         try:
             instancer = AutoInstancer(is_static=False, verbose=True)
             instancer.run([cube1, cube2])  # must not raise
-            self.assertEqual(self._shape_parent_count("LockCube1"), 1)
-            self.assertEqual(self._shape_parent_count("LockCube2"), 1)
+            self.assertEqual(_sharers("LockCube1"), 1)
+            self.assertEqual(_sharers("LockCube2"), 1)
         finally:
             cmds.lockNode(cube2, lock=False)
 
@@ -2194,18 +2173,18 @@ class TestAutoInstancerProductionSafety(MayaTkTestCase):
 
             instancer = AutoInstancer(is_static=False, verbose=True)
             instancer.run([c1, c2])
-            self.assertGreater(self._shape_parent_count("UndoCube1"), 1)
+            self.assertGreater(_sharers("UndoCube1"), 1)
 
             cmds.undo()
 
             self.assertTrue(cmds.objExists("UndoCube1"))
             self.assertTrue(cmds.objExists("UndoCube2"))
             self.assertEqual(
-                self._shape_parent_count("UndoCube1"),
+                _sharers("UndoCube1"),
                 1,
                 "One undo should restore the pre-run scene",
             )
-            self.assertEqual(self._shape_parent_count("UndoCube2"), 1)
+            self.assertEqual(_sharers("UndoCube2"), 1)
         finally:
             cmds.undoInfo(state=orig_undo_state)
 
@@ -2322,11 +2301,11 @@ class TestAutoInstancerProductionSafety(MayaTkTestCase):
 
         # Sanity: the assembly pass ran (G2's content replaced by instances).
         self.assertGreater(
-            self._shape_parent_count("G1|zzz"), 1, "Assembly pass should have run"
+            _sharers("G1|zzz"), 1, "Assembly pass should have run"
         )
         # The standalone copy could only be instanced by the promoted group.
         self.assertGreater(
-            self._shape_parent_count("mmm"),
+            _sharers("mmm"),
             1,
             "Standalone copy should be instanced via promoted prototype",
         )
@@ -2347,11 +2326,11 @@ class TestAutoInstancerProductionSafety(MayaTkTestCase):
         instancer.run([combined])
 
         self.assertEqual(
-            self._shape_parent_count("Outside1"),
+            _sharers("Outside1"),
             1,
             "Second pass must not touch nodes outside the input scope",
         )
-        self.assertEqual(self._shape_parent_count("Outside2"), 1)
+        self.assertEqual(_sharers("Outside2"), 1)
 
 
 class TestRunOnceSelect(MayaTkTestCase):
@@ -2373,13 +2352,9 @@ class TestRunOnceSelect(MayaTkTestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestAutoInstancerUVs(MayaTkTestCase):
     def test_uv_sensitivity(self):
-        # Test that objects with different UVs are NOT instanced when check_uvs=True.
+        # Objects with different UVs are NOT instanced, unless told not to look.
         # Create two identical cubes
         c1 = cmds.polyCube(name="Cube1")[0]
         c2 = cmds.polyCube(name="Cube2")[0]
@@ -2387,15 +2362,15 @@ class TestAutoInstancerUVs(MayaTkTestCase):
         # Modify UVs of c2
         cmds.polyEditUV(f"{c2}.map[0]", u=0.5, v=0.5)
 
-        # 1. Test with check_uvs=False (Default)
+        # 1. Test with check_uvs=False
         instancer = AutoInstancer(check_uvs=False, verbose=True)
         groups = instancer.find_instance_groups([c1, c2])
         # Should be grouped together
         self.assertEqual(len(groups), 1)
         self.assertEqual(len(groups[0].members), 1)  # 1 member + prototype = 2
 
-        # 2. Test with check_uvs=True
-        instancer = AutoInstancer(check_uvs=True, verbose=True)
+        # 2. Test with check_uvs=True (Default)
+        instancer = AutoInstancer(verbose=True)
         groups = instancer.find_instance_groups([c1, c2])
         # Should be separate (2 groups, 0 members each)
         self.assertEqual(len(groups), 2)
@@ -2414,6 +2389,115 @@ class TestAutoInstancerUVs(MayaTkTestCase):
         groups = instancer.find_instance_groups([c1, c2])
         self.assertEqual(len(groups), 2)
         self.assertEqual(len(groups[0].members), 0)
+
+    #: The ways a run goes, and how many instances three copies make of one another.
+    MODES = {
+        "merge off": (dict(combine_non_instanced=False), 2),
+        "defaults": (dict(), 0),  # too few triangles, so they are merged
+        "separate": (dict(separate_combined=True, combine_non_instanced=False), 2),
+    }
+
+    @staticmethod
+    def _corners():
+        """Where each face corner drawn is in the world, and the UV it reads there."""
+        found = []
+        for shape in cmds.ls(type="mesh", long=True, allPaths=True, noIntermediate=True):
+            fn = om.MFnMesh(om.MGlobal.getSelectionListByName(shape).getDagPath(0))
+            points = np.array(fn.getPoints(om.MSpace.kWorld))[:, :3]
+            uvs = GeometryMatcher.HOST.uvs(shape, "map1")
+            found.append(np.hstack((points[np.array(fn.getVertices()[1])], uvs)))
+        return np.vstack(found)
+
+    def assertReads(self, stood):
+        """Every corner of the scene reads the UV it did."""
+        now = self._corners()
+        self.assertEqual(len(now), len(stood))
+        for one, other in ((now, stood), (stood, now)):
+            away, _ = ptk.PointCloud.nn_query(one, other)
+            self.assertLess(away.max(), 1e-3)
+
+    def test_uvs_that_map_nothing(self):
+        """A set no face has a UV in, or a mesh with no UVs, raised an ``IndexError``.
+        Fixed: 2026-12-25"""
+        for case in ("no UVs", "an empty set more"):
+            for mode, (options, expected) in self.MODES.items():
+                with self.subTest(case=case, mode=mode):
+                    cmds.file(new=True, force=True)
+                    nodes = []
+                    for i in range(3):
+                        nodes.append(TestWhatACopyKeeps._wedge(f"b{i}", (i * 9, 0, 0)))
+                        if case == "no UVs":
+                            cmds.polyMapDel(f"{nodes[-1]}.f[*]", ch=False)
+                        else:
+                            cmds.polyUVSet(nodes[-1], create=True, uvSet="lightmap")
+                        cmds.delete(nodes[-1], constructionHistory=True)
+                    if mode == "separate":
+                        nodes = cmds.polyUnite(nodes, ch=False, mergeUVSets=True)[:1]
+                    _, summary = AutoInstancer.run_once(nodes, return_summary=True, **options)
+                    self.assertEqual(summary["instances_created"], expected)
+
+    @staticmethod
+    def _numbered(count=4):
+        """Crates of one shape, each of which reads its own cell of one texture."""
+        nodes = []
+        for i in range(count):
+            node = cmds.polyCube(name=f"crate{i + 1}", sx=6, sy=6, sz=6, ch=False)[0]
+            cmds.polyEditUV(f"{node}.map[*]", scaleU=0.5, scaleV=0.5)
+            cmds.polyEditUV(f"{node}.map[*]", u=i % 2 * 0.5, v=i // 2 * 0.5)
+            cmds.delete(node, constructionHistory=True)
+            cmds.setAttr(f"{node}.translateX", i * 3)
+            nodes.append(node)
+        return nodes
+
+    def test_each_numbered_crate_keeps_its_number(self):
+        """They all read the first one's part of the texture, and nothing said so.
+        Fixed: 2026-12-25"""
+        for mode, (options, _) in self.MODES.items():
+            with self.subTest(mode=mode):
+                cmds.file(new=True, force=True)
+                nodes = self._numbered()
+                stood = self._corners()
+                made, summary = AutoInstancer.run_once(nodes, return_summary=True, **options)
+                self.assertReads(stood)
+                self.assertEqual(summary["instances_created"], 0)
+                said = AutoInstancer.format_summary(summary, len(made))
+                self.assertIn("3 more have the shape of another mesh and other UVs", said)
+                self.assertIn("crate2, crate3, crate4", said)
+                # Merged into one after, they were named as though they still stood.
+                merged = mode == "defaults"
+                combined = "3 of them were combined instead: undo this run first" in said
+                self.assertEqual((combined, len(made) == 1), (merged, merged))
+                self.assertEqual(summary["apart_combined"], {"UVs": 3} if merged else {})
+        cmds.file(new=True, force=True)
+        _, summary = AutoInstancer.run_once(
+            self._numbered(), return_summary=True, check_uvs=False, combine_non_instanced=False
+        )
+        self.assertEqual(summary["instances_created"], 3)
+        self.assertFalse(summary["apart"])
+
+    def test_the_texture_of_a_turned_copy_goes_with_it(self):
+        """A barrel turned in its points lay on the first one as it stood, and its label
+        turned with that. Fixed: 2026-12-25"""
+        bodies = {
+            (30, -45, 180): lambda: cmds.polyCylinder(r=1, h=3, sx=24, sy=4, ch=False)[0],
+            (90, 180, -90): lambda: cmds.polyCube(w=2, h=2, d=2, sx=2, sy=2, sz=2, ch=False)[0],
+        }
+        for turns, body in bodies.items():
+            for check_uvs in (True, False):
+                with self.subTest(turns=turns, check_uvs=check_uvs):
+                    cmds.file(new=True, force=True)
+                    nodes = [body()]
+                    for i, turn in enumerate(turns, 1):
+                        nodes.append(cmds.duplicate(nodes[0])[0])
+                        cmds.setAttr(f"{nodes[-1]}.rotateY", turn)
+                        cmds.makeIdentity(nodes[-1], apply=True, rotate=True)
+                        cmds.setAttr(f"{nodes[-1]}.translateX", 4 * i)
+                    stood = self._corners()
+                    _, summary = AutoInstancer.run_once(
+                        nodes, return_summary=True, check_uvs=check_uvs, combine_non_instanced=False
+                    )
+                    self.assertEqual(summary["instances_created"], 3)
+                    self.assertReads(stood)
 
 
 class TestAutoInstancerStrategy(MayaTkTestCase):
@@ -2545,6 +2629,54 @@ class TestCanonicalizationIsReversible(MayaTkTestCase):
             "composing onto the default prefix would corrupt Un-Freeze",
         )
 
+    def test_a_frame_turns_in_the_nodes_own_rotate_order(self):
+        """The angles were set as XYZ ones whatever order the node turns in, and two
+        copies got two frames. Fixed: 2026-12-24"""
+        frames = []
+        for order in (0, 3):
+            box = cmds.polyCube(w=2, h=3, d=1.5, ch=False)[0]
+            cmds.setAttr(f"{box}.rotate", 20, 35, 10)
+            cmds.makeIdentity(box, apply=True, rotate=True)
+            cmds.setAttr(f"{box}.rotateOrder", order)
+            self._reconstructor().canonicalize_transform(box)
+            frames.append(cmds.xform(box, query=True, matrix=True, worldSpace=True))
+        for one, other in zip(*frames):
+            self.assertAlmostEqual(one, other, places=4)
+
+    def test_an_assemblys_group_turns_as_its_largest_part_does(self):
+        """In whatever order that part turns. Fixed: 2026-12-24"""
+        parts = []
+        for x in (0, 20):
+            body = cmds.polyCube(w=4, h=4, d=4, ch=False)[0]
+            lid = cmds.polyCube(w=4, h=1, d=2, ch=False)[0]
+            cmds.setAttr(f"{lid}.translateY", 2.5)
+            for part in (body, lid):
+                cmds.setAttr(f"{part}.rotateOrder", 3)
+                cmds.setAttr(f"{part}.rotate", 20, 35, 10)
+                cmds.setAttr(f"{part}.translateX", x)
+            parts += [body, lid]
+        turned = cmds.xform(parts[0], query=True, matrix=True, worldSpace=True)[:11]
+        run = self._reconstructor()
+        groups = run.reassemble_assemblies(parts)
+        self.assertEqual(set(cmds.ls(groups, long=True)), set(run.assembly_groups()))
+        self.assertEqual(len(groups), 2)
+        for group in groups:
+            stands = cmds.xform(group, query=True, matrix=True, worldSpace=True)[:11]
+            for one, other in zip(stands, turned):
+                self.assertAlmostEqual(one, other, places=4)
+
+    def test_a_group_in_a_namespace_is_one_of_the_scenes(self):
+        """An imported scene's was not, and its parts were merged with what was left
+        over. Fixed: 2026-12-24"""
+        from mayatk.core_utils.auto_instancer.assembly_reconstructor import (
+            ASSEMBLY_TAG_ATTR,
+        )
+
+        cmds.namespace(add="part")
+        group = cmds.group(empty=True, name="part:Assembly_1")
+        cmds.addAttr(group, longName=ASSEMBLY_TAG_ATTR, attributeType="bool")
+        self.assertEqual(self._reconstructor().assembly_groups(), [f"|{group}"])
+
 
 class TestSignatureNormalizesTheBake(MayaTkTestCase):
     """A frozen copy and its unfrozen twin must produce the SAME cheap
@@ -2572,8 +2704,855 @@ class TestSignatureNormalizesTheBake(MayaTkTestCase):
 
     def test_unstamped_node_is_left_alone(self):
         from mayatk.core_utils.auto_instancer.geometry_matcher import (
-            _GeometryMatcherInternal,
+            MayaGeometryMatcherHost,
         )
 
         cube = cmds.polyCube(name="sig_unstamped")[0]
-        self.assertIsNone(_GeometryMatcherInternal._prefreeze_normalizer(cube))
+        self.assertIsNone(MayaGeometryMatcherHost._prefreeze_normalizer(cube))
+
+
+class TestWhatACopyKeeps(MayaTkTestCase):
+    """What a run must not take from a copy it replaces, or do to one it may not.
+    Added: 2026-12-24"""
+
+    WHOLE = dict(check_hierarchy=True, combine_non_instanced=False, verbose=False)
+    LEAF = dict(combine_non_instanced=False, verbose=False)
+
+    @staticmethod
+    def _wedge(name, at=(0, 0, 0), parent=None):
+        """A dense box with a corner pulled, so that no turn lays it on itself."""
+        node = cmds.polyCube(name=name, w=2, h=3, d=1.5, sx=4, sy=4, sz=4, ch=False)[0]
+        cmds.move(0.5, 0.35, 0.2, f"{node}.vtx[0]", relative=True)
+        if parent:
+            node = cmds.parent(node, parent)[0]
+        cmds.setAttr(f"{node}.translate", *at)
+        return cmds.ls(node, long=True)[0]
+
+    def _holder(self, name, x, extra=None):
+        """A group at *x* of a wedge and, beside it, what *extra* makes."""
+        root = cmds.group(empty=True, name=name)
+        self._wedge(f"{name}_prop", parent=root)
+        if extra:
+            node = extra()
+            node = node[0] if isinstance(node, list) else node
+            if cmds.ls(node, shapes=True):
+                node = cmds.listRelatives(node, parent=True, fullPath=True)[0]
+            cmds.rename(cmds.parent(node, root)[0], f"{name}_extra")
+        cmds.setAttr(f"{root}.translateX", x)
+        return cmds.ls(root, long=True)[0]
+
+    @staticmethod
+    def _points(node):
+        """Where *node*'s vertices stand in the world: a box about it turns with it."""
+        return cmds.xform(f"{node}.vtx[*]", query=True, worldSpace=True, translation=True)
+
+    def assertStands(self, node, points):
+        apart = max(abs(a - b) for a, b in zip(self._points(node), points))
+        self.assertLess(apart, 1e-3, f"{node} moved")
+
+    def test_a_run_leaves_no_shape_selected(self):
+        """With no ``select`` the last instance is what Maya has selected, as after an
+        instance of its own: the shape it shares, selected, is every instance's."""
+        nodes = [self._wedge(f"w{i}", (i * 9, 0, 0)) for i in range(3)]
+        made = AutoInstancer.run_once(nodes, **self.LEAF)
+        self.assertEqual(cmds.ls(selection=True, long=True), made[-1:])
+
+    def test_a_group_keeps_its_own_kind_of_thing(self):
+        """The first held an empty group: each other's was deleted for it."""
+        extras = (
+            lambda: cmds.group(empty=True),
+            cmds.spotLight,
+            lambda: cmds.camera()[0],
+            lambda: cmds.circle(ch=False),
+            cmds.spaceLocator,
+            lambda: cmds.joint(None),
+        )
+        roots = [self._holder(f"h{i}", i * 9, make) for i, make in enumerate(extras)]
+
+        def drawn():
+            return cmds.ls("h?_extra", dag=True, long=True, showType=True)
+
+        stood = drawn()
+        self.assertEqual(AutoInstancer.run_once(roots, **self.WHOLE), [])
+        self.assertEqual(drawn(), stood)
+
+        same = [self._holder(f"s{i}", i * 9, cmds.spotLight) for i in range(2)]
+        self.assertEqual(len(AutoInstancer.run_once(same, **self.WHOLE)), 2)
+
+    def test_a_group_keeps_its_own_light_and_camera_settings(self):
+        """A narrower spot light was made the first's. Fixed: 2026-12-24"""
+        makes = {"coneAngle": cmds.spotLight, "focalLength": lambda: cmds.camera()[0]}
+        for setting, make in makes.items():
+            roots = [self._holder(f"{setting}{i}", i * 9, make) for i in range(3)]
+            own = f"{setting}1_extra.{setting}"
+            cmds.setAttr(own, 25)
+            others = cmds.getAttr(f"{setting}2_extra.{setting}")
+            made = AutoInstancer.run_once(roots, **self.WHOLE)
+            self.assertEqual(made, roots, setting)
+            self.assertAlmostEqual(cmds.getAttr(own), 25)
+            self.assertAlmostEqual(cmds.getAttr(f"{setting}2_extra.{setting}"), others)
+
+    def test_what_an_instance_holds_moves_by_itself(self):
+        """Only the meshes are shared, not the transforms beneath a group."""
+        roots = [self._holder(f"g{i}", i * 9) for i in range(2)]
+        made = AutoInstancer.run_once(roots, **self.WHOLE)
+        first, second = (cmds.listRelatives(m, children=True, fullPath=True) for m in made)
+        self.assertEqual(_sharers(first[0]), 2)
+        cmds.setAttr(f"{second[0]}.translateY", 5)
+        self.assertEqual(cmds.getAttr(f"{first[0]}.translateY"), 0)
+
+    def test_materials_are_compared_face_by_face(self):
+        groups = {}
+        for name in ("red", "green"):
+            shader = cmds.shadingNode("lambert", asShader=True, name=name)
+            groups[name] = cmds.sets(renderable=True, noSurfaceShader=True, empty=True)
+            cmds.connectAttr(f"{shader}.outColor", f"{groups[name]}.surfaceShader")
+        nodes = []
+        for i, faces in enumerate(("0:9", "0:9", "20:29")):
+            nodes.append(self._wedge(f"die{i}", (i * 5, 0, 0)))
+            cmds.sets(nodes[-1], edit=True, forceElement=groups["red"])
+            cmds.sets(f"{nodes[-1]}.f[{faces}]", edit=True, forceElement=groups["green"])
+        made = AutoInstancer.run_once(nodes, **self.LEAF)
+        self.assertEqual(made, nodes[:2])
+        self.assertEqual(_sharers(nodes[2]), 1)
+        green = cmds.sets(groups["green"], query=True)
+        self.assertIn("die2.f[20:29]", green)
+
+    def test_what_hangs_beneath_a_mesh_stays_where_it_was(self):
+        """Separate Combined re-based the frame of the mesh, and its children with it."""
+        nodes = [self._wedge(f"w{i}", (i * 9, 0, 0)) for i in range(3)]
+        child = cmds.polyCube(name="tag", ch=False)[0]
+        child = cmds.ls(cmds.parent(child, nodes[1])[0], uuid=True)[0]
+        cmds.setAttr(f"{cmds.ls(child)[0]}.translate", 0, 4, 0)
+        stood = self._points(cmds.ls(child)[0])
+        made = AutoInstancer.run_once(nodes, separate_combined=True, **self.LEAF)
+        self.assertEqual(_sharers(made[0]), 3)
+        self.assertStands(cmds.ls(child)[0], stood)
+
+    def test_a_mesh_that_holds_an_instance_is_not_merged_with_the_rest(self):
+        """``polyUnite`` takes all that a node holds: the instance went with it."""
+        base, odd, lone = (self._wedge(n, (i * 9, 0, 0)) for i, n in enumerate("abc"))
+        cmds.setAttr(f"{base}.scaleY", 2)  # alone, as each of the three is
+        cmds.makeIdentity(base, apply=True, scale=True)
+        cmds.polyExtrudeFacet(f"{lone}.f[0]", localTranslateZ=1, constructionHistory=False)
+        knob = cmds.polySphere(name="knob", ch=False)[0]
+        knob = cmds.ls(cmds.parent(knob, base)[0], long=True)[0]
+        twin = cmds.ls(cmds.polySphere(name="twin", ch=False)[0], long=True)[0]
+        cmds.setAttr(f"{twin}.translateY", 9)
+
+        def points():
+            return sum(cmds.polyEvaluate(m, vertex=True) for m in cmds.ls(
+                type="mesh", long=True, allPaths=True, noIntermediate=True))
+
+        stood = points()
+        AutoInstancer.run_once(
+            [base, odd, lone, knob, twin], check_hierarchy=True, verbose=False
+        )
+        self.assertEqual(points(), stood)
+        self.assertEqual(_sharers(twin), 2)
+        self.assertTrue(cmds.objExists(base))
+        self.assertFalse(cmds.objExists(lone))
+
+    def test_a_copy_whose_locked_channels_cannot_take_its_place_stays(self):
+        """Maya only prints that a locked channel was not set: the instance stood wrong."""
+        for separate in (False, True):
+            with self.subTest(separate_combined=separate):
+                cmds.file(new=True, force=True)
+                nodes = [self._wedge(f"w{i}", (i * 9, 0, 0)) for i in range(4)]
+                cmds.setAttr(f"{nodes[1]}.rotateY", 40)
+                cmds.makeIdentity(nodes[1], apply=True, rotate=True)
+                for node in nodes[1:3]:
+                    cmds.setAttr(f"{node}.rotate", lock=True)
+                stood = [self._points(n) for n in nodes]
+                made = AutoInstancer.run_once(
+                    nodes, separate_combined=separate, **self.LEAF
+                )
+                for node, points in zip(nodes, stood):
+                    self.assertStands(node, points)
+                self.assertNotIn(nodes[1], made)
+                self.assertGreaterEqual(_sharers(nodes[3]), 2)
+
+    def test_a_group_with_something_locked_in_it_stays(self):
+        """Maya only prints that it will not delete one: both stood there after."""
+        for locked in ("h1_prop", "h1_propShape"):
+            with self.subTest(locked=locked):
+                cmds.file(new=True, force=True)
+                roots = [self._holder(f"h{i}", i * 9) for i in range(3)]
+                cmds.lockNode(cmds.ls(locked)[0], lock=True)
+                before = cmds.ls(roots[1], dag=True, uuid=True)
+                made = AutoInstancer.run_once(roots, **self.WHOLE)
+                self.assertEqual(made, [roots[0], roots[2]])
+                self.assertEqual(cmds.ls("h1*", transforms=True), ["h1", "h1_prop"])
+                self.assertEqual(cmds.ls(roots[1], dag=True, uuid=True), before)
+
+    def test_empty_meshes_are_left(self):
+        """``MFnMesh`` takes none, and the run ended in its error."""
+        empty = []
+        for i in range(3):
+            empty.append(cmds.createNode("transform", name=f"none{i}"))
+            cmds.createNode("mesh", name=f"none{i}Shape", parent=empty[-1])
+        full = [self._wedge(f"full{i}", (i * 5, 0, 0)) for i in range(2)]
+        odd = [self._wedge("odd", (0, 9, 0))]
+        cmds.setAttr(f"{odd[0]}.scale", 1, 2, 1)
+        cmds.makeIdentity(odd[0], apply=True, scale=True)
+        for options in ({}, self.LEAF, self.WHOLE, dict(separate_combined=True)):
+            with self.subTest(options=options):
+                cmds.undoInfo(openChunk=True)
+                try:
+                    made = AutoInstancer.run_once(empty + full + odd, **options)
+                finally:
+                    cmds.undoInfo(closeChunk=True)
+                self.assertTrue(made)
+                self.assertTrue(all(cmds.objExists(node) for node in empty))
+                cmds.undo()
+
+
+class TestTheSceneStaysAsItWas(MayaTkTestCase):
+    """After a run every mesh is drawn and moves as before it: a copy that would lose
+    something with its own mesh is left whole, and named with the reason.
+    Added: 2026-12-24"""
+
+    LEAF = dict(combine_non_instanced=False)
+    WHOLE = dict(check_hierarchy=True, **LEAF)
+    SEPARATE = dict(separate_combined=True, combine_assemblies=False, **LEAF)
+    FRAMES = (1, 10)
+
+    def _wedges(self, count=4, **options):
+        return [
+            TestWhatACopyKeeps._wedge(f"w{i}", (i * 9, 0, 0), **options)
+            for i in range(count)
+        ]
+
+    def _picture(self):
+        """At each of ``FRAMES``, the corners of every mesh drawn, however divided among
+        nodes (where each stands and looks, and what it wears), and where all else is."""
+        found = {}
+        for frame in self.FRAMES:
+            cmds.currentTime(frame)
+            cmds.dgdirty(allPlugs=True)  # a constraint is not told its target moved
+            corners, wears, others = [np.empty((0, 6))], [], {}
+            for shape in cmds.ls(shapes=True, long=True, allPaths=True, noIntermediate=True):
+                dag = om.MGlobal.getSelectionListByName(shape).getDagPath(0)
+                if not dag.isVisible():
+                    continue
+                if not dag.hasFn(om.MFn.kMesh):
+                    others[shape] = [round(v, 3) for v in cmds.exactWorldBoundingBox(shape)]
+                    continue
+                fn = om.MFnMesh(dag)
+                points = np.array(fn.getPoints(om.MSpace.kWorld))[:, :3]
+                normals = np.array(fn.getNormals(om.MSpace.kWorld))
+                counts, vertices = map(np.array, fn.getVertices())
+                groups, worn = fn.getConnectedShaders(dag.instanceNumber())
+                names = np.array([om.MFnDependencyNode(group).name() for group in groups])
+                drawn = np.isin(np.arange(len(counts)), fn.getInvisibleFaces(), invert=True)
+                drawn = np.repeat(drawn, counts)
+                # A normal may be ten times as far off as a place.
+                normals = normals[np.array(fn.getNormalIds()[1])] / 10
+                corners.append(np.hstack((points[vertices], normals))[drawn])
+                wears.extend(np.repeat(names[np.array(worn)], counts)[drawn])
+            found[frame] = np.vstack(corners), np.array(wears, dtype=str), others
+        return found
+
+    def assertSamePicture(self, one, other, msg=""):
+        for frame in self.FRAMES:
+            (a, a_wears, a_rest), (b, b_wears, b_rest) = one[frame], other[frame]
+            self.assertEqual(a_rest, b_rest, f"{msg} at frame {frame}")
+            self.assertEqual(len(a), len(b), f"{msg} at frame {frame}")
+            for start in range(0, len(a), 1000):
+                some, wear = a[start : start + 1000], a_wears[start : start + 1000]
+                apart = (some**2).sum(1)[:, None] + (b**2).sum(1) - 2 * some @ b.T
+                twins = (apart < 1e-6) & (wear[:, None] == b_wears)
+                lost = np.flatnonzero(~twins.any(1))
+                self.assertFalse(len(lost), f"{msg}: {len(lost)} corners at frame {frame}")
+
+    def assertStays(self, build, *left, **options):
+        """What *build* makes is drawn after a run as before it, at every frame and after
+        an undo; what holds each of *left* is among the reasons said.
+
+        Returns:
+            How many transforms draw each of the nodes built.
+        """
+        cmds.file(new=True, force=True)
+        nodes = build()
+        stood = self._picture()
+        cmds.flushUndo()
+        _, summary = AutoInstancer.run_once(nodes, return_summary=True, **options)
+        self.assertSamePicture(stood, self._picture(), "run")
+        said = {CoreUtils.short_name(row["name"]): row["reason"] for row in summary["left"]}
+        for name, reason in left:
+            self.assertIn(reason, said.get(name, ""), said)
+        shared = [_sharers(node) if cmds.objExists(node) else 0 for node in nodes]
+        if any(count > 1 for count in shared):
+            cmds.undo()
+            self.assertSamePicture(stood, self._picture(), "undone")
+        return shared
+
+    # ------------------------------------------------------------------ what moves
+    def _moved(self, how, turned):
+        """Four wedges, the second one moved by *how* and, if *turned*, with points that
+        have to be turned to lie on the others'."""
+
+        def build():
+            nodes = self._wedges()
+            if turned:
+                cmds.setAttr(f"{nodes[1]}.rotateY", 40)
+                cmds.makeIdentity(nodes[1], apply=True, rotate=True)
+            how(nodes[1])
+            return nodes
+
+        return build
+
+    def _keyed(self, node):
+        for frame, height in zip(self.FRAMES, (0, 6)):
+            cmds.setKeyframe(node, attribute="rotateX", time=frame, value=height * 10)
+
+    @staticmethod
+    def _constrained(node):
+        goal = cmds.spaceLocator(name="goal")[0]
+        cmds.setKeyframe(goal, attribute="rotateY", time=1, value=0)
+        cmds.setKeyframe(goal, attribute="rotateY", time=10, value=70)
+        cmds.parentConstraint(goal, node, maintainOffset=True)
+
+    @staticmethod
+    def _expressed(node):
+        cmds.expression(string=f"{node.strip('|')}.rotateZ = frame * 3;")
+
+    @staticmethod
+    def _followed(node):
+        """A knob goes where the wedge goes."""
+        knob = cmds.polyCube(name="knob", ch=False)[0]
+        cmds.setAttr(f"{knob}.translate", 9, 5, 2)
+        cmds.parentConstraint(node, knob, maintainOffset=True)
+
+    def _leading(self, node):
+        self._keyed(node)
+        self._followed(node)
+
+    def test_a_copy_that_moves_goes_on_moving(self):
+        """Its keys, constraint and expression were lost with the copy, and what followed
+        it stood still."""
+        for how in (self._keyed, self._constrained, self._expressed, self._leading):
+            for options in (self.LEAF, self.WHOLE, self.SEPARATE, {}):
+                with self.subTest(how=how.__name__, options=options):
+                    shared = self.assertStays(self._moved(how, False), **options)
+                    if options in (self.LEAF, self.WHOLE):
+                        self.assertEqual(shared, [4] * 4)
+
+    def test_one_that_has_to_be_turned_and_moves_is_left(self):
+        """Its frame would turn beneath its keys."""
+        reasons = {
+            self._keyed: "keyed, driven or constrained",
+            self._constrained: "keyed, driven or constrained",
+            self._expressed: "keyed, driven or constrained",
+            self._followed: "followed by something",
+        }
+        for how, reason in reasons.items():
+            for options in (self.LEAF, self.SEPARATE):
+                with self.subTest(how=how.__name__, options=options):
+                    shared = self.assertStays(
+                        self._moved(how, True), ("w1", reason), **options
+                    )
+                    self.assertEqual(shared, [3, 1, 3, 3])
+
+    def test_a_mesh_that_something_follows_keeps_its_frame(self):
+        """Separate Combined centered the frame, and the knob went with it."""
+
+        def build():
+            return self._moved(self._followed, True)()[1:2]
+
+        self.assertEqual(self.assertStays(build, **self.SEPARATE), [1])
+
+    def test_what_moves_is_not_merged_with_the_rest(self):
+        """Combine Non-Instanced made one still mesh of them."""
+
+        def build():
+            nodes = []
+            for i in range(4):
+                nodes.append(cmds.polyCube(name=f"box{i}", w=1 + i, ch=False)[0])
+                cmds.setAttr(f"{nodes[-1]}.translateX", i * 9)
+            self._keyed(nodes[1])
+            cmds.setAttr(f"{nodes[2]}.visibility", False)
+            return nodes
+
+        self.assertStays(
+            build, ("box1", "keyed, driven or constrained"), ("box2", "hidden")
+        )
+
+    # ------------------------------------------------------------------ what differs
+    def test_an_edited_copy_is_left(self):
+        """One vertex of many is little on the average: the copy lost its edit."""
+
+        def build():
+            made = dict(subdivisionsX=12, subdivisionsY=12, ch=False)
+            nodes = [cmds.polySphere(name=f"ball{i}", **made)[0] for i in range(3)]
+            for i, node in enumerate(nodes):
+                cmds.setAttr(f"{node}.translateX", i * 5)
+            cmds.move(0, 0.05, 0, f"{nodes[1]}.vtx[70]", relative=True)
+            return nodes
+
+        for options in (self.LEAF, self.WHOLE, self.SEPARATE):
+            with self.subTest(options=options):
+                self.assertEqual(self.assertStays(build, **options), [2, 1, 2])
+
+    def test_a_face_of_no_width_has_no_say(self):
+        """Its normal is rounding noise, and true copies were told apart by it. A real
+        difference in shading beside it still is one. Fixed: 2026-12-26"""
+        box = [
+            (0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1),
+            (0, 1, 1), (0.37, 0, 1),
+        ]  # fmt: skip
+        faces = [(3, 2, 1, 0), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
+        faces += [(4, 5, 8), (8, 5, 6, 7, 4)]
+        c, s = np.cos(0.7), np.sin(0.7)
+        turned = np.array(box) * (3.1, 2.3, 1.7) @ ((c, -s, 0), (s, c, 0), (0, 0, 1))
+        for smooth in (False, True):
+            for facet in (False, True):
+                with self.subTest(smooth=smooth, facet=facet):
+                    cmds.file(new=True, force=True)
+                    nodes = []
+                    for i in range(6):
+                        moved = (turned + np.array((17.3, 31.7, 5.1)) * i).astype(np.float32)
+                        nodes.append(_mesh(f"box{i}", moved, faces))
+                        cmds.polySoftEdge(nodes[-1], angle=180 if smooth else 0, ch=False)
+                        if facet and i == 1:  # about one corner at the far side
+                            edges = cmds.polyListComponentConversion(f"box{i}.vtx[2]", toEdge=True)
+                            cmds.polySoftEdge(edges, angle=0 if smooth else 180, ch=False)
+                        cmds.delete(nodes[-1], constructionHistory=True)
+                    AutoInstancer.run_once(nodes, **self.LEAF)
+                    shared = [5, 1, 5, 5, 5, 5] if facet else [6] * 6
+                    self.assertEqual([_sharers(node) for node in nodes], shared)
+
+    def test_one_side_in_another_material_goes_by_its_materials(self):
+        """A symmetric body with no UVs and one side red, numbered from another side: it lay
+        as it was numbered, its red side on a gray one. Fixed: 2026-12-26"""
+        sides = 12
+
+        def build():
+            nodes = []
+            for at, roll in enumerate((0, 1, 3, 6)):
+                turns = 2 * np.pi * (np.arange(sides) + roll) / sides
+                points = [(np.cos(t), y, np.sin(t)) for y in (-1, 1) for t in turns]
+                faces = [
+                    (i, i + sides, (i + 1) % sides + sides, (i + 1) % sides) for i in range(sides)
+                ]
+                faces += [tuple(range(sides)), tuple(range(sides, 2 * sides))[::-1]]
+                node = _mesh(f"ring{at}", points, faces)
+                cmds.setAttr(f"{node}.translateX", at * 5)
+                red = {(k - roll) % sides for k in range(3)}
+                for name in ("red", "gray"):
+                    if not cmds.objExists(name):
+                        shader = cmds.shadingNode("lambert", asShader=True, name=name)
+                        group = cmds.sets(
+                            name=f"{name}SG", empty=True, renderable=True, noSurfaceShader=True
+                        )
+                        cmds.connectAttr(f"{shader}.outColor", f"{group}.surfaceShader")
+                    wear = [f for f in range(len(faces)) if (f in red) == (name == "red")]
+                    cmds.sets([f"{node}.f[{f}]" for f in wear], forceElement=f"{name}SG")
+                cmds.delete(node, constructionHistory=True)
+                nodes.append(node)
+            return nodes
+
+        self.assertEqual(self.assertStays(build, **self.LEAF), [4] * 4)
+
+    def test_what_a_mesh_carries_is_compared(self):
+        """A hole, a crease, colors, a render setting: gone, or another's, with the mesh."""
+
+        def hole(node):
+            cmds.polyHole(f"{node}.f[7]", assignHole=True)
+
+        def crease(node):
+            cmds.polyCrease(f"{node}.e[3]", value=2)
+
+        def colors(node):
+            cmds.polyColorPerVertex(f"{node}.vtx[3]", rgb=(1, 0, 0))
+
+        def shadows(node):
+            cmds.setAttr(f"{cmds.listRelatives(node, shapes=True, path=True)[0]}.castsShadows", 0)
+
+        def unlit(node):
+            light = cmds.listRelatives(cmds.pointLight(), parent=True)[0]
+            cmds.lightlink(b=True, light=light, object=node)
+
+        def stood_on(node):
+            cmds.geometryConstraint(node, cmds.spaceLocator()[0])
+
+        def normals(node):
+            cmds.polyNormalPerVertex(f"{node}.vtx[5]", xyz=(0, 1, 0))
+
+        def faces(node):
+            cmds.sets(f"{node}.f[0:3]", name="picked")
+
+        def vertices(node):
+            cmds.sets(f"{node}.vtx[0:3]", name="picked")
+
+        def whole(node):
+            cmds.sets(cmds.listRelatives(node, shapes=True, path=True), name="picked")
+
+        reasons = {
+            hole: "own holes", crease: "own creases", colors: "own vertex colors",
+            shadows: "own render settings", unlit: "own light links",
+            stood_on: "own followers", normals: None,
+            **dict.fromkeys((faces, vertices, whole), "own selection sets"),
+        }  # fmt: skip
+        for change, reason in reasons.items():
+
+            def build():
+                nodes = self._wedges()
+                change(nodes[1])
+                cmds.delete(nodes, constructionHistory=True)
+                return nodes
+
+            with self.subTest(change=change.__name__):
+                left = [("w1", reason)] if reason else []
+                self.assertEqual(self.assertStays(build, *left, **self.LEAF), [3, 1, 3, 3])
+
+    def test_a_set_keeps_the_faces_and_vertices_it_has(self):
+        """They went with the copy's mesh, or with what it was merged into, and nothing
+        said so. Fixed: 2026-12-25"""
+        for sides in (1, 9):  # so few triangles are merged
+            for options in (self.LEAF, {}, self.SEPARATE):
+                with self.subTest(sides=sides, options=options):
+                    cmds.file(new=True, force=True)
+                    sized = dict(sx=sides, sy=sides, sz=sides, ch=False)
+                    nodes = [cmds.polyCube(name=f"box{i}", **sized)[0] for i in range(5)]
+                    cmds.sets("box1.f[0:3]", name="bolts")
+                    cmds.sets("box2.vtx[0:3]", name="pins")
+                    cmds.sets("box3", name="export")
+                    names = ("bolts", "pins", "export")
+                    held = {name: cmds.sets(name, query=True) for name in names}
+                    _, summary = AutoInstancer.run_once(nodes, return_summary=True, **options)
+                    now = {n: cmds.objExists(n) and cmds.sets(n, query=True) for n in names}
+                    self.assertEqual(now, held)
+                    said = {row["name"]: row["reason"] for row in summary["left"]}
+                    self.assertEqual(said.get("box1"), "own selection sets")
+                    self.assertEqual(said.get("box2"), "own selection sets")
+                    self.assertGreater(_sharers("box3") if sides > 1 else 2, 1)
+
+    def test_what_a_merge_would_lose_keeps_it_out(self):
+        """A part number and a place in an export set were gone with the merged object, and
+        nothing said so. Fixed: 2026-12-25"""
+        nodes = [cmds.polyCube(name=f"box{i}", w=1 + i, ch=False)[0] for i in range(8)]
+        channels = "MapChannel:1 = map1&cr;&lf;"  # 3ds Max's, on every mesh of an FBX file
+        for node, name, value in (
+            ("box1", "partNumber", "A-17"),
+            ("box3", "currentUVSet", "map1"),
+            ("box5", "UDP3DSMAX", channels),
+            ("box6", "UDP3DSMAX", channels + "grade = A"),
+            ("box7", "UDP3DSMAX", "MapChannel:1 = map1&cr;&lf;&cr;&lf;MapChannel:2 = light&lf;"),
+        ):
+            cmds.addAttr(node, longName=name, dataType="string")
+            cmds.setAttr(f"{node}.{name}", value, type="string")
+        cmds.sets("box2", name="export")
+        XformUtils.store_transforms("box4")  # what a freeze notes is no one's own
+        # Nor is what a freeze noted before 2026. Fixed: 2026-12-26
+        cmds.addAttr("box4", longName="original_worldMatrix", attributeType="matrix")
+        for name in ("original_rotatePivot", "original_scalePivot"):
+            cmds.addAttr("box4", longName=name, dataType="double3")
+            cmds.setAttr(f"box4.{name}", 0, 0, 0, type="double3")
+        _, summary = AutoInstancer.run_once(nodes, return_summary=True)
+        said = {row["name"]: row["reason"] for row in summary["left"]}
+        own = {"box1": "own attributes: partNumber", "box6": "own attributes: UDP3DSMAX"}
+        self.assertEqual(said, {**own, "box2": "in a selection set"})
+        self.assertEqual(cmds.getAttr("box1.partNumber"), "A-17")
+        self.assertEqual(cmds.sets("export", query=True), ["box2"])
+        self.assertEqual(cmds.ls("box3", "box4", "box5", "box7"), [])
+
+    def test_how_a_view_culls_is_no_difference(self):
+        """The backface culling of a shape is the viewport's, and an importer sets it on some
+        copies: a scene of them made no instance. Fixed: 2026-12-25"""
+
+        def build():
+            nodes = self._wedges()
+            for node in nodes[:2]:
+                shape = cmds.listRelatives(node, shapes=True, path=True)[0]
+                cmds.setAttr(f"{shape}.backfaceCulling", 3)
+            return nodes
+
+        self.assertEqual(self.assertStays(build, **self.LEAF), [4] * 4)
+
+    def test_a_shared_mark_is_no_difference(self):
+        """Copies made with a duplicate carry what the first does."""
+
+        def build():
+            first = self._wedges(1)
+            cmds.polyHole(f"{first[0]}.f[7]", assignHole=True)
+            cmds.polyColorPerVertex(f"{first[0]}.vtx[3]", rgb=(1, 0, 0))
+            cmds.delete(first, constructionHistory=True)
+            others = [cmds.duplicate(first[0], name=f"w{i}")[0] for i in (1, 2)]
+            for i, node in enumerate(others):
+                cmds.setAttr(f"{node}.translateX", 9 * i + 9)
+            return first + others
+
+        self.assertEqual(self.assertStays(build, **self.LEAF), [3] * 3)
+
+    # ------------------------------------------------------------------ what it holds
+    def test_a_copy_keeps_its_children_and_gets_none(self):
+        """It got the first's: twice, where it had the same."""
+
+        def build():
+            nodes = self._wedges(3)
+            for i, held in ((0, "a"), (0, "b"), (1, "a")):
+                knob = cmds.polyCube(name=f"knob_{held}{i}", w=0.5, ch=False)[0]
+                knob = cmds.parent(knob, nodes[i], relative=True)[0]
+                cmds.setAttr(f"{knob}.translateY", 3 if held == "a" else 5)
+            return nodes
+
+        self.assertEqual(self.assertStays(build, **self.LEAF), [3] * 3)
+        self.assertStays(build)
+
+    def test_a_mesh_beneath_an_instanced_group_stays(self):
+        """Its two paths were read as two copies, and one was put in the other's place."""
+
+        def build():
+            group = cmds.group(empty=True, name="set0")
+            for i in range(2):
+                TestWhatACopyKeeps._wedge(f"w{i}", (i * 5, 0, 0), parent=group)
+            cmds.setAttr(f"{cmds.instance(group, name='set1')[0]}.translateY", 9)
+            lone = TestWhatACopyKeeps._wedge("w2", (0, -9, 0))
+            return [f"|set{at}|w{i}" for at in range(2) for i in range(2)] + [lone]
+
+        for options in (self.LEAF, self.WHOLE, self.SEPARATE, {}):
+            with self.subTest(options=options):
+                self.assertStays(build, **options)
+
+    def test_curves_and_lights_of_a_group_are_its_own(self):
+        """The second's circle became the first's."""
+
+        def build():
+            nodes = []
+            for i, radius in enumerate((1, 3, 1)):
+                group = cmds.group(empty=True, name=f"set{i}")
+                TestWhatACopyKeeps._wedge(f"w{i}", parent=group)
+                cmds.parent(cmds.circle(radius=radius, ch=False)[0], group)
+                cmds.setAttr(f"{group}.translateX", i * 9)
+                nodes.append(group)
+            return nodes
+
+        self.assertStays(build, **self.WHOLE)
+
+    def test_a_curve_on_a_meshs_own_transform_stays_with_it(self):
+        """Separate Combined moved the frame both are drawn in."""
+
+        def build():
+            nodes = self._wedges(3)
+            circle = cmds.circle(radius=4, ch=False)[0]
+            shape = cmds.listRelatives(circle, shapes=True, path=True)[0]
+            cmds.parent(shape, nodes[1], shape=True, relative=True)
+            cmds.delete(circle)
+            return nodes
+
+        self.assertStays(build, ("w1", "drawing something else too"), **self.SEPARATE)
+
+    # ------------------------------------------------------------------ the run
+    def test_an_interrupt_leaves_no_half_made_copy(self):
+        """``except Exception`` lets one pass: the copy stood there beside the instance."""
+        host = AutoInstancer.HOST
+        for step in ("_drop", "_move_frame"):
+            with self.subTest(step=step):
+                cmds.file(new=True, force=True)
+                nodes = self._moved(lambda node: None, True)()
+                stood = self._picture()
+                shapes = cmds.ls(type="mesh", long=True, allPaths=True)
+                with mock.patch.object(type(host), step, side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        AutoInstancer.run_once(nodes[1::-1], **self.LEAF)
+                self.assertSamePicture(stood, self._picture())
+                self.assertEqual(cmds.ls(type="mesh", long=True, allPaths=True), shapes)
+
+    def test_a_run_a_person_stops_is_one_undo(self):
+        """What was made stays whole, and one undo takes it back. Added: 2026-12-25"""
+        kept = cmds.undoInfo(query=True, state=True)
+        self.addCleanup(cmds.undoInfo, state=kept)
+        cmds.undoInfo(state=True)
+        for i in range(6):
+            cmds.move(5 * i, 0, 0, cmds.polyCube(name=f"box{i}", w=1 + i // 3, ch=False)[0])
+        shapes, stood = cmds.ls(type="mesh"), self._picture()
+        self.assertEqual(len(shapes), 6)
+        with self.assertRaises(ptk.OperationCancelled):
+            AutoInstancer.run_once(
+                cmds.ls("box*", type="transform"),
+                progress_callback=lambda done, _, at: at != "Making instances" or not done,
+                **self.LEAF,
+            )
+        self.assertEqual(len(cmds.ls(type="mesh")), 4)  # one group of the two
+        cmds.undoInfo(stateWithoutFlush=False)  # reading a picture moves the time
+        self.assertSamePicture(stood, self._picture())
+        cmds.undoInfo(stateWithoutFlush=True)
+        cmds.undo()
+        self.assertEqual(cmds.ls(type="mesh"), shapes)
+
+    def test_each_mesh_is_asked_once_while_grouping(self):
+        """Reading one costs more than comparing two."""
+        nodes = self._wedges(12)
+        run = AutoInstancer(verbose=False, **self.LEAF)
+        read = type(run.matcher.HOST)
+        with mock.patch.object(cmds, "polyEvaluate", wraps=cmds.polyEvaluate) as asked:
+            with mock.patch.object(read, "points", autospec=True, side_effect=read.points) as points:
+                self.assertEqual(len(run.find_instance_groups(nodes)), 1)
+        self.assertEqual(asked.call_count, 0)
+        self.assertEqual(points.call_count, len(nodes))
+
+
+class TestCombinedMeshes(MayaTkTestCase):
+    """Meshes a texture combine painted are like any others: those that show the same
+    become one, and a restore after it gives each back what it shows.
+    Added: 2026-12-25"""
+
+    LEAF = dict(is_static=False, combine_non_instanced=False)
+
+    def setUp(self):
+        super().setUp()
+        artifacts = ptk.TempArtifacts("auto_instancer_combine_test", policy="scoped")
+        self.addCleanup(artifacts.cleanup)
+        self.tmp = artifacts.dir_path()
+        self.groups = {}
+        for name, color in (("matA", (255, 0, 0)), ("matB", (0, 0, 255))):
+            shader = cmds.shadingNode("lambert", asShader=True, name=name)
+            group = cmds.sets(name=f"{name}SG", renderable=True, noSurfaceShader=True, empty=True)
+            cmds.connectAttr(f"{shader}.outColor", f"{group}.surfaceShader")
+            path = os.path.join(self.tmp, f"{name}.png").replace("\\", "/")
+            Image.fromarray(np.full((32, 32, 3), color, np.uint8)).save(path)
+            texture = cmds.shadingNode("file", asTexture=True, name=f"{name}_file")
+            cmds.setAttr(f"{texture}.fileTextureName", path, type="string")
+            cmds.connectAttr(f"{texture}.outColor", f"{shader}.color")
+            self.groups[name] = group
+
+    def _crates(self, wears):
+        """A crate wearing each of *wears* (``A`` or ``B``), alike in all else; one of a
+        small letter reads another part of the map."""
+        made = []
+        for i, wear in enumerate(wears):
+            node = TestWhatACopyKeeps._wedge(f"crate{i}", (i * 9, 0, 0))
+            if wear.islower():
+                cmds.polyEditUV(f"{node}.map[*]", scaleU=0.5, scaleV=0.5)
+                cmds.delete(node, constructionHistory=True)
+            cmds.sets(node, edit=True, forceElement=self.groups[f"mat{wear.upper()}"])
+            made.append(cmds.ls(node, long=True)[0])
+        return made
+
+    def _combine(self, nodes, name="kit"):
+        TextureCombine().combine(nodes, name=name, map_size=64, output_dir=self.tmp)
+
+    @staticmethod
+    def _drawn(nodes):
+        """Each face corner's UV and each face's material, of each of *nodes*."""
+        host, found = GeometryMatcher.HOST, []
+        for node in nodes:
+            mesh = host.mesh(node)
+            found.append((host.uvs(mesh, "map1"), host.face_materials(node, mesh).tolist()))
+        return found
+
+    def assertDrawn(self, nodes, stood):
+        for node, (uvs, worn), (uvs_before, worn_before) in zip(nodes, self._drawn(nodes), stood):
+            np.testing.assert_allclose(uvs, uvs_before, atol=1e-5, err_msg=node)
+            self.assertEqual(worn, worn_before, node)
+
+    def _run(self, nodes, **options):
+        """Runs over *nodes*, which are to look as before it.
+
+        Returns:
+            How many transforms draw each, and what is said of those left.
+        """
+        stood = self._drawn(nodes)
+        _, summary = AutoInstancer.run_once(
+            nodes, return_summary=True, **{**self.LEAF, **options}
+        )
+        self.assertDrawn(nodes, stood)
+        said = {CoreUtils.short_name(row["name"]): row["reason"] for row in summary["left"]}
+        return [_sharers(node) for node in nodes], said
+
+    def test_equal_ones_become_one_and_go_back_together(self):
+        nodes = self._crates("AAAAB")
+        stood = self._drawn(nodes)
+        self._combine(nodes)
+        shared, _ = self._run(nodes)
+        self.assertEqual(shared, [4] * 4 + [1])
+        TextureCombine().restore("kit")
+        self.assertDrawn(nodes, stood)
+        self.assertEqual(TextureCombine.names(), [], "a record of meshes that went back")
+
+    def test_what_wore_another_material_or_layout_stays(self):
+        for wears, sharers in (("AABB", [2] * 4), ("AAaa", [2] * 4), ("AAB", [2, 2, 1])):
+            with self.subTest(wears):
+                cmds.delete(cmds.ls("crate*", type="transform"))
+                nodes = self._crates(wears)
+                stood = self._drawn(nodes)
+                self._combine(nodes, f"kit{len(wears)}{wears[-1]}")
+                self.assertEqual(self._run(nodes)[0], sharers)
+                for name in TextureCombine.names():
+                    TextureCombine().restore(name)
+                self.assertDrawn(nodes, stood)
+                self.assertEqual(TextureCombine.names(), [])
+
+    def test_a_copy_of_a_combined_mesh_is_one_with_it(self):
+        nodes = self._crates("AB")
+        self._combine(nodes)
+        copies = [cmds.ls(cmds.duplicate(nodes[0])[0], long=True)[0] for _ in range(2)]
+        self.assertEqual(self._run([nodes[0], *copies])[0], [3] * 3)
+
+
+class TestSeparateCombinedUndo(MayaTkTestCase):
+    """One undo after Separate Combined Meshes brings the scene back, and a redo the
+    result. ``cmds.instance`` of a mesh that ``polyUnite`` made in the same step broke
+    both: the merged meshes stayed, their sources were gone. Fixed: 2026-12-24"""
+
+    def _scene(self):
+        """Four groups, each a separate wedge and ball that touch."""
+        nodes = []
+        for i in range(4):
+            group = cmds.group(empty=True, name=f"set{i}")
+            for name, height in (("part", 0), ("ball", 2)):
+                if name == "part":
+                    node = TestWhatACopyKeeps._wedge(f"{name}{i}")
+                else:
+                    node = cmds.polySphere(name=f"{name}{i}", ch=False)[0]
+                node = cmds.parent(node, group)[0]
+                cmds.setAttr(f"{node}.translateY", height)
+                nodes.append(cmds.ls(node, long=True)[0])
+            cmds.setAttr(f"{group}.translateX", i * 6)
+        return nodes
+
+    @staticmethod
+    def _state():
+        """Every mesh drawn: its path, its place in the world, and who wears what."""
+        meshes = sorted(cmds.ls(type="mesh", long=True, allPaths=True, noIntermediate=True))
+        return (
+            {m: [round(v, 4) for v in cmds.exactWorldBoundingBox(m)] for m in meshes},
+            sorted(cmds.ls(cmds.sets("initialShadingGroup", query=True), long=True)),
+            sorted(cmds.ls(assemblies=True)),
+        )
+
+    def test_undo_and_redo_are_whole(self):
+        nodes = self._scene()
+        for combine_assemblies in (True, False):
+            with self.subTest(combine_assemblies=combine_assemblies):
+                cmds.flushUndo()
+                before = self._state()
+                made = AutoInstancer.run_once(
+                    nodes,
+                    separate_combined=True,
+                    combine_assemblies=combine_assemblies,
+                    verbose=False,
+                )
+                after = self._state()
+                self.assertGreaterEqual(len(made), 4)
+                self.assertNotEqual(after, before)
+                for _ in range(2):
+                    cmds.undo()
+                    self.assertEqual(self._state(), before)
+                    cmds.redo()
+                    self.assertEqual(self._state(), after)
+                cmds.undo()
+
+    def test_a_locked_mesh_is_left_out(self):
+        """The run ended in an error after it had taken the others apart."""
+        nodes = self._scene()
+        cmds.lockNode(nodes[1], lock=True)
+        ball = cmds.ls(nodes[1], uuid=True)
+        made = AutoInstancer.run_once(nodes, separate_combined=True, verbose=False)
+        self.assertTrue(made)
+        self.assertEqual(cmds.ls(ball, long=True), [nodes[1]])
+
+
+if __name__ == "__main__":
+    unittest.main()

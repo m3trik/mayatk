@@ -10,8 +10,8 @@ result block per module to ``config["results_file"]``.  Owned by
   ``__main__`` initializes ``maya.standalone`` first.
 - Headless, reused (``--reuse``): :func:`run_job` per chunk, called in a
   mayapy pythontk's ``SessionOperationHost`` keeps between runs.
-- GUI / command port: a small payload sent over the port imports this module
-  inside the target Maya and calls :func:`run_suite`.
+- GUI: a small script imports this module in a whole Maya of the run's own (or in
+  the Maya whose Script Editor runs it) and calls :func:`run_suite`.
 
 The driver only APPENDS module blocks; the orchestrator owns the results
 header and the final SUMMARY.  Progress markers (``INIT_DONE`` / ``STARTED``

@@ -22,7 +22,7 @@ Example:
 """
 
 import os
-from typing import ClassVar, List, Optional, Tuple
+from typing import ClassVar, Dict, List, Optional, Tuple
 
 try:
     import maya.cmds as cmds
@@ -96,6 +96,19 @@ class Plugins:
             cmds.loadPlugin(name, quiet=True)
         except RuntimeError as error:
             raise cls.LoadError(f"Failed to load plugin {name}: {error}") from error
+
+    @classmethod
+    def folders(cls) -> List[str]:
+        """Where a Maya finds by name what this one has loaded: its plug-in search
+        path, then the folder of each plug-in it loaded from elsewhere. As the
+        ``MAYA_PLUG_IN_PATH`` another Maya starts with, that one loads what a file
+        it opens requires."""
+        loaded = cmds.pluginInfo(query=True, listPlugins=True) or []
+        homes = [os.path.dirname(cmds.pluginInfo(name, query=True, path=True) or "") for name in loaded]
+        found: Dict[str, str] = {}
+        for folder in filter(None, [*cls._search_path(), *homes]):
+            found.setdefault(os.path.normcase(os.path.normpath(folder)), folder)
+        return list(found.values())
 
     @classmethod
     def _file(cls, folder: str, name: str) -> Optional[str]:

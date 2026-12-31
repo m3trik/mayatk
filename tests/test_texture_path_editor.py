@@ -298,7 +298,36 @@ class TestResolveMissingSkipsStaleCopies(MayaTkTestCase):
         )
 
 
-class TestNormalizeToRelative(MayaTkTestCase):
+class _LinkedFolderCase(MayaTkTestCase):
+    """A test of one file reached two ways."""
+
+    def _referenced(self, path):
+        """The file node reading *path* in a rig's own scene, referenced into this one."""
+        store = ptk.TempArtifacts("tpe_reference", policy="scoped")
+        self.addCleanup(store.cleanup, True)
+        scene = os.path.join(store.dir_path(), "rig.ma").replace("\\", "/")
+        cmds.file(new=True, force=True)
+        node = cmds.shadingNode("file", asTexture=True, name="skin")
+        cmds.setAttr(f"{node}.fileTextureName", path, type="string")
+        cmds.file(rename=scene)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        cmds.file(new=True, force=True)
+        cmds.file(scene, reference=True, namespace="rig")
+        self.addCleanup(cmds.file, new=True, force=True)
+        return "rig:skin"
+
+    def _junction(self, link, target):
+        """A directory junction *link* naming *target* (no elevation needed;
+        ``test_mat_utils``' way), removed -- never its target -- by the
+        cleanups; skipped where none can be made."""
+        remove = ptk.TestSandbox.link_folder(link, target)
+        if remove is None:
+            self.skipTest("no folder link can be made here")
+        self.addCleanup(remove)
+        return link
+
+
+class TestNormalizeToRelative(_LinkedFolderCase):
     """Behavioral tests for normalize_paths across path categories."""
 
     def setUp(self):
@@ -554,13 +583,7 @@ class TestNormalizeToRelative(MayaTkTestCase):
         outside = tempfile.mkdtemp(prefix="external_alias_")
         self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
         alias = os.path.join(outside, "si_alias")
-        try:
-            import _winapi
-
-            _winapi.CreateJunction(os.path.normpath(self.si_dir), alias)
-        except (ImportError, AttributeError, OSError) as error:
-            self.skipTest(f"no directory junction can be made here: {error}")
-        self.addCleanup(lambda: os.path.lexists(alias) and os.rmdir(alias))
+        self._junction(alias, self.si_dir)
         node = self._make_file_node(
             "tex_alias_move", os.path.join(alias, "aliased.png").replace("\\", "/")
         )
@@ -614,6 +637,21 @@ class TestNormalizeToRelative(MayaTkTestCase):
         )
         with open(os.path.join(self.si_dir, "shared_out.png"), "rb") as fh:
             self.assertEqual(fh.read(), b"SHARED")
+
+    def test_move_leaves_a_file_a_referenced_scene_reads(self):
+        """Bug: this scene's path to a referenced rig's picture is an edit of its own; the rig's
+        scene still reads the old one, which the Move had taken away. Fixed: 2026-12-27"""
+        ext_dir = tempfile.mkdtemp(prefix="external_textures_")
+        self.addCleanup(shutil.rmtree, ext_dir, ignore_errors=True)
+        ext_file = os.path.join(ext_dir, "skin.png").replace("\\", "/")
+        with open(ext_file, "wb") as fh:
+            fh.write(b"SKIN")
+        node = self._referenced(ext_file)
+
+        self.editor.normalize_paths([node], external_mode="move")
+
+        self.assertTrue(os.path.isfile(ext_file), "the rig's scene was stranded")
+        self.assertEqual(cmds.getAttr(f"{node}.fileTextureName"), "sourceimages/skin.png")
 
     def test_move_leaves_a_file_a_node_whose_repath_failed_reads(self):
         """A node the engine staged but could not repoint (a locked plug) still
@@ -1073,7 +1111,7 @@ class TestMakePathsAbsolute(MayaTkTestCase):
         self.assertIn("round.png", result)
 
 
-class TestSetTextureDirRelocate(MayaTkTestCase):
+class TestSetTextureDirRelocate(_LinkedFolderCase):
     """Behavioral tests for ``set_texture_directory`` relocate modes."""
 
     def setUp(self):
@@ -1414,19 +1452,6 @@ class TestSetTextureDirRelocate(MayaTkTestCase):
         stored = cmds.getAttr(f"{node}.fileTextureName")
         return self._read(MatUtils.to_absolute(stored, self.tmp_root, self.si_dir))
 
-    def _junction(self, link, target):
-        """A directory junction *link* naming *target* (no elevation needed;
-        ``test_mat_utils``' way), removed -- never its target -- by the
-        cleanups; skipped where none can be made."""
-        try:
-            import _winapi
-
-            _winapi.CreateJunction(os.path.normpath(target), os.path.normpath(link))
-        except (ImportError, AttributeError, OSError) as error:
-            self.skipTest(f"no directory junction can be made here: {error}")
-        self.addCleanup(lambda: os.path.lexists(link) and os.rmdir(link))
-        return link
-
     def test_move_never_takes_a_same_size_different_file_for_its_copy(self):
         """A DIFFERENT file of the name and size at the destination passed the
         old ``getsize`` test, so Move deleted the source -- the artist's only
@@ -1497,6 +1522,20 @@ class TestSetTextureDirRelocate(MayaTkTestCase):
         self.assertEqual(cmds.getAttr(f"{outside}.fileTextureName"), src)
         self.assertEqual(self._read(src), b"MOSS", "the outside reader was stranded")
         self.assertEqual(self._reads(moved), b"MOSS")
+
+    def test_move_copies_a_file_a_referenced_scene_reads(self):
+        """Bug: as under Normalize Paths, the referenced rig's own scene was left reading a file
+        the Move had taken away. Fixed: 2026-12-27"""
+        src = self._write(f"{self.tmp_root}/ext/skin.png", b"SKIN")
+        node = self._referenced(src)
+
+        self.editor.set_texture_directory(
+            [node], os.path.join(self.tmp_root, "skin_dest"), relocate_mode="move"
+        )
+
+        self.assertEqual(self._read(src), b"SKIN", "the rig's scene was stranded")
+        self.assertEqual(self._reads(node), b"SKIN")
+        self.assertNotEqual(cmds.getAttr(f"{node}.fileTextureName"), src)
 
     def test_move_never_rebinds_one_namesake_to_another(self):
         """Two different same-sized files of one name in one batch: the second
@@ -2176,27 +2215,10 @@ class TestRelativePathsAcrossTheReopen(MayaTkTestCase):
     @staticmethod
     def _png(path, size):
         """A REAL PNG — ``outSizeX`` is how we prove WHICH file resolved."""
-        import struct
-        import zlib
-
-        raw = b"".join(b"\x00" + b"\xff\x00\x00" * size for _ in range(size))
-
-        def chunk(tag, data):
-            body = tag + data
-            return (
-                struct.pack(">I", len(data))
-                + body
-                + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
-            )
-
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as fh:
-            fh.write(
-                b"\x89PNG\r\n\x1a\n"
-                + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
-                + chunk(b"IDAT", zlib.compress(raw))
-                + chunk(b"IEND", b"")
-            )
+            red = bytes((255, 0, 0)) * (size * size)
+            fh.write(ptk.ImgUtils.encode_png(red, size, size, channels=3))
         return path.replace("\\", "/")
 
     def _texture(self, relative_name, size=4):
@@ -2647,7 +2669,7 @@ class TestDeleteFileNodeWarnsWhenConnected(MayaTkTestCase):
         self.assertTrue(cmds.objExists("lam_gone"))
 
 
-class TestRenameFromTheEditor(MayaTkTestCase):
+class TestRenameFromTheEditor(_LinkedFolderCase):
     """Rename File / a path edit that changes only the file name, and Keep
     Names In Sync, driven through the editor's engine (the panel's cells and
     menus hand it the row and the option box's affixes). Added: 2026-10-04
@@ -2754,6 +2776,13 @@ class TestRenameFromTheEditor(MayaTkTestCase):
             self.editor.rename_texture({"file_node": node}, "taken.png")
         self.assertTrue(os.path.isfile(f"{self.dir}/rock_Normal.png"))
 
+    def test_a_file_a_referenced_scene_reads_is_not_renamed(self):
+        """Bug: the referenced rig's own scene was left reading the old name. Fixed: 2026-12-27"""
+        node = self._referenced(f"{self.dir}/rock_Normal.png")
+        with self.assertRaisesRegex(ValueError, "rig:skin"):
+            self.editor.rename_texture({"file_node": node}, "stone_Normal.png")
+        self.assertTrue(os.path.isfile(f"{self.dir}/rock_Normal.png"))
+
     def test_set_directory_repoints_each_to_its_file_in_one_folder(self):
         """Browse for Folder on several rows: each to its same-named file there."""
         moved = f"{self.dir}/moved"
@@ -2785,7 +2814,7 @@ class TestRenameFromTheEditor(MayaTkTestCase):
         objects, kept = self.editor.lightmap_revert_scope([dep])
         self.assertEqual((objects, kept), ([cube], []))
         self.editor.revert_lightmaps(objects)
-        self.assertFalse(LightmapRecords._marker_node(cube), "the marker is cleared")
+        self.assertFalse(LightmapRecords.HOST.marker(cube), "the marker is cleared")
 
     def test_with_sync_on_the_whole_material_follows(self):
         self._project()  # sync renames only the project's own files

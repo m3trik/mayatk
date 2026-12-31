@@ -113,9 +113,20 @@ class _MaSavingInternal:
             export(binary, "mayaBinary")
             return cls._elsewhere(binary, path)
 
-    @staticmethod
-    def _elsewhere(binary: str, path: str) -> List[str]:
+    @classmethod
+    def _elsewhere(cls, binary: str, path: str) -> List[str]:
         """:meth:`MaSaving.rewrite` in a Maya of its own; returns what it warned of."""
+        return cls._apart(MaSaving.rewrite, binary, path, artifact=path).warnings
+
+    @staticmethod
+    def _apart(
+        work: Callable[..., List[str]], *args: Any, artifact: str, env: Optional[Mapping[str, str]] = None, **run: Any
+    ) -> "ptk.ScriptRunResult":
+        """Have *work*, a class method that writes *artifact* and returns what it left out,
+        done with *args* in a Maya of its own with no window: the run, its warnings what was
+        returned. That Maya starts with this one's environment and *env* over it; *run* is
+        ``ptk.ScriptRunner.run_script_to_artifact``'s."""
+        name = work.__self__.__name__
         script = "\n".join(
             (
                 "import sys",
@@ -123,16 +134,18 @@ class _MaSavingInternal:
                 "import maya.standalone",
                 "maya.standalone.initialize(name='python')",
                 "import pythontk as ptk",
-                "from mayatk import MaSaving",
+                f"from {work.__module__} import {name}",
                 "def main():",
-                f"    for said in MaSaving.rewrite({binary!r}, {path!r}):",
+                f"    for said in {name}.{work.__name__}(*{args!r}):",
                 "        print(ptk.ScriptRunResult.WARNING + ' ' + said, flush=True)",
                 "ptk.ProcessExit.run(main)",
             )
         )
+        run.setdefault("timeout", None)
+        env = {**os.environ, **EnvUtils.HEADLESS_ENV, **(env or {})}
         return ptk.ScriptRunner.run_script_to_artifact(
-            EnvUtils.python_executable(), script, artifact=path, timeout=None, env={**os.environ, **EnvUtils.HEADLESS_ENV}
-        ).warnings
+            EnvUtils.python_executable(), script, artifact=artifact, env=env, **run
+        )
 
     @classmethod
     def serving(cls, objects: Sequence[str]) -> List[str]:
@@ -217,7 +230,6 @@ class MaSaving(_MaSavingInternal):
         path: str,
         *,
         animation: bool = True,
-        told: Optional[Callable[["ptk.MaReading"], Mapping[str, Any]]] = None,
     ) -> List[str]:
         """Write *objects*, with all below them, to the ``.ma`` at *path*.
 
@@ -225,9 +237,6 @@ class MaSaving(_MaSavingInternal):
             objects: What is sent. What it reads of the scene comes along, named as not sent.
             path: The file.
             animation: Its motion travels too, over the scene's own range; else it is a still.
-            told: Given the file as it will be read, returns more sections of its document
-                (``ptk.HandoffManifest``), its nodes by the names that has for them
-                (``ptk.MaReading.spell``).
 
         Returns:
             What could not be given whole, a sentence each.
@@ -251,9 +260,6 @@ class MaSaving(_MaSavingInternal):
             settling.settle()
             text.write(path)
             said.build(**sections).write(path)
-        if told is not None:
-            sections.update(told(ptk.MaReading(path, animation=False)))
-            said.build(**sections).write(path)
         return [*left, *settling.notices]
 
     @classmethod
@@ -274,7 +280,7 @@ class MaSaving(_MaSavingInternal):
         part = ptk.ScriptRunner.part_path(path)
         cmds.file(rename=part)
         cmds.file(save=True, type="mayaAscii", force=True)
-        os.replace(part, path)
+        ptk.FileUtils.replace_file(part, path)
         return said
 
     @classmethod

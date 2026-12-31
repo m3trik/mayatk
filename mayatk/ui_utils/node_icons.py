@@ -44,12 +44,16 @@ class NodeIcons:
         a mesh returns ``"out_mesh.png"`` rather than ``"out_transform.png"``.
 
         Parameters:
-            node_name: The DAG or DG node name.
+            node_name: The DAG or DG node name. One read from a file, not in the
+                scene, says the type to show itself (its ``icon_type``).
 
         Returns:
             Icon filename, or ``None`` if Maya is unavailable or the node
             doesn't exist.
         """
+        told = getattr(node_name, "icon_type", None)
+        if told:
+            return NodeIcons.icon_name_for_type(told)
         if cmds is None or not cmds.objExists(node_name):
             return None
 

@@ -804,7 +804,7 @@ class TestConnectShutdown(unittest.TestCase):
     def test_connect_auto_cleanup_registers_atexit_hook(self):
         """``auto_cleanup=True`` must register an atexit handler so that
         a Toolbag we launched gets killed if the caller bails before
-        explicit shutdown. Mirrors MayaConnection's contract."""
+        explicit shutdown."""
         # Patch atexit.register so we can inspect what got registered
         # without actually firing it.
         with unittest.mock.patch("atexit.register") as mock_register:

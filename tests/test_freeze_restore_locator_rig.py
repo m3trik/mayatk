@@ -33,6 +33,7 @@ import unittest
 
 import maya.cmds as cmds
 
+from mayatk.anim_utils._anim_utils import AnimUtils
 from mayatk.rig_utils._rig_utils import RigUtils
 from mayatk.xform_utils._xform_utils import XformUtils
 
@@ -73,8 +74,10 @@ class TestFreezeRestoreLocatorRig(MayaTkTestCase):
             self.rot_anim_geo,
             self.nested_geo,
         ]
-        self.pre_freeze_geo_world = self._snapshot_geo_world_at_keys(self.all_geos)
-        self.pre_freeze_vtx0_world = self._snapshot_vtx0_world(self.all_geos)
+        # Where each one's pivot and a point of it stand: a freeze gives it another own space.
+        self.pre_freeze = AnimUtils.get_motion_check(
+            self.all_geos, self.KEY_TIMES, readers={"pivot": self._pivot, "point": self._point}
+        )
         cmds.currentTime(1, edit=True)
 
     def tearDown(self):
@@ -136,59 +139,20 @@ class TestFreezeRestoreLocatorRig(MayaTkTestCase):
 
     # ------------------------------------------------------------------ snapshots
 
-    def _snapshot_geo_world_at_keys(self, geos):
-        """{geo: {time: world_rotate_pivot}} sampled at KEY_TIMES."""
-        snap = {}
-        for geo in geos:
-            per_time = {}
-            for t in self.KEY_TIMES:
-                cmds.currentTime(t, edit=True)
-                per_time[t] = tuple(cmds.xform(geo, q=True, ws=True, rp=True))
-            snap[geo] = per_time
-        return snap
+    @staticmethod
+    def _pivot(geo):
+        return cmds.xform(geo, q=True, ws=True, rp=True)
 
-    def _snapshot_vtx0_world(self, geos):
-        """{geo: world_pos_of_vertex_0} at the current time. Used to verify
-        vertex positions survive freeze + restore (not just rotate-pivot)."""
-        snap = {}
-        for geo in geos:
-            mesh = (
-                cmds.listRelatives(geo, shapes=True, type="mesh", fullPath=True) or []
-            )
-            if not mesh:
-                continue
-            snap[geo] = tuple(cmds.xform(f"{mesh[0]}.vtx[0]", q=True, ws=True, t=True))
-        return snap
-
-    def _assert_vtx0_world_unchanged(self, geo, label, delta=1e-3):
-        before = self.pre_freeze_vtx0_world[geo]
-        mesh = cmds.listRelatives(geo, shapes=True, type="mesh", fullPath=True)[0]
-        after = tuple(cmds.xform(f"{mesh}.vtx[0]", q=True, ws=True, t=True))
-        for axis_idx, (b, a) in enumerate(zip(before, after)):
-            self.assertAlmostEqual(
-                b,
-                a,
-                delta=delta,
-                msg=f"[{label}] vtx[0] axis={'xyz'[axis_idx]}: before={b} after={a}",
-            )
+    @staticmethod
+    def _point(geo):
+        return cmds.pointPosition(f"{geo}.vtx[0]", world=True)
 
     def _freeze_from_root(self):
         XformUtils.freeze_transforms(self.root, freeze_children=True)
 
-    def _assert_geo_world_unchanged(self, geo, label, delta=1e-3):
-        """At each KEY_TIME, geo's world rotate pivot matches the pre-freeze snapshot."""
-        for t in self.KEY_TIMES:
-            cmds.currentTime(t, edit=True)
-            after = tuple(cmds.xform(geo, q=True, ws=True, rp=True))
-            before = self.pre_freeze_geo_world[geo][t]
-            for axis_idx, (b, a) in enumerate(zip(before, after)):
-                self.assertAlmostEqual(
-                    b,
-                    a,
-                    delta=delta,
-                    msg=f"[{label}] t={t} axis={'xyz'[axis_idx]}: before={b} after={a}",
-                )
-        cmds.currentTime(1, edit=True)
+    def _assert_geo_world_unchanged(self, geo):
+        """*geo*'s pivot and its point stand where they did at each KEY_TIME."""
+        self.assertMoves(self.pre_freeze, geo, stray=None, missing=None)
 
     # =================================================================== tests
     # Group A: pre-freeze sanity — confirms create_locator_at_object's layout
@@ -225,22 +189,22 @@ class TestFreezeRestoreLocatorRig(MayaTkTestCase):
     def test_freeze_preserves_static_geo_world_position(self):
         """A static (un-animated) rig's geo must stay visually fixed through the freeze."""
         self._freeze_from_root()
-        self._assert_geo_world_unchanged(self.static_geo, "static")
+        self._assert_geo_world_unchanged(self.static_geo)
 
     def test_freeze_preserves_nested_geo_world_position(self):
         """A rig under an intermediate sub-group survives the freeze visually."""
         self._freeze_from_root()
-        self._assert_geo_world_unchanged(self.nested_geo, "nested")
+        self._assert_geo_world_unchanged(self.nested_geo)
 
     def test_freeze_preserves_translate_animated_geo_world_position(self):
         """A translate-animated LOC's geo must remain at the right world position at every key."""
         self._freeze_from_root()
-        self._assert_geo_world_unchanged(self.trans_anim_geo, "translate_anim")
+        self._assert_geo_world_unchanged(self.trans_anim_geo)
 
     def test_freeze_preserves_rotate_animated_geo_world_position(self):
         """A rotate-animated LOC's geo must remain at the right world position at every key."""
         self._freeze_from_root()
-        self._assert_geo_world_unchanged(self.rot_anim_geo, "rotate_anim")
+        self._assert_geo_world_unchanged(self.rot_anim_geo)
 
     def test_freeze_collapses_static_GRP_to_identity(self):
         """Static rig: freeze_children collapses GRP.translate (no animated descendants to block it)."""
@@ -323,7 +287,7 @@ class TestFreezeRestoreLocatorRig(MayaTkTestCase):
         """After freeze + unfreeze, static geo's world position is preserved."""
         self._freeze_from_root()
         XformUtils.unfreeze_to_parent(self.root, traverse=True)
-        self._assert_geo_world_unchanged(self.static_geo, "static after unfreeze")
+        self._assert_geo_world_unchanged(self.static_geo)
 
     def test_unfreeze_to_parent_preserves_translate_anim_world_position(self):
         """Translate-animated rig: world positions preserved across all keys after unfreeze.
@@ -333,17 +297,13 @@ class TestFreezeRestoreLocatorRig(MayaTkTestCase):
         """
         self._freeze_from_root()
         XformUtils.unfreeze_to_parent(self.root, traverse=True)
-        self._assert_geo_world_unchanged(
-            self.trans_anim_geo, "translate_anim after unfreeze"
-        )
+        self._assert_geo_world_unchanged(self.trans_anim_geo)
 
     def test_unfreeze_to_parent_preserves_rotate_anim_world_position(self):
         """Rotate-animated rig: world positions preserved at all keys after unfreeze (no-op)."""
         self._freeze_from_root()
         XformUtils.unfreeze_to_parent(self.root, traverse=True)
-        self._assert_geo_world_unchanged(
-            self.rot_anim_geo, "rotate_anim after unfreeze"
-        )
+        self._assert_geo_world_unchanged(self.rot_anim_geo)
 
     # Group D: restoration via RigUtils.restore_rig_anchors
 
@@ -366,8 +326,7 @@ class TestFreezeRestoreLocatorRig(MayaTkTestCase):
         """Vertex shift compensates for GRP move — geo's world position and vtx[0] unchanged."""
         self._freeze_from_root()
         RigUtils.restore_rig_anchors(self.root, traverse=True)
-        self._assert_geo_world_unchanged(self.static_geo, "static after restore")
-        self._assert_vtx0_world_unchanged(self.static_geo, "static after restore")
+        self._assert_geo_world_unchanged(self.static_geo)
 
     def test_restore_rig_anchors_puts_nested_GRP_back_at_world_translate(self):
         """Nested rig under an intermediate container is restored to its world pivot."""
@@ -387,7 +346,7 @@ class TestFreezeRestoreLocatorRig(MayaTkTestCase):
         """Nested geo's world position is preserved by the restore."""
         self._freeze_from_root()
         RigUtils.restore_rig_anchors(self.root, traverse=True)
-        self._assert_geo_world_unchanged(self.nested_geo, "nested after restore")
+        self._assert_geo_world_unchanged(self.nested_geo)
 
     def test_restore_rig_anchors_skips_animated_rigs(self):
         """skip_animated=True default: rigs whose LOC has anim curves are not modified."""
@@ -403,10 +362,8 @@ class TestFreezeRestoreLocatorRig(MayaTkTestCase):
         """Animated rigs were never broken — their world positions stay correct after restore (no-op for them)."""
         self._freeze_from_root()
         RigUtils.restore_rig_anchors(self.root, traverse=True)
-        self._assert_geo_world_unchanged(
-            self.trans_anim_geo, "translate_anim after restore"
-        )
-        self._assert_geo_world_unchanged(self.rot_anim_geo, "rotate_anim after restore")
+        self._assert_geo_world_unchanged(self.trans_anim_geo)
+        self._assert_geo_world_unchanged(self.rot_anim_geo)
 
     def test_restore_rig_anchors_corrects_GRP_world_rotate_pivot(self):
         """GRP's world rotate pivot must land at the anchor, not at 2*anchor.
@@ -492,10 +449,7 @@ class TestFreezeRestoreLocatorRig(MayaTkTestCase):
         self.assertAlmostEqual(
             cmds.getAttr(f"{self.static_grp}.translateY"), 5.0, delta=0.01
         )
-        self._assert_geo_world_unchanged(self.static_geo, "static after restore via rp")
-        self._assert_vtx0_world_unchanged(
-            self.static_geo, "static after restore via rp"
-        )
+        self._assert_geo_world_unchanged(self.static_geo)
 
     def test_restore_rig_anchors_rejects_invalid_pivot_source(self):
         """Invalid pivot_source raises ValueError up-front, before any side effects."""

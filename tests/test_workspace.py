@@ -466,6 +466,45 @@ class TestTwinSaveGoesToTheProject(MayaTkTestCase):
             self._norm(DataNodes.scene_source(twin)), self._norm(self.source)
         )
 
+    def test_its_records_are_spelled_for_the_project_in_either_order(self):
+        """Maya calls two callbacks of one message in an order that differs from
+        session to session (measured 2026-12-30). With the re-spelling before the
+        redirect, the records were spelled for the temp folder and then saved in
+        the project: the lightmap folder was no longer found."""
+        import __main__
+        from unittest import mock
+
+        import maya.api.OpenMaya as om
+
+        maps = os.path.join(self.proj, "sourceimages", "lm")
+        os.makedirs(maps)
+        spec = ptk.SceneRecords.LIGHTMAP_DIRS
+        redirect, respell = DataNodes._redirect_twin_save, DataNodes._rebase_before_save
+        self.addCleanup(DataNodes.install_path_rebase)
+        for first, second in ((redirect, respell), (respell, redirect)):
+            with self.subTest(first=first.__name__):
+                twin, _ = self._open_twin()
+                cmds.file(twin, open=True, force=True)
+                root = DataNodes.project_root()
+                spec.save(DataNodes, {"in.exr": ptk.FileUtils.portable_path(maps, root)})
+                # One callback calls both, so the order is this test's.
+                om.MMessage.removeCallback(__main__._mayatk_twin_save_hook)
+                __main__._mayatk_twin_save_hook = None
+                self.addCleanup(DataNodes._arm_twin_save)
+                with mock.patch.object(
+                    DataNodes, "_rebase_before_save", lambda *_: (first(), second())
+                ):
+                    DataNodes.install_path_rebase()
+
+                cmds.file(save=True, type="mayaAscii")
+
+                saved = EnvUtils.saved_scene_path()
+                self.assertEqual(
+                    self._norm(os.path.dirname(saved)),
+                    self._norm(os.path.join(self.proj, "scenes")),
+                )
+                self.assertEqual(spec.load(DataNodes), {"in.exr": "sourceimages/lm"})
+
     def test_a_scene_outside_temp_saves_where_it_is(self):
         # Under the test folder, not the (sandboxed) temp dir every other path is in.
         here = os.path.join(
@@ -486,8 +525,8 @@ class TestSceneSourceFamilyHasOneOwner(QuickTestCase):
     """The scene-source family had two owners: EnvUtils' copies forwarded to
     DataNodes, except ``set_scene_source``, which also armed the twin's save --
     and the flat ``mtk.set_scene_source`` reached the record-only DataNodes one
-    by module order. DataNodes owns all six (consolidated 2026-10-25; EnvUtils'
-    retired doors removed 2026-11-26)."""
+    by module order. One owner since 2026-10-25: DataNodes, and since
+    2026-12-23 the store base it inherits them from, so no flat name either."""
 
     NAMES = (
         "set_scene_source",
@@ -498,13 +537,17 @@ class TestSceneSourceFamilyHasOneOwner(QuickTestCase):
         "twin_save_target",
     )
 
-    def test_the_flat_names_reach_the_owner(self):
+    def test_every_name_is_the_store_bases(self):
         import mayatk as mtk
 
         for name in self.NAMES:
             with self.subTest(name=name):
-                self.assertEqual(getattr(mtk, name), getattr(DataNodes, name))
+                self.assertIs(
+                    getattr(DataNodes, name).__func__,
+                    getattr(ptk.SceneStoreBase, name).__func__,
+                )
                 self.assertFalse(hasattr(EnvUtils, name))
+                self.assertFalse(hasattr(mtk, name))
 
 
 class TestWorkspaceManagerDefaults(QuickTestCase):

@@ -1,22 +1,26 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Hierarchy Sync's host half: the reference a diff runs against, held in the
-scene, and every scene operation the Hierarchy Sync panel performs.
+"""Hierarchy Sync's Maya half: the reference a diff runs against, read from its
+file, and every scene operation the Hierarchy Sync panel performs.
 
 The panel is tentacle's shared tool (``slots/tools/hierarchy_sync.py``), one
 class for both hosts: it holds a :class:`HierarchySyncSession`
 (``mtk.HierarchySyncSession``) and calls only this API; blendertk's
-``HierarchySyncSession`` answers the same calls for Blender. In Maya the
-reference is imported into a temporary namespace
-(:class:`~mayatk.env_utils.namespace_sandbox.NamespaceSandbox`) and kept there,
-cached by path and file time, until it is released; a tree node is named by its
-DAG path (a string).
+``HierarchySyncSession`` answers the same calls for Blender. What a session
+keeps, reports and repairs, and in what order, is pythontk's
+(``core_utils/hierarchy_utils/hierarchy_sync_session.py``), over
+:class:`MayaHierarchySyncHost`. In Maya nothing of the reference is held in the
+scene: a diff reads the file's objects as data
+(:class:`~mayatk.env_utils._reference_file.ReferenceFile`), and a pull imports what was
+asked for, and what that is worked out from, into a temporary namespace
+(:class:`~mayatk.env_utils.namespace_sandbox.NamespaceSandbox`), takes what was
+asked for and removes the rest in the same step. A tree node is named by its DAG
+path (a string).
 """
 
 import contextlib
-import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     import maya.cmds as cmds
@@ -25,7 +29,10 @@ except Exception:
 import pythontk as ptk
 
 from mayatk.core_utils._core_utils import CoreUtils
+from mayatk.env_utils._borrowed_nodes import BorrowedNodes
 from mayatk.env_utils._env_utils import EnvUtils
+from mayatk.env_utils._reference_file import ReferenceFile, ReferenceNode
+from mayatk.env_utils._scene_text import SceneText
 from mayatk.env_utils.namespace_sandbox import NamespaceSandbox
 from mayatk.env_utils.hierarchy_sync._hierarchy_sync import (
     HierarchySync,
@@ -34,185 +41,51 @@ from mayatk.env_utils.hierarchy_sync._hierarchy_sync import (
 )
 
 
-class HierarchySyncSession(ptk.LoggingMixin):
-    """The reference held for a diff, the last analysis, and the scene calls
-    the Hierarchy Sync panel makes.
+class MayaHierarchySyncHost(ptk.LoggingMixin):
+    """What a Hierarchy Sync session asks of Maya
+    (:class:`pythontk.HierarchySyncHost`). A reference is a file read as data, its
+    objects without Maya's default cameras."""
 
-    Attributes:
-        hierarchy_sync: The engine of the last analysis (``None`` before one).
-        diff_result: The last analysis' differences (``None`` before one).
-    """
-
-    #: Globs the current scene's Open Scene dialog offers: Maya's own scene
-    #: formats plus FBX, which Maya opens as a scene. The reference browser is
-    #: a different contract: :meth:`reference_formats`.
-    SCENE_FILE_TYPES = (*EnvUtils.SCENE_FILE_TYPES, "*.fbx")
-
-    def __init__(self):
-        super().__init__()
-        self.hierarchy_sync = None
-        self.diff_result = None
-        # {"path", "mtime", "sandbox", "transforms"} of the held reference.
-        self._cached_reference_import = None
-        # The namespaces the held reference came in under (kept out of the
-        # current scene's nodes).
-        self._reference_namespaces: List[str] = []
-
-    @classmethod
-    def loggers(cls) -> list:
-        """The loggers this session's work reports through: its own and its
-        engines' (a panel redirects them into its log)."""
+    def loggers(self) -> list:
         return [
-            cls.logger,
+            self.logger,
             HierarchySync.logger,
             ObjectSwapper.logger,
             MayaObjectMatcher.logger,
             NamespaceSandbox.logger,
+            BorrowedNodes.logger,
+            SceneText.logger,
         ]
 
-    @staticmethod
-    @contextlib.contextmanager
-    def _keeping_sandbox_log_level():
-        """Keep ``NamespaceSandbox``'s log level across a construction: its
-        ``__init__`` resets the class logger's level, which would quiet the
-        level a panel redirected it at (:meth:`loggers`)."""
-        level = NamespaceSandbox.logger.level
-        try:
-            yield
-        finally:
-            NamespaceSandbox.logger.setLevel(level)
-
-    @property
-    def fuzzy_matching(self) -> bool:
-        """Whether the last analysis matched names fuzzily."""
-        return bool(self.hierarchy_sync and self.hierarchy_sync.fuzzy_matching)
-
     # ------------------------------------------------------------------ reference
-    def is_loaded(self, reference_path: str) -> bool:
-        """Whether *reference_path* is the reference this session holds."""
-        if not reference_path or self._cached_reference_import is None:
-            return False
-        resolved = str(Path(reference_path).resolve())
-        return self._cached_reference_import.get("path") == resolved
-
-    def load_reference(self, reference_path: str) -> Optional[List[str]]:
-        """Import *reference_path* into a temporary namespace, or reuse the
-        import already held for it.
-
-        The import is kept (path, file time, sandbox, transforms) so the tree
-        and the diff share one import; a file changed on disk, or an import
-        whose nodes are gone, is imported again.
-
-        Returns:
-            The reference's transforms (Maya's default cameras left out), or
-            ``None`` on failure.
-        """
-        resolved = str(Path(reference_path).resolve())
-
-        if self._cached_reference_import is not None:
-            cached_path = self._cached_reference_import.get("path")
-            cached_transforms = self._cached_reference_import.get("transforms", [])
-            if cached_path == resolved and cached_transforms:
-                try:
-                    cached_mtime = self._cached_reference_import.get("mtime")
-                    current_mtime = os.path.getmtime(resolved)
-                    if cached_mtime is not None and current_mtime != cached_mtime:
-                        self.logger.notice(
-                            "Reference file changed on disk, re-importing"
-                        )
-                    elif cmds.objExists(str(cached_transforms[0])):
-                        self.logger.debug(
-                            f"Reusing cached reference import ({len(cached_transforms)} transforms)"
-                        )
-                        return cached_transforms
-                except Exception:
-                    pass
-                # Stale cache -- fall through to a fresh import.
-                self.logger.debug("Cached reference import is stale, re-importing")
-
-        self.release_reference()
-
-        self.logger.progress(f"Importing reference: {os.path.basename(reference_path)}")
-
-        with self._keeping_sandbox_log_level():
-            sandbox = NamespaceSandbox(dry_run=False)
-        import_info = sandbox.import_with_namespace(
-            reference_path, force_complete_import=True
-        )
-        if not import_info or not import_info.get("transforms"):
-            self.logger.error("Failed to import reference file or no transforms found")
-            return None
-
-        all_transforms = import_info.get("transforms", [])
-        filtered = [t for t in all_transforms if not self._is_default_camera(t)]
-        self.logger.result(
-            f"Imported {len(all_transforms)} transforms from reference "
-            f"({len(all_transforms) - len(filtered)} default cameras excluded)"
-        )
-
-        self._cached_reference_import = {
-            "path": resolved,
-            "mtime": os.path.getmtime(resolved),
-            "sandbox": sandbox,
-            "transforms": filtered,
-        }
-        self._reference_namespaces = sorted(
-            {
-                str(t).split("|")[-1].split(":")[0]
-                for t in all_transforms
-                if ":" in str(t).split("|")[-1]
-            }
-        )
-        if self._reference_namespaces:
-            self.logger.debug(
-                "Tracking reference namespaces: "
-                + ", ".join(self._reference_namespaces)
-            )
-        return filtered
-
-    def release_reference(self) -> None:
-        """Remove the held reference import (its namespace and nodes)."""
-        if self._cached_reference_import is None:
-            return
-        sandbox = self._cached_reference_import.get("sandbox")
-        if sandbox is not None:
-            try:
-                sandbox.cleanup_all_namespaces()
-            except Exception as e:
-                self.logger.debug(f"Cached reference cleanup failed: {e}")
-        self._cached_reference_import = None
-        self._sweep_temp_namespaces()
-
-    def _sweep_temp_namespaces(self) -> None:
-        """Delete every remaining temporary import namespace and its nodes."""
-        if cmds is None:
-            return
+    def load_reference(
+        self, path: str, progress: Optional[Callable[..., Optional[bool]]] = None
+    ) -> Optional[ReferenceFile]:
+        """Read the file at *path* as text: the scene and its undo history stay as they are.
+        What only Maya reads (a ``.mb``, an ``.fbx``, a ``.ma`` with references of its own) is
+        written as text first by a Maya with no window (:class:`SceneText`)."""
         try:
-            all_namespaces = (
-                cmds.namespaceInfo(listOnlyNamespaces=True, recurse=True) or []
-            )
-            temp = [
-                ns
-                for ns in all_namespaces
-                if NamespaceSandbox.TEMP_NAMESPACE_PREFIX in ns
-            ]
-            for namespace in temp:
-                try:
-                    nodes = cmds.ls(f"{namespace}:*")
-                    if nodes:
-                        cmds.delete(nodes)
-                    if cmds.namespace(exists=namespace):
-                        cmds.namespace(
-                            removeNamespace=namespace, mergeNamespaceWithRoot=True
-                        )
-                        self.logger.debug(f"Removed temp namespace: {namespace}")
-                except Exception as ns_error:
-                    self.logger.debug(
-                        f"Could not remove namespace {namespace}: {ns_error}"
-                    )
-            self._reference_namespaces = []
-        except Exception as cleanup_error:
-            self.logger.debug(f"Temp namespace cleanup failed: {cleanup_error}")
+            reference = ReferenceFile(path, progress)
+        except Exception as e:
+            self.logger.error(f"Could not read the reference: {e}")
+            return None
+        nodes = reference.nodes
+        if not nodes:
+            self.logger.error("The reference has no objects")
+            return None
+        reference.nodes = [node for node in nodes if not self._is_default_camera(node)]
+        self.logger.result(
+            f"Read {len(nodes)} objects from the reference "
+            f"({len(nodes) - len(reference.nodes)} default cameras excluded)"
+        )
+        return reference
+
+    def reference_nodes(self, reference: ReferenceFile) -> List[ReferenceNode]:
+        """Its objects; none once a file that it references has changed."""
+        return reference.nodes if reference.stands() else []
+
+    def release_reference(self, reference: Optional[ReferenceFile]) -> None:
+        """Nothing: none of it is in the scene."""
 
     @staticmethod
     def _is_default_camera(transform) -> bool:
@@ -223,290 +96,105 @@ class HierarchySyncSession(ptk.LoggingMixin):
         except Exception:
             return False
 
-    # ------------------------------------------------------------------ analysis
-    def analyze(
-        self,
-        reference_path: str,
-        fuzzy_matching: bool = True,
-        dry_run: bool = True,
-        filter_meshes: bool = False,
-        filter_cameras: bool = False,
-        filter_lights: bool = False,
-    ) -> bool:
-        """Diff the whole scene against *reference_path* (loaded or reused).
-
-        Parameters:
-            reference_path: The reference scene.
-            fuzzy_matching: Match renamed nodes by name similarity.
-            dry_run: The repairs this analysis feeds report without editing.
-            filter_meshes: Leave mesh-bearing transforms out of the diff.
-            filter_cameras: Leave every camera out (the default cameras are
-                always left out).
-            filter_lights: Leave every light out.
-
-        Returns:
-            True if the analysis produced a result (:attr:`diff_result`).
-        """
-        if not reference_path:
-            self.logger.error("Please specify a reference scene path.")
-            return False
-        if not os.path.exists(reference_path):
-            self.logger.error(f"Reference scene does not exist: {reference_path}")
-            return False
-
-        try:
-            self.logger.progress(
-                f"Analyzing hierarchy differences with: {os.path.basename(reference_path)}"
-            )
-            reference_nodes = self.load_reference(reference_path)
-            if not reference_nodes:
-                self.logger.error(
-                    "Failed to import reference file or no transforms found"
-                )
-                return False
-
-            sandbox = (self._cached_reference_import or {}).get("sandbox")
-            self.hierarchy_sync = HierarchySync(
-                import_manager=sandbox,
-                fuzzy_matching=fuzzy_matching,
-                dry_run=dry_run,
-            )
-            self.diff_result = self.hierarchy_sync.analyze_hierarchies(
-                current_tree_root="SCENE_WIDE_MODE",
-                reference_objects=reference_nodes,
-                filter_meshes=filter_meshes,
-                filter_cameras=filter_cameras,
-                filter_lights=filter_lights,
-            )
-            if not self.diff_result:
-                self.logger.warning("Analysis returned no results")
-                return False
-            return True
-
-        except Exception as e:
-            self.logger.error(f"Error during hierarchy analysis: {e}")
-            if "Failed to resolve source or target roots" in str(e):
-                self.logger.error(
-                    "Analysis failed because no valid objects could be found for comparison."
-                )
-            self.diff_result = None
-            return False
-
-    def clear_analysis(self) -> None:
-        """Drop the last analysis and release the reference."""
-        self.hierarchy_sync = None
-        self.diff_result = None
-        self._reference_namespaces = []
-        self.release_reference()
-        self.logger.debug("Analysis cache cleared")
-
-    def repair(
-        self,
-        differences: Optional[Dict[str, list]] = None,
-        create_stubs: bool = True,
-        quarantine_extras: bool = True,
-        quarantine_group: str = "_QUARANTINE",
-        skip_animated: bool = True,
-        fix_reparented: bool = True,
-        fix_fuzzy_renames: bool = True,
-        dry_run: bool = True,
-    ) -> bool:
-        """Repair the scene toward the reference, from the last analysis.
-
-        Renames run first (a renamed parent makes its children resolvable, so a
-        stub never claims the name and Maya never auto-suffixes it), then
-        stubs, then reparents (before quarantine: quarantining an extra parent
-        moves its subtree and would strand a reparented child inside it), then
-        quarantine. A live run is one undo chunk, and it leaves the analysis
-        stale, so it clears it (:meth:`clear_analysis`).
-
-        Parameters:
-            differences: The differences to repair -- the panel's, its ignored
-                paths left out; defaults to the whole :attr:`diff_result`.
-            create_stubs: Create empty placeholders for missing nodes.
-            quarantine_extras: Move extra nodes under *quarantine_group*.
-            quarantine_group: The quarantine group's name.
-            skip_animated: Leave a node whose motion would change.
-            fix_reparented: Move reparented nodes to their reference parent.
-            fix_fuzzy_renames: Rename fuzzy-matched nodes to their reference names.
-            dry_run: Report what would change, without changing it.
-
-        Returns:
-            True if anything was (or, dry, would be) repaired.
-        """
-        if not self.hierarchy_sync or not self.diff_result:
-            self.logger.error("Please run a diff analysis first.")
-            return False
-
-        source = differences if differences is not None else self.diff_result
-        effective = {
-            key: list(source.get(key, []))
-            for key in ("missing", "extra", "reparented", "fuzzy_matches")
-        }
-
-        prev_dry_run = self.hierarchy_sync.dry_run
-        self.hierarchy_sync.dry_run = dry_run
-        chunk = (
-            contextlib.nullcontext()
-            if dry_run
-            else CoreUtils.undo_chunk("Repair Hierarchies")
+    def scene_nodes(self, reference: Optional[ReferenceFile]) -> List[str]:
+        """The scene's transforms the panel's tree shows, an instanced one by each of
+        its paths, Maya's default cameras and a camera's image planes left out."""
+        if cmds is None:
+            return []
+        transforms = cmds.ls(type="transform", long=True, allPaths=True) or []
+        nodes = [
+            node
+            for node in transforms
+            if "->" not in node and not self._is_default_camera(node)
+        ]
+        self.logger.debug(
+            f"Current scene: {len(nodes)} transforms "
+            f"({len(transforms) - len(nodes)} left out)"
         )
-        results = {}
-        try:
-            with chunk:
-                if fix_fuzzy_renames and effective["fuzzy_matches"]:
-                    self.logger.progress(
-                        f"Renaming {len(effective['fuzzy_matches'])} fuzzy-matched items..."
-                    )
-                    results["renamed"] = self.hierarchy_sync.fix_fuzzy_renames(
-                        effective["fuzzy_matches"], skip_animated=skip_animated
-                    )
-                    if results["renamed"]:
-                        self._prune_resolved_by_renames(effective)
+        return nodes
 
-                if create_stubs and effective["missing"]:
-                    self.logger.progress(
-                        f"Creating stubs for {len(effective['missing'])} missing items..."
-                    )
-                    results["stubs"] = self.hierarchy_sync.create_stubs(
-                        effective["missing"]
-                    )
+    # ------------------------------------------------------------------ analysis
+    def compare(
+        self,
+        reference: ReferenceFile,
+        fuzzy_matching: bool,
+        dry_run: bool,
+        **filters: bool,
+    ) -> Tuple[HierarchySync, Dict[str, Any]]:
+        """Diff the whole scene against the reference's objects."""
+        engine = HierarchySync(fuzzy_matching=fuzzy_matching, dry_run=dry_run)
+        return engine, engine.analyze_hierarchies(
+            current_tree_root="SCENE_WIDE_MODE", reference_objects=reference.nodes, **filters
+        )
 
-                if fix_reparented and effective["reparented"]:
-                    self.logger.progress(
-                        f"Fixing {len(effective['reparented'])} reparented items..."
-                    )
-                    results["reparented"] = self.hierarchy_sync.fix_reparented(
-                        effective["reparented"], skip_animated=skip_animated
-                    )
-
-                if quarantine_extras and effective["extra"]:
-                    self.logger.progress(
-                        f"Quarantining {len(effective['extra'])} extra items..."
-                    )
-                    results["quarantined"] = self.hierarchy_sync.quarantine_extras(
-                        group=quarantine_group,
-                        paths=effective["extra"],
-                        skip_animated=skip_animated,
-                    )
-        finally:
-            self.hierarchy_sync.dry_run = prev_dry_run
-
-        if not sum(len(v) for v in results.values()):
-            self.logger.notice("No repairs needed or no applicable items found.")
-            return False
-
-        mode = "DRY-RUN" if dry_run else "APPLIED"
-        parts = [f"{key}: {len(items)}" for key, items in results.items() if items]
-        self.logger.result(f"[{mode}] Repairs — {', '.join(parts)}")
-
-        if not dry_run:
-            self.clear_analysis()
-        return True
-
-    @staticmethod
-    def _prune_resolved_by_renames(effective: Dict[str, list]) -> None:
-        """Drop the extras and missing nodes a fuzzy rename resolved: the
-        renamed parents' children now sit under the right name."""
-        fuzzy = effective["fuzzy_matches"]
-        cur_prefixes = [f["current_name"] for f in fuzzy if f.get("current_name")]
-        ref_prefixes = [f["target_name"] for f in fuzzy if f.get("target_name")]
-        effective["extra"] = [
-            p
-            for p in effective["extra"]
-            if not any(p.startswith(prefix + "|") for prefix in cur_prefixes)
-        ]
-        effective["missing"] = [
-            p
-            for p in effective["missing"]
-            if not any(p.startswith(prefix + "|") for prefix in ref_prefixes)
-        ]
+    # ------------------------------------------------------------------ edits
+    def one_undo(self, name: str, edit: Callable[[], Any]) -> Any:
+        """Run *edit* in one undo chunk (Maya drops an empty one)."""
+        with CoreUtils.undo_chunk(name):
+            return edit()
 
     def pull(
         self,
-        targets: Sequence[str],
-        reference_path: str,
-        fuzzy_matching: bool = True,
-        dry_run: bool = True,
-        pull_children: bool = False,
-        pull_mode: str = "Add to Scene",
-    ) -> bool:
-        """Bring reference nodes into the current scene.
-
-        The reference is imported again into its own namespace, the matched
-        nodes are integrated (``ObjectSwapper``) and every temporary namespace
-        is swept after. A live run is one undo chunk, and it leaves the
-        analysis stale, so it clears it (:meth:`clear_analysis`).
-
-        Parameters:
-            targets: The reference nodes to pull, by the name the panel's tree
-                gives them (:meth:`node_path`).
-            reference_path: The reference scene.
-            fuzzy_matching: Match a target by name similarity when its exact
-                name is not found.
-            dry_run: Report what would be pulled, without pulling it.
-            pull_children: Pull each target's whole subtree.
-            pull_mode: ``"Add to Scene"`` or ``"Merge Hierarchies"`` (replace
-                the node already at the target's path).
-
-        Returns:
-            True if the pull succeeded.
-        """
-        targets = [t for t in targets if t]
-        if not targets:
-            self.logger.error("No objects specified for pulling.")
-            return False
-        if not reference_path or not os.path.exists(reference_path):
-            self.logger.error("Please specify a valid reference scene path.")
-            return False
-
-        chunk = (
-            contextlib.nullcontext()
-            if dry_run
-            else CoreUtils.undo_chunk("Pull Objects")
+        reference: ReferenceFile,
+        targets: List[str],
+        path: str,
+        fuzzy_matching: bool,
+        dry_run: bool,
+        pull_children: bool,
+        pull_mode: str,
+    ) -> Tuple[List[str], Dict[str, str]]:
+        """Import the targets, and what they are worked out from, out of *reference* into a
+        namespace of their own, move them out of it and remove the rest, whatever came of
+        it (:class:`ObjectSwapper`): one undo step. A dry pull imports nothing, but a
+        merge's, to be weighed, which clears the undo history."""
+        self._log_ask(targets, path, pull_mode, fuzzy_matching, dry_run)
+        swapper = ObjectSwapper(
+            dry_run=dry_run,
+            fuzzy_matching=fuzzy_matching,
+            pull_mode=pull_mode,
+            pull_children=pull_children,
         )
-        try:
-            with chunk:
-                with self._keeping_sandbox_log_level():
-                    swapper = ObjectSwapper(
-                        dry_run=dry_run,
-                        fuzzy_matching=fuzzy_matching,
-                        pull_mode=pull_mode,
-                        pull_children=pull_children,
-                    )
-                success = swapper.pull_objects_from_scene(
-                    target_objects=targets, source_file=reference_path, backup=True
-                )
-                self._log_pull(
-                    targets, reference_path, success, pull_mode, fuzzy_matching, dry_run
-                )
-        except Exception as e:
-            self.logger.error(f"Error pulling objects: {e}")
-            return False
-        if not success:
-            self.logger.error("Failed to pull objects from reference scene.")
-            return False
 
-        try:
-            cmds.refresh()
-        except Exception:
-            pass
-        self._verify_pull(targets, pull_children)
-        self._sweep_temp_namespaces()
+        def edit() -> bool:
+            return swapper.pull_objects_from_scene(targets, reference)
+
         if not dry_run:
-            self.clear_analysis()
-        return True
+            if self.one_undo("Hierarchy Sync: Pull Objects", edit):
+                with contextlib.suppress(RuntimeError):  # the pull is done, drawn or not
+                    cmds.refresh()
+        else:
+            modified = cmds.file(query=True, modified=True)
+            with CoreUtils.undo_disabled():
+                try:
+                    edit()
+                finally:
+                    cmds.file(modified=modified)
 
-    def _log_pull(
+        left = dict(swapper.left)
+        if not dry_run:
+            # After the cleanup: what went with the import was not pulled.
+            parts = {p: u for some in swapper.pulled.values() for p, u in some.items()}
+            there = cmds.ls(list(parts.values()), long=True) if parts else []
+            there = set(cmds.ls(there, uuid=True)) if there else ()
+            gone = [place for place, uuid in parts.items() if uuid not in there]
+            left.update(dict.fromkeys(gone, "not in the scene after the pull"))
+        return (
+            [root.lstrip("|") for root in swapper.pulled if root not in left],
+            {
+                HierarchySync.clean_hierarchy_path(p).lstrip("|"): why
+                for p, why in left.items()
+            },
+        )
+
+    def _log_ask(
         self,
         targets: List[str],
         reference_path: str,
-        success: bool,
         pull_mode: str,
         fuzzy_matching: bool,
         dry_run: bool,
     ) -> None:
-        """Log a pull's summary table and the nodes it asked for."""
+        """Log a pull's settings and the nodes it asks for."""
         self.logger.log_divider()
         self.log_table(
             data=[
@@ -515,7 +203,6 @@ class HierarchySyncSession(ptk.LoggingMixin):
                 ["Pull Mode", pull_mode],
                 ["Fuzzy Matching", "Enabled" if fuzzy_matching else "Disabled"],
                 ["Dry Run", "Yes" if dry_run else "No"],
-                ["Status", "SUCCESS" if success else "FAILED"],
             ],
             headers=["Setting", "Value"],
             title="PULL OPERATION",
@@ -524,78 +211,37 @@ class HierarchySyncSession(ptk.LoggingMixin):
         if len(targets) > 10:
             shown.append(f"... and {len(targets) - 10} more")
         self.logger.log_box("REQUESTED OBJECTS", shown)
-        if not success:
-            self.logger.error("Pull operation failed — check logs for details")
-        elif dry_run:
-            self.logger.notice("Dry run - no actual changes made")
-        else:
-            self.logger.result(f"Objects integrated using '{pull_mode}' mode")
         self.logger.log_divider()
 
-    def _verify_pull(self, targets: List[str], pull_children: bool) -> None:
-        """Log which pulled targets now exist in the scene."""
-        self.logger.progress("Verifying pulled objects exist in the scene...")
-        if pull_children:
-            found = {
-                HierarchySync.get_clean_node_name_from_string(t)
-                for t in targets
-                if cmds.objExists(HierarchySync.get_clean_node_name_from_string(t))
-            }
-            self.logger.debug(
-                f"Pull verification: {len(found)}/{len(targets)} requested objects now exist"
-            )
-            return
-        rows = []
-        for target in targets:
-            clean = HierarchySync.get_clean_node_name_from_string(target)
-            node = clean if cmds.objExists(clean) else target
-            if not cmds.objExists(node):
-                rows.append([target, "MISSING", "-"])
-                self.logger.error(f"{target} (or {clean}) does not exist after pull!")
-                continue
-            children = cmds.listRelatives(node, children=True, type="transform") or []
-            rows.append([node, "OK", str(len(children))])
-        if rows:
-            self.log_table(
-                data=rows,
-                headers=["Object", "Status", "Children"],
-                title="PULL VERIFICATION",
-            )
+
+class HierarchySyncSession(ptk.HierarchySyncSessionBase):
+    """The reference held for a diff, the last analysis, and the scene calls
+    the Hierarchy Sync panel makes.
+
+    :class:`pythontk.HierarchySyncSessionBase` bound to
+    :class:`MayaHierarchySyncHost`; what it adds is the tree's own reads and
+    edits of the Maya scene.
+    """
+
+    HOST = MayaHierarchySyncHost()
+
+    #: Globs the current scene's Open Scene dialog offers: Maya's own scene
+    #: formats plus FBX, which Maya opens as a scene. The reference browser is
+    #: a different contract: :meth:`reference_formats`.
+    SCENE_FILE_TYPES = (*EnvUtils.SCENE_FILE_TYPES, "*.fbx")
 
     # ------------------------------------------------------------------ the scene
-    def current_scene_nodes(self) -> List[str]:
-        """The current scene's transforms the panel's tree shows: no default
-        camera, no temporary import, nothing from the held reference."""
-        if cmds is None:
-            return []
-        nodes = []
-        skipped = 0
-        for transform in cmds.ls(type="transform", long=True) or []:
-            name = transform.split("|")[-1]
-            if (
-                self._is_default_camera(transform)
-                or (NamespaceSandbox.TEMP_NAMESPACE_PREFIX in name and ":" in name)
-                or (":" in name and name.split(":")[0] in self._reference_namespaces)
-            ):
-                skipped += 1
-                continue
-            nodes.append(transform)
-        self.logger.debug(
-            f"Current scene: {len(nodes)} transforms ({skipped} cameras/imports left out)"
-        )
-        return nodes
-
     @staticmethod
     def hierarchy_structure(nodes) -> Tuple[Dict[str, dict], List[str]]:
         """The tree a panel draws from *nodes*.
 
         Returns:
-            ``({key: info}, root keys)``: each key is the node's DAG long path;
-            ``info`` holds ``object`` (the node, what a tree item carries),
-            ``short_name`` (its name, namespace kept), ``display_name`` (its
-            name without the namespace), ``node_name`` (what ``NodeIcons``
-            resolves it by), ``type`` and ``parent`` (the parent's key, or
-            ``None``).
+            ``({key: info}, root keys)``: each key is the node's DAG long path, in
+            the scene or in the reference's file; ``info`` holds ``object`` (the
+            node, what a tree item carries), ``short_name`` (its name, namespace
+            kept), ``display_name`` (its name without the namespace), ``node_name``
+            (what ``NodeIcons`` resolves it by), ``type`` and ``parent`` (the
+            parent's key, or ``None``).
         """
         items: Dict[str, dict] = {}
         roots: List[str] = []
@@ -603,16 +249,16 @@ class HierarchySyncSession(ptk.LoggingMixin):
             return items, roots
         for node in nodes:
             try:
-                key = cmds.ls(str(node), long=True)[0]
-                name = key.rsplit("|", 1)[-1]
-                parent = cmds.listRelatives(key, parent=True, fullPath=True)
+                of_file = isinstance(node, ReferenceNode)
+                key = node if of_file else cmds.ls(str(node), long=True)[0]
+                parent, _, name = key.rpartition("|")
                 items[key] = {
                     "object": node,
                     "short_name": name,
                     "display_name": name.split(":")[-1],
                     "node_name": key,
-                    "type": cmds.nodeType(key),
-                    "parent": parent[0] if parent else None,
+                    "type": node.type if of_file else cmds.nodeType(key),
+                    "parent": parent or None,
                 }
                 if not parent:
                     roots.append(key)
@@ -815,8 +461,8 @@ class HierarchySyncSession(ptk.LoggingMixin):
 
     @staticmethod
     def reference_formats() -> List[str]:
-        """The extensions a reference may have (what the sandbox imports)."""
-        return NamespaceSandbox.get_supported_formats()
+        """The extensions a reference may have."""
+        return list(SceneText.FORMATS)
 
 
 # --------------------------------------------------------------------------------------------

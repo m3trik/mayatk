@@ -2,13 +2,12 @@
 """Unit tests for the mayatk test RUNNER (``mayatk/tests/run_tests.py``).
 
 Maya is never launched here: the runner module is loaded by path and driven
-against synthetic status dicts / results files with the connection stubbed
-out, so these tests run under plain python as well as inside the suite.
+against synthetic status dicts / results files with the GUI pass's runner
+stubbed out, so these tests run under plain python as well as inside the suite.
 
 Covers the contract that a run which did not run everything must be
-distinguishable from a clean one (BACKLOG 2026-08-02 "GUI test pass cannot
-connect, silently parking 16 modules"): a non-empty NOT RUN section gets its
-own exit code, and a GUI deferral records WHY it could not connect.
+distinguishable from a clean one: a non-empty NOT RUN section gets its own exit
+code, and a GUI deferral records WHY its Maya never came up.
 """
 
 import contextlib
@@ -103,12 +102,9 @@ class TestRunnerExitCodes(unittest.TestCase):
         status = self._status(ok=False)
         self.assertEqual(rt.MayaTestRunner.exit_code_for(status), rt.EXIT_FAILED)
 
-    def test_dry_run_and_nowait_exit_zero(self):
+    def test_a_dry_run_exits_zero(self):
         self.assertEqual(
             rt.MayaTestRunner.exit_code_for({"ok": True, "dry_run": True}), rt.EXIT_OK
-        )
-        self.assertEqual(
-            rt.MayaTestRunner.exit_code_for({"ok": True, "nowait": True}), rt.EXIT_OK
         )
 
     def test_non_dict_status_exits_failed(self):
@@ -117,12 +113,12 @@ class TestRunnerExitCodes(unittest.TestCase):
 
     def test_deferred_module_in_results_file_maps_to_incomplete_exit(self):
         """End-to-end over the real parser: green counts + one DEFERRED module."""
-        runner = rt.MayaTestRunner(port=7903)
+        runner = rt.MayaTestRunner()
         self.addCleanup(runner.results_file.unlink, True)
         runner.results_file.write_text(
             "test_core_utils: PASS [1.0s]\n"
             "  Tests: 10, Failures: 0, Errors: 0, Skipped: 0\n"
-            "\ntest_preview: DEFERRED (GUI connection failed)\n",
+            "\ntest_preview: DEFERRED (the GUI Maya ran no test)\n",
             encoding="utf-8",
         )
         status = runner._finalize_results()
@@ -133,57 +129,120 @@ class TestRunnerExitCodes(unittest.TestCase):
         self.assertEqual(rt.MayaTestRunner.exit_code_for(status), rt.EXIT_NOT_RUN)
 
 
+class _GuiHost:
+    """The GUI pass's runner, faked: what its Maya would do with the call it is given.
+
+    Parameters:
+        play: Called with the pass's config (read back from disk) and the code; it
+            writes what the driver would. It returns the outcome (default: done).
+        said: What its Maya prints first.
+    """
+
+    grace = 1
+
+    def __init__(self, play=None, said=""):
+        self.play, self.said = play, said
+        self.heard, self.config, self.code, self.entry = None, None, None, None
+
+    def __call__(self, on_output=None):  # in place of MayaTestRunner._gui_runner
+        self.heard = on_output
+        return self
+
+    def run(self, entry, request, scope=None, on_progress=None):
+        import json
+        import re as _re
+
+        import pythontk as ptk
+
+        self.entry, self.code = entry, request.args["code"]
+        path = _re.search(r"run_job\('(.+?)'", self.code).group(1).replace("\\\\", "\\")
+        self.config = json.loads(Path(path).read_text(encoding="utf-8"))
+        if self.said:
+            self.heard(self.said)
+        outcome = self.play(self.config, scope) if self.play else None
+        return outcome or ptk.Outcome(op=entry["id"], status="done")
+
+    @staticmethod
+    def passes(config, _scope=None):
+        """Every module ran and passed, as the suite driver writes it."""
+        with open(config["progress_file"], "a", encoding="utf-8") as f:
+            f.write("INIT_DONE\n")
+        with open(config["results_file"], "a", encoding="utf-8") as f:
+            for name in config["modules"]:
+                f.write(f"\n{name}: PASS [0.1s]\n  Tests: 1, Failures: 0, Errors: 0, Skipped: 0\n")
+            f.write(f"\n{rt.SUITE_COMPLETE_MARKER} (1 modules)\n")
+
+
+def _gui_pass(case, runner, host, modules=("test_x",)):
+    """Drive *runner*'s GUI pass with *host*; returns ``(result, console text)``."""
+    case.addCleanup(runner.results_file.unlink, True)
+    runner.run_dir.mkdir(exist_ok=True)
+
+    def clean():
+        for stale in runner.run_dir.glob(f"gui_{os.getpid()}.*"):
+            stale.unlink(missing_ok=True)
+
+    case.addCleanup(clean)
+    with (
+        mock.patch.object(runner, "_gui_runner", host),
+        mock.patch.object(rt, "_inside_maya", return_value=False),
+        mock.patch.object(runner, "POLL_SECONDS", 0.01),
+        contextlib.redirect_stdout(io.StringIO()) as out,
+    ):
+        result = runner._run_gui_pass(list(modules), {m: m + ".py" for m in modules}, False)
+    return result, out.getvalue()
+
+
 class TestGuiDeferralDiagnostics(unittest.TestCase):
-    """A GUI deferral must be self-documenting (why it could not connect)."""
+    """A GUI deferral must be self-documenting (why its Maya never ran a test)."""
 
     def setUp(self):
-        self.runner = rt.MayaTestRunner(port=7902)
-        self.addCleanup(self.runner.results_file.unlink, True)
+        self.runner = rt.MayaTestRunner()
 
-    def _defer(self):
-        """Drive the GUI pass with a connection that always fails."""
-        self.runner.connect_to_maya = lambda **_: False
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            result = self.runner._run_via_port(
-                ["test_preview"], {"test_preview": "test_preview.py"}, False
-            )
-        return result, buf.getvalue()
+    def _defer(self, said="", error="the instance ended (exit code 1) without an outcome"):
+        """Drive the GUI pass with a Maya that never reaches the tests."""
+        import pythontk as ptk
 
-    def test_connection_failure_prints_probe_and_launcher_output(self):
-        self.runner._launch_log = (
-            "[MayaConnection] Timeout waiting for Maya Command Port."
-        )
-        result, out = self._defer()
+        refused = ptk.Outcome.refused("maya.python.exec", error, False)
+        host = _GuiHost(lambda config, scope: refused, said)
+        return _gui_pass(self, self.runner, host, ["test_preview"])
 
-        self.assertFalse(result)
-        lowered = out.lower()
-        self.assertIn("port probe", lowered)
-        self.assertIn("launcher output", lowered)
-        self.assertIn("Timeout waiting for Maya Command Port", out)
+    def test_a_maya_that_never_ran_a_test_says_why(self):
+        result, out = self._defer(said="Error: a startup plug-in failed\n")
+
+        self.assertIs(result, False)
+        self.assertIn("without an outcome", out)
+        self.assertIn("a startup plug-in failed", out)
+        self.assertIn("machine load", out)
 
     def test_deferral_diagnostics_are_persisted_in_the_results_file(self):
-        self.runner._launch_log = "[MayaConnection] Failed to launch Maya executable."
-        self._defer()
+        self._defer(error="Maya was not found")
 
         recorded = self.runner.results_file.read_text(encoding="utf-8")
         self.assertIn("test_preview: DEFERRED", recorded)
-        self.assertIn("Failed to launch Maya executable", recorded)
-        self.assertIn("port probe", recorded.lower())
+        self.assertIn("Maya was not found", recorded)
 
     def test_diagnostics_block_does_not_corrupt_module_parsing(self):
-        self.runner._launch_log = "test_preview: PASS\n  Tests: 9, Failures: 0"
-        report = self.runner._gui_deferral_report("GUI connection failed")
+        report = self.runner._gui_deferral_report("why", "test_preview: PASS\n  Tests: 9, Failures: 0")
         self.assertEqual(rt._parse_module_blocks(report), [])
 
-    def test_launch_output_is_recorded_while_still_printing(self):
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            with self.runner._record_launch_output():
-                print("[MayaConnection] Maya process exited prematurely with code 1.")
+    def test_a_maya_that_ends_mid_suite_leaves_its_modules_not_run(self):
+        """A native crash in the GUI Maya: the module it was in is named, and its log is kept."""
+        import pythontk as ptk
 
-        self.assertIn("exited prematurely", buf.getvalue())
-        self.assertIn("exited prematurely", self.runner._launch_log)
+        def crash(config, scope):
+            with open(config["progress_file"], "a", encoding="utf-8") as f:
+                f.write("INIT_DONE\nSTARTED test_x\n")
+            return ptk.Outcome(op="maya.python.exec", status="failed", error="it crashed")
+
+        result, out = _gui_pass(self, self.runner, _GuiHost(crash, "the last thing it said\n"))
+        self.assertIs(result, False)
+        self.assertIn("Maya ended before the suite did", out)
+        recorded = self.runner.results_file.read_text(encoding="utf-8")
+        self.assertIn("test_x: TIMEOUT (GUI pass stopped; log: ", recorded)
+        log = self.runner.run_dir / f"gui_{os.getpid()}.log"
+        self.assertIn("the last thing it said", log.read_text(encoding="utf-8"))
+        self.assertIn("it crashed", log.read_text(encoding="utf-8"))
 
 
 class TestChunkChildStdin(unittest.TestCase):
@@ -198,7 +257,7 @@ class TestChunkChildStdin(unittest.TestCase):
     """
 
     def test_mayapy_chunk_gets_a_closed_stdin(self):
-        runner = rt.MayaTestRunner(port=7903)
+        runner = rt.MayaTestRunner()
         self.addCleanup(runner.results_file.unlink, True)
         runner.run_dir.mkdir(exist_ok=True)
         calls = []
@@ -227,7 +286,7 @@ class TestChunkChildStdin(unittest.TestCase):
         packages come from the pinned PYTHONPATH). Added: 2026-10-13"""
         import pythontk as ptk
 
-        runner = rt.MayaTestRunner(port=7904)
+        runner = rt.MayaTestRunner()
         self.addCleanup(runner.results_file.unlink, True)
         runner.run_dir.mkdir(exist_ok=True)
         calls = []
@@ -261,7 +320,7 @@ class TestChunkChildStdin(unittest.TestCase):
         (``AppLauncher.python_args_via_env``)."""
         import json
 
-        runner = rt.MayaTestRunner(port=7903)
+        runner = rt.MayaTestRunner()
         self.addCleanup(runner.results_file.unlink, True)
         runner.run_dir.mkdir(exist_ok=True)
         calls = []
@@ -297,7 +356,7 @@ class TestChunkChildStdin(unittest.TestCase):
         licensing helpers, whose private ``platforms/`` holds only qwindows, and
         each one pops "no Qt platform plugin could be initialized". Standalone
         pins its own ``minimal`` platform, so the variable buys mayapy nothing."""
-        runner = rt.MayaTestRunner(port=7903)
+        runner = rt.MayaTestRunner()
         self.addCleanup(runner.results_file.unlink, True)
         with mock.patch.dict(os.environ, {"QT_QPA_PLATFORM": "offscreen"}):
             env = runner._child_env()
@@ -341,7 +400,7 @@ class TestChunkTempIsolation(unittest.TestCase):
         sweep = mock.patch.object(TestSandbox, "sweep_scratch", return_value=[])
         self.sweep = sweep.start()
         self.addCleanup(sweep.stop)
-        self.runner = rt.MayaTestRunner(port=7903)
+        self.runner = rt.MayaTestRunner()
         self.addCleanup(self.runner.results_file.unlink, True)
 
     def test_the_run_sweeps_its_scratch_folder_and_a_failed_sweep_keeps_the_isolation(self):
@@ -417,17 +476,15 @@ class TestTheConfigNamesALaunchedMaya(unittest.TestCase):
     good, which suits a mayapy chunk or a GUI Maya the run closes. The user's
     own session -- the in-session harness (Script Editor) or ``--reuse`` --
     gets it for the run only, since it would outlive the run; so does a GUI
-    Maya the run leaves open (``--keep-maya``, ``--no-wait``), where a
-    permanent sandbox refused every browser launch (the WebXR preview's tab)
+    Maya left open for its person (``--keep-maya``), where a permanent sandbox refused every browser launch (the WebXR preview's tab)
     and kept the user's settings in throwaway stores.
 
-    No Maya: the chunk launch is refused and the GUI connection stubbed (the
-    send fails once the config is written), and the config the driver would
-    have read is read back from disk.
+    No Maya: the chunk launch is refused and the GUI pass's runner faked, and
+    the config the driver would have read is read back from disk.
     """
 
     def setUp(self):
-        self.runner = rt.MayaTestRunner(port=7903)
+        self.runner = rt.MayaTestRunner()
         self.addCleanup(self.runner.results_file.unlink, True)
         self.runner.run_dir.mkdir(exist_ok=True)
 
@@ -451,51 +508,60 @@ class TestTheConfigNamesALaunchedMaya(unittest.TestCase):
             self.runner.run_dir / f"chunk_{os.getpid()}_00_1.json"
         )
 
-    def _gui_config(self, mode, reuse=False, keep_maya=False, no_wait=False):
+    def _gui_config(self, reuse=False, keep_maya=False):
         self.runner.reuse_instance = reuse
         self.runner.keep_maya = keep_maya
-        self.runner.connection = mock.Mock(mode=mode)
-        self.connects = []
-        self.runner.connect_to_maya = lambda **kw: self.connects.append(kw) or True
-        self.runner.send_code = lambda code: False
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.runner._run_via_port(
-                ["test_x"], {"test_x": "test_x.py"}, False, no_wait=no_wait
-            )
-        return self._read_config(self.runner.run_dir / f"gui_{os.getpid()}.json")
+        host = _GuiHost(_GuiHost.passes)
+        result, out = _gui_pass(self, self.runner, host)
+        self.assertIs(result, True, out)
+        return host.config
 
     def test_a_mayapy_chunk_is_launched(self):
         self.assertIs(self._chunk_config().get("launched"), True)
 
     def test_a_gui_maya_the_run_closes_is_launched(self):
-        self.assertIs(self._gui_config("port").get("launched"), True)
+        self.assertIs(self._gui_config().get("launched"), True)
 
-    def test_a_gui_maya_the_run_leaves_open_is_not(self):
-        for flags in ({"keep_maya": True}, {"no_wait": True}):
-            with self.subTest(**flags):
-                config = self._gui_config("port", **flags)
-                self.assertIs(config.get("launched"), False, config)
+    def test_a_gui_maya_left_open_for_its_person_is_not(self):
+        self.assertIs(self._gui_config(keep_maya=True).get("launched"), False)
 
     def test_the_users_own_session_is_not(self):
-        """The in-session harness (Script Editor)."""
-        config = self._gui_config("interactive")
-        self.assertFalse(config.get("launched", False), config)
+        """The in-session harness (Script Editor): the suite runs right there, on modules read again from disk."""
+        driver = self.runner.run_dir / f"driver_{os.getpid()}.py"
+        driver.write_text(
+            "import json\n"
+            "def run_suite(config):\n"
+            "    open(config['results_file'], 'w').write(json.dumps(config))\n"
+            "    return {}\n"
+            "def format_totals(totals):\n"
+            "    return 'SUITE RAN'\n",
+            encoding="utf-8",
+        )
+        self.addCleanup(driver.unlink, True)
+        results = self.runner.run_dir / f"gui_{os.getpid()}.txt"
+        self.addCleanup(results.unlink, True)
+        self.addCleanup(results.with_suffix(".json").unlink, True)
+        with (
+            mock.patch.object(rt, "_inside_maya", return_value=True),
+            mock.patch.object(rt, "DRIVER_PATH", driver),
+            mock.patch.object(self.runner, "_gui_runner", side_effect=AssertionError("started a Maya")),
+            mock.patch.dict(sys.modules),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.runner._run_gui_pass(["test_x"], {"test_x": "test_x.py"}, False)
+        self.assertIn("SUITE RAN", out.getvalue())
+        config = self._read_config(results)
+        self.assertEqual((config["launched"], config["reload"]), (False, True))
 
     def test_a_reuse_runs_gui_pass_is_a_maya_it_launched(self):
         """``--reuse`` keeps headless mayapys only: its GUI pass is a new Maya."""
-        self.assertIs(self._gui_config("port", reuse=True).get("launched"), True)
-
-    def test_a_no_wait_run_connects_to_a_maya_that_outlives_it(self):
-        self._gui_config("port")
-        self.assertEqual(self.connects[-1], {"outlives_run": False})
-        self._gui_config("port", no_wait=True)
-        self.assertEqual(self.connects[-1], {"outlives_run": True})
+        self.assertIs(self._gui_config(reuse=True).get("launched"), True)
 
     def test_k_reaches_the_chunk_and_the_gui_pass(self):
         """``-k`` narrows inside the driver, so both phases must be handed it."""
         self.runner.patterns = ["mirror"]
         self.assertEqual(self._chunk_config().get("patterns"), ["mirror"])
-        self.assertEqual(self._gui_config("port").get("patterns"), ["mirror"])
+        self.assertEqual(self._gui_config().get("patterns"), ["mirror"])
 
 
 class TestTheConsoleReport(unittest.TestCase):
@@ -554,7 +620,7 @@ class TestTheCommandLine(unittest.TestCase):
         self.assertIn("--quiet", out)
 
     def test_dash_q_is_refused_with_its_history(self):
-        """`-q` once meant --quick, which opens a GUI Maya."""
+        """`-q` once meant --quick, which starts a GUI Maya."""
         code, built, out = self._main("-q")
         self.assertEqual(code, rt.EXIT_USAGE)
         built.assert_not_called()
@@ -590,7 +656,7 @@ class TestEveryModuleIsReachedByName(unittest.TestCase):
     so a mock module named like a main one never ran (three did: 31 tests)."""
 
     def test_no_two_test_folders_share_a_module_name(self):
-        runner = rt.MayaTestRunner(port=7903)
+        runner = rt.MayaTestRunner()
         self.addCleanup(runner.results_file.unlink, True)
         names = [
             name
@@ -600,28 +666,79 @@ class TestEveryModuleIsReachedByName(unittest.TestCase):
         self.assertEqual(sorted({n for n in names if names.count(n) > 1}), [])
 
 
-class TestTheGuiMayaIsHidden(unittest.TestCase):
-    """The GUI pass's Maya starts on a private desktop (``connect(hidden=True)``):
-    it takes neither the user's focus nor their input. ``--show`` shows it, and
-    so does a Maya the run leaves open (``--keep-maya``, ``--no-wait``): the
-    user's from then on, and a hidden one would end with the runner."""
+class TestTheGuiMaya(unittest.TestCase):
+    """The GUI pass's Maya is a new one, hidden: it takes neither the user's
+    focus nor their input. ``--show`` shows it, and ``--keep-maya`` shows it and
+    leaves it open for its person until they close it."""
 
-    def _hidden(self, show=False, keep_maya=False, outlives_run=False):
-        runner = rt.MayaTestRunner(port=7904, keep_maya=keep_maya, show=show)
+    def _runner(self, **kwargs):
+        runner = rt.MayaTestRunner(**kwargs)
         self.addCleanup(runner.results_file.unlink, True)
-        runner.connection = mock.Mock()
-        runner.connection.connect.return_value = False
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertFalse(runner.connect_to_maya(outlives_run=outlives_run))
-        return runner.connection.connect.call_args.kwargs.get("hidden")
+        return runner
 
-    def test_a_maya_the_run_closes_is_hidden(self):
-        self.assertIs(self._hidden(), True)
-
-    def test_show_and_a_maya_left_open_are_not(self):
-        for kwargs in ({"show": True}, {"keep_maya": True}, {"outlives_run": True}):
+    def test_it_is_mayatks_whole_maya_runner_hidden_unless_asked(self):
+        for kwargs, hidden in (({}, True), ({"show": True}, False), ({"keep_maya": True}, False)):
             with self.subTest(**kwargs):
-                self.assertIs(self._hidden(**kwargs), False)
+                host = self._runner(**kwargs)._gui_runner()
+                self.assertEqual(host.scene_files, "mayatk:MayaWindowSceneFiles")
+                self.assertIs(host.hidden, hidden)
+                self.assertIsNone(host.timeout, "the runner's own stall clock ends a hung pass")
+
+    def test_a_pass_is_one_call_of_the_suite_driver(self):
+        runner, host = self._runner(), _GuiHost(_GuiHost.passes)
+        result, out = _gui_pass(self, runner, host)
+        self.assertIs(result, True, out)
+        self.assertEqual(host.entry["id"], "maya.python.exec")
+        self.assertNotIn("QEventLoop", host.code)
+        self.assertIn("test_x: PASS", out)
+        self.assertIn("test_x: PASS", runner.results_file.read_text(encoding="utf-8"))
+
+    def test_a_maya_left_open_is_waited_for_until_its_person_closes_it(self):
+        import threading
+
+        closed = threading.Event()
+
+        def play(config, scope):
+            _GuiHost.passes(config)
+            closed.wait(20)
+
+        runner, host = self._runner(keep_maya=True), _GuiHost(play)
+        result, out = _gui_pass(self, runner, host)
+        self.assertIs(result, True, out)  # the results are in while it is still open
+        self.assertIn("QEventLoop", host.code)
+        self.assertIsNone(runner._gui_chunk.poll())
+        threading.Timer(0.2, closed.set).start()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            runner.release()
+        self.assertIn("close it to end this run", out.getvalue())
+        self.assertTrue(closed.is_set())
+
+    def test_an_interrupted_run_stops_the_maya_it_left_open(self):
+        import time
+
+        import pythontk as ptk
+
+        def play(config, scope):
+            _GuiHost.passes(config)
+            while not scope.poll():
+                time.sleep(0.01)
+            return ptk.Outcome(op="maya.python.exec", status="cancelled")
+
+        runner = self._runner(keep_maya=True)
+        _gui_pass(self, runner, _GuiHost(play))
+        chunk = runner._gui_chunk
+        runner.release(stop=True)
+        self.assertEqual(chunk.outcome.status, "cancelled")
+
+    def test_quick_is_core_utils_through_it(self):
+        runner = mock.MagicMock()
+        runner.run_tests.return_value = {"dry_run": True}
+        with mock.patch.object(rt.sys, "argv", ["run_tests.py", "--quick"]), \
+                mock.patch.object(rt, "MayaTestRunner", return_value=runner), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rt.main(), rt.EXIT_OK)
+        self.assertEqual(runner.run_tests.call_args.args, (["core_utils"],))
+        self.assertIs(runner.run_tests.call_args.kwargs["gui"], True)
 
 
 class TestReuseKeepsOnlyMayapysThisToolingLaunched(unittest.TestCase):
@@ -634,7 +751,7 @@ class TestReuseKeepsOnlyMayapysThisToolingLaunched(unittest.TestCase):
     """
 
     def _runner(self, **kwargs):
-        runner = rt.MayaTestRunner(port=7905, reuse_instance=True, **kwargs)
+        runner = rt.MayaTestRunner(reuse_instance=True, **kwargs)
         self.addCleanup(runner.results_file.unlink, True)
         runner.run_dir.mkdir(exist_ok=True)
         return runner
@@ -647,18 +764,12 @@ class TestReuseKeepsOnlyMayapysThisToolingLaunched(unittest.TestCase):
         self.addCleanup(clean)
 
     def test_the_gui_pass_still_launches_a_new_maya(self):
-        runner = self._runner()
-        runner.connection = mock.Mock()
-        runner.connection.connect.return_value = False
-        with contextlib.redirect_stdout(io.StringIO()):
-            runner.connect_to_maya()
-        kwargs = runner.connection.connect.call_args.kwargs
-        self.assertEqual(
-            (kwargs["force_new_instance"], kwargs["confirm_existing"]), (True, True)
-        )
+        import pythontk as ptk
+
+        self.assertIs(type(self._runner()._gui_runner()), ptk.BatchOperationHost)  # one instance per call
 
     def test_reuse_no_longer_routes_the_run_through_the_gui(self):
-        runner = mock.MagicMock(connection=None)
+        runner = mock.MagicMock()
         runner.run_tests.return_value = {"dry_run": True}
         with mock.patch.object(rt.sys, "argv", ["run_tests.py", "--reuse", "core_utils"]), \
                 mock.patch.object(rt, "MayaTestRunner", return_value=runner) as built, \
@@ -742,7 +853,7 @@ class TestReuseKeepsOnlyMayapysThisToolingLaunched(unittest.TestCase):
         session = mock.Mock()
         session.queue.worker.return_value = {"pid": 99}
 
-        def run(entry, request, scope=None):
+        def run(entry, request, scope=None, on_progress=None):
             self.assertEqual(entry["id"], "maya.python.exec")
             self.assertIn("run_job", request.args["code"])
             while not scope.poll():
@@ -753,7 +864,7 @@ class TestReuseKeepsOnlyMayapysThisToolingLaunched(unittest.TestCase):
         session.host.grace = 1
         log = Path(self._runner().run_dir, f"kept_{os.getpid()}.log")
         self.addCleanup(log.unlink, True)
-        chunk = rt._KeptChunk(session, "_driver.run_job('c', 'l')", log)
+        chunk = rt._RunnerChunk(session, "_driver.run_job('c', 'l')", log)
         self.assertIsNone(chunk.poll())
         chunk.kill()
         # Back only once the call ended: a run that aborts next leaves none running.
@@ -788,13 +899,13 @@ class TestAnInSessionRunLeavesTheUsersTempAlone(unittest.TestCase):
     """
 
     def _isolations(self, inside_maya):
-        runner = rt.MayaTestRunner(port=7903)
+        runner = rt.MayaTestRunner()
         self.addCleanup(runner.results_file.unlink, True)
         status = {"failed_modules": [], "not_run": []}
         with (
             mock.patch.object(rt, "_inside_maya", return_value=inside_maya),
             mock.patch.object(runner, "_isolate_temp") as isolate,
-            mock.patch.object(runner, "_run_via_port", return_value=True),
+            mock.patch.object(runner, "_run_gui_pass", return_value=True),
             mock.patch.object(runner, "_finalize_results", return_value=status),
             contextlib.redirect_stdout(io.StringIO()),
         ):
@@ -852,7 +963,7 @@ class TestAHungChunk(unittest.TestCase):
     """
 
     def setUp(self):
-        self.runner = rt.MayaTestRunner(port=7903)
+        self.runner = rt.MayaTestRunner()
         self.addCleanup(self.runner.results_file.unlink, True)
         self.runner.run_dir.mkdir(exist_ok=True)
         self.progress = self.runner.run_dir / f"chunk_{os.getpid()}_00_1.progress"
@@ -908,7 +1019,7 @@ class TestTheGuiWaitFollowsTests(unittest.TestCase):
     """
 
     def setUp(self):
-        self.runner = rt.MayaTestRunner(port=7904)
+        self.runner = rt.MayaTestRunner()
         self.addCleanup(self.runner.results_file.unlink, True)
         self.runner.run_dir.mkdir(exist_ok=True)
         stem = self.runner.run_dir / f"gui_wait_{os.getpid()}"
@@ -939,6 +1050,7 @@ class TestTheGuiWaitFollowsTests(unittest.TestCase):
         ):
             done = self.runner.wait_for_results(
                 self.results,
+                mock.Mock(poll=mock.Mock(return_value=None)),
                 timeout=99999,
                 idle_timeout=600,
                 progress_path=self.progress,
@@ -953,6 +1065,14 @@ class TestTheGuiWaitFollowsTests(unittest.TestCase):
         done, out = self._wait(beat=False)
         self.assertFalse(done)
         self.assertIn("no test started in 600s", out)
+
+    def test_a_maya_that_ended_is_not_waited_for(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            done = self.runner.wait_for_results(
+                self.results, mock.Mock(poll=mock.Mock(return_value=1)), timeout=99999
+            )
+        self.assertFalse(done)
+        self.assertIn("Maya ended before the suite did", out.getvalue())
 
 
 if __name__ == "__main__":

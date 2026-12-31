@@ -26,6 +26,7 @@ import pythontk as ptk
 
 # From this package:
 from mayatk.core_utils._core_utils import CoreUtils
+from mayatk.core_utils.units import Units
 from mayatk.node_utils._node_utils import NodeUtils
 
 # The concept bases of the helper class below: needed at class-definition
@@ -67,8 +68,11 @@ class XformUtils(_XformUtilsInternal, ptk.HelpMixin):
         export writes its rest transforms there: a production export ran with
         its scene saved at frame 1054 and delivered its doors swung open as
         their rest pose, and a re-bake baked them open (2026-11-25). Nested, it
-        stays put. A playing timeline is stopped for the block (its next tick
-        would move the frame) and plays on after, from the frame put back. As a
+        stays put. Neither move is an undo step: the frame is put back, and the
+        first Ctrl+Z after an export moved the playhead instead. A playing
+        timeline is stopped for the block (its next tick would move the frame)
+        and plays on after, from the frame put back. What a person set and did not
+        key is as they left it after (:meth:`CoreUtils.preserved_unkeyed`). As a
         decorator (``@XformUtils.at_rest()``) it brackets each call.
         """
         try:
@@ -82,15 +86,20 @@ class XformUtils(_XformUtilsInternal, ptk.HelpMixin):
             cmds.play(state=False)
         now = cmds.currentTime(query=True)
         rest = cmds.playbackOptions(query=True, animationStartTime=True)
-        try:
+
+        def stand_at(frame):
             if now != rest:
-                cmds.currentTime(rest, edit=True)
-            yield
-        finally:
-            if now != rest:
-                cmds.currentTime(now, edit=True)
-            if playing:
-                cmds.play(forward=forward)
+                with CoreUtils.undo_disabled():
+                    cmds.currentTime(frame, edit=True)
+
+        with CoreUtils.preserved_unkeyed():
+            try:
+                stand_at(rest)
+                yield
+            finally:
+                stand_at(now)
+                if playing:
+                    cmds.play(forward=forward)
 
     #: The channels whose driving moves a transform, and everything under it:
     #: each compound and its children (a curve keys ``shearXY``, not ``shear``).
@@ -244,7 +253,8 @@ class XformUtils(_XformUtilsInternal, ptk.HelpMixin):
         center_pivot=False,
         freeze_transforms=False,
     ):
-        """Align objects to Y origin on the grid using a helper plane.
+        """Move objects so that their bounding box stands on the grid, whichever axis is up.
+        No key is written: where the location is keyed, its keys move the object back as time goes on.
 
         Parameters:
             objects (str/obj/list): The objects to translate.
@@ -253,8 +263,8 @@ class XformUtils(_XformUtilsInternal, ptk.HelpMixin):
             center_pivot (bool): Center the object's pivot.
             freeze_transforms (bool): Reset the selected transform and all of its children down to the shape level.
         """
-        # objects None: the selection, which the helper planes disturb -- kept.
-        # Returns the transforms dropped; [] (nothing runs) with nothing selected.
+        # objects None: the selection, which is kept. Returns the transforms dropped;
+        # [] (nothing runs) with nothing selected. One that is locked is left out.
         with CoreUtils.preserved_selection():
             return cls._drop_to_grid(
                 objects=objects,
@@ -310,8 +320,10 @@ class XformUtils(_XformUtilsInternal, ptk.HelpMixin):
 
         Stored as three custom attributes per node:
 
-            ``{prefix}_T_bake`` (double3) — cumulative translation
-            ``{prefix}_R_bake`` (matrix)  — cumulative rotation
+            ``{prefix}_T_bake`` (double3) — cumulative translation, in
+            centimeters where an empty ``{prefix}_T_cm`` stands beside it
+            (every stamp since 2026-12-23), else in the scene's working unit
+            ``{prefix}_R_bake`` (double3) — cumulative rotation, degrees XYZ
             ``{prefix}_S_bake`` (double3) — cumulative scale
 
         The freeze/unfreeze contract is cumulative: each call composes the
@@ -750,7 +762,9 @@ class XformUtils(_XformUtilsInternal, ptk.HelpMixin):
         Returns:
             (dict/None): ``{"translate": [x, y, z], "rotate": om.MQuaternion,
             "scale": [x, y, z], "matrix": om.MMatrix}`` — the pre-freeze local
-            transform — or ``None`` when the node carries no bake history.
+            transform, ``translate`` in the working unit as the channel is and
+            ``matrix`` in centimeters as Maya's matrices are — or ``None`` when
+            the node carries no bake history.
             Absent channels read as identity, so the dict is always complete.
         """
         return XformUtils._get_stored_transforms(node=node, prefix=prefix)
@@ -1063,6 +1077,7 @@ class XformUtils(_XformUtilsInternal, ptk.HelpMixin):
 
     @staticmethod
     @CoreUtils.undoable
+    @Units.internally()
     def bake_pivot(
         objects, position=False, orientation=False, preserve_instancing=True
     ):
@@ -1081,7 +1096,9 @@ class XformUtils(_XformUtilsInternal, ptk.HelpMixin):
 
         ``objects`` None takes the selection (components resolve to their
         transforms). Returns the transforms baked; ``[]`` (nothing runs) when
-        there are none.
+        there are none. A transform whose translation a layer, a constraint or a
+        driver plays would jump back at the next frame: a position bake leaves it
+        as it is, and says so.
         """
         objects = _XformUtilsInternal._resolve_transforms(
             _XformUtilsInternal._selection_if_none(objects)
@@ -1092,8 +1109,7 @@ class XformUtils(_XformUtilsInternal, ptk.HelpMixin):
         with contextlib.ExitStack() as stack:
             if preserve_instancing:
                 stack.enter_context(NodeUtils.preserve_instancing(objects))
-            _XformUtilsInternal._bake_pivot(objects, position, orientation)
-        return objects
+            return _XformUtilsInternal._bake_pivot(objects, position, orientation)
 
     @classmethod
     @CoreUtils.undoable
@@ -1245,6 +1261,7 @@ class XformUtils(_XformUtilsInternal, ptk.HelpMixin):
 
     @staticmethod
     @CoreUtils.undoable
+    @Units.internally()
     def align_using_three_points(vertices):
         """Move and align the object defined by the first 3 points to the last 3 points."""
         return XformUtils._align_using_three_points(vertices=vertices)

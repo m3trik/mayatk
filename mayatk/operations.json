@@ -5,7 +5,7 @@
     {
       "id": "maya.python.exec",
       "title": "Run Python in Maya",
-      "summary": "Run *code* in the console namespace, as the next snippet typed into a console.",
+      "summary": "Run *code* in the console namespace, as the next snippet typed into a console. `import mayatk as mtk; print(mtk.Trial(tool).run())` tries a tool over awkward scenes. It starts new ones, so unsaved work here is lost without a question.",
       "effect": "code",
       "host": "maya",
       "target": "pythontk:PythonConsole.run",

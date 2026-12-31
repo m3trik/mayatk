@@ -1,6 +1,6 @@
 # !/usr/bin/python
 # coding=utf-8
-from typing import Optional
+from typing import Callable, Dict, Optional
 
 try:  # guarded: the surface must import without Maya (registry, mock tests)
     import maya.cmds as cmds
@@ -504,9 +504,10 @@ class UiUtils:
             ):
                 if panel in model_panels:
                     return panel
-            # The active model editor maps to its panel for standard viewports.
+            # The last viewport used, while another panel has the focus: the
+            # editor's UI path, whose leaf is its panel's name.
             try:
-                active = cmds.playblast(activeEditor=True)
+                active = (cmds.playblast(activeEditor=True) or "").rpartition("|")[2]
             except RuntimeError:
                 active = None
             if active in model_panels:
@@ -653,6 +654,24 @@ class UiUtils:
             count += 1
         return count
 
+    #: Link action -> ``handler(params, logger) -> bool``: what a part above
+    #: these utilities adds to :meth:`dispatch_log_link`, registered by the
+    #: composition root (MayaUiHandler: the WebXR preview's ``preview``), so
+    #: they name none of those parts.
+    _LINK_ACTIONS: Dict[str, Callable] = {}
+
+    @staticmethod
+    def register_link_action(action: str, handler: Callable) -> None:
+        """Have :meth:`dispatch_log_link` hand ``action://<action>`` links to *handler*.
+
+        Parameters:
+            action: The link's verb (its host part).
+            handler: ``handler(params, logger) -> bool``; *params* is the
+                link's query, parsed (``urllib.parse.parse_qs``). Replaces
+                any handler registered for the action before.
+        """
+        UiUtils._LINK_ACTIONS[action] = handler
+
     @staticmethod
     def dispatch_log_link(url, logger=None) -> bool:
         """Handle ``action://`` links emitted by ``log_link()`` in a QTextBrowser.
@@ -662,9 +681,9 @@ class UiUtils:
                          Accepts ``?path=`` (canonical) or ``?filepath=``
                          (legacy) -- the marmoset/substance/rizom bridges
                          all emit ``?path=``.
-            ``preview`` — show the ``.glb`` at *path* in the WebXR preview
-                         (``WebXrPreview.preview_file``: the panel's own
-                         server and tab).
+            ``<added>`` — each action :meth:`register_link_action` added
+                         (``preview``: the WebXR preview's, wired by the UI
+                         handler).
             ``select`` — select *node* in the Maya viewport.
             ``reveal`` — select *node* and reveal it in the Outliner.
 
@@ -697,13 +716,9 @@ class UiUtils:
             # avoids the Windows-only os.startfile AttributeError off-Windows.
             return ptk.FileUtils.open_explorer(filepath, logger=logger)
 
-        if action == "preview":
-            path = params.get("path", [""])[0]
-            if not path:
-                return False
-            from mayatk.env_utils.webxr_preview import WebXrPreview
-
-            return WebXrPreview().preview_file(path, logger=logger)
+        handler = UiUtils._LINK_ACTIONS.get(action)
+        if handler is not None:
+            return bool(handler(params, logger))
 
         # Node-based actions need cmds; defer the import so the ``open``
         # branch above stays usable in non-Maya contexts.

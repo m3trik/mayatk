@@ -80,54 +80,6 @@ class _FreezeInternal:
             )
         return True
 
-    #: Long names of the transform channels ``Attributes.get_lock_state``
-    #: reads. ``listAttr -locked`` reports long names (measured).
-    _LOCKABLE_TRS = frozenset(
-        (
-            "translateX",
-            "translateY",
-            "translateZ",
-            "rotateX",
-            "rotateY",
-            "rotateZ",
-            "scaleX",
-            "scaleY",
-            "scaleZ",
-        )
-    )
-
-    @classmethod
-    def _prune_to_locked(cls, nodes: List[str]) -> List[str]:
-        """Keep only the nodes ``temporarily_unlock`` has actual work for.
-
-        It reads and restores nine plugs on every node it is handed, which was
-        48% of a 2000-node freeze -- and on a normal scene almost nothing is
-        locked. One ``listAttr -locked`` per node answers the same question and
-        agrees exactly with the per-plug ``getAttr(lock=True)`` sweep, including
-        compound-locked and connected plugs (measured); it stays the cheaper
-        call even on an attribute-heavy control.
-
-        A LOCATOR is always kept: ``Attributes._resolve_lock_target`` redirects
-        it to its first child transform, so the locator's own channels say
-        nothing about what the unlock would touch.
-        """
-        if len(nodes) < 2:
-            return nodes
-        locator_shapes = (
-            cmds.listRelatives(nodes, shapes=True, type="locator", fullPath=True) or []
-        )
-        # a full shape path's parent is its own prefix -- no extra query
-        locators = {s.rsplit("|", 1)[0] for s in locator_shapes}
-        kept = []
-        for node in nodes:
-            if node in locators:
-                kept.append(node)
-                continue
-            locked = cmds.listAttr(node, locked=True)
-            if locked and not cls._LOCKABLE_TRS.isdisjoint(locked):
-                kept.append(node)
-        return kept
-
     #: Channels a freeze rewrites — copied wholesale from the stand-in so the
     #: master ends up byte-identical to a real ``makeIdentity`` (pivots and
     #: rotateAxis included, not just TRS).
@@ -835,13 +787,13 @@ class _FreezeInternal:
                 continue
 
             if center_pivot == 2:
-                cmds.xform(obj, centerPivots=True)
+                cls._center_on_geometry(obj)
             elif center_pivot == 1:
                 shapes = cmds.listRelatives(
                     obj, shapes=True, noIntermediate=True, type="mesh"
                 )
                 if shapes:
-                    cmds.xform(obj, centerPivots=True)
+                    cls._center_on_geometry(obj)
 
             # Baking into a shared shape would rewrite every sibling instance's
             # geometry, so an instanced object is never frozen in place. Callers
@@ -870,7 +822,6 @@ class _FreezeInternal:
                         or []
                     )
                     nodes_to_unlock.extend(descendants)
-                nodes_to_unlock = cls._prune_to_locked(nodes_to_unlock)
 
             with Attributes.temporarily_unlock(nodes_to_unlock):
                 try:
@@ -1124,9 +1075,9 @@ class _FreezeInternal:
                 cmds.xform(obj, ws=True, sp=scale_pivot_ws, preserve=True)
 
             if delete_attrs:
-                for attr in (t_attr, r_attr, s_attr, marker):
-                    if cmds.attributeQuery(attr, node=obj, exists=True):
-                        cmds.deleteAttr(f"{obj}.{attr}")
+                cls._delete_stamp(
+                    obj, t_attr, cls._cm_marker(t_attr), r_attr, s_attr, marker
+                )
             restored.append(obj)
         return restored
 

@@ -5,7 +5,7 @@
 This test module verifies the shared segmentation and grouping logic used by
 both ScaleKeys and StaggerKeys.
 
-Run with Maya command port on 7002:
+Run:
     python tests/run_tests.py segment_keys
 """
 
@@ -1107,6 +1107,33 @@ class TestSegmentKeysEdgeCases(MayaTkTestCase if _HAS_MAYA else unittest.TestCas
         self.assertEqual(len(merged), 1)
         self.assertEqual(len(merged[0]["objects"]), 2)
 
+    def test_groups_sharing_a_curve_merge_only_where_their_ranges_overlap(self):
+        """Overlap joins through a third group too, and a shared end is none."""
+
+        def group(name, start, end, curves):
+            return {
+                "obj": name,
+                "curves": curves,
+                "keyframes": [start, end],
+                "start": start,
+                "end": end,
+            }
+
+        groups = [
+            group("a", 0, 10, ["one"]),
+            group("apart", 30, 40, ["one"]),
+            group("b", 15, 25, ["two"]),
+            group("touches", 25, 30, ["two"]),
+            group("both", 5, 20, ["one", "two"]),
+        ]
+        merged = SegmentKeys.merge_groups_sharing_curves(groups)
+        self.assertEqual(
+            [g.get("objects", [g["obj"]]) for g in merged],
+            [["a", "b", "both"], ["apart"], ["touches"]],
+        )
+        self.assertEqual(merged[0]["segment_range"], (0, 25))
+        self.assertIs(merged[1], groups[1])
+
     def test_shift_curves_locked(self):
         """shift_curves handles locked curves gracefully."""
         cube = cmds.polyCube(name="locked_cube")[0]
@@ -1228,6 +1255,37 @@ class TestShiftCurvesHooks(MayaTkTestCase if _HAS_MAYA else unittest.TestCase):
 
         self.assertEqual(self._pairs(), [(0.0, 0.0), (20.0, 20.0), (25.0, 10.0)])
         self.assertEqual(self.moved, [(self.crv, [(10.0, 25.0)])])
+
+    def test_flat_keys_at_the_destination_go_only_from_a_curve_judged_alone(self):
+        """``remove_flat_at_dest`` cut a key that is flat on one curve of a rotation
+        played as one, and with it the poses of the other two; and from a locked curve.
+        Fixed: 2026-12-24"""
+        turns = {0: (0, 0, 0), 10: (0, 40, 0), 13: (0, 40, 70), 20: (0, 40, 0), 30: (0, 0, 0)}
+        for kind, left in (("none", 4), ("euler", 5), ("quaternionSlerp", 5), ("locked", 5)):
+            with self.subTest(kind=kind):
+                node = cmds.polyCube(constructionHistory=False)[0]
+                plugs = [f"{node}.rotate{axis}" for axis in "XYZ"]
+                for t, turn in turns.items():
+                    for plug, v in zip(plugs, turn):
+                        cmds.setKeyframe(plug, time=t, value=v, inTangentType="linear", outTangentType="linear")
+                curves = [cmds.listConnections(p, type="animCurve")[0] for p in plugs]
+                if kind == "locked":
+                    cmds.setAttr(f"{curves[1]}.keyTimeValue", lock=True)
+                elif kind != "none":
+                    cmds.rotationInterpolation(curves, convert=kind)
+                    curves = [cmds.listConnections(p, type="animCurve")[0] for p in plugs]
+                cut = []
+                SegmentKeys.shift_curves(  # 0 lands on 12, beside the flat 13
+                    [curves[1]],
+                    12,
+                    (-3, 2),
+                    remove_flat_at_dest=True,
+                    on_replace=lambda _curve, frames: cut.extend(frames),
+                )
+
+                self.assertEqual(cut, [13.0] if kind == "none" else [])
+                self.assertIn(13.0, cmds.keyframe(curves[2], query=True, timeChange=True))
+                self.assertEqual(cmds.keyframe(curves[1], query=True, keyframeCount=True), left)
 
 
 if __name__ == "__main__":

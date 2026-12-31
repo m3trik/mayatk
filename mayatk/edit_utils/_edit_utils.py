@@ -1,8 +1,10 @@
 # !/usr/bin/python
 # coding=utf-8
+import itertools
 import logging
 import math
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+from collections import Counter
+from typing import Any, Callable, Container, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 try:
     import maya.cmds as cmds
@@ -12,16 +14,22 @@ except ImportError:
     cmds = None
     mel = None
     om = None
+import numpy as np
 import pythontk as ptk
 
 
 # From this package:
 from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.core_utils.components import Components
+from mayatk.core_utils.undo_recorder import UndoRecorder
+from mayatk.core_utils.units import Units
 from mayatk.display_utils._display_utils import DisplayUtils
 from mayatk.node_utils._node_utils import NodeUtils
+from mayatk.node_utils._carried_shapes import CarriedShapes
+from mayatk.node_utils._skin_record import SkinRecord
 from mayatk.mat_utils._mat_utils import MatUtils
 from mayatk.xform_utils._xform_utils import XformUtils
+from mayatk.edit_utils._mirrored_copies import MirroredCopies
 from mayatk.edit_utils.naming._naming import Naming
 
 logger = logging.getLogger(__name__)
@@ -117,13 +125,195 @@ class _EditUtilsInternal(object):
         )
 
     @staticmethod
+    def _mend_reduced(mesh: str, stands: Optional["ptk.ShapeCheck"], limit: Optional[float] = None) -> int:
+        """The triangles of *mesh* that a reduction left with no width, folded
+        back over their neighbors or on edge, taken away (``ptk.MeshReduction.mends``:
+        an edge flipped, or a vertex merged into the one at its place or at a flap's foot): held to
+        *stands*, the mesh as it was (its ``ptk.ShapeCheck``), and to *limit*, its max
+        deviation, if any. An edge stays where a flip would show: along a UV seam (not
+        where a map's halves meet at one end, as at a ball's pole), between
+        materials, and a hard one the flip would soften. Only a mesh of
+        triangles is read. Returns how many edges were mended."""
+        if stands is None:  # it held no surface to be held to
+            return 0
+        fn = materials = None  # read again for each pass
+
+        def edge(u: int, v: int) -> Optional[int]:
+            around = om.MItMeshVertex(fn.object())
+            around.setIndex(u)
+            return next((e for e in around.getConnectedEdges() if v in fn.getEdgeVertices(e)), None)
+
+        def between(u: int, v: int) -> "om.MItMeshEdge":
+            it = om.MItMeshEdge(fn.object())
+            it.setIndex(edge(u, v))
+            return it
+
+        def mapped(face: int, vertex: int, uv_set: str) -> Optional[int]:
+            try:
+                return fn.getPolygonUVid(face, list(fn.getPolygonVertices(face)).index(vertex), uv_set)
+            except RuntimeError:  # a face with no UVs in this set
+                return None
+
+        def joined(sides: Sequence[int], u: int, v: int) -> List[Tuple[bool, bool]]:
+            """Whether the two faces' UVs meet at each end of their edge, by UV set."""
+            return [
+                tuple(mapped(sides[0], end, uv_set) == mapped(sides[1], end, uv_set) for end in (u, v))
+                for uv_set in fn.getUVSetNames()
+            ]
+
+        def free(u: int, v: int, w: int) -> bool:
+            number, sides = edge(u, v), between(u, v).getConnectedFaces()
+            if len(sides) != 2 or materials[sides[0]] != materials[sides[1]]:
+                return False
+            beside = [edge(w, end) for end in (u, v)]  # none yet for one another mend is to make
+            if not fn.isEdgeSmooth(number) and any(side is None or fn.isEdgeSmooth(side) for side in beside):
+                return False
+            return all(any(ends) for ends in joined(sides, u, v))
+
+        bare, mended = not cmds.listHistory(mesh, pruneDagObjects=True), 0
+        for _pass in range(20):  # each leaves fewer: one mended may free the one beside it
+            points, triangles, faces = Components.get_world_triangles(_EditUtilsInternal._alone(mesh))
+            if len(set(faces)) != len(triangles):
+                break
+            fn = CoreUtils.get_mfn_mesh(mesh)
+            materials = fn.getConnectedShaders(0)[1]
+            flips, merges = ptk.MeshReduction.mends(stands, points, triangles, limit, free)
+            if not flips and not merges:
+                break
+            before = mended
+            for u, v in flips:
+                sides = between(u, v).getConnectedFaces()
+                ends = {vertex for face in sides for vertex in fn.getPolygonVertices(face)} - {u, v}
+                if all(map(all, joined(sides, u, v))):  # Maya flips no edge of a UV border
+                    muted = cmds.scriptEditorInfo(query=True, suppressWarnings=True)
+                    cmds.scriptEditorInfo(suppressWarnings=True)  # it warns of each fold, which is cut anew below
+                    try:
+                        cmds.polyFlipEdge(f"{mesh}.e[{edge(u, v)}]")
+                    except RuntimeError:  # it refuses a few outright, and says no more than that
+                        pass
+                    finally:
+                        cmds.scriptEditorInfo(suppressWarnings=muted)
+                    fn = CoreUtils.get_mfn_mesh(mesh)
+                if edge(u, v) is not None:  # nor a fold: the two made one, and cut the other way
+                    cmds.polyDelEdge(f"{mesh}.e[{edge(u, v)}]", cleanVertices=False, constructionHistory=False)
+                    cmds.polyConnectComponents([f"{mesh}.vtx[{end}]" for end in ends], constructionHistory=False)
+                    fn = CoreUtils.get_mfn_mesh(mesh)
+                mended += edge(*ends) is not None
+            if merges:
+                for u, v in merges:  # onto the one that stays, its UVs too: a collapse meets halfway
+                    foot = cmds.xform(f"{mesh}.vtx[{u}]", query=True, worldSpace=True, translation=True)
+                    cmds.xform(f"{mesh}.vtx[{v}]", worldSpace=True, translation=foot)
+                    for face, uv_set in itertools.product(between(u, v).getConnectedFaces(), fn.getUVSetNames()):
+                        goes, stays = (mapped(face, end, uv_set) for end in (v, u))
+                        if goes != stays:
+                            at = dict(zip(("uValue", "vValue"), fn.getUV(stays, uv_set)))
+                            cmds.polyEditUV(f"{mesh}.map[{goes}]", relative=False, uvSetName=uv_set, **at)
+                cmds.polyCollapseEdge([f"{mesh}.e[{edge(u, v)}]" for u, v in merges])
+                mended += len(merges)
+            if mended == before:
+                break
+        if mended and bare:  # polyFlipEdge has no flag to leave no history
+            NodeUtils.delete_history(mesh)
+        return mended
+
+    @staticmethod
+    def _history_stays(shape: str, asked: bool) -> str:
+        """Why a reduction stays in the history of the mesh *shape* (*asked*: that
+        it does), ``""`` when it goes.
+
+        While it stays, nothing is mended or put back on the mesh: any node for that
+        names faces and vertices by number, and ``polyReduce`` makes others when it is
+        changed, and not always the same ones when the scene is opened again (measured:
+        a colored sheet came back with another vertex count, a gridded box with other
+        faces). A write through the API cannot be undone there."""
+        if asked:
+            return "its history was kept"
+        referenced = cmds.referenceQuery(shape, isNodeReferenced=True)
+        return "it is referenced, and its history cannot be deleted" if referenced else ""
+
+    @staticmethod
+    def _hold_look(objects: Sequence[str], but: Container[str] = (), lined: Container[str] = ()) -> List[tuple]:
+        """The meshes of *objects*, *but* these, that have vertex colors or locked
+        normals, and all of the objects *lined*, whose hard edges are held too: as
+        they are, for :meth:`_put_look`. A deformed mesh's normals are those it has
+        at rest."""
+        held = []
+        for obj in objects:
+            deformed = bool(NodeUtils.get_deformers(obj))
+            for shape in _EditUtilsInternal._mesh_shapes(obj):
+                if shape in but:
+                    continue
+                colors, normals = Components._read_colors(shape), None
+                locked = Components._normals_locked(shape)
+                if not colors and not locked and obj not in lined:
+                    continue
+                was = Components._read_corners(shape)[0]
+                if locked:
+                    rest = NodeUtils.get_input_shape(obj) if deformed else shape
+                    normals = Components._stored_normals(rest or shape)
+                    normals = normals if len(normals) == len(was.vertices) else None
+                hard = Components._hard_edges(shape) if obj in lined else None
+                if colors or normals is not None or hard is not None:
+                    held.append((obj, shape, was, normals, colors, hard))
+        return held
+
+    @staticmethod
+    def _put_look(held: List[tuple]) -> None:
+        """Give a mesh that was reduced the look of its place on the mesh as it was
+        (:meth:`_hold_look`): each corner its vertex colors and locked normals, where
+        the reducer leaves it those of a vertex it took away, and each edge its mark,
+        hard or soft, most of which the triangle reducer loses. The mesh has no
+        history."""
+        for obj, shape, was, normals, colors, hard in held:
+            now = Components._read_corners(shape)[0]
+            if was.same_faces(now):
+                continue
+            pins = was.pins(now) if colors or normals is not None else None
+            colors = {name: was.carry(value, now, pins=pins) for name, value in colors.items()}
+            hard = hard if hard is None else was.carry_lines(hard, now)
+
+            def put(node, _given=None, was=was, now=now, normals=normals, colors=colors, pins=pins, hard=hard):
+                if hard is not None:
+                    Components._write_hard_edges(node, hard)
+                if normals is not None:
+                    own = Components._stored_normals(node)
+                    taken = was.carry_normals(normals, now, own, pins=pins)
+                    # Its edges have their marks where they were put: only one the normals part at takes another.
+                    Components._write_normals(node, now, own if hard is None else taken, taken)
+                if colors:
+                    Components._write_colors(node, colors)
+
+            if NodeUtils.get_deformers(obj):
+                NodeUtils.bake_onto_input_shape(obj, None, lambda _live: None, put, label="decimate")
+            else:
+                put(shape)
+
+    @staticmethod
+    def _look_left(shape: str, was: Optional["ptk.MeshCorners"], hard) -> str:
+        """What a reducer leaves off its place on the mesh *shape*, in words: vertex
+        colors of more than one color, locked normals, and hard edges where the marks
+        are not those of *hard*, the ones it had as *was* (``None``: not asked)."""
+        colors = Components._read_colors(shape).values()
+        varied = any(len(np.unique(np.nan_to_num(color, nan=-1), axis=0)) > 1 for color in colors)
+        locked = Components._normals_locked(shape)
+        left = ["vertex colors"] * varied + ["locked normals"] * locked
+        if was is not None and not locked:
+            due = was.carry_lines(hard, Components._read_corners(shape)[0])
+            due, has = (set(map(tuple, edges.tolist())) for edges in (due, Components._hard_edges(shape)))
+            left += ["hard edges"] * (due != has)
+        return " and ".join(left)
+
+    @staticmethod
     def _reduce_trial(mesh: str) -> str:
-        """A copy of *mesh* alone (what it holds left out), standing where
-        it stands, at the scene's root (never beside it: a ``lodGroup``
-        takes a new child as a level): a trial to reduce and measure, for
-        its caller to delete."""
-        copy = cmds.ls(cmds.duplicate(mesh, name="reduceTrial", renameChildren=True)[0], long=True)[0]
-        held = cmds.listRelatives(copy, children=True, type="transform", fullPath=True)
+        """A copy of the object of *mesh*, a shape, with that mesh alone,
+        standing where it stands, at the scene's root (never beside it: a
+        ``lodGroup`` takes a new child as a level): a trial to reduce and
+        measure, for its caller to delete."""
+        obj = cmds.listRelatives(mesh, parent=True, fullPath=True)[0]
+        place = _EditUtilsInternal._mesh_shapes(obj).index(cmds.ls(mesh, long=True)[0])
+        copy = cmds.ls(cmds.duplicate(obj, name="reduceTrial", renameChildren=True)[0], long=True)[0]
+        held = cmds.listRelatives(copy, children=True, type="transform", fullPath=True) or []
+        held += [s for i, s in enumerate(_EditUtilsInternal._mesh_shapes(copy)) if i != place]
         if held:
             cmds.delete(held)
         if cmds.listRelatives(copy, parent=True):
@@ -235,6 +425,98 @@ class _EditUtilsInternal(object):
         return targets
 
     @staticmethod
+    def _normal_turns(before, after, faces, held) -> np.ndarray:
+        """How far to turn each locked normal of *held* (``_locked_normals``'s face ids, vertex ids
+        and vectors) as the mesh moves from the points *before* to those *after*: the rotation, for
+        row vectors, that best takes the corners sharing that normal to where they now are. Shared,
+        since the faces round a vertex turn by different amounts and a smooth normal must stay one;
+        by those alone, since a cap's own normal does not lean with the wall beside it."""
+        shape = [np.asarray(before, float), np.asarray(after, float)]
+        corners = np.array([v for face in faces for v in face])
+        sizes = np.array([len(face) for face in faces])
+        owner = np.repeat(np.arange(len(faces)), sizes)
+        first = np.r_[0, np.cumsum(sizes)[:-1]]
+        place = np.arange(len(corners))
+        nexts, prevs = place + 1, place - 1
+        nexts[first + sizes - 1], prevs[first] = first, first + sizes - 1
+        out = [x[corners[nexts]] - x[corners] for x in shape]
+        back = [x[corners[prevs]] - x[corners] for x in shape]
+        # A face's normal by all of its corners: three of them may stand in line.
+        normals = []
+        for x in shape:
+            arms = x[corners] - x[corners[first]][owner]
+            off = np.zeros((len(faces), 3))
+            np.add.at(off, owner, np.cross(arms, arms[nexts]))
+            normals.append((off / np.maximum(np.linalg.norm(off, axis=1), 1e-12)[:, None])[owner])
+        # The edges tell; the normals only settle what edges in one line leave open.
+        weight = 0.05 * ((out[0] ** 2).sum(1) + (back[0] ** 2).sum(1))
+        fits = np.einsum("ij,ik->ijk", *out) + np.einsum("ij,ik->ijk", *back)
+        fits += np.einsum("ij,ik,i->ijk", *normals, weight)
+        keys = owner * len(shape[0]) + corners
+        order = np.argsort(keys)
+        at_face, at_vertex = np.array(held[0]), np.array(held[1])
+        vectors = np.array([tuple(v) for v in held[2]])
+        corner = order[np.searchsorted(keys, at_face * len(shape[0]) + at_vertex, sorter=order)]
+        same = np.c_[at_vertex, np.round(vectors, 3) + 0.0]
+        shared = np.unique(same, axis=0, return_inverse=True)[1].reshape(-1)
+        summed = np.zeros((shared.max() + 1, 3, 3))
+        np.add.at(summed, shared, fits[corner])
+        u, _, v = np.linalg.svd(summed)
+        u[:, :, 2] *= np.sign(np.linalg.det(u) * np.linalg.det(v))[:, None]  # a turn, not a mirror
+        return (u @ v)[shared]
+
+    @staticmethod
+    def _undeformed(fn):
+        """The mesh under the deformers of *fn* (an ``om.MFnMesh``): what a skin moves. *fn* itself
+        where there is none, or where an operation above them changed the faces."""
+        shape = fn.fullPathName()
+        for plug in cmds.deformableShape(shape, originalGeometry=True) or []:
+            node = plug.split(".")[0]
+            if not node or cmds.nodeType(node) != "mesh":
+                continue
+            path = next((p for p in cmds.ls(node, long=True, allPaths=True) or []
+                         if p.rpartition("|")[0] == shape.rpartition("|")[0]), None)
+            if path is None or path == shape:
+                continue
+            under = om.MFnMesh(om.MGlobal.getSelectionListByName(path).getDagPath(0))
+            if [list(a) for a in under.getVertices()] == [list(a) for a in fn.getVertices()]:
+                return under
+        return fn
+
+    @staticmethod
+    def _place_points(fn, before, result, faces) -> None:
+        """Write the moved points of *result* (a ``ptk.StraightenResult``, world space) to the
+        mesh *fn*, undoable, its locked normals turned as the mesh turned there."""
+        space = om.MSpace.kObject
+        held = XformUtils._locked_normals(fn)
+        inverse = fn.dagPath().inclusiveMatrixInverse()
+        points = fn.getPoints(space)
+        for i in result.moved:
+            points[i] = om.MPoint(*result.points[i]) * inverse
+        with UndoRecorder.record() as recorder:
+            with recorder.points(fn):
+                fn.setPoints(points, space)
+                fn.updateSurface()
+            if not held:
+                return
+            to_world = np.array(fn.dagPath().inclusiveMatrix()).reshape(4, 4)[:3, :3]
+            vectors = np.array([tuple(v) for v in held[2]])
+            turns = _EditUtilsInternal._normal_turns(before, result.points, faces, held)
+            world = np.einsum("ij,ijk->ik", vectors @ np.linalg.inv(to_world).T, turns)
+            turned = world @ to_world.T
+            turned /= np.maximum(np.linalg.norm(turned, axis=1), 1e-12)[:, None]
+            still = np.abs(turns - np.eye(3)).max(axis=(1, 2)) < 1e-9
+            turned[still] = vectors[still]
+            vectors = om.MVectorArray([om.MVector(*v) for v in turned.tolist()])
+            edges = om.MIntArray(range(fn.numEdges))
+            smooth = [fn.isEdgeSmooth(e) for e in edges]
+            with recorder.normals(fn):
+                fn.setFaceVertexNormals(vectors, held[0], held[1], space)
+                # Writing a face-vertex normal re-flags its edges: the hard edges are the mesh's.
+                fn.setEdgeSmoothings(edges, smooth)
+                fn.updateSurface()
+
+    @staticmethod
     def _safe_rename(node: str, name: str) -> str:
         """``cmds.rename`` wrapper that warns and falls back to ``node`` on failure.
 
@@ -289,6 +571,69 @@ class _EditUtilsInternal(object):
                     present.add(target)
 
     @staticmethod
+    def _united_by(objects) -> List[str]:
+        """The meshes ``polyUnite`` makes one of *objects*, in the order it takes them: with each object every mesh
+        under it, one that is under a mesh too."""
+        found = []
+        for obj in cmds.ls(objects, long=True):
+            shapes = cmds.ls(obj, dagObjects=True, type="mesh", noIntermediate=True, long=True, allPaths=True)
+            found += [shape.rpartition("|")[0] for shape in shapes if f"{shape}|".startswith(f"{obj}|")]
+        return list(dict.fromkeys(found))
+
+    @classmethod
+    def _unite(cls, objects, name) -> str:
+        """Unite the meshes of *objects* into one called *name*, skinned as they were where every one is, and
+        with the blend shapes of each."""
+        meshes = cls._united_by(objects)
+        for mesh in meshes:
+            if cmds.ls(cmds.listHistory(mesh), type=("skinCluster", "blendShape")):
+                NodeUtils.uninstance(mesh)  # an instance left out would lose what deforms it with it
+        skinned = [mesh for mesh in meshes if SkinRecord.cluster_of(mesh)]
+        if not skinned or len(skinned) < len(meshes):
+            if skinned:
+                lost, bare = (
+                    ", ".join(CoreUtils.leaf_name(mesh) for mesh in meshes if (mesh in skinned) is held)
+                    for held in (True, False)
+                )
+                cmds.warning(f"{lost} lost the skin: combined with what has none ({bare})")
+            carried = CarriedShapes(meshes, posed=skinned)
+            cls._align_uv_sets(meshes)
+            united = cmds.polyUnite(meshes if carried else objects, centerPivot=True, ch=False)[0]
+            united = cmds.rename(united, name)
+            carried.put_on([united])
+            return united
+
+        shapes = cmds.listRelatives(meshes, shapes=True, noIntermediate=True, fullPath=True)
+        locked = ", ".join(map(CoreUtils.leaf_name, cmds.ls(meshes, shapes, lockedNodes=True)))
+        if locked:  # Maya would leave it beside the result, its skin gone
+            raise RuntimeError(f"{locked} is locked")
+        skins = [SkinRecord.of(mesh) for mesh in meshes]
+        skin = SkinRecord.joined(skins)
+        if skin is None:
+            apart = ", ".join(CoreUtils.leaf_name(mesh) for mesh in meshes)
+            cmds.warning(
+                f"{apart} were bound in different poses, or what drives their binds differs: {name} is bound "
+                "anew in the pose the rig is in now, and may go elsewhere in others"
+            )
+            for mesh, each in zip(meshes, skins):
+                each.name_others(mesh)
+            cls._align_uv_sets(meshes)
+            return cmds.rename(cmds.polyUniteSkinned(meshes, centerPivot=True, ch=False)[0], name)
+        # polyUniteSkinned would bind them anew too: these keep the bind they have.
+        carried = CarriedShapes(meshes)
+        for mesh, each in zip(meshes, skins):
+            each.take_off(mesh)
+        cls._align_uv_sets(meshes)
+        united = cmds.rename(cmds.polyUnite(meshes, centerPivot=True, ch=False)[0], name)
+        carried.put_on([united])
+        if cmds.polyEvaluate(united, vertex=True) == len(skin.weights):
+            skin.bind(united, skin.weights, skin.blend)
+        else:
+            cmds.warning(f"{name} lost the skin: a mesh in it has a second shape, which no weight is of")
+        carried.put_on([united], over=True)
+        return united
+
+    @staticmethod
     def _mirror_pivot_point(obj, pivot) -> list:
         """World-space point the mirror plane passes through for *obj*.
 
@@ -311,6 +656,417 @@ class _EditUtilsInternal(object):
         pivot look non-deterministic.
         """
         return list(XformUtils.get_operation_axis_pos(obj, pivot))
+
+    @staticmethod
+    def _meshes_in(obj, under=False) -> List[str]:
+        """*obj* where it is a mesh itself, else every mesh under it (instances
+        too), by long path. *under*: those under a mesh too."""
+        if not under and NodeUtils.is_mesh(obj):
+            return cmds.ls(obj, long=True)
+        below = cmds.ls(obj, dag=True, type="transform", long=True)
+        below = NodeUtils.is_mesh(below, filter=True) if below else []
+        return cmds.ls(below, long=True) if below else []
+
+    @staticmethod
+    def _mesh_shapes(node) -> List[str]:
+        """Every mesh *node* shows, by long path. Maya's polygon commands take one
+        shape: a transform with two is refused while it is hidden."""
+        return NodeUtils.get_shapes(node, type="mesh")
+
+    @staticmethod
+    def _alone(mesh: str) -> str:
+        """*mesh* named so that it is measured where that path has it: a shape by
+        itself is measured at each place its instances stand, a part of it at one."""
+        return f"{mesh}.f[0]" if cmds.objectType(mesh, isAType="shape") else mesh
+
+    @classmethod
+    def _delete_mesh(cls, node) -> None:
+        """Delete *node*, or only its shapes where other objects are parented to it."""
+        if cmds.listRelatives(node, type="transform"):
+            for shape in cmds.listRelatives(node, shapes=True, fullPath=True):
+                cls._delete_shape(shape)
+        else:
+            cmds.delete(node)
+
+    @staticmethod
+    def _delete_shape(shape) -> None:
+        """Take *shape* off the object its path names, and off no other instance."""
+        if len(cmds.ls(shape, allPaths=True)) > 1:
+            cmds.parent(shape, shape=True, removeObject=True)
+        else:
+            cmds.delete(shape)
+
+    @classmethod
+    def _object_reflection(cls, obj, axis_index, point, frame_matrix) -> "om.MMatrix":
+        """The mirror as a matrix on *obj*'s own points (:meth:`_mirror_reflection`
+        taken into its object space)."""
+        world = om.MMatrix(cmds.xform(str(obj), q=True, m=True, ws=True))
+        reflection = cls._mirror_reflection(axis_index, point, frame_matrix)
+        return world * reflection * world.inverse()
+
+    @staticmethod
+    def _unite_through(obj, matrices) -> None:
+        """Make *obj*'s mesh one ``polyUnite`` of itself, taken once through each
+        of *matrices* (object space): a copy's faces follow the last one's, in
+        the same order, and one a matrix reflects still faces outward.
+
+        Linear in the mesh, where ``polyMirrorFace`` is quadratic. A command
+        makes the history node first and ``polyUnite`` takes its place, so Maya
+        itself settles what feeds it (the original shape, a deformer, unbaked
+        vertex moves).
+        """
+        shape = NodeUtils.get_shape(obj, no_intermediate=True)
+        first = cmds.polyNormal(obj, normalMode=0, constructionHistory=True)[0]
+        source = cmds.listConnections(
+            f"{first}.inputPolymesh", source=True, destination=False, plugs=True
+        )[0]
+        unite = cmds.createNode("polyUnite", skipSelect=True)
+        for i, matrix in enumerate(matrices):
+            cmds.connectAttr(source, f"{unite}.inputPoly[{i}]")
+            cmds.setAttr(f"{unite}.inputMat[{i}]", *matrix, type="matrix")
+        cmds.connectAttr(f"{unite}.output", f"{shape}.inMesh", force=True)
+        cmds.delete(first)
+
+    #: The angle ``polyMirrorFace`` softens a welded seam's edges under.
+    MIRROR_SEAM_ANGLE = 30
+
+    @classmethod
+    def _seam_twins(cls, obj, reflection, space):
+        """``(edges, moves, aside, distance)`` of the border *obj* welds to its
+        own reflection, picked as ``polyMirrorFace`` picks it: the vertices nearer
+        halfway than the border edges' RMS length (that in object space, the way
+        there in *space*, a matrix from it).
+
+        *edges* are the welded border's; *moves* is ``{vertex: offset to
+        halfway}``. Pairs weld by *distance*, so one that would meet where another
+        does (split shells touching on the plane, the slivers a cut leaves) is
+        also set *aside* along the plane, ``{vertex: offset}``, to be put back once
+        welded. Offsets are in object space.
+        """
+        fn = CoreUtils.get_mfn_mesh(obj)
+        edges = cls._border_edges(obj)
+        if not edges:
+            return [], {}, {}, 0.0
+        verts, at = np.unique(
+            [fn.getEdgeVertices(e) for e in edges], return_inverse=True
+        )
+        at = at.reshape(-1, 2)
+        points = np.array([list(fn.getPoint(int(v)))[:3] for v in verts])
+        length = np.sqrt(
+            np.mean(np.sum((points[at[:, 0]] - points[at[:, 1]]) ** 2, axis=1))
+        )
+        matrix = np.array(reflection).reshape(4, 4)
+        half = (points @ matrix[:3, :3] + matrix[3, :3] - points) / 2
+        way = half @ np.array(space).reshape(4, 4)[:3, :3]
+        near = np.linalg.norm(way, axis=1) < length
+        edges = [e for e, met in zip(edges, near[at].all(axis=1)) if met]
+        verts, half, met = verts[near], half[near], (points + half)[near]
+        aside, distance = cls._apart(met, matrix)
+        moved = np.flatnonzero(aside.any(axis=1))
+        return (
+            edges,
+            dict(zip(verts.tolist(), half.tolist())),
+            dict(zip(verts[moved].tolist(), aside[moved].tolist())),
+            distance,
+        )
+
+    @staticmethod
+    def _apart(points, reflection):
+        """``(offsets, distance)``: the distance two stored (float) copies of one
+        point weld within, and an offset for each of *points* along the mirror
+        plane of *reflection* that leaves no two of them that near."""
+        distance = max(float(np.abs(points).max(initial=0)) * 1e-6, 1e-9)
+        # Points at one place are neighbors along any line. This one is skew to
+        # the axes, so few others are; it is turned into the plane to step along.
+        line = np.array((0.5377, 0.6733, 0.5074))
+        step = line + line @ reflection[:3, :3]
+        step *= distance * 8 / (step @ line)
+        offsets = np.zeros_like(points)
+        for _ in range(100):
+            along = (points + offsets) @ line
+            order = np.argsort(along, kind="stable")
+            rank = np.arange(len(order))
+            first = np.diff(along[order], prepend=-np.inf) > distance * 4
+            rank = rank - np.maximum.accumulate(np.where(first, rank, 0))
+            if not rank.any():
+                break
+            offsets[order] += rank[:, None] * step
+        return offsets, distance
+
+    @staticmethod
+    def _border_edges(obj) -> List[int]:
+        """The numbers of the edges one face alone holds."""
+        border = cmds.polyListComponentConversion(
+            f"{obj}.f[*]", fromFace=True, toEdge=True, border=True
+        )
+        return Components.get_component_index(cmds.ls(border, flatten=True) or [])
+
+    @classmethod
+    def _bridge_halves(cls, obj, reflection, edges, vertices) -> None:
+        """Join each of *edges*, the border of the source half of *obj* (its first
+        *vertices* vertices), to its twin by one face, as ``polyMirrorFace``
+        extrudes a border: whatever the way between them, in the material, at the
+        UVs and in the vertex colors of the face the edge ends."""
+        fn = CoreUtils.get_mfn_mesh(obj)
+        faces = fn.numPolygons
+        uvs, colors = cls._border_paint(obj, edges)
+        extrude = cmds.polyExtrudeEdge(
+            Components.convert_int_to_component(obj, edges, "e"),
+            keepFacesTogether=True,
+            constructionHistory=True,
+        )[0]
+        # UVs of their own (0), not ones shared with the source's: those come
+        # with the ends of some edges swapped.
+        cmds.setAttr(f"{extrude}.uvGenerationBehavior", 0)
+        fn = CoreUtils.get_mfn_mesh(obj)
+        added = range(faces, fn.numPolygons)
+        # Each runs along its border edge and back along the extruded one, so its
+        # corners 0 and 3 stand on one border vertex, 1 and 2 on the other.
+        corners = np.array([fn.getPolygonVertices(f) for f in added])
+        new, at = np.unique(corners[:, [3, 2]], return_index=True)
+        sources = corners[:, [0, 1, 1, 0]]
+        source = sources[:, [0, 1]].ravel()[at]
+        points = np.array(fn.getPoints())[:, :3]
+        twins, back = np.unique(source + vertices, return_inverse=True)
+        aside, distance = cls._apart(
+            points[twins], np.array(reflection).reshape(4, 4)
+        )
+        # Extruded in place: each new vertex goes to its source's twin.
+        moves = points[twins][back] + aside[back] - points[new]
+        shape = NodeUtils.get_shape(obj, no_intermediate=True)
+        cls._offset_vertices(shape, dict(zip(new.tolist(), moves.tolist())))
+        crowded = np.flatnonzero(aside.any(axis=1))
+        crowded = dict(zip(twins[crowded].tolist(), aside[crowded]))
+        cls._offset_vertices(shape, crowded)
+        cmds.polyMergeVertex(
+            Components.convert_int_to_component(
+                obj, [*twins.tolist(), *new.tolist()], "vtx"
+            ),
+            distance=distance,
+            alwaysMergeTwoVertices=False,
+            constructionHistory=True,
+        )
+        cls._offset_vertices(shape, {v: -o for v, o in crowded.items()})
+        cls._place_bridge_uvs(shape, added, sources, uvs)
+        cls._place_bridge_colors(shape, added, sources, colors)
+        bridge = Components.convert_int_to_component(obj, list(added), "f")
+        cmds.polySoftEdge(
+            cmds.polyListComponentConversion(bridge, fromFace=True, toEdge=True),
+            angle=cls.MIRROR_SEAM_ANGLE,
+            constructionHistory=True,
+        )
+
+    @staticmethod
+    def _border_paint(obj, edges) -> Tuple[dict, dict]:
+        """``(uvs, colors)``, each ``{set: {edge's vertices: {vertex: value}}}``,
+        as the one face each of the border *edges* ends holds them; an edge with
+        none in a set is left out of it."""
+        fn = CoreUtils.get_mfn_mesh(obj)
+        walk = om.MItMeshEdge(fn.dagPath())
+        uvs = {name: {} for name in fn.getUVSetNames()}
+        colors = {name: {} for name in fn.getColorSetNames()}
+
+        def color(face, corner, name):
+            index = fn.getColorIndex(face, corner, name)
+            if index < 0:
+                raise RuntimeError("no color")
+            return tuple(fn.getColor(index, name))
+
+        for edge in edges:
+            walk.setIndex(edge)
+            face = walk.getConnectedFaces()[0]
+            corners = list(fn.getPolygonVertices(face))
+            ends = tuple(sorted(fn.getEdgeVertices(edge)))
+            for sets, read in ((uvs, fn.getPolygonUV), (colors, color)):
+                for name, held in sets.items():
+                    try:
+                        held[ends] = {
+                            v: read(face, corners.index(v), name) for v in ends
+                        }
+                    except RuntimeError:  # the face has none in this set
+                        continue
+        return uvs, colors
+
+    @staticmethod
+    def _insert_history(shape, node_type) -> str:
+        """A new *node_type* node as the last step of *shape*'s history. By hand,
+        for what a command does to the current UV or color set alone, or to one
+        component a node."""
+        node = cmds.createNode(node_type, skipSelect=True)
+        source = cmds.listConnections(
+            f"{shape}.inMesh", source=True, destination=False, plugs=True
+        )[0]
+        cmds.connectAttr(source, f"{node}.inputPolymesh")
+        cmds.connectAttr(f"{node}.output", f"{shape}.inMesh", force=True)
+        return node
+
+    @classmethod
+    def _place_bridge_uvs(cls, shape, faces, sources, uvs) -> None:
+        """Lay the extruded *faces* on the UVs of the edges they came from, both
+        ends of each alike (*sources*: the border vertex behind each corner;
+        *uvs*: :meth:`_border_paint`)."""
+        fn = CoreUtils.get_mfn_mesh(shape)
+        for name, held in uvs.items():
+            offsets = {}
+            for face, row in zip(faces, sources.tolist()):
+                ends = held.get(tuple(sorted(row[:2])))
+                if ends is None:
+                    continue
+                for corner, vertex in enumerate(row):
+                    u, v = fn.getPolygonUV(face, corner, name)
+                    offsets[fn.getPolygonUVid(face, corner, name)] = (
+                        ends[vertex][0] - u,
+                        ends[vertex][1] - v,
+                    )
+            if not offsets:
+                continue
+            node = cls._insert_history(shape, "polyTweakUV")
+            cmds.setAttr(f"{node}.uvSetName", name, type="string")
+            for uv, offset in offsets.items():
+                cmds.setAttr(f"{node}.uvTweak[{uv}]", *offset)
+
+    @classmethod
+    def _place_bridge_colors(cls, shape, faces, sources, colors) -> None:
+        """:meth:`_place_bridge_uvs` for vertex colors."""
+        fn = CoreUtils.get_mfn_mesh(shape)
+        for name, held in colors.items():
+            if not held:
+                continue
+            node = cls._insert_history(shape, "polyColorPerVertex")
+            cmds.setAttr(f"{node}.colorSetName", name, type="string")
+            for face, row in zip(faces, sources.tolist()):
+                ends = held.get(tuple(sorted(row[:2])))
+                if ends is None:
+                    continue
+                for vertex, source in zip(fn.getPolygonVertices(face), row):
+                    plug = f"{node}.vertexColor[{vertex}].vertexFaceColor[{face}]"
+                    *rgb, alpha = ends[source]
+                    cmds.setAttr(f"{plug}.vertexFaceColorRGB", *rgb)
+                    cmds.setAttr(f"{plug}.vertexFaceAlpha", alpha)
+
+    @staticmethod
+    def _offset_vertices(shape, offsets) -> None:
+        """Move vertices of *shape* by ``{vertex: object-space offset}``."""
+        for vertex, offset in offsets.items():
+            plug = f"{shape}.pnts[{vertex}]"
+            held = cmds.getAttr(plug)[0]
+            cmds.setAttr(plug, *(a + b for a, b in zip(held, offset)))
+
+    @classmethod
+    def _mirror_combined(cls, obj, reflection, weld=None, bridge=False) -> None:
+        """Mirror *obj*'s mesh into itself; with *weld*, the matrix to the space
+        its distance is measured in, the seam is welded; with *bridge*, each
+        border edge is joined to its twin by a face."""
+        fn = CoreUtils.get_mfn_mesh(obj)
+        border = cls._border_edges(obj) if bridge else []
+        vertices, faces = fn.numVertices, fn.numPolygons
+        edges, moves, aside, distance = (
+            ([], {}, {}, 0.0) if weld is None else cls._seam_twins(obj, reflection, weld)
+        )
+        shading = MatUtils.get_shading_assignments(obj)
+        shape = NodeUtils.get_shape(obj, no_intermediate=True)
+        met = {v: o for v, o in moves.items() if max(map(abs, o)) > distance / 4}
+        cls._offset_vertices(shape, met)
+        cls._offset_vertices(shape, aside)
+
+        cls._unite_through(obj, (om.MMatrix(), reflection))
+
+        for group, members in shading.items():
+            if members is not None:  # None, the whole object: they are in it
+                both = sorted([*members, *(f + faces for f in members)])
+                both = Components.convert_int_to_component(obj, both, "f")
+                cmds.sets(both, edit=True, forceElement=group)
+        if border:
+            cls._bridge_halves(obj, reflection, border, vertices)
+        if not moves:
+            return
+        seam = sorted([*moves, *(v + vertices for v in moves)])
+        cmds.polyMergeVertex(
+            Components.convert_int_to_component(obj, seam, "vtx"),
+            distance=distance,
+            alwaysMergeTwoVertices=False,
+            constructionHistory=True,
+        )
+        # A weld keeps the lower of two numbers, the source's: its vertices and
+        # edges are still the ones read above.
+        cls._offset_vertices(shape, {v: [-c for c in o] for v, o in aside.items()})
+        if edges:
+            cmds.polySoftEdge(
+                Components.convert_int_to_component(obj, edges, "e"),
+                angle=cls.MIRROR_SEAM_ANGLE,
+                constructionHistory=True,
+            )
+
+    @classmethod
+    def _top_reflection(cls, node, axis_index, pivot, axis_frame) -> "om.MMatrix":
+        """The mirror of the world across the plane *node* gives (:meth:`_mirror_frame`)."""
+        return cls._mirror_reflection(axis_index, *cls._mirror_frame(node, pivot, axis_frame))
+
+    @classmethod
+    def _flip_mesh(cls, shape, matrix) -> None:
+        """Take the points of *shape* through *matrix*, a reflection, its faces still outward."""
+        cls._unite_through(shape, (matrix,))
+        cmds.polyNormal(shape, normalMode=2, constructionHistory=False)
+        cmds.delete(shape, constructionHistory=True)
+
+    @staticmethod
+    def _to_mirror(objects, children) -> Tuple[List[str], List[str], Dict[str, str]]:
+        """``(given, nodes, tops)`` of a mirror of *objects*, by long path: the transforms given, those and,
+        with *children*, all under them, and for each of these the highest of them that it is, or is under,
+        whose plane it takes."""
+        given = cmds.ls(CoreUtils.as_strings(objects), type="transform", flatten=True, long=True)
+        given = list(dict.fromkeys(given))
+        nodes = list(given)
+        if children and given:
+            nodes += cmds.listRelatives(given, allDescendents=True, type="transform", fullPath=True) or []
+            nodes = list(dict.fromkeys(nodes))
+        known, tops = set(nodes), {}
+        for node in nodes:
+            parts = node.split("|")
+            over = ("|".join(parts[:end]) for end in range(2, len(parts) + 1))
+            tops[node] = next(path for path in over if path in known)
+        return given, nodes, tops
+
+    @classmethod
+    def _symmetrize_group(cls, group, axis, value) -> None:
+        """Make *group* its own mirror image across the plane at *value* of world
+        *axis* ("-x"...): the meshes on the axis' side go, the others are mirrored
+        into themselves, and one the plane crosses is cut there first."""
+        index = "xyz".index(axis[-1])
+        sign = -1 if axis.startswith("-") else 1
+        point = [0.0, 0.0, 0.0]
+        point[index] = value
+        # The deepest first: a mesh that goes takes what is parented to it along.
+        for mesh in sorted(cls._meshes_in(group, under=True), reverse=True):
+            NodeUtils.uninstance(mesh)
+            mins, maxs = cls._face_extents(mesh, index)
+            low, high = float(mins.min()) - value, float(maxs.max()) - value
+            if max(abs(low), abs(high)) <= 1e-5:
+                continue  # flat, on the plane: its own mirror image
+            if min(low * sign, high * sign) >= -1e-5:
+                cls._delete_mesh(mesh)
+            elif max(low * sign, high * sign) <= 1e-5:
+                EditUtils.mirror(
+                    mesh, axis=axis[-1], pivot=tuple(point), mergeMode=1
+                )
+            else:
+                EditUtils.cut_along_axis(
+                    mesh, axis, pivot=tuple(point), delete=True, mirror=True
+                )
+        XformUtils._center_if_still(group)
+
+    @staticmethod
+    def _face_extents(shape, axis_index, frame_matrix=None):
+        """``(mins, maxs)``: each face's extent along one axis, in world space or
+        in *frame_matrix*'s, from one read of the mesh."""
+        fn = CoreUtils.get_mfn_mesh(shape)
+        inverse = om.MMatrix() if frame_matrix is None else frame_matrix.inverse()
+        column = np.array(inverse).reshape(4, 4)[:, axis_index]
+        along = np.array(fn.getPoints(om.MSpace.kWorld)) @ column
+        counts, ids = fn.getVertices()
+        starts = np.cumsum(counts) - np.array(counts)
+        values = along[np.array(ids)]
+        return np.minimum.reduceat(values, starts), np.maximum.reduceat(values, starts)
 
     #: Pivot keys whose frame is the object's own, not the world's.
     OBJECT_FRAME_PIVOTS = frozenset({"object", "original", "manip", "baked"})
@@ -792,6 +1548,13 @@ class _EditUtilsInternal(object):
                 return True
         return False
 
+    @staticmethod
+    def _components_of_joined(faces: List[str], to: str) -> List[set]:
+        """The edges (*to* ``"toEdge"``) or vertices (``"toVertex"``) of *faces*, one set for each
+        group of faces that share any of them, directly or through others."""
+        held = [set(Components._connected_components(face, to)) for face in faces]
+        return [set().union(*group) for group in ptk.IterUtils.group_by_shared(held, keys=set)]
+
 
 class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
     """ """
@@ -880,26 +1643,35 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         group_by_material=False,
         cluster_by_distance=False,
         threshold=10000.0,
-        uninstance=False,
+        uninstance=True,
         **kwargs,
     ):
         """Combine multiple meshes.
 
         Parameters:
-            objects (list): List of mesh objects to combine.
+            objects (list): List of mesh objects to combine, each with every mesh under it.
             group_by_material (bool): Combine objects into groups based on their assigned materials.
             cluster_by_distance (bool): Subdivide combine groups by spatial
                 proximity. Works with or without ``group_by_material``.
             threshold (float): The maximum distance between objects to be considered in the same cluster.
-            uninstance (bool): Break instance links on the inputs before
-                uniting. ``polyUnite`` on instanced geometry is destructive —
-                it can silently delete sibling instances that share the shape
-                but are not part of the selection. Forking each input to a
-                unique shape first leaves those siblings untouched.
+            uninstance (bool): Give each input a mesh of its own first (default).
+                ``polyUnite`` takes every instance of a mesh with it, those
+                that were not given too: False lets it, but for skinned ones.
 
         Each member's UV sets are renamed by index to the first member's set
         names before uniting, so a ``UVChannel_1`` mesh joins a ``map1`` mesh's
         UVs instead of splitting into its own set.
+
+        Skinned meshes become one skinned mesh, each vertex moved as it was and
+        the bind pose kept. A warning names what cannot be: the skins, where
+        one of the meshes has none; the bind, where they were bound in
+        different poses, or what drives it differs; the envelope of those that
+        had another; and what else deformed them. A locked one is refused.
+
+        The blend shapes of each go on: its blendShape moves its vertices of the
+        combined mesh, with the targets, weights, keys and drivers it had. A
+        warning names those that cannot: of a referenced mesh, of skinned meshes
+        bound in different poses, and of one that loses its skin.
         """
         if objects is None:
             objects = cmds.ls(
@@ -929,15 +1701,14 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         # the docstring. Sibling instances outside the selection keep the
         # original shape and survive the unite.
         if uninstance:
-            objects = NodeUtils.uninstance(objects) or objects
+            objects = cmds.ls(CoreUtils.as_strings(objects), long=True) or objects
+            NodeUtils.uninstance(_EditUtilsInternal._united_by(objects))
 
         def unite_group(group_objs, label):
             # Get name before combine destroys the object
             name = str(group_objs[0]).split("|")[-1].split(":")[-1]
             try:
-                _EditUtilsInternal._align_uv_sets(group_objs)
-                united = cmds.polyUnite(group_objs, centerPivot=True, ch=False)
-                return cmds.rename(united[0], name)
+                return _EditUtilsInternal._unite(group_objs, name)
             except Exception as e:
                 cmds.warning(f"Failed to combine {label}: {e}")
                 return None
@@ -992,7 +1763,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
 
         if objects:
             grp = cmds.group(objects)
-            cmds.xform(grp, centerPivots=True)
+            XformUtils._center_on_geometry(grp)
             # Rename to first object's name. cmds.rename returns the
             # final name (Maya may auto-suffix on conflict).
             name = str(objects[0]).split("|")[-1].split(":")[-1]
@@ -1064,11 +1835,16 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         group_by_material: bool = False,
         center_pivots: bool = True,
         rename: bool = False,
-        uninstance: bool = False,
+        uninstance: bool = True,
         select: bool = False,
     ) -> List:
         """Separate meshes into individual objects. ``select``: select the
         results (the separated meshes, or the groups) after.
+
+        The parts of a skinned mesh are skinned as it was, under the same bind
+        pose. Its blend shapes stay too: the one blendShape moves every part
+        that a target of it moves, with the weights, keys and drivers it had.
+        Whatever else deforms it is baked or dropped, with a warning that names it.
 
         Args:
             objects: Mesh transforms to process. Defaults to selection.
@@ -1081,14 +1857,13 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                 ``combine_objects(group_by_material=True)``). When this is set
                 the return value is the list of new groups instead of the
                 separated meshes.
-            center_pivots: If True, center pivots on resulting transforms.
+            center_pivots: If True, center pivots on resulting transforms,
+                but not where a constraint or a driven turn acts about one: it would move.
             rename: If True, rename resulting objects using the original name
                 plus a location-based suffix.
-            uninstance: If True, break instance links on the inputs before
-                separating. ``polySeparate`` on instanced geometry is
-                destructive — it can silently delete sibling instances that
-                share the shape. Forking each input to a unique shape first
-                leaves those siblings untouched.
+            uninstance: Give each input a mesh of its own first (default).
+                ``polySeparate`` takes every instance of a mesh with it, those
+                that were not given too: False lets it.
 
         Returns:
             List of separated transform nodes — or, when ``group_by_material``
@@ -1101,12 +1876,6 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
             cmds.warning("Nothing selected. Operation requires an object selection.")
             return []
 
-        # Fork instanced inputs to unique shapes first — see ``uninstance`` in
-        # the docstring. Sibling instances outside the selection keep the
-        # original shape and survive the separate.
-        if uninstance:
-            objects = NodeUtils.uninstance(objects) or objects
-
         separated_objects: List[str] = []
         # Per-source results so the grouping helper can name the groups and
         # leaves after the originating object instead of after the material.
@@ -1118,6 +1887,19 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
             original_name = str(obj).split("|")[-1].split(":")[-1]
             current_results: List[str] = []
             separated = False
+            mats = MatUtils.get_mats(obj) if by_material else []
+
+            # Fork what will come apart to a unique shape first — see
+            # ``uninstance`` in the docstring. Sibling instances outside the
+            # selection keep the original shape and survive the separate.
+            if uninstance:
+                for mesh in _EditUtilsInternal._meshes_in(obj):
+                    shells = sum(
+                        cmds.polyEvaluate(shape, shell=True)
+                        for shape in _EditUtilsInternal._mesh_shapes(mesh)
+                    )
+                    if shells > 1 or len(mats or []) > 1:
+                        NodeUtils.uninstance(mesh)
 
             # Material-based pre-pass: detach each non-residual material's
             # faces into their own shell so the subsequent polySeparate
@@ -1125,10 +1907,9 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
             # multi-material mesh would not split, and a mesh with disjoint
             # shells that each carry multiple materials would only split per
             # shell.
+            chipped = False
             if by_material:
-                mats = MatUtils.get_mats(obj)
                 if mats and len(mats) > 1:
-                    chipped = False
                     for mat in mats[:-1]:
                         try:
                             faces = MatUtils.find_by_mat_id(mat, [obj], shell=False)
@@ -1141,16 +1922,21 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                             cmds.warning(
                                 f"polyChipOff failed for '{obj}' / '{mat}': {e}"
                             )
-                    if chipped:
-                        # Deformer-safe: splitting a skinned mesh must not
-                        # unbind it (a plain delete -ch would).
-                        NodeUtils.delete_history(obj)
 
             # Split disjoint shells. After the by_material pre-pass these
             # include one shell per material; otherwise it splits whatever
-            # disjoint shells already existed on the input mesh.
+            # disjoint shells already existed on the input mesh. It takes a skin
+            # off, so the parts are bound again as the whole was.
+            shells = cmds.polyEvaluate(obj, shell=True)
+            apart = isinstance(shells, int) and shells > 1  # words, for a group
+            carried = CarriedShapes([obj] if apart else [])
+            skin = SkinRecord.taken_off(obj) if apart else None
+            if chipped and not skin:
+                # Deformer-safe: a plain delete -ch would drop what deforms it.
+                NodeUtils.delete_history(obj)
             try:
-                sep = cmds.polySeparate(obj, ch=False)
+                own = _EditUtilsInternal._mesh_shapes(obj)  # Maya refuses a transform with a mesh under it
+                sep = cmds.polySeparate(own[0] if len(own) == 1 else obj, ch=False)
                 if sep:
                     current_results = list(sep)
                     separated = True
@@ -1159,12 +1945,16 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
 
             if not separated:
                 current_results = [obj]
+            carried.put_on(current_results)
+            if skin:
+                skin.bind_parts(current_results)
+                carried.put_on(current_results, over=True)
 
             # Post-Processing
             if center_pivots:
                 for res in current_results:
                     try:
-                        cmds.xform(res, centerPivots=True)
+                        XformUtils._center_if_still(res)
                     except Exception:
                         pass
 
@@ -1251,7 +2041,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                     _EditUtilsInternal._safe_parent(new, grp)
 
                 try:
-                    cmds.xform(grp, centerPivots=True)
+                    XformUtils._center_on_geometry(grp)
                 except Exception:
                     pass
                 groups.append(grp)
@@ -1639,7 +2429,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                         # so center each resulting piece separately — split geo / multiple
                         # objects each get their own pivot instead of the source's corner one.
                         for obj in result_objects:
-                            cmds.xform(obj, centerPivots=True)
+                            XformUtils._center_if_still(obj)
                     # Select each source's newly detached piece(s).
                     cmds.select(new_pieces or result_objects)
                 return result_objects
@@ -1808,8 +2598,11 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                 mesh's size (``Components.get_surface_deviation``).
                 ``None``: not held, and not measured.
             preserve_borders: Hold open mesh + face-group borders fixed.
-            preserve_hard_edges: Hold hard and crease edges.
-            preserve_uv_borders: Hold UV (map) and color borders.
+            preserve_hard_edges: Hold hard and crease edges, and keep them
+                hard: an edge that runs along a hard one of the mesh as it
+                was is marked, and no other is.
+            preserve_uv_borders: Hold UV (map) borders and, where Maya's own
+                reducer is used, those between vertex colors.
             preserve_quads: Keep quads (Maya's reducer). Off: triangles,
                 closest to the shape.
             symmetry: The object axis the reduction is held symmetric
@@ -1821,7 +2614,13 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                 former switch) is ``"x"``, with a deprecation notice.
             symmetry_tolerance: How far from its exact mirror a vertex may
                 lie and still count as its twin.
-            delete_history: Delete construction history afterward.
+            delete_history: Delete construction history afterward. Off, or on
+                a referenced mesh, whose history cannot be deleted, the
+                reduction can still be changed, and the mesh is as the reducer
+                leaves it: a triangle on edge is not mended, vertex colors and
+                locked normals are some of them those of a vertex it took
+                away, and without quads most hard edges are soft, which is
+                said. On, each corner and each edge has those of its place.
             note: Where each sentence goes; the log when ``None``.
 
         Returns:
@@ -1876,42 +2675,57 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
             count = cmds.polyEvaluate(mesh, triangle=True)
             return count if isinstance(count, int) else None
 
+        # Maya's own reducer holds every hard edge; the other loses the marks of most.
+        lined = [obj for obj, faces in targets.items() if as_triangles and preserve_hard_edges and not faces]
+        stays = {}
+        for obj in objects:
+            for shape in _EditUtilsInternal._mesh_shapes(obj):
+                if why := _EditUtilsInternal._history_stays(shape, history):
+                    lines = (Components._read_corners(shape)[0], Components._hard_edges(shape)) if obj in lined else (None, None)
+                    stays[shape] = why, triangles_of(shape), lines
+        looks = _EditUtilsInternal._hold_look(objects, but=stays, lined=lined)
         with CoreUtils.preserved_selection():
             # polyReduce rejects multi-object selections ("Doesn't work with multiple
             # objects selected"), so reduce each mesh independently.
+            whole_meshes = []
             for obj, faces in targets.items():
                 if faces:
                     _EditUtilsInternal._reduce_quads(
                         faces, keep, history, symmetry, symmetry_tolerance, percentage=100.0 - float(target)
                     )
-                    continue
-                shape = cmds.listRelatives(obj, shapes=True, type="mesh", noIntermediate=True, fullPath=True)[0]
+                else:
+                    whole_meshes += [(obj, shape) for shape in _EditUtilsInternal._mesh_shapes(obj)]
+            for obj, shape in whole_meshes:
                 total = triangles_of(shape) or 0
                 count = ptk.MeshReduction.count(total, target, unit) if target is not None else None
                 name = obj.rsplit("|", 1)[-1]
+                stands = None
+                if as_triangles or limit is not None:
+                    stands = Components.get_shape_check(_EditUtilsInternal._alone(shape))
                 if limit is None:  # made in place: nothing to measure, nothing to discard
-                    ptk.MeshReduction.reduce(
+                    fit = ptk.MeshReduction.reduce(
                         name,
                         total,
-                        make=lambda asked, obj=obj: reduce_to(obj, asked),
+                        make=lambda asked, shape=shape: reduce_to(shape, asked),
                         measure=lambda _made, shape=shape: (triangles_of(shape), None),
                         discard=lambda _made: None,
                         count=count,
                         note=say,
                     )
+                    if fit.made is not None and shape not in stays:
+                        _EditUtilsInternal._mend_reduced(shape, stands)
                     continue
                 # Held: trials on copies, measured against the mesh as it
                 # stands; the count that holds is then made in place.
                 asked: Dict[str, int] = {}
-                spread = Components.get_surface_points([shape], ptk.MeshReduction.DEVIATION_SAMPLES)
 
-                def make(count: int, obj=obj) -> str:
-                    trial = reduce_to(_EditUtilsInternal._reduce_trial(obj), count)
+                def make(count: int, shape=shape) -> str:
+                    trial = reduce_to(_EditUtilsInternal._reduce_trial(shape), count)
                     asked[trial] = count
                     return trial
 
-                def measure(trial: str, shape=shape, spread=spread):
-                    strays = Components.get_surface_deviation(trial, shape, reference_points=spread)
+                def measure(trial: str, stands=stands):
+                    strays = Components.get_surface_deviation(trial, stands, limit=limit)
                     return triangles_of(trial), strays
 
                 trials: List[str] = []
@@ -1931,10 +2745,86 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                     if stranded:
                         cmds.delete(stranded)
                 if fit.made is not None:
-                    reduce_to(obj, asked[fit.made])
+                    reduce_to(shape, asked[fit.made])
+                    if as_triangles and shape not in stays:
+                        _EditUtilsInternal._mend_reduced(shape, stands, limit)
         if delete_history:
             NodeUtils.delete_history(objects)
+        _EditUtilsInternal._put_look(looks)
+        for shape, (why, before, lines) in stays.items():
+            left = _EditUtilsInternal._look_left(shape, *lines) if triangles_of(shape) != before else ""
+            if left:
+                name = CoreUtils.leaf_name(cmds.listRelatives(shape, parent=True, fullPath=True)[0])
+                say(f"{name}: its {left} are as Maya's reducer left them, some off: {why}.")
         return objects
+
+    @staticmethod
+    @CoreUtils.undoable(name="Straighten Topology")
+    def straighten_topology(
+        objects=None, turn: str = "auto", circularize: float = 0.0, spacing: float = 0.0
+    ):
+        """Run a mesh's edge lines straight, keeping its shape, bends and outline
+        (``ptk.QuadFlow``). One undo step. Twin of blendertk's.
+
+        A tube (a pipe, a hose, a sleeve) has each edge loop turned square to its path and
+        the twist taken out, which also gives a pinched bend its width back. A panel's inside
+        vertices slide along its surface until its rows and columns run straight, and so does
+        any other vertex four edges meet at. Quads cut into triangles are read as quads. No
+        component is made or removed: UVs, materials and hard edges stay on theirs, and a
+        locked normal turns with its face. A mesh under a skin or another deformer is worked on
+        as it stands without it, so it bends straight in every pose; a blend shape's targets
+        move with it, vertex by vertex.
+
+        Parameters:
+            objects: Mesh transforms and/or poly components (the selection when ``None``).
+                Faces are worked on as a region whose border with other faces stays; of
+                vertices or edges, only those given move.
+            turn: Which end of a tube turns to let its twist out: ``"auto"`` (the one fewer
+                loops are in line with), ``"other"``, ``"both"`` (each by half) or
+                ``"neither"`` (the twist is spread along it). An end joined to other faces
+                always stays.
+            circularize: Make a true circle of each tube loop within this share of its radius
+                of one (0.1: a tenth). 0: every loop keeps its shape.
+            spacing: How far to slide a tube's loops along its path to an even spacing, closer
+                together where it bends (1: all the way). 0: every loop keeps its place.
+
+        Returns:
+            (dict/list): ``{transform: ptk.StraightenResult}``, in world space (one result for
+                instances of a mesh); ``[]`` with nothing to act on.
+
+        Raises:
+            ValueError: *turn* is no such choice, or no edge line runs through what is given.
+        """
+        names = CoreUtils.as_strings(objects) or cmds.ls(selection=True) or []
+        faces = cmds.filterExpand(names, sm=34, expand=False) or [] if names else []
+        others = [n for n in names if n not in faces] if faces else names
+        regions = _EditUtilsInternal._mesh_targets(faces, "f") if faces else {}
+        targets = _EditUtilsInternal._mesh_targets(others, "vtx") if others else {}
+        shapes = {}  # instances share one mesh, which is worked on once: as the first one stands
+        for obj in [*targets, *(o for o in regions if o not in targets)]:
+            fn = CoreUtils.get_mfn_mesh(obj)
+            shapes.setdefault(om.MObjectHandle(fn.object()).hashCode(), (fn, []))[1].append(obj)
+        results = {}
+        for fn, owners in shapes.values():
+            picked = [(targets if o in targets else regions)[o] for o in owners]
+            scope = {}
+            if all(picked):
+                kind = "vertices" if any(o in targets for o in owners) else "region"
+                scope[kind] = Components.get_component_index([c for part in picked for c in part])
+            fn = _EditUtilsInternal._undeformed(fn)
+            counts, ids = fn.getVertices()
+            ends = np.cumsum(counts)
+            flow = ptk.QuadFlow(
+                np.array(fn.getPoints(om.MSpace.kWorld))[:, :3],
+                [f.tolist() for f in np.split(np.array(ids), ends[:-1])],
+                **scope,
+            )
+            result = flow.straighten(turn, circularize, spacing)
+            results.update(dict.fromkeys(owners, result))
+            if result.moved:
+                _EditUtilsInternal._place_points(fn, flow.points, result, flow.faces)
+        ptk.StraightenResult.check_read(results.values())
+        return results or []
 
     @staticmethod
     @CoreUtils.undoable
@@ -2027,6 +2917,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         return objects
 
     @staticmethod
+    @Units.internally("pivot")
     def get_all_faces_on_axis(obj, axis="x", pivot="center", axis_frame=None):
         """Get all faces on the specified axis of an object.
 
@@ -2121,7 +3012,15 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         relevant_faces = []
         for shape in NodeUtils.get_shapes(obj):
             if cmds.nodeType(shape) in NodeUtils.SURFACE_TYPES:
-                for face in cmds.ls(f"{shape}.f[*]", fl=True) or []:
+                faces = cmds.ls(f"{shape}.f[*]", fl=True) or []
+                if faces and cmds.nodeType(shape) == "mesh":
+                    extents = _EditUtilsInternal._face_extents(
+                        shape, axis_index, obj_matrix if use_object_space else None
+                    )
+                    hits = np.flatnonzero(compare(extents[1 if want_max else 0]))
+                    relevant_faces.extend(faces[i] for i in hits)
+                    continue
+                for face in faces:
                     if compare(face_extent(face)):
                         relevant_faces.append(face)
 
@@ -2200,6 +3099,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
 
     @classmethod
     @CoreUtils.undoable
+    @Units.internally("pivot", "offset", "spacing")
     def cut_along_axis(
         cls,
         objects,
@@ -2216,6 +3116,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         delete=False,
         mirror=False,
         axis_frame=None,
+        children=None,
     ):
         """Cut objects along the specified axis.
 
@@ -2257,6 +3158,11 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
             ortho (bool): Use the orthogonal axis.
             delete (bool): Delete faces on the +axis half after cutting.
             mirror (bool): When delete=True, mirror the surviving half across the cut.
+                Any other cut skips a group.
+            children (bool): When delete=True and mirror=True (one cut, world axes), what is made
+                symmetric with an object: ``True`` all the meshes under it, across the one
+                plane of the whole; ``False`` nothing, a group being skipped; ``None``
+                (default) all in a group, nothing under a mesh.
             axis_frame (str): Which axes to cut along. ``None`` / ``"auto"``
                 (default) derives the frame from the pivot as described above;
                 ``"world"`` forces world axes; ``"object"`` / ``"original"`` /
@@ -2277,10 +3183,22 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         frame = cls._resolve_axis_frame(pivot, axis_frame)
         use_object_space = frame is not None
 
-        for node in cmds.ls(
-            CoreUtils.as_strings(objects), type="transform", flatten=True, long=True
-        ):
-            if NodeUtils.is_group(node):
+        nodes = cmds.ls(CoreUtils.as_strings(objects), type="transform", flatten=True, long=True)
+        symmetric = delete and mirror and amount <= 1 and not use_object_space
+        if children and symmetric:  # one under another is part of that one's whole
+            over = tuple(f"{node}|" for node in nodes)
+            nodes = [node for node in dict.fromkeys(nodes) if not node.startswith(over)]
+        for node in nodes:
+            is_group = NodeUtils.is_group(node)
+            if is_group or (children and symmetric and len(cls._meshes_in(node, under=True)) > 1):
+                if symmetric and children is not False:
+                    value = XformUtils.get_operation_axis_pos(node, pivot, axis_index)
+                    cls._symmetrize_group(node, axis, value + offset * sign)
+                else:
+                    cmds.warning(
+                        f"Skipping cut_along_axis: {CoreUtils.short_name(node)} is a "
+                        "group. Select the meshes in it."
+                    )
                 continue
 
             # polyCut is polygon-only: handed a nurbs/curve transform it raises
@@ -2294,6 +3212,11 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                     "a polygon mesh (polyCut only operates on polygons)."
                 )
                 continue
+
+            # Before the first cut: the half that goes is this object's alone.
+            if delete and mirror:
+                NodeUtils.uninstance(node)
+            meshes = cls._mesh_shapes(node)
 
             world_matrix = (
                 cls._axis_frame_matrix(node, frame) if use_object_space else None
@@ -2368,7 +3291,8 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                 else:
                     world_cut_point = cut_point
 
-                cmds.polyCut(node, df=False, pc=world_cut_point, ro=rotation, ch=True)
+                for mesh in meshes:
+                    cmds.polyCut(mesh, df=False, pc=world_cut_point, ro=rotation, ch=True)
 
             if delete:
                 # amount==0 adds no cut lines, so fall back to the pivot
@@ -2400,6 +3324,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
 
     @classmethod
     @CoreUtils.undoable
+    @Units.internally("pivot")
     def delete_along_axis(
         cls,
         objects,
@@ -2434,9 +3359,15 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         for node in cmds.ls(
             CoreUtils.as_strings(objects), type="transform", flatten=True, long=True
         ):
-            if NodeUtils.is_group(node):
+            shapes = cls._mesh_shapes(node)
+            if not shapes:
+                cmds.warning(
+                    f"Skipping delete_along_axis: {CoreUtils.short_name(node)} is not a polygon mesh."
+                )
                 continue
 
+            if mirror:  # before a face goes: an instance keeps both its halves
+                NodeUtils.uninstance(node)
             if delete_history:
                 NodeUtils.delete_history(node)
 
@@ -2462,11 +3393,16 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                 )
                 continue
 
-            total_faces = cmds.polyEvaluate(node, face=True)
-            if len(faces) == total_faces:
-                cmds.delete(node)
-            else:
-                cmds.delete(faces)
+            # Maya empties no mesh by its faces (one stays): a shape that goes whole is deleted.
+            hit = Counter(face.partition(".f[")[0] for face in faces)
+            whole = {s for s, count in hit.items() if count == cmds.polyEvaluate(s, face=True)}
+            if len(whole) == len(cls._mesh_shapes(node)):
+                cls._delete_mesh(node)
+                continue  # nothing left to mirror
+            for shape in whole:  # with the shapes its history keeps
+                cmds.delete(shape, constructionHistory=True)
+                cls._delete_shape(shape)
+            Components._delete_faces([f for f in faces if f.partition(".f[")[0] not in whole])
 
             if mirror:  # Mirror if enabled
                 mirror_axis = axis.lstrip("-")  # Get base axis without negative sign
@@ -2489,6 +3425,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
     @classmethod
     @CoreUtils.undoable
     @DisplayUtils.add_to_isolation
+    @Units.internally("pivot", "mergeThreshold")
     def mirror(
         cls,
         objects,
@@ -2497,13 +3434,21 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         mergeMode: int = -1,
         axis_frame: Optional[str] = None,
         delete_original: bool = False,
-        center_pivot: bool = True,
+        center_pivot: Optional[bool] = None,
+        children: bool = False,
+        keys: bool = False,
         **kwargs,
     ):
-        """Mirror geometry across a given axis.
+        """Mirror objects across a given axis.
+
+        A separate mirror (the default) gives each object a copy that is its mirror image
+        whole: its points, its pivots, its axes and channels, so what turns on a hinge turns
+        as the image of it. A locator, a curve, a joint or a group is mirrored as a mesh is.
+        Constraints, IK, skins, cameras and lights are not, and a warning names them.
 
         Parameters:
-            objects (obj): The objects to mirror.
+            objects (obj): The objects to mirror, and only those. One under another given is
+                mirrored across that one's plane, its copy under that one's copy.
             axis (str): The axis to mirror across. Accepts:
                 - 'x', '-x', 'y', '-y', 'z', '-z'
             pivot (str or tuple): Defines the mirror pivot:
@@ -2514,7 +3459,11 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                 - Any valid bounding box keyword (`"xmin"`, `"ymax"`, `"center"`, etc.).
                 - A tuple `(x, y, z)` → Uses a specified world-space pivot.
             mergeMode (int): Defines how the geometry is merged after mirroring. Accepts:
-                - `-1` → Custom separate mode (default). valid: -1, 0, 1, 2, 3
+                - `-1` → Custom separate mode (default): a new object, or a new
+                  group of them for a group.
+                - `0` → Combine: both halves in one mesh, the seam open.
+                - `1` → Merge: the seam welded, each border vertex to its twin.
+                - `2` → Extrude: each border edge joined to its twin by a face.
             axis_frame (str): Which axes to mirror across. ``None`` / ``"auto"``
                 (default) derives the frame from the pivot: the object-frame
                 pivots ("object", "original", "manip", "baked") mirror across the
@@ -2527,17 +3476,30 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                 an object frame while giving the plane an exact world position.
             delete_original (bool): If True, deletes the original half after mirroring
                 (only applies to ``mergeMode=-1``).
-            center_pivot (bool): If True (default), give each mirror result a pivot on its
-                own bounding-box center — the pre-mirror pivot is meaningless once the halves
-                are combined or a new half is created. The original half is only re-centered
-                when it *is* the combined result (``mergeMode >= 0``); in separate mode
-                (``mergeMode == -1``) only the new half is centered, leaving the source's
-                pivot untouched.
-            kwargs: Additional arguments for polyMirrorFace.
+            center_pivot (bool): Center the pivot of each result on its bounding box. ``None``
+                (default) centers a combined one (``mergeMode >= 0``), whose old pivot is off to
+                one side of it, and leaves a separate copy the mirrored pivot. ``True`` centers
+                the copy too, ``False`` neither. A result that a constraint places, or keys
+                turn, keeps the pivot it plays about, and the source of a copy always its own.
+            children (bool): Mirror all that is under the objects too.
+            keys (bool): Give each separate copy its source's keys, mirrored. Where the plane is
+                square to its parent's axes the copy is the image at every frame, else at every key.
+            kwargs: Additional arguments for polyMirrorFace, which then does the
+                mirror, each mesh across its own plane.
+
+        ``polyMirrorFace`` takes time with the SQUARE of the face count, and again
+        in the command after it (measured: 1.4 s each at 22k faces, about half a
+        minute at 100k). Every mode is therefore one ``polyUnite`` (0.13 s at
+        100k), its seam worked after it, with the same result; a call with
+        *kwargs* alone keeps Maya's node.
 
         Returns:
-            (obj or list) The mirrored object's transform node or list of transform nodes.
+            (obj or list) The mirrored object's transform node or list of transform
+            nodes; separate mode: for each object given its copy, then the source, which
+            keeps its name, history and children (*delete_original*: the copy alone, in
+            the source's place).
         """
+        native = bool(kwargs) or mergeMode not in cls.MIRROR_MERGE_MODES
         kwargs["ch"] = True  # Ensure construction history
 
         axis_mapping = {
@@ -2558,25 +3520,69 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         kwargs["axis"] = axis_val
         kwargs["axisDirection"] = axis_direction
 
-        original_objects = cmds.ls(
-            CoreUtils.as_strings(objects), type="transform", flatten=True, long=True
-        )
+        given, nodes, tops = cls._to_mirror(objects, children)
         results = []
+        if not native and mergeMode == -1:
+            copies = MirroredCopies(axis_val, cls._flip_mesh, keys=keys)
+            copies.make(nodes, {top: cls._top_reflection(top, axis_val, pivot, axis_frame) for top in set(tops.values())})
+            if center_pivot:
+                copies.center_pivots()
+            copied = [node for node in given if copies.of(node)]
+            if delete_original:
+                copies.replace_sources()
+            copies.say("mirror")
+            for node in copied:
+                results.extend([copies.of(node)] if delete_original else [copies.of(node), node])
+            return ptk.format_return(results, objects)
 
-        for obj in original_objects:
-            # Mirroring ALWAYS breaks the instance link first -- there is no safe way
-            # to mirror a shared shape. Separate mode routes through polySeparate,
-            # which consumes the source transform, and on a shared shape that takes
-            # every sibling instance with it (verified in mayapy: mirroring one
-            # instance deleted BOTH it and its sibling, leaving nothing). The merge
-            # modes survive, but silently rewrite every other instance's geometry.
-            # Callers who want a mirror to propagate across instances should mirror
-            # the shape they all share, not one of its parents.
+        to_center = center_pivot is None or center_pivot
+        meshes = NodeUtils.is_mesh(nodes, filter=True) if nodes else []
+        meshes = cmds.ls(meshes, long=True) if meshes else []
+        flat = [node for node in given if not any(f"{m}|".startswith(f"{node}|") for m in meshes)]
+        if flat:
+            named = ", ".join(map(CoreUtils.short_name, flat))
+            cmds.warning(f"Skipping mirror: no polygon mesh was given to merge in {named}.")
+        if not native:
+            # The planes first: a mesh that grows has another bounding box.
+            planes = {top: cls._mirror_frame(top, pivot, axis_frame) for top in {tops[m] for m in meshes}}
+            for mesh in meshes:
+                # Mirroring ALWAYS breaks the instance link first: a merge would silently
+                # rewrite every other instance's geometry. Callers who want a mirror to
+                # propagate across instances should mirror the shape they all share.
+                NodeUtils.uninstance(mesh)
+                pivot_point, frame_matrix = planes[tops[mesh]]
+                if frame_matrix is not None:
+                    frame_matrix = cls._local_mirror_frame(tops[mesh], frame_matrix)
+                # Maya measures the weld's reach in the space it mirrors in.
+                space = om.MMatrix(cmds.xform(mesh, q=True, m=True, ws=True))
+                if frame_matrix is not None:
+                    space = space * frame_matrix.inverse()
+                reflection = cls._object_reflection(mesh, axis_val, pivot_point, frame_matrix)
+                for shape in cls._mesh_shapes(mesh):
+                    cls._mirror_combined(
+                        shape,
+                        reflection,
+                        weld=space if mergeMode == 1 else None,
+                        bridge=mergeMode == 2,
+                    )
+                    cmds.polyNormal(shape, normalMode=2, ch=False)
+            results = [node for node in given if node not in flat]
+            if to_center:
+                for node in [*meshes, *(node for node in results if node not in meshes and children)]:
+                    XformUtils._center_if_still(node)
+            return ptk.format_return(results, objects)
+
+        for obj in meshes:
+            # polySeparate consumes the source transform, which on a shared shape takes
+            # every sibling instance with it (verified in mayapy: mirroring one instance
+            # deleted BOTH it and its sibling, leaving nothing).
             uninstanced_result = NodeUtils.uninstance(obj)
             if uninstanced_result:
                 obj = uninstanced_result[0]
 
             pivot_point, frame_matrix = cls._mirror_frame(obj, pivot, axis_frame)
+            if frame_matrix is not None:
+                frame_matrix = cls._local_mirror_frame(obj, frame_matrix)
             if frame_matrix is None:
                 kwargs["worldSpace"] = True
                 kwargs["pivot"] = tuple(pivot_point)
@@ -2585,10 +3591,15 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                 # the pivot in the node's own local space — that is the only
                 # frame it can tilt the plane into (there is no plane-rotation
                 # flag), so fold the world pivot in to match the axis.
-                frame_matrix = cls._local_mirror_frame(obj, frame_matrix)
                 local = om.MPoint(*pivot_point) * frame_matrix.inverse()
                 kwargs["worldSpace"] = False
                 kwargs["pivot"] = (local[0], local[1], local[2])
+
+            reflection = cls._mirror_reflection(axis_val, pivot_point, frame_matrix)
+            pivots = {
+                flag: list(om.MPoint(*cmds.xform(obj, q=True, ws=True, **{flag: True})) * reflection)[:3]
+                for flag in ("rotatePivot", "scalePivot")
+            }
 
             # Handle custom separate mode
             custom_separate = mergeMode == -1
@@ -2604,9 +3615,11 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                 new_obj = cls.separate_mirrored_mesh(
                     mirror_node,
                     delete_original=delete_original,
-                    center_pivot=center_pivot,
+                    center_pivot=bool(center_pivot),
                 )
                 if new_obj is not None:
+                    if not center_pivot:
+                        cmds.xform(new_obj, ws=True, **pivots)
                     results.append(new_obj)
                     # Also keep the original half (unless delete was requested)
                     if not delete_original and cmds.objExists(obj):
@@ -2614,8 +3627,8 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                 else:
                     # Separation failed: obj still holds both mirrored halves, so it is
                     # effectively a combined result — center its pivot like the merge path.
-                    if center_pivot:
-                        cmds.xform(obj, centerPivots=True)
+                    if to_center:
+                        XformUtils._center_if_still(obj)
                     results.append(obj)
             else:
                 # Conform normals to fix potential reversal from mirror
@@ -2623,8 +3636,8 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                 # Merge welds both halves into this same transform, so its old
                 # pivot now sits off to one side of the combined result — center
                 # it on the merged bounding box (the mirror plane along the axis).
-                if center_pivot:
-                    cmds.xform(obj, centerPivots=True)
+                if to_center:
+                    XformUtils._center_if_still(obj)
                 results.append(obj)
 
         return ptk.format_return(results, objects)
@@ -2632,12 +3645,15 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
     @classmethod
     @CoreUtils.undoable
     @DisplayUtils.add_to_isolation
+    @Units.internally("pivot")
     def mirror_instance(
         cls,
         objects=None,
         axis: str = "x",
         pivot: Union[str, tuple] = "object",
         axis_frame: Optional[str] = None,
+        children: bool = False,
+        keys: bool = False,
     ) -> list:
         """Mirror as **instances**: each object gets a linked copy reflected
         across the mirror plane, still sharing the source's shape.
@@ -2666,11 +3682,14 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                 :meth:`mirror`. ``None`` / ``"auto"`` (default) derives it from
                 the pivot, so the object-frame pivots reflect across the object's
                 OWN axis, matching :meth:`mirror` and :meth:`cut_along_axis`.
-                Unlike :meth:`mirror` this path honors ``"original"``'s pre-freeze
+                Unlike a merged :meth:`mirror` this path honors ``"original"``'s pre-freeze
                 frame exactly — the reflection matrix accepts any plane normal.
+            children (bool): As :meth:`mirror`'s: all that is under the objects too. Only the
+                highest copy is reflected, and what is under it is a plain instance.
+            keys (bool): As :meth:`mirror`'s.
 
         Returns:
-            list: The newly created mirrored instances.
+            list: The mirrored instance of each object given.
         """
         base = str(axis).lstrip("-").lower()
         if base not in ("x", "y", "z"):
@@ -2679,27 +3698,15 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
 
         if objects is None:
             objects = cmds.ls(selection=True, type="transform", long=True) or []
-        original_objects = cmds.ls(
-            CoreUtils.as_strings(objects), type="transform", flatten=True, long=True
-        )
-
-        results = []
-        for obj in original_objects:
-            point, frame_matrix = cls._mirror_frame(obj, pivot, axis_frame)
-            reflection = cls._mirror_reflection(axis_index, point, frame_matrix)
-            instance = cmds.instance(obj)[0]
-            matrix = om.MMatrix(cmds.xform(instance, q=True, m=True, ws=True))
-            cmds.xform(
-                instance,
-                matrix=list(matrix * reflection),
-                worldSpace=True,
-            )
-            results.append(instance)
+        given, nodes, tops = cls._to_mirror(objects, children)
+        copies = MirroredCopies(axis_index, cls._flip_mesh, linked=True, keys=keys)
+        copies.make(nodes, {top: cls._top_reflection(top, axis_index, pivot, axis_frame) for top in set(tops.values())})
+        copies.say("mirror_instance")
 
         # No cmds.select here: the sibling `mirror` doesn't select either, and
         # this runs under Preview — which owns "Select Result" and would be
         # fighting a selection change on every refresh.
-        return results
+        return [copies.of(node) for node in given if copies.of(node)]
 
     @staticmethod
     def separate_mirrored_mesh(
@@ -2801,7 +3808,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
             # mode doesn't combine, so the user's existing object keeps its pivot.
             try:
                 if center_pivot:
-                    cmds.xform(new_obj, centerPivots=True)
+                    XformUtils._center_on_geometry(new_obj)
                 else:
                     # Legacy: copy the source's world pivot onto the new half.
                     orig_rp = cmds.xform(orig_obj, q=True, ws=True, rp=True)
@@ -3042,6 +4049,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         return duplicates
 
     @staticmethod
+    @CoreUtils.undoable
     def find_non_manifold_vertex(objects, select=1):
         """Locate a connected vertex of non-manifold geometry where the faces share a single vertex.
 
@@ -3052,55 +4060,11 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         Returns:
             (set) any found non-manifold verts.
         """
-        cmds.undoInfo(openChunk=True)
         nonManifoldVerts = set()
-
-        vertices = Components.get_components(objects, "vertices")
-        for vertex in vertices:
-            connected_faces = cmds.polyListComponentConversion(
-                vertex, fromVertex=1, toFace=1
-            )  # pm.mel.PolySelectConvert(1) #convert to faces
-            connected_faces_flat = cmds.ls(
-                connected_faces, flatten=1
-            )  # selectedFaces = cmds.ls(sl=1, flatten=1)
-
-            # get a list of the edges of each face that is connected to the original vertex.
-            edges_sorted_by_face = []
-            for face in connected_faces_flat:
-                connected_edges = cmds.polyListComponentConversion(
-                    face, fromFace=1, toEdge=1
-                )  # pm.mel.PolySelectConvert(1) #convert to faces
-                connected_edges_flat = [
-                    str(i) for i in cmds.ls(connected_edges, flatten=1)
-                ]  # selectedFaces = cmds.ls(sl=1, flatten=1)
-                edges_sorted_by_face.append(connected_edges_flat)
-
-            out = []  # 1) take first set A from list. 2) for each other set B in the list do if B has common element(s) with A join B into A; remove B from list. 3) repeat 2. until no more overlap with A. 4) put A into outpup. 5) repeat 1. with rest of list.
-            while len(edges_sorted_by_face) > 0:
-                first, rest = (
-                    edges_sorted_by_face[0],
-                    edges_sorted_by_face[1:],
-                )  # first list, all other lists, of the list of lists.
-                first = set(first)
-
-                lf = -1
-                while len(first) > lf:
-                    lf = len(first)
-
-                    rest2 = []
-                    for r in rest:
-                        if len(first.intersection(set(r))) > 0:
-                            first |= set(r)
-                        else:
-                            rest2.append(r)
-                    rest = rest2
-
-                out.append(first)
-                edges_sorted_by_face = rest
-
-            if len(out) > 1:
+        for vertex in Components.get_components(objects, "vertices", flatten=True):
+            faces = Components._connected_components(vertex, "toFace")
+            if len(_EditUtilsInternal._components_of_joined(faces, "toEdge")) > 1:
                 nonManifoldVerts.add(vertex)
-        cmds.undoInfo(closeChunk=True)
 
         if select == 2:
             cmds.select(nonManifoldVerts, add=1)
@@ -3110,6 +4074,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         return nonManifoldVerts
 
     @staticmethod
+    @CoreUtils.undoable
     def split_non_manifold_vertex(vertex, select=True):
         """Separate a connected vertex of non-manifold geometry where the faces share a single vertex.
 
@@ -3117,60 +4082,16 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
             vertex (str/obj): A single polygon vertex.
             select (bool): Select the vertex after the operation. (default is True)
         """
-        cmds.undoInfo(openChunk=True)
-        connected_faces = cmds.polyListComponentConversion(
-            vertex, fromVertex=1, toFace=1
-        )  # pm.mel.PolySelectConvert(1) #convert to faces
-        connected_faces_flat = cmds.ls(
-            connected_faces, flatten=1
-        )  # selectedFaces = cmds.ls(sl=1, flatten=1)
-
+        faces = Components._connected_components(vertex, "toFace")
         cmds.polySplitVertex(vertex)
 
-        # get a list for the vertices of each face that is connected to the original vertex.
-        verts_sorted_by_face = []
-        for face in connected_faces_flat:
-            connected_verts = cmds.polyListComponentConversion(
-                face, fromFace=1, toVertex=1
-            )  # pm.mel.PolySelectConvert(1) #convert to faces
-            connected_verts_flat = [
-                str(i) for i in cmds.ls(connected_verts, flatten=1)
-            ]  # selectedFaces = cmds.ls(sl=1, flatten=1)
-            verts_sorted_by_face.append(connected_verts_flat)
-
-        # 1) take first set A from list. 2) for each other set B in the list do if B has common element(s) with A join B into A; remove B from list. 3) repeat 2. until no more overlap with A. 4) put A into outpup. 5) repeat 1. with rest of list.
-        out = []
-        while len(verts_sorted_by_face) > 0:
-            # first, *rest = verts_sorted_by_face
-            first, rest = (
-                verts_sorted_by_face[0],
-                verts_sorted_by_face[1:],
-            )
-            first = set(first)
-
-            lf = -1
-            while len(first) > lf:
-                lf = len(first)
-
-                rest2 = []
-                for r in rest:
-                    if len(first.intersection(set(r))) > 0:
-                        first |= set(r)
-                    else:
-                        rest2.append(r)
-                rest = rest2
-
-            out.append(first)
-            verts_sorted_by_face = rest
-
-        for vertex_set in out:
+        for vertex_set in _EditUtilsInternal._components_of_joined(faces, "toVertex"):
             cmds.polyMergeVertex(vertex_set, distance=0.001)
 
         # deselect the vertices that were selected during the polyMergeVertex operation.
         cmds.select(vertex_set, deselect=1)
         if select:
             cmds.select(vertex, add=1)
-        cmds.undoInfo(closeChunk=True)
 
     @staticmethod
     def get_overlapping_vertices(objects, threshold=0.0003):
@@ -3419,13 +4340,15 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
 
     @staticmethod
     def invert_geometry(
-        objects: Optional[List] = None, select: bool = False
+        objects: Optional[List] = None, select: bool = False, isolated: bool = False
     ) -> List[str]:
         """Invert selection to unselected mesh transforms.
 
         Parameters:
             objects (list): List of objects to check. If None, uses the current selection.
             select (bool): If True, selects the inverted objects.
+            isolated (bool): While the viewport is isolated, only what it shows
+                (:meth:`DisplayUtils.filter_isolated`).
 
         Returns:
             list: List of inverted mesh transforms.
@@ -3450,6 +4373,8 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         ]
 
         inverted = list(set(all_transforms) - set(objects))
+        if isolated:
+            inverted = DisplayUtils.filter_isolated(inverted)
 
         if select:
             cmds.select(inverted, replace=True)
@@ -3457,13 +4382,14 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
 
     @staticmethod
     def invert_components(
-        objects: Optional[List] = None, select: bool = False
+        objects: Optional[List] = None, select: bool = False, isolated: bool = False
     ) -> List[str]:
         """Invert selection of mesh components (verts, edges, or faces).
 
         Parameters:
             objects (list): List of objects to check. If None, uses the current selection.
             select (bool): If True, selects the inverted components.
+            isolated (bool): As :meth:`invert_geometry`.
 
         Returns:
             list: List of inverted mesh components (verts, edges, or faces).
@@ -3511,6 +4437,8 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                     full_set.extend(cmds.ls(f"{shape}.f[*]", flatten=True) or [])
 
         inverted = [x for x in full_set if str(x) not in selected_strs]
+        if isolated:
+            inverted = DisplayUtils.filter_isolated(inverted)
 
         if select:
             cmds.select(inverted, replace=True)
@@ -3524,9 +4452,10 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         Behavior:
             - Joints are removed via `removeJoint`.
             - Components are deleted using the command matching the descriptor:
-              `.vtx[]` → polyDelVertex, `.e[]` → polyDelEdge, anything else
-              (`.f[]`, `.map[]`, ...) → cmds.delete. polyDelVertex / polyDelEdge
-              are dispatched per owning object (they reject multi-object input).
+              `.vtx[]` → polyDelVertex, `.e[]` → polyDelEdge, `.f[]` →
+              polyDelFacet, anything else (`.cv[]`, ...) → cmds.delete. The
+              first three are dispatched per owning object (they reject
+              multi-object input). UVs stay, as with Maya's own Delete.
             - Objects in the selection with no selected components are deleted
               whole; objects that own selected components are spared.
         """
@@ -3536,7 +4465,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
 
         # Single pass: bucket each component by descriptor type per-owner
         # (polyDel* reject multi-object input) and collect the owner names.
-        verts_by_owner, edges_by_owner, other_components = {}, {}, []
+        verts_by_owner, edges_by_owner, faces, other_components = {}, {}, [], []
         owner_names = set()
         for comp in components:
             owner = comp.split(".")[0]
@@ -3545,7 +4474,9 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
                 verts_by_owner.setdefault(owner, []).append(comp)
             elif ".e[" in comp:
                 edges_by_owner.setdefault(owner, []).append(comp)
-            else:
+            elif ".f[" in comp:
+                faces.append(comp)
+            elif ".map[" not in comp and ".vtxFace[" not in comp:  # Maya deletes none, and a redo ends there
                 other_components.append(comp)
 
         # Resolve each owner to long paths covering both transform and shape —
@@ -3576,6 +4507,7 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
             cmds.polyDelVertex(verts)
         for edges in edges_by_owner.values():
             cmds.polyDelEdge(edges, cleanVertices=True)
+        Components._delete_faces(faces)
         if other_components:
             cmds.delete(other_components)
         if whole_objects:

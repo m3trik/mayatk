@@ -8,9 +8,10 @@ asks of Maya is here, as the :class:`~pythontk.ScriptTool` that script names in 
 header (``# Tool: lightmap``, a row of ``BlenderBridge.TOOLS``):
 
 - :meth:`BlenderLightmapBake.produce` -- what a bake sends: a still of the meshes a
-  map can reach, the scene's lights beside them, and what its script is told beside
-  the scene (which lights light it, the sky dome as its world, the meshes that get
-  no map).
+  map can reach, with the scene's lights and its sky dome beside them, read in Blender
+  as every scene is, and the bake's request on the bake's own document
+  (``ptk.LightmapReturn``): the meshes that get no map, and the maps other objects
+  already read.
 - :meth:`BlenderLightmapBake.land` -- the return (``ptk.LightmapReturn``) wired into
   this scene: each mesh's layout written, each map recorded alongside the existing
   materials, the probe recorded.
@@ -22,7 +23,6 @@ running Maya.
 
 from __future__ import annotations
 
-import math
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -139,21 +139,26 @@ class BlenderLightmapBake:
     # ------------------------------------------------------------------ the tool
     def produce(self, objects: Sequence[str], request) -> Optional["ptk.Payload"]:
         """What a bake sends: a still of what a map can reach (:meth:`_bake_set`), the
-        scene's lights beside it where they are asked for, and what the script is told
-        beside the scene (:meth:`_bake_sections`). ``None`` where there is nothing to
-        bake, said here."""
+        scene's lights and its sky dome beside it where they are asked for
+        (:meth:`_beside`), and on it the bake's own document with its request
+        (:meth:`_request`). ``None`` where there is nothing to bake, said here.
+
+        The scene says the rest as any scene does: which light is hidden or dark, and
+        the dome's image, level and turn. The bake's switches (Include Hidden Lights,
+        Include Environment) are applied to it there, by Blender's own baker."""
         objects = self._bake_set(objects, request.params)
         if not objects:
             return None
         asked = self.bridge.merge_params(request.params)
-        lit = asked["INCLUDE_LIGHTS"] and asked["INCLUDE_SCENE_LIGHTS"]
-        return self.bridge.scene_payload(
-            objects,
-            request,
-            still=True,
-            beside=(lambda sent: self._lights_beside(sent)) if lit else None,
-            told=lambda sent, reading: self._bake_sections(sent, asked, reading),
-        )
+        try:  # before the scene: a bake not told what to spare would write over it
+            spare = self._request(self._subtree(objects))
+        except (OSError, RuntimeError, ValueError) as error:
+            self.logger.error(f"The bake could not be told which maps to spare: {error}")
+            return None
+        payload = self.bridge.scene_payload(objects, request, still=True, beside=lambda sent: self._beside(sent, asked))
+        if payload is not None:
+            ptk.Sidecar.build(ptk.LightmapReturn.SPEC, request=spare).write(payload.primary)
+        return payload
 
     def land(self, result, objects, payload, request):
         """The bake's return leg: the return manifest wired into this scene
@@ -195,33 +200,29 @@ class BlenderLightmapBake:
             return []
         return objects
 
-    def _lights_beside(self, objects) -> List[str]:
-        """The scene's lights outside *objects*, by their shapes alone: Maya then writes each
-        with the transforms above it, and nothing else that hangs there."""
+    def _beside(self, objects, asked: Mapping[str, Any]) -> List[str]:
+        """What lights the bake from outside *objects*, by their shapes alone (Maya then
+        writes each with the transforms above it, and nothing else that hangs there):
+        every scene light with Include Lights and Include Scene Lighting on, and the
+        sky dome with Include Environment on. A hidden one too: the scene says it is
+        hidden, and Include Hidden Lights is Blender's baker's to apply."""
         import maya.cmds as cmds
 
         from mayatk.light_utils._light_utils import LightUtils
 
         under = tuple(f"{path}|" for path in self._subtree(objects))
-        stated = ptk.LightFactors.lights("maya")
-        return [s for s in LightUtils.all_lights() if cmds.nodeType(s) in stated and not s.startswith(under)]
-
-    def _bake_sections(self, objects, asked: Mapping[str, Any], reading: "ptk.MaReading") -> Dict[str, Any]:
-        """What a bake is told beside the scene: which lights light it, switched on as asked,
-        the sky dome as its world, and which meshes get no map."""
-        said = ptk.HandoffManifest
-
-        hidden = bool(asked["INCLUDE_HIDDEN_LIGHTS"])
-        sections: Dict[str, Any] = {said.LIGHTMAP: self._manifest_lightmap(self._subtree(objects))}
-        if asked["INCLUDE_LIGHTS"]:
-            sections[said.LIGHTS] = self._contributing_lights(reading.lights(), include_hidden=hidden)
+        shapes: List[str] = []
+        if asked["INCLUDE_LIGHTS"] and asked["INCLUDE_SCENE_LIGHTS"]:
+            stated = ptk.LightFactors.lights("maya")
+            shapes += [s for s in LightUtils.all_lights() if cmds.nodeType(s) in stated]
         if asked["INCLUDE_ENVIRONMENT"]:
-            sections[said.WORLD] = self._manifest_world(include_hidden=hidden)
-        return sections
+            shapes += LightUtils.environment_lights()
+        return [s for s in dict.fromkeys(shapes) if not s.startswith(under)]
 
-    def _manifest_lightmap(self, transforms: List[str]) -> Dict[str, Any]:
-        """``{"exclude": [...], "claims": {...}}`` -- what the Blender bake must know, each
-        node by its long name here: the template has the object made of each.
+    def _request(self, transforms: List[str]) -> Dict[str, Any]:
+        """The bake's request (``ptk.LightmapReturn``'s ``request``): ``{"exclude": [...],
+        "claims": {...}}``, each node by its long name here: the template has the object
+        made of each.
 
         * ``exclude``: the sent meshes in the scene's :class:`LightmapExcludeSet`. They
           still cross -- they shadow and bounce light like any mesh in the send -- and the
@@ -282,7 +283,7 @@ class BlenderLightmapBake:
                             folder, stem, ext, taken, claims=held + list(claims)
                         )
                         target = pending.stage(free)
-                        os.replace(path, target)
+                        ptk.FileUtils.replace_file(path, target)
                         moved[path] = target
                     except OSError as error:
                         self.logger.warning(
@@ -292,168 +293,6 @@ class BlenderLightmapBake:
                         )
             out[obj] = moved[path]
         return out
-
-    def _contributing_lights(
-        self, lights: List[Dict[str, Any]], include_hidden: bool = False
-    ) -> List[Dict[str, Any]]:
-        """*lights* less the ones that cannot light anything, said out loud.
-
-        The BAKE's rule, and only the bake's: a light that is hidden or at
-        intensity 0 contributes nothing, so sending it would cost a record and
-        buy nothing. It lives here rather than in the reading
-        because the same light is authored CONTENT to a scene transfer, which
-        reads the same records and must keep it (CHANGELOG 2026-09-17).
-
-        *include_hidden* is the bake's Include Hidden Lights: a hidden light at
-        a non-zero power is kept, and crosses switched ON (its ``hidden`` key
-        dropped); one at zero power still lights nothing.
-
-        The warning is the load-bearing part: at info it sits below the default
-        handler, and a rig whose lights all sit under one hidden group bakes dark
-        with the explanation filtered out of the log. Same level, and for the
-        same reason, as the hidden-mesh gate in :meth:`_bakeable`.
-        """
-        transfer = ptk.LightTransfer
-        kept = []
-        for entry in lights or []:
-            if entry.get(transfer.HIDDEN):
-                light = entry[transfer.LIGHT]
-                power = ptk.LightStatement.level(light.get("intensity", 1.0), light.get("exposure", 0.0))
-                if include_hidden and power != 0.0:
-                    entry = {k: v for k, v in entry.items() if k != transfer.HIDDEN}
-                else:
-                    self.logger.warning(
-                        "Light %s is hidden or at intensity 0; not sent.",
-                        transfer.spelled(entry[transfer.PATH]),
-                    )
-                    continue
-            kept.append(entry)
-        return kept
-
-    #: ``aiSkyDomeLight.format`` for a latitude-longitude image: the one panorama
-    #: layout a Blender world (an equirect Environment Texture) reads.
-    _DOME_LATLONG: int = 2
-
-    def _manifest_world(self, include_hidden: bool = False) -> Optional[Dict[str, Any]]:
-        """The scene's sky dome as the bake's world, or None.
-
-        ``{name, hdri | color, strength, center, axis_up}``. A dome is not a light
-        OBJECT in Blender -- it is the world, which the bake template lights
-        through ``MayaSceneImport.apply_world``, where an explicit Environment
-        HDRI still wins. Read scene-wide, unlike the lights: the
-        environment surrounds whatever is sent, and
-        :meth:`LightUtils.environment_lights` is its one enumeration -- the Arnold
-        baker's Include Environment toggle reads the same set.
-
-        - ``hdri``: the file feeding ``color``, resolved the way Maya resolves it
-          and checked here, since a missing image would raise on the far side
-          minutes into the bake. Untextured, the flat ``color`` travels instead.
-        - ``strength``: ``intensity * 2**aiExposure``. A world is radiance on both
-          sides, so it maps 1:1, with no wattage anchor.
-        - ``center``: the world direction the image's center (latlong u = 0.5)
-          faces, in the scene's axes (``axis_up``, its up axis) -- the dome's
-          local +Z, measured with kick against a u-ramp. A direction rather than
-          a rotation, so the side that owns Blender's panorama convention
-          converts it.
-
-        None, having said why, when there is no dome, or the dome is switched off,
-        is not a latlong, is fed by something other than an image, or reads an
-        image that is not there. *include_hidden* (the bake's Include Hidden
-        Lights) takes a hidden dome at a non-zero intensity as on.
-        """
-        import maya.cmds as cmds
-
-        from mayatk.light_utils._light_utils import LightUtils
-        from mayatk.mat_utils._mat_utils import MatUtils
-
-        domes = LightUtils.environment_lights()
-        lit = [
-            shape
-            for shape in domes
-            if LightUtils.light_contributes(shape)
-            or (include_hidden and LightUtils.exposed_intensity(shape) != 0.0)
-        ]
-        if not lit:
-            if domes:
-                self.logger.warning(
-                    "Sky dome %s is hidden or at intensity 0; the bake gets no "
-                    "world from it.",
-                    ", ".join(dome.rsplit("|", 1)[-1] for dome in domes),
-                )
-            return None
-        shape = lit[0]
-        transform = (cmds.listRelatives(shape, parent=True, fullPath=True) or [shape])[
-            0
-        ]
-        name = transform.rsplit("|", 1)[-1]
-        if len(lit) > 1:
-            self.logger.warning(
-                "%d sky domes are on; Blender has one world, so the bake's is %s.",
-                len(lit),
-                name,
-            )
-        if int(cmds.getAttr(f"{shape}.format")) != self._DOME_LATLONG:
-            self.logger.warning(
-                "Sky dome %s is not a latlong image, the one panorama layout a "
-                "Blender world reads; the bake gets no world from it.",
-                name,
-            )
-            return None
-
-        matrix = cmds.xform(transform, query=True, matrix=True, worldSpace=True)
-        length = math.sqrt(sum(v * v for v in matrix[8:11])) or 1.0
-        center = [v / length for v in matrix[8:11]]
-        # Read off the dome's UP axis (its local Y, the image's up) against the
-        # scene's: the record carries only where the center faces, so a roll
-        # about that direction keeps ``center`` level while Arnold renders the
-        # horizon tilted, and an upside-down dome keeps it level with its sky
-        # rendered below.
-        up = cmds.upAxis(query=True, axis=True).upper()
-        up_length = math.sqrt(sum(v * v for v in matrix[4:7])) or 1.0
-        if matrix[4 + "XYZ".index(up)] / up_length < 1.0 - 1e-3:
-            self.logger.warning(
-                "Sky dome %s is tilted; only its turn about the up axis reaches "
-                "the bake.",
-                name,
-            )
-        world: Dict[str, Any] = {
-            "name": name,
-            "strength": LightUtils.exposed_intensity(shape),
-            "center": center,
-            "axis_up": up,
-        }
-        sources = (
-            cmds.listConnections(
-                f"{shape}.color",
-                source=True,
-                destination=False,
-                skipConversionNodes=True,
-            )
-            or []
-        )
-        if not sources:
-            world["color"] = list(cmds.getAttr(f"{shape}.color")[0])
-            return world
-        if cmds.nodeType(sources[0]) != "file":
-            self.logger.warning(
-                "Sky dome %s is fed by a %s, which a Blender world cannot "
-                "rebuild; set Environment HDRI instead.",
-                name,
-                cmds.nodeType(sources[0]),
-            )
-            return None
-        stored = cmds.getAttr(f"{sources[0]}.fileTextureName")
-        path = MatUtils.resolve_path(stored, search=False)
-        if not path or not os.path.isfile(path):
-            self.logger.warning(
-                "Sky dome %s reads %s, which is not there; the bake gets no world "
-                "from it.",
-                name,
-                stored,
-            )
-            return None
-        world["hdri"] = path
-        return world
 
     # ------------------------------------------------------------------ the bake, by name
     def bake(
@@ -501,8 +340,8 @@ class BlenderLightmapBake:
         binding, so the shared shape keeps one shared unwrap and the scene's
         instancing survives untouched.
 
-        **The scene's lightmap records cross with the send** (the manifest's
-        ``ptk.HandoffManifest.LIGHTMAP``): a sent mesh in the Exclude set gets no map but
+        **The scene's lightmap records cross with the send** (the bake's request,
+        ``ptk.LightmapReturn``): a sent mesh in the Exclude set gets no map but
         stays in the bake's render, as it does in Maya's own baker, and no map is
         written over a file another object in this scene still reads.
 
@@ -517,10 +356,10 @@ class BlenderLightmapBake:
         *light_strength* scales their power. ``INCLUDE_SCENE_LIGHTS``
         (on) sends every light in the scene, wherever it sits; off, only the
         lights inside the sent hierarchy travel, exactly like meshes.
-        ``INCLUDE_HIDDEN_LIGHTS`` (off) sends the hidden ones too, switched on. Compose with
-        *environment_hdr* freely; left empty, the scene's own Arnold sky dome lights
-        the world instead (``INCLUDE_ENVIRONMENT``, on -- see
-        :meth:`_manifest_world`). Ambient/volume lights and a StingrayPBS IBL cannot
+        ``INCLUDE_HIDDEN_LIGHTS`` (off) switches the hidden ones on for the bake.
+        Compose with *environment_hdr* freely; left empty, the scene's own Arnold sky
+        dome lights the world instead (``INCLUDE_ENVIRONMENT``, on; the dome crosses
+        as the scene's world, ``ptk.MaReading.world``). Ambient/volume lights and a StingrayPBS IBL cannot
         come across -- a scene lit only by those needs an HDRI or real lights, and
         says so in the log rather than baking silently black. Turning light-fixture
         GEOMETRY into lights is an authoring step, not a bake option:
@@ -678,7 +517,7 @@ class BlenderLightmapBake:
         Meshes only, and only on the lightmap leg: a plain send-to-Blender
         deliberately carries hidden geometry (the artist may be going there to
         work on it), and lights are gated separately and for a different reason
-        (:meth:`_contributing_lights`). Anything
+        (Include Hidden Lights, applied by Blender's baker). Anything
         that is not a mesh transform -- lights, locators, empty groups -- passes
         through untouched.
 

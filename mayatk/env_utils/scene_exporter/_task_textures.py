@@ -175,6 +175,10 @@ class _TextureTasksMixin(_TaskDataMixin):
         )
         return False
 
+    def _name_materials_apart(self) -> None:
+        """Nothing to do: no two materials of a Maya scene share a name, a reference's
+        being told apart by its namespace."""
+
     def reassign_duplicate_materials(self):
         """Reassign duplicate materials in the scene."""
         self.logger.debug("Reassigning duplicate materials")
@@ -373,10 +377,10 @@ class _TextureTasksMixin(_TaskDataMixin):
 
     def _lightmap_search_dirs(self) -> List[str]:
         """Folders the GLB applier joins the manifest's basenames against
-        (:meth:`LightmapRecords.search_dirs`, scoped to the export set)."""
-        from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
+        (:meth:`FbxUtils.dependency_dirs`, scoped to the export set)."""
+        from mayatk.env_utils.fbx_utils import FbxUtils
 
-        return LightmapRecords.search_dirs(self._live_objects() or None)
+        return FbxUtils.dependency_dirs(self._live_objects() or None)
 
     def _highlight_lights(self) -> List[Dict[str, Any]]:
         """The lights this run's deliverables draw into the probe as

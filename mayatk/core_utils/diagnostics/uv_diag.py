@@ -11,6 +11,8 @@ except ImportError:
 from typing import Optional, Sequence, Union
 from dataclasses import dataclass, field
 
+import pythontk as ptk
+
 # Eager: ``CoreUtils.undoable`` decorates ``cleanup_uv_sets`` while the class body runs.
 from mayatk.core_utils._core_utils import CoreUtils
 
@@ -151,22 +153,26 @@ class UvDiagnostics:
                 return uv_set
         return None
 
-    @classmethod
-    def is_bakeable_lightmap(cls, shape, uv_set) -> bool:
-        """True if *uv_set* is usable as a lightmap: has UVs, non-overlapping,
-        and packed within the 0-1 unit square (a single tile).
+    @staticmethod
+    def is_bakeable_lightmap(shape, uv_set: str, map_size: int = 1024) -> bool:
+        """True if light can be baked through *uv_set* as it stands: every face has a place of its
+        own inside the 0-1 square, none on another by more than a texel of a map *map_size* pixels a
+        side (``ptk.UvLimits.lightmap``; :meth:`UvUtils.get_uv_check` names the faces at fault).
 
-        Used by the UV2 stage to decide reuse-vs-regenerate. Delegates to
-        :meth:`_analyze_uv_set`, which sets the queried set as current as a
-        side effect -- callers that care should restore it.
+        The one rule both hosts hold a layout to: one that passes is REUSED by the lightmap UV stage,
+        one that does not is replaced. Changes nothing, the current UV set included.
         """
-        m = cls._analyze_uv_set(str(shape), uv_set)
-        return bool(
-            m.get("uv_count", 0) > 0
-            and m.get("overlap_count", 0) == 0
-            and m.get("area_outside", 1.0) < 1e-3
-            and m.get("in_bounds", False)
-        )
+        return not UvDiagnostics._lightmap_faults(shape, uv_set, map_size)
+
+    @staticmethod
+    def _lightmap_faults(shape, uv_set: str, map_size: int) -> list[str]:
+        """What keeps light from being baked through *uv_set* of *shape*, a sentence each."""
+        from mayatk.uv_utils._uv_read import _UvReadInternal as read
+
+        check = read.check([shape], uv_set) if uv_set else None  # never the current set
+        if check is None:
+            return ["There are no such UVs."]
+        return [issue.message for issue in check.report(ptk.UvLimits.lightmap(map_size)).issues]
 
     @classmethod
     @CoreUtils.undoable
@@ -367,14 +373,12 @@ class UvDiagnostics:
         return real_sets
 
     @staticmethod
-    def _analyze_uv_set(shape, uv_set: str, count_overlaps: bool = True) -> dict:
+    def _analyze_uv_set(shape, uv_set: str) -> dict:
         """Analyze a UV set and return quality metrics.
 
         Parameters:
             shape: The mesh shape node
             uv_set: Name of the UV set to analyze
-            count_overlaps: Count overlapping faces (``polyUVOverlap``, the one
-                costly query); ``False`` leaves ``overlap_count`` at 0.
 
         Returns:
             Dictionary with quality metrics:
@@ -383,7 +387,6 @@ class UvDiagnostics:
             - bounds: (umin, vmin, umax, vmax) bounding box
             - in_bounds: True if UVs are within reasonable range (0-10 for UDIM support)
             - is_valid: True if this is usable UV data
-            - overlap_count: Number of overlapping UV faces (lower is better)
             - area_outside: Area of UV bounding box outside 0-1 range (lower is better)
         """
         shape = str(shape)
@@ -393,7 +396,6 @@ class UvDiagnostics:
             "bounds": (0, 0, 0, 0),
             "in_bounds": False,
             "is_valid": False,
-            "overlap_count": 0,
             "area_outside": 0.0,
         }
 
@@ -456,22 +458,6 @@ class UvDiagnostics:
                             result["fill_rate"] = 0.0
                 except Exception:
                     pass
-
-                # Overlap count, on the FACES: polyUVOverlap takes components,
-                # and handed the bare shape it returns None -- which read as
-                # "no overlap" for every set, so a Combine's stacked lightmap
-                # layouts passed is_bakeable_lightmap and were baked as-is.
-                if count_overlaps:
-                    try:
-                        overlaps = cmds.polyUVOverlap(
-                            f"{shape}.f[*]", overlappingComponents=True
-                        )
-                        if overlaps:
-                            result["overlap_count"] = len(
-                                cmds.ls(overlaps, flatten=True)
-                            )
-                    except Exception:
-                        pass
 
                 # Valid if has UVs, has area, and is in reasonable bounds
                 result["is_valid"] = (
@@ -547,7 +533,7 @@ class UvDiagnostics:
                 continue
 
             is_real = uv_set in real_sets
-            metrics = UvDiagnostics._analyze_uv_set(shape, uv_set, count_overlaps=False)
+            metrics = UvDiagnostics._analyze_uv_set(shape, uv_set)
             candidates.append((uv_set, metrics, is_real))
 
         if not candidates:
@@ -556,9 +542,7 @@ class UvDiagnostics:
                 if uv_set in exclude:
                     continue
                 is_real = uv_set in real_sets
-                metrics = UvDiagnostics._analyze_uv_set(
-                    shape, uv_set, count_overlaps=False
-                )
+                metrics = UvDiagnostics._analyze_uv_set(shape, uv_set)
                 if metrics["uv_count"] > 0:
                     candidates.append((uv_set, metrics, is_real))
 

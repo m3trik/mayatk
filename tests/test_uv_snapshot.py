@@ -4,6 +4,7 @@
 
 import unittest
 
+import maya.api.OpenMaya as om
 import maya.cmds as cmds
 
 from mayatk.uv_utils._uv_utils import UvUtils
@@ -37,43 +38,20 @@ class TestUvSnapshot(MayaTkTestCase):
         self.assertNotEqual(orig, snap)
 
     def test_restore_reverts_mutation(self):
-        import maya.api.OpenMaya as om
-
         cube = cmds.polyCube(name="restore_cube")[0]
         snapshots = UvUtils.snapshot_uv_sets([cube])
         shape, orig, snap = snapshots[0]
-
-        def _mesh():
-            sel = om.MSelectionList()
-            sel.add(shape)
-            dag = sel.getDagPath(0)
-            if not dag.hasFn(om.MFn.kMesh):
-                dag.extendToShape()
-            return om.MFnMesh(dag)
-
-        def _uv_multiset(uv_set):
-            us, vs = _mesh().getUVs(uvSet=uv_set)
-            # Round to defeat float drift introduced by setUVs/polyCopyUV.
-            return sorted(
-                (round(u, 5), round(v, 5)) for u, v in zip(list(us), list(vs))
-            )
-
-        pre = _uv_multiset(orig)
-        # Mutate via OpenMaya (cmds.polyEditUV is unreliable in standalone).
-        mesh = _mesh()
+        before = UvUtils.get_uv_check(shape, orig)
+        # Through the API: cmds.polyEditUV is unreliable in standalone.
+        mesh = om.MFnMesh(om.MSelectionList().add(shape).getDagPath(0))
         us, vs = mesh.getUVs()
-        new_us = type(us)([u + 0.5 for u in us])
-        new_vs = type(vs)([v + 0.5 for v in vs])
-        mesh.setUVs(new_us, new_vs)
-        mid = _uv_multiset(orig)
-        self.assertNotEqual(pre, mid)
+        mesh.setUVs([u + 0.5 for u in us], [v + 0.5 for v in vs])
+        self.assertEqual(len(UvUtils.compare_uvs(shape, before, orig).moved), 6)
 
         UvUtils.restore_uv_snapshot(snapshots)
-        restored = _uv_multiset(orig)
-        # Compare as a sorted multiset: polyCopyUV preserves face-UV
-        # connectivity but may renumber UV indices, so raw array order
-        # is not a stable comparison.
-        self.assertEqual(pre, restored)
+        # Each face's own UVs, whatever numbers polyCopyUV gave them.
+        change = UvUtils.compare_uvs(shape, before, orig)
+        self.assertTrue(change.ok, change.issues)
         self.assertNotIn(snap, _all_uv_sets(cube))
         self.assertIn(orig, _all_uv_sets(cube))
 

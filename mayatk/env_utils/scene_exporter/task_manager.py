@@ -120,29 +120,6 @@ class TaskManager(
         the data node left out of a run that leaves it out of the file."""
         return SceneDataSidecar.build_full_path_set(self._shipped_objects())
 
-    def _data_export_snapshot(self, shipped: bool = True) -> dict:
-        """Decoded copy of every ``data_export`` channel, as shipped in the FBX
-        (*shipped* off: as the run published it, in the file or not).
-
-        Empty dict when the carrier is absent, empty, or not part of the
-        export set — the carrier is a hidden node, so outside the ``all``
-        mode it only ships when ``export_data_node`` folded it in — or the run
-        leaves it out of the file (``ExportRun.plain``): the
-        record must only claim what actually shipped.  Never raises — the
-        record must not break the export it records.
-        """
-        try:
-            from mayatk.node_utils.data_nodes import DataNodes
-
-            own = DataNodes.get_export_node(create=False)
-            own = (cmds.ls(own, long=True) or [None])[0] if own else None
-            if own is None or (shipped and own not in self._shipped_objects()):
-                return {}  # the scene's own carrier (root level) did not ship
-            return DataNodes.dump(decode=True).get(DataNodes.EXPORT) or {}
-        except Exception:
-            self.logger.debug("data_export snapshot skipped.", exc_info=True)
-            return {}
-
     def _write_temp_diff_report(
         self,
         export_path: str,

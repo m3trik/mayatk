@@ -1213,6 +1213,239 @@ class TestPreviewSelectResult(MayaTkTestCase):
         )
 
 
+class _Mirror:
+    """An ``EditUtils.mirror`` as a panel previews it; *symmetrize*: its Center."""
+
+    MUTATES_SELECTION = True
+
+    def __init__(self, symmetrize=False, **options):
+        self.symmetrize = symmetrize
+        self.options = {"axis": "x", "pivot": "xmax", **options}
+
+    def perform_operation(self, objects, contract=None):
+        from mayatk.edit_utils._edit_utils import EditUtils
+
+        if self.symmetrize:
+            EditUtils.cut_along_axis(
+                objects, axis="x", invert=True, delete=True, mirror=True
+            )
+        else:
+            EditUtils.mirror(objects, **self.options)
+
+
+class _BevelEdges:
+    PRESERVE_GEOMETRY = True
+
+    def perform_operation(self, objects, contract=None):
+        cmds.polyBevel3(f"{objects[0]}.e[0:3]", offset=0.1, constructionHistory=True)
+
+
+def _shading(obj):
+    from mayatk.mat_utils._mat_utils import MatUtils
+
+    return {
+        group: faces if faces is None else sorted(faces)
+        for group, faces in MatUtils.get_shading_assignments(obj).items()
+    }
+
+
+def _two_materials(obj, split):
+    """Give faces up to *split* one shading group and the rest another."""
+    last = cmds.polyEvaluate(obj, face=True) - 1
+    for faces in (f"0:{split - 1}", f"{split}:{last}"):
+        sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True)
+        cmds.sets(f"{obj}.f[{faces}]", edit=True, forceElement=sg)
+
+
+class TestPreviewShading(MayaTkTestCase):
+    """What a previewed operation leaves on a multi-material mesh: what the
+    operation gives it with no preview, on every pass and after the commit."""
+
+    OPERATIONS = (
+        ("combine", _Mirror(mergeMode=0)),
+        ("merge", _Mirror(mergeMode=1)),
+        ("extrude", _Mirror(mergeMode=2)),
+        ("center", _Mirror(symmetrize=True)),
+        ("bevel", _BevelEdges()),
+    )
+
+    def _cube(self):
+        cmds.file(new=True, force=True)
+        cube = cmds.polyCube(sx=4)[0]
+        cmds.delete(cube, constructionHistory=True)
+        _two_materials(cube, 6)
+        return cube
+
+    def test_mirrored_faces_keep_their_materials(self):
+        from mayatk.core_utils.preview import MayaPreviewSession
+
+        cube = self._cube()
+        first = next(k for k, faces in _shading(cube).items() if 0 in faces)
+        MayaPreviewSession(_Mirror(mergeMode=0)).apply([cube])
+        self.assertEqual(_shading(cube)[first], [*range(6), *range(18, 24)])
+
+    def test_every_pass_and_the_commit_give_the_operations_own_materials(self):
+        from mayatk.core_utils.preview import MayaPreviewSession
+
+        for name, operation in self.OPERATIONS:
+            with self.subTest(name):
+                cube = self._cube()
+                operation.perform_operation([cube])
+                want = _shading(cube)
+
+                cube = self._cube()
+                pristine = _shading(cube)
+                session = MayaPreviewSession(operation)
+                session.begin([cube])
+                for _ in range(3):
+                    session.run()
+                    self.assertEqual(_shading(cube), want)
+                    session.rollback()
+                    self.assertEqual(_shading(cube), pristine)
+                session.run()
+                with session.undo_step("commit"):
+                    session.commit()
+                self.assertEqual(_shading(cube), want)
+                cmds.undo()
+                self.assertEqual(_shading(cube), pristine)
+                cmds.redo()
+                self.assertEqual(_shading(cube), want)
+
+
+    def test_a_symmetrized_mesh_of_the_same_counts_is_rolled_back(self):
+        """One already symmetric in its edges comes out of the Center pivot with
+        the same counts and extent: it was taken for the original, and a
+        canceled preview left the mirrored shape in its place."""
+        from mayatk.core_utils.preview import MayaPreviewSession
+
+        cube = self._cube()
+        cmds.move(0, 0.2, 0, f"{cube}.vtx[5]", relative=True)  # x < 0, inside
+        cmds.move(0, 0.2, 0, f"{cube}.vtx[8]", relative=True)
+        cmds.delete(cube, constructionHistory=True)
+        points = cmds.xform(f"{cube}.vtx[*]", q=True, t=True, os=True)
+        session = MayaPreviewSession(_Mirror(symmetrize=True))
+        session.begin([cube])
+        session.run()
+        self.assertNotEqual(cmds.xform(f"{cube}.vtx[*]", q=True, t=True, os=True), points)
+        session.rollback()
+        self.assertEqual(cmds.xform(f"{cube}.vtx[*]", q=True, t=True, os=True), points)
+
+
+class TestPreviewOfAGroup(MayaTkTestCase):
+    """A pass on a group changes and deletes what is under it: a rollback puts
+    all of that back, not the group alone."""
+
+    def _group(self):
+        """Two cubes sharing a shape and one mesh of two materials, a locator
+        parented to it, in a group within a group."""
+        cmds.file(new=True, force=True)
+        a = cmds.polyCube(name="a", constructionHistory=False)[0]
+        cmds.move(3, 0, 0, a)
+        b = cmds.instance(a, name="b")[0]
+        cmds.move(-6, 0, 0, b)
+        c = cmds.polyCube(name="c", sx=4, constructionHistory=False)[0]
+        cmds.parent(cmds.spaceLocator(name="spot")[0], c)
+        _two_materials(c, 6)
+        return cmds.group(cmds.group(a, b, name="inner"), c, name="outer")
+
+    @staticmethod
+    def _state():
+        """Each object: its UUID, and of a mesh the faces, reach and materials."""
+        found = {}
+        for path in cmds.ls("outer", dagObjects=True, long=True, type="transform"):
+            shape = cmds.listRelatives(path, shapes=True, type="mesh", fullPath=True)
+            found[path] = [cmds.ls(path, uuid=True)] + (
+                [
+                    cmds.polyEvaluate(path, face=True),
+                    [round(v, 3) + 0.0 for v in cmds.exactWorldBoundingBox(path)],
+                    _shading(path),
+                ]
+                if shape
+                else []
+            )
+        return found
+
+    def test_a_new_half_under_the_originals_name_goes_with_the_rollback(self):
+        """Delete Original gives the mirrored half the source's name and place:
+        told by its name alone, it was no new object, and stayed."""
+        from mayatk.core_utils.preview import MayaPreviewSession
+
+        for grouped in (False, True):
+            with self.subTest(grouped=grouped):
+                cmds.file(new=True, force=True)
+                cube = cmds.polyCube(name="cube")[0]
+                cmds.move(3, 0, 0, cube)
+                picked = cmds.group(cube, name="grp") if grouped else cube
+                uuid = cmds.ls(cube, uuid=True)
+                session = MayaPreviewSession(
+                    _Mirror(mergeMode=-1, pivot="world", delete_original=True, children=grouped)
+                )
+                session.begin([picked])
+                for _ in range(2):
+                    session.run()
+                    self.assertEqual(len(cmds.ls(type="mesh", noIntermediate=True)), 2)
+                    session.rollback()
+                    self.assertEqual(cmds.ls(type="mesh"), ["cubeShape"])
+                    self.assertEqual(cmds.ls("cube", uuid=True), uuid)
+                    self.assertAlmostEqual(cmds.exactWorldBoundingBox(cube)[0], 2.5)
+
+    def test_a_rollback_puts_back_every_mesh_in_it(self):
+        from mayatk.core_utils.preview import MayaPreviewSession
+
+        for name, operation in (
+            ("combine", _Mirror(mergeMode=0, pivot="world", children=True)),
+            ("extrude", _Mirror(mergeMode=2, pivot="world", children=True)),
+            ("center", _Mirror(symmetrize=True)),
+            ("separate", _Mirror(mergeMode=-1, delete_original=True, children=True)),
+        ):
+            with self.subTest(name):
+                group = self._group()
+                before = self._state()
+                shapes = {"a", "b", "c"}
+                session = MayaPreviewSession(operation)
+                session.begin([group])
+                session.run()
+                once = self._state()
+                self.assertNotEqual(once, before)
+                session.rollback()
+                self.assertEqual(self._state(), before)
+                self.assertEqual(
+                    {n.split("|")[-1] for n, s in self._state().items() if s[1:]},
+                    shapes,
+                )
+                session.run()
+                again = self._state()
+                self.assertEqual(
+                    {k: v[1:] for k, v in again.items()},
+                    {k: v[1:] for k, v in once.items()},
+                )
+                session.rollback()
+                self.assertEqual(self._state(), before)
+                self.assertFalse(cmds.ls("_preview_preserve*"))
+
+    def test_a_pick_of_a_group_and_what_is_in_it_leaves_no_copy_behind(self):
+        """Each picked object was kept apart as a copy, one under another's: a rollback, or the pass
+        after it, met the copy of the inner one in the group."""
+        from mayatk.core_utils.preview import MayaPreviewSession
+
+        for options in ({}, {"delete_original": True}):
+            for reverse in (False, True):
+                with self.subTest(options=options, reverse=reverse):
+                    self._group()
+                    before = self._state()
+                    picked = cmds.ls("outer", dagObjects=True, long=True, type="transform")
+                    session = MayaPreviewSession(_Mirror(mergeMode=-1, pivot="world", **options))
+                    session.begin(picked[::-1] if reverse else picked)
+                    for _ in range(2):
+                        session.run()
+                        made = cmds.ls(type="transform")
+                        self.assertFalse([n for n in cmds.ls("outer*", dag=True) if "_preview" in n])
+                        self.assertEqual(sum("spot" in n for n in made if "_preview" not in n), 1 if options else 2)
+                        session.rollback()
+                        self.assertEqual(self._state(), before)
+                        self.assertFalse(cmds.ls("_preview_preserve*"))
+
+
 class TestPreviewPrepareOperation(MayaTkTestCase):
     """``prepare_operation`` — the one-shot precondition hook.
 

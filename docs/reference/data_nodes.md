@@ -63,17 +63,20 @@ group is a grouped module's own, as a referenced module keeps its own
 `NS:data_export`, and the store never adopts, writes over or deletes either --
 a scene with only a module's makes its own at the root
 (`ptk.SceneStoreBase.is_scene_carrier`). `get_export_nodes()` returns every
-carrier so an export ships them all, and a reader binds the scene's own copy of
-a record first (`ptk.FbxMedia.reader_records`).
+carrier, one an import left under a number (`data_export1`) included, and a file
+states what all of them hold on one `data_export`, the scene's own entries first;
+a module's carrier itself is in no file (`ptk.FbxMedia.state_records`).
 
 ## What each record holds
 
-Generated from `ptk.SceneRecords.describe()` by
-`m3trik/scripts/sync_scene_records.py` -- edit the declaration, never these
-tables. *Version* `(bare)`: no envelope. *Kind*: `authored` records are
-republished at authoring time and by every export pipeline; `derived` ones are
-refreshed before every write, hand-offs included; a `transient` one exists for
-one write and is cleared after it. *Reads*: the records its producer reads.
+<!-- Generated from `ptk.SceneRecords.describe()` by
+`m3trik/scripts/sync_scene_records.py`: edit the declaration, never these
+tables. -->
+*Version* `(bare)`: no envelope. *Kind*: every write produces every record
+afresh; of an `authored` one, which its tool also publishes, what the scene has
+stored stands where nothing states otherwise
+([How records are written](#how-records-are-written)); a `transient` one exists
+for one write and is cleared after it. *Reads*: the records its producer reads.
 *Crosses*: what another scene's copy becomes beside this one's
 ([Crossing into another scene](#crossing-into-another-scene)). Every
 deliverable's fields, in the FBX and the GLB:
@@ -87,11 +90,11 @@ deliverable's fields, in the FBX and the GLB:
 | `materials` | 2 | derived, transient | Export | `lightmaps` | unity, glb | -- | every material as glTF 2.0 states it, literally: a glTF document of the file's materials, textures, images (by file name) and samplers -- metal and roughness packed into one image, KHR_texture_transform, KHR_materials_unlit and KHR_materials_emissive_strength |
 | `animation` | 3 | derived | Shots | -- | unity, glb, verifier, usd | v3 | shot definitions -- per shot its clip name, the name of the file's take for it, and what a clip cannot hold: its description and its metadata -- and the scene's frame rate (a scene that animates and declares no shot states the rate alone); the clip name is the join key to the imported animation clip |
 | `audio` | 3 | derived | Audio Clips | `animation` | unity, glb, usd | v3 | the scene's sounds cut into cues per clip: each the sound (the delivered audio file's name), when it starts and stops in seconds from the clip's start, and where in the sound it starts |
-| `lightmaps` | 4 | authored | Lightmap Baker | -- | unity, glb | v4 | per-object baked-lightmap records: map file name, scaleOffset, and the object's scene hierarchy (which tells apart objects that share a name); and the bake's reflection probe, when it captured one -- its HDR's file name, capture point and projection box -- with the bake's lights drawn in, the image without them, and copies of it for groups of receivers |
-| `shadows` | 4 | authored | Shadow Rig | -- | unity, glb | v4 | shadow planes: per plane its node name, the source and contact it follows, its horizon map, the projection model's constants and its fade's terms, and its projected silhouette (an extension) |
-| `lods` | 1 | derived | LODs | -- | unity | -- | LOD groups: per group its node name, its level nodes (LOD0, the most detailed, first) and each level's switch height, a fraction of the screen's height, the last the cull |
-| `articulation` | 2 | authored | Articulated Rig | -- | unity, glb | v2 | articulated rigs: per rig its joints (node name, parent joint, rest translate and rotation, the anchor frame its channels turn and slide in, rotate order, channels with limits and grab weights) and the parts a hand grabs, each with the joint it rides -- in meters |
-| `render_effects` | 3 | derived | Render Effects | `animation` | unity, glb, verifier, usd | v3 | each animated render effect's curve per take -- a node's 'visibility', 'opacity' and 'highlight', a material's 'emission' and tint -- and the settings they scale: a highlight's color stops 'highlight_color' and 'highlight_color_dim', a material's emission color, strength, tint and named states |
+| `lightmaps` | 5 | authored | Lightmap Baker | -- | unity, glb | v5 | per-object baked-lightmap records: map file name, scaleOffset, and the object's scene hierarchy; and the bake's reflection probe, when it captured one -- its HDR's file name, capture point and projection box -- with the bake's lights drawn in, the image without them, and copies of it for groups of receivers |
+| `shadows` | 5 | authored | Shadow Rig | -- | unity, glb | v5 | shadow planes: per plane its node name, the source and contact it follows, its horizon map, the projection model's constants and its fade's terms, and its projected silhouette (an extension) |
+| `lods` | 2 | derived | LODs | -- | unity | -- | LOD groups: per group its node name, its level nodes (LOD0, the most detailed, first) and each level's switch height, a fraction of the screen's height, the last the cull |
+| `articulation` | 3 | authored | Articulated Rig | -- | unity, glb | v3 | articulated rigs: per rig its joints (node name, parent joint, rest translate and rotation, the anchor frame its channels turn and slide in, rotate order, channels with limits and grab weights) and the parts a hand grabs, each with the joint it rides -- in meters |
+| `render_effects` | 4 | derived | Render Effects | `animation` | unity, glb, verifier, usd | v4 | each animated render effect's curve per take -- a node's 'visibility', 'opacity' and 'highlight', a material's 'emission' and tint -- and the settings they scale: a highlight's color stops 'highlight_color' and 'highlight_color_dim', a material's emission color, strength, tint and named states |
 | `rendering` | 1 | derived | Export | -- | glb, unity | v1 | the lighting the scene was approved under, by section: the reference viewer's recipe with the export's choices over it |
 | `handoff` | 4 | derived | Export | -- | glb | -- | the note: what the file is, the approved scene part by part, each record it holds by name and size, and what was left out |
 
@@ -112,6 +115,8 @@ deliverable's fields, in the FBX and the GLB:
 | `lightmap_writers` | 1 (bare) | Lightmap Baker | unites, hand-off | lightmap file name to the scene file that wrote it |
 | `lightmap_probe` | 1 | Lightmap Baker | keeps its own | the reflection probe the lightmap bake captured: file name, capture point, projection box and unit_scale |
 | `lightmap_bake_state` | 1 | Lightmap Baker | keeps its own | per object the state its lightmap was baked against (transform, bounds, geometry and UV fingerprints, material, atlas cell) and the lighting each bake saw (a BakeBaseline record) |
+| `saved_from` | 1 (bare) | Scene records | keeps its own | the scene files this one was saved from under another name, as long as a record names them as the writer of a file |
+| `held_records` | 1 (bare) | Scene conversion | keeps its own, hand-off | what another application's tools keep for this scene alone, by application and record key, each the text its own scene stored: read by nothing here, given back when the scene goes home |
 <!-- scene-records:end -->
 
 ## What an export carries
@@ -121,15 +126,18 @@ deliverable's fields, in the FBX and the GLB:
 | In the file | What |
 |---|---|
 | the `data_export` node | each non-empty deliverable record as a string user property (its JSON). `handoff` is stamped last, from what the node then holds, so it describes the rest; `materials` exists for that write alone |
+| each object a record points at | its id in this file (`data_export_id`, a string user property), which the record's entry holds beside the name (`ptk.RecordSpec.pointers`). New with every write and never in the scene; `data_export` holds the stamp they share. In a GLB it is a node's `extras`, in a USD the prim's `userProperties:` |
 | each keyed render effect | a curve per take in the `render_effects` record (`ptk.SceneRecords.TRANSPORT`): a node's visibility, opacity and highlight, a material's emission and tint. Nothing is staged in the scene for it; a keyed visibility also rides as FBX's own `Visibility` curve |
 | every take an importer would drop | a constant `Lcl Translation` curve on `data_export`, at its rest, over the take's window (`ptk.FbxMedia.hold_takes`): an importer makes no clip of a take that keys no transform, so a shot that only fades, glows or plays a sound would reach an engine as nothing |
 | embedded media | every file a record names: material maps, lightmaps, the reflection probe and its highlight copies, shadow maps, each audio cue's sound file |
 
 Never carried: `data_internal` (a `network` node never serializes into an
-FBX). The Scene Exporter and hand-offs narrow the `export_scoped` records
-(`materials`, `lightmaps`, `shadows`) to the nodes the write carries; the
-scene keeps its whole copy. A hand-off from a scene whose carrier holds nothing
-writes its records for that write alone: the scene is left with no carrier.
+FBX, and a transform an import left under that name leaves the written file:
+`ptk.FbxMedia.drop_private`). The Scene Exporter and hand-offs narrow the `export_scoped` records
+(`materials`, `lightmaps`, `shadows`) to the nodes the write carries. The records
+are composed for the file and put in it (`ptk.FbxMedia.state_records`, on the one
+`data_export` it has or is given): no write creates, changes or removes a carrier
+of the scene, so a run stopped at any point leaves the scene as it was.
 
 **The finishing passes.** The Scene Exporter and the Unity bridge run
 `FbxUtils.finish_deliverable` (`ptk.MeshConvert.finish_fbx_deliverable`) on
@@ -155,7 +163,7 @@ glTF's own terms; the converter's notes leave (`MeshConvert.strip_fbx_records`)
 | `materials` | the glTF materials themselves |
 | `lightmaps` | `data_export.lightmaps`, the record itself, verbatim (its probe drawn with the bake's lights, as the FBX's), and each file it names -- each map, the probe, its highlight copies -- as the bufferView named by that file (`SceneRecords.GLB_MEDIA`); no material slot carries a map |
 | `shadows` | `data_export.shadows`, the record itself, verbatim, and each file it names -- each plane's horizon map, its silhouette, the silhouette atlas -- as the bufferView named by that file (`SceneRecords.GLB_MEDIA`); nothing bound by index |
-| `articulation` | `data_export.articulation`, the record itself, verbatim: each joint and part by name |
+| `articulation` | `data_export.articulation`, the record itself, verbatim: each joint and part by the id its node carries |
 | `render_effects` | `data_export.render_effects`, the record itself, and per clip from its curves: a STEP `scale` for presence (visibility, and opacity at 0), `KHR_animation_pointer` for opacity, highlight and a material's emission |
 | `rendering` | `data_export.rendering`, the record itself, restated as the GLB's records use it (a lightmapped setting only where it holds lightmaps) |
 | `handoff` | `asset.extras.handoff`, the note at the head of the file, in the GLB's addresses |
@@ -176,54 +184,100 @@ export -- the hierarchy it checks the next one against and a `data_export`
 snapshot -- in a per-user store (`ptk.SceneDataSidecarBase`): the exporter's
 history, never part of the deliverable.
 
-### Getting the carrier into the export set
+### Getting the records into a file
 
-Only an **export-all** picks it up by itself (`Visible` collects geometry;
-`Selected` ships the user's picks):
+A write composes the records and states them on a data node the file is given; the
+scene's own is only read. Which files state them:
 
 1. **Scene Exporter** (recommended; the Unity bridge runs it) -- the default-on
-   *Export Scene Data Node* task publishes the records and adds every carrier,
-   in every export mode.
+   *Export Scene Data Node* task publishes the records, in every export mode. A
+   run whose records cannot be published stops, says why, and writes no file, as a
+   hand-off does.
    Turned off, the finished file lets go of every carrier and of the files only
    a record names, and its note says so; what the records state in the format's
    own terms stays.
 2. **A hand-off whose consumer reads the records** -- `MayaExportMixin`'s
-   `include_data_export`: on for `WebXrPreview`, off by default. The carrier joins the set (never the strip-materials duplicate)
-   and is never *created* just to ship.
-3. **File ▸ Export Selection** -- select `data_export` yourself.
+   `include_data_export`: on for `WebXrPreview`, off by default; a send that holds
+   the data node states them too. A send with animation is written at the first
+   frame, as the Scene Exporter's file is, so the two state the same shadows; one
+   without is written at the current frame.
+3. **File ▸ Export All**, and an **Export Selection** that has `data_export` in it.
+   One without it states no record, and a warning names the tools whose records the
+   file lacks.
 
 ## How records are written
 
-**A producer returns, the snapshot commits once.** Each `PRODUCERS` row names
-a classmethod that reads the scene and returns the record -- or `None`, which
-CLEARS it (deleting the last shot must not leave its takes riding into the
-next export): `animation` `ShotStore.produce_export_records`, `audio`
+**A producer returns; a file is composed, a tool's publish is stored.** Each
+`PRODUCERS` row names a classmethod that reads the scene and returns the record --
+or `None`, and then a file states none (deleting the last shot must not leave its
+takes riding into the next export): `animation` `ShotStore.produce_export_records`, `audio`
 `AudioClips`, `render_effects` `RenderEffects`, `shadows` `ShadowRig`,
 `articulation` `ArticulatedRig`, `lightmaps` `LightmapRecords`, `lods`
 `LodUtils`, `materials` `MaterialRecords` (each
 `export_record(ctx)`). `ptk.ExportSnapshot.assemble` orders them by `after`
 and hands each the `ptk.ExportContext` -- the exporter's decisions as inputs
 (`rendering`, `scope`), and, through
-`ctx.record(spec, DataNodes)`, what the producers before it returned. `commit`
-writes every record in one pass, then stamps `handoff`. Publishing twice with
-one context produces the same records.
+`ctx.record(spec, DataNodes)`, what the producers before it returned. A write
+composes its records from them (`compose`), `handoff` last, and stores nothing; a
+tool's own publish stores its record, and `handoff` again (`commit`).
+
+**What is stored stands.** Every write runs every producer, whichever tool
+writes. A delivery opened again holds its records and none of the marks its
+tools left in the scene it came from, so an entry of `lightmaps`, `shadows` or
+`articulation` that no producer states ships as stored while its node is
+still the scene's: this scene's own first, then what a module's data node states
+(a reference's `NS:data_export`, one an import left), each object once. A shadow
+plane without its rig is stated as it was delivered, with its dials and its images
+as they are now. An entry ships no more when:
+
+- its tool takes it back (a revert, a rig removed: `publish_authored(...,
+  taken_back={spec: nodes})`), which removes it from the scene;
+- its node is deleted, or another node takes its name. The entry stays in the
+  scene, so an undo that brings the node back brings its record; the tool's next
+  publish drops it, in that publish's own undo step;
+- the write leaves it out: an excluded record, one a producer refuses for that
+  write (`ctx.withhold`), or one of a version that says something else (a scene's
+  is read from `RecordSpec.stored` on; a file's in its own version alone).
+
+A renamed node keeps its entry, which ships under the new name. The store knows
+the nodes a record names by UUID from when it was stored, the scene opened or a
+file was imported, and a save writes that into the records (an entry named as its
+node is now; one whose node is gone marked `gone`, so a node made later under the
+name is not taken for it). An entry an imported module keeps on its own data node
+moves to the scene's own record when its node was renamed. A save drops nothing,
+and opening a scene edits nothing. A scene saved in a session without mayatk has no
+such note: opened again, an entry joins the node of its name, as in a scene that was
+never opened here.
+
+So a lightmap marker deleted by hand keeps its lightmap until the baker reverts
+it.
 
 | Path | Call | Refreshes |
 |---|---|---|
 | Scene Exporter | the *Export Scene Data Node* task: `FbxUtils.publish(ctx)` with the run's decisions, the row on or off (a headless run that names no such task publishes once before the write) | every record |
-| Any FBX export | the `kBeforeExport` hook; authoring a shot, an audio track or an articulated rig, and the shadow preview, opt in (`FbxUtils.enable_export_producer`; `ShotStore` / `AudioClips.disable_auto_export()` opts out) | the opted-in records -- it never adds the carrier to the set |
-| Hand-off bridge | `FbxUtils.export_prepared(export_context(mode=HANDOFF, scope=...), stagers=...)` | the `derived` records only -- a bridge is not the authority on an authored one |
+| Any FBX export | the export hook, there for each Export Scene, and for every other write once a tool that publishes is in use: authoring a shot, an audio track or an articulated rig, and the shadow preview, opt in (`FbxUtils.enable_export_producer`; `ShotStore` / `AudioClips.disable_auto_export()` opts out) | every record, for an FBX that holds the data node; a scene file or another format is written as the scene stands |
+| Hand-off bridge | `FbxUtils.export_prepared(export_context(scope=...), stagers=...)` | every record |
 | Authoring time | `FbxUtils.publish_authored({spec: payload})` from the tool | the tool's own records |
 
 **Stagers** change the scene for a write and undo it after; they produce no
-record. `FbxUtils.STAGERS` holds one-way migrations alone (an old shadow
-plane's keyed fade, `lightmap_folder_hints`). Session stagers join through
-`register_export_stager(name, prepare, finish)` -- the shadow preview stands
-down for the write. The Scene Exporter stages from its publishing task
-(`FbxUtils.stage()`, its finish a deferred restore) so its checks see what the
-write will; the write's bracket stages again and finishes after -- so every
-`prepare` and `finish` is idempotent, and every phase keeps the selection.
-Outside a bracket, `publish` runs the session stagers' `prepare` alone.
+record. `FbxUtils.STAGERS` holds the known ones. A shadow preview
+(`shadow_preview`) stands down for every write, whatever stagers a call names
+(`FbxUtils.DISPLAY_STAGERS`), File > Export included once the tools' UI has
+started: which planes wear one is read off the scene, so one saved with a
+preview on ships its own material. One row has nothing to put back: an old
+marker's folder (`lightmap_folder_hints`) moves to the scene's private record
+once, a referenced file's marker left as it is. No stager touches an old shadow
+rig: the keys of its fade ship as they are, beside the `shadows` record an
+engine reads instead. A tool adds its own stager for the session with
+`register_export_stager(name, prepare, finish)`. The Scene Exporter stages the
+display and session stagers before it reads the scene and the others from its
+publishing task (`FbxUtils.stage`, each finish a deferred restore), so its
+export set, its checks and its tasks see what the write will; the write's
+bracket stages again and finishes after -- so every `prepare` and `finish` is
+idempotent, and every phase keeps the selection. A stager notes a thing before
+it changes it: a finish a cancel stopped runs once more, for the rest.
+A `publish` with no write around it (an imported module's records merged)
+prepares the display and session stagers and finishes those it prepared.
 
 **Old keys migrate once.** A renamed record names its earlier keys
 (`RecordSpec.renamed_from`), and retired deliverables are listed in
@@ -233,14 +287,17 @@ other in every commit and when a scene opens (`kAfterOpen`: installed by
 No reader reads an old key.
 
 **Paths and writer stamps.** A `paths` record (`audio_file_map`,
-`lightmap_dirs`, `lightmap_writers`, the baseline's `scene`) spells each path
+`lightmap_dirs`, `lightmap_writers`, the Shadow Rig's `shadow_writers`, Texture
+Combine's `texture_combine_writers`, the baseline's `scene`) spells each path
 relative to the scene file's project (`DataNodes.project_root()`; absolute
 only on another drive or while unsaved), re-spelled by every route that moves
 it (a save elsewhere or a copy: `install_path_rebase`; a hand-off; a module
 merge). A Save As copy carries every record verbatim, so a record that must
 tell the copy from its source stamps its writer (`RecordSpec.stamps`,
 `DataNodes.writer_stamp()`) and asks `DataNodes.written_here(stamp)`; a first
-save stamps every `""` with the file it writes.
+save stamps every `""` with the file it writes. A writer that is gone reads as
+the scene renamed, except one a Save As left behind: the save notes that file in
+`saved_from`, so archiving the old version gives the new one none of its files.
 
 **Files written since the last save.** The same save hook, after the
 re-spelling, commits `ptk.PendingFiles`: a tool that writes files the saved
@@ -249,7 +306,10 @@ writes them to a session folder, and the save of the open scene moves the ones
 it still reads home -- a Save As whose source is still on disk without
 writing over a file the source reads. An autosave or a `.ma` export is a copy
 and commits nothing; an open or a new scene (`kAfterOpen` / `kAfterNew`) drops
-them.
+them. A tool whose scene must read one path through every undo (the Shadow Rig)
+writes a new file straight to its home and notes it (`PendingFiles.add_new`): until
+a save, an autosave, an export or a hand-off may name it, a redraw writes over it. It
+stays there when the scene is closed unsaved.
 
 ## Crossing into another scene
 
@@ -260,13 +320,16 @@ beside this scene's (`RecordSpec.merge`, `portable`) -- one engine,
 | Route | Entry point | What happens |
 |---|---|---|
 | A referenced module is imported | Reference Manager *Unlink and Import* (`ReferenceManager.import_references(scene_data=...)`) | The module's carriers merge into this scene's (`DataNodes.merge_carriers`) or go (`discard_carriers`). The panel asks only when a merge would keep something (`merge_plan(...).is_empty`): **Yes** merges, **No** drops, **Cancel** leaves the reference linked. Names are respelled to where the import put each node. |
+| A file is imported | Maya's own *File > Import*, `FbxUtils.import_scene` | The file's carrier stands beside this scene's under a number (`data_export1`), with the entries of the objects it brought; a write reads both. The FBX importer's default mode merges by name, so this scene's data nodes bear another name while the file comes in (`install_path_rebase`). `FBXImport` typed in MEL announces no import: there the file's records replace this scene's. |
+| A `.blend` is brought in | the Blender bridge's scene import (`BlenderSceneImport`) | Into an empty scene its carriers are the scene's own. Into a filled one the entries of `data_export` join this scene's by the names their objects landed under (`merge_carriers`), and the private records land through the hand-off's rules, below. |
 | A DCC hand-off | the Blender bridge's *Include Scene Data* (`INCLUDE_SCENE_DATA`) | Every `portable` record rides the sidecar -- the shot store under `shots`, the rest under `records` (`DataNodes.transfer_sections`) -- and lands through the same rules (`receive_sections`). |
 
 The rules, by *Crosses*:
 
-- **re-derived** (every deliverable): the merged scene publishes it afresh
-  (`FbxUtils.publish(only=...)`) -- the other copy spells names as its own
-  scene did. A transient record is not produced outside a write.
+- **re-derived** (every deliverable): the next write states it afresh from the
+  merged scene. Of `lightmaps`, `shadows` and `articulation`, the entries whose
+  objects this scene's own copy says nothing of join it, respelled; a carrier left
+  in place keeps its own, and a write reads both.
 - **keeps its own**: it describes its own scene; the other copy is dropped.
 - **unites**: entries combine by identity, this scene's winning a collision; a
   LIFO stack keeps this scene's newest on top.
@@ -321,12 +384,12 @@ deleted). The carrier's non-record attributes -- an audio track's keyed enum
 |---|---|
 | `ptk.SceneRecords.<RECORD>` | the declaration (`key`, `scope`, `version`, `kind`); `load`, `save`, `make`, `is_present`, `clear` |
 | `FbxUtils.publish_authored` | commit records in hand (authoring time), `handoff` restamped; no stager runs |
-| `FbxUtils.publish` | assemble every producer's record and commit once; returns the `ptk.ExportSnapshot` |
+| `FbxUtils.publish` | run every producer once and compose the records for the file a write makes, the scene only read (an authoring context stores them instead); returns the `ptk.ExportSnapshot` |
 | `FbxUtils.export_context` | a context with this scene's provenance; decisions `rendering`, `scope` |
 | `FbxUtils.export_prepared`, `stage` | the bracket: stage, publish, finish after the block; `stage` alone runs every `prepare` now |
 | `FbxUtils.enable_export_producer`, `register_export_stager` | the session opt-ins |
 | `FbxUtils.finish_deliverable` | the finishing passes on a written FBX |
-| `DataNodes.read`, `write`, `remove`, `values`, `discard_if_empty` | the store contract (`ptk.SceneStoreBase`), per scope; an empty text clears and never creates |
+| `DataNodes.read`, `write`, `remove`, `values` | the store contract (`ptk.SceneStoreBase`), per scope; an empty text clears and never creates |
 | `DataNodes.dump`, `format_dump`, `dump_export_nodes` | what the two carriers hold, by carrier; every deliverable carrier, by node |
 | `DataNodes.ensure_internal`, `ensure_export` | get or create each node (idempotent, healing) |
 | `DataNodes.get_internal_node`, `get_export_node`, `get_export_nodes` | resolve a carrier (`create=False`: never create); the plural is for shipping |

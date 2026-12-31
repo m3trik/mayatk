@@ -12,10 +12,12 @@ selection/viewport driven — these tests cover the testable surface:
     - Headless-safe macros: m_group, m_combine, m_*_selection (selection masks)
 """
 
+import os
 import unittest
 from unittest.mock import patch
 
 import maya.cmds as cmds
+import mayatk as mtk
 
 from mayatk.edit_utils.macros import (
     Macros,
@@ -749,6 +751,35 @@ class TestCycleBackground(MayaTkTestCase):
         self._show_gradient(*self.BLUE)
         self.assertEqual(Macros.m_cycle_background(), "Gray Gradient")
 
+    @skipIfBatch()
+    def test_no_step_turns_the_uv_editor_white(self):
+        # Maya's UV Editor fills its canvas with the solid color, gradient on or off
+        # (measured by pixels, 2025), so that color is what must never be white.
+        self._show_gradient(*self.BLUE)
+        for _ in DisplayMacros.BACKGROUND_CYCLE:
+            label = Macros.m_cycle_background()
+            solid = cmds.displayRGBColor("background", query=True)[:3]
+            self.assertLess(max(solid), 0.75, f"the UV Editor at {label}")
+            if label == "White":
+                self.assertTrue(cmds.displayPref(query=True, displayGradient=True))
+                self.assertEqual(self._shown_gradient(), ((1.0,) * 3, (1.0,) * 3))
+
+    @skipIfBatch()
+    def test_a_white_left_under_the_gradient_is_cleared(self):
+        # The solid color outlives the step that wrote it: a session saved with white
+        # under the gradient opens with a white UV Editor.
+        cmds.displayRGBColor("background", 1.0, 1.0, 1.0)
+        self._show_gradient(*self.BLUE)
+        self.assertEqual(Macros.m_cycle_background(), "Gray Gradient")
+        self.assertLess(max(cmds.displayRGBColor("background", query=True)[:3]), 0.75)
+
+    @skipIfBatch()
+    def test_a_solid_white_is_the_white_step(self):
+        # White set by hand is a solid color; the cycle's own is a gradient of one color.
+        cmds.displayPref(displayGradient=False)
+        cmds.displayRGBColor("background", 1.0, 1.0, 1.0)
+        self.assertEqual(Macros.m_cycle_background(), "Gradient")
+
     def test_batch_mode_is_a_no_op(self):
         # Under mayapy the display commands answer None rather than raising.
         if not cmds.about(batch=True):
@@ -949,6 +980,11 @@ class TestListAvailableMacros(QuickTestCase):
         self.assertTrue(macros["m_wireframe"])  # non-empty annotation
         self.assertNotIn("\n", macros["m_wireframe"])
 
+    def test_every_description_is_a_whole_sentence(self):
+        """The editor and Maya's command show that line alone: no sentence runs past it."""
+        macros = Macros.list_available_macros()
+        self.assertEqual([n for n, doc in macros.items() if not doc.endswith(".")], [])
+
 
 class TestMacroPresentation(QuickTestCase):
     """Human-readable labels + docstring-sourced help for the UI."""
@@ -1091,6 +1127,87 @@ class TestPresetRoundTrip(_TempPresetRoot, QuickTestCase):
         self.assertEqual(Macros.load_preset("unittest_set"), bindings)
         self.assertTrue(Macros.delete_preset("unittest_set"))
         self.assertNotIn("unittest_set", Macros.list_presets())
+
+    def test_a_preset_the_released_version_saved(self):
+        """The files on users' disks: mayatk 0.41's, byte for byte, in its place. It
+        loads, it is the active one, and the same bindings are written the same way."""
+        from pathlib import Path
+
+        saved = (
+            '{\n    "_meta": {\n        "version": 1\n    },\n'
+            '    "m_frame": {\n        "key": "ctl+f",\n        "cat": "Display"\n    },\n'
+            '    "m_group": {\n        "key": "",\n        "cat": "Mine"\n    }\n}'
+        )
+        folder = Path(os.environ["UITK_PRESETS_ROOT"]) / "mayatk" / "macro_manager"
+        folder.mkdir(parents=True)
+        (folder / "Mine.json").write_text(saved, encoding="utf-8")
+        (folder / ".active").write_text('{"name": "Mine"}', encoding="utf-8")
+        bindings = {
+            "m_frame": {"key": "ctl+f", "cat": "Display"},
+            "m_group": {"key": "", "cat": "Mine"},
+        }
+        self.assertEqual(Macros.list_presets(), ["Mine", "default"])
+        self.assertEqual(Macros.get_active_preset(), "Mine")
+        self.assertEqual(Macros.load_preset("Mine"), bindings)
+        path = Path(Macros.save_preset("Again", bindings))
+        self.assertEqual(path.parent, folder)
+        self.assertEqual(path.read_text(encoding="utf-8"), saved)
+
+
+class TestMayaMacroHost(QuickTestCase):
+    """What the shared manager asks of Maya."""
+
+    def _holds(self, bound, exists=True):
+        from unittest import mock
+        from mayatk.edit_utils.macros import _macros as macros
+
+        with (
+            mock.patch.object(macros.cmds, "hotkey", return_value=bound, create=True),
+            mock.patch.object(
+                macros.cmds, "runTimeCommand", return_value=exists, create=True
+            ),
+        ):
+            return Macros.HOST.holds("m_grid", "ctl+g")
+
+    def test_it_meets_the_shared_protocol(self):
+        from uitk.managers.macro_manager import MacroHost
+
+        self.assertIsInstance(Macros.HOST, MacroHost)
+
+    def test_a_key_counts_only_with_its_command(self):
+        self.assertTrue(self._holds("m_gridCommand"))
+        self.assertFalse(self._holds("m_frameCommand"))
+        self.assertFalse(self._holds(None))
+        self.assertFalse(self._holds("m_gridCommand", exists=False))
+
+    def test_a_named_key_keeps_its_case(self):
+        """Maya's ``Up`` is no ``up``; a letter is one key in either case."""
+        self.assertEqual(
+            Macros.find_conflicts({"a": {"key": "Up"}, "b": {"key": "up"}}), {}
+        )
+        self.assertEqual(
+            Macros.find_conflicts({"a": {"key": "F"}, "b": {"key": "f"}}),
+            {"f": ["a", "b"]},
+        )
+
+    def test_the_collision_check_passes_over_the_macros(self):
+        """The editor lists a macro's own conflicts itself."""
+        from unittest import mock
+        from mayatk.ui_utils.hotkey_collisions import HotkeyCollisions
+        from uitk.widgets.editors.shortcut_editor import MacroEditorHost
+
+        window = object()
+        with mock.patch.object(HotkeyCollisions, "maya_collision_checker") as check:
+            self.assertIsInstance(Macros.HOST, MacroEditorHost)
+            options = Macros.HOST.editor_options(Macros, window)
+            options["collision_checker"]("Ctrl+G", "application", "Display", "m_grid")
+        self.assertIs(options["parent"], window)
+        self.assertEqual(
+            check.call_args.args, ("Ctrl+G", "application", "Display", "m_grid")
+        )
+        ignore = check.call_args.kwargs["ignore"]
+        self.assertTrue(ignore("m_frame"))
+        self.assertFalse(ignore("PolyExtrude"))
 
 
 class TestApplyBindings(_NoPrefsFlush, _TempPresetRoot, MayaTkTestCase):
@@ -1281,8 +1398,8 @@ class TestApplyBindingsResilience(QuickTestCase):
         with (
             mock.patch.object(Macros, "get_current_bindings", return_value=live),
             mock.patch.object(
-                Macros,
-                "_key_bound_to",
+                Macros.HOST,
+                "holds",
                 return_value=False,  # targets not yet live
             ),
             mock.patch.object(Macros, "set_macro", side_effect=fake_set_macro),
@@ -1320,9 +1437,10 @@ class TestApplyBindingsIdempotent(QuickTestCase):
         with (
             mock.patch.object(Macros, "get_current_bindings", return_value=live),
             mock.patch.object(
-                Macros,
-                "_key_bound_to",
-                return_value=True,  # target chord already live
+                macros.cmds,
+                "hotkey",
+                return_value="m_wireframeCommand",  # target chord already live
+                create=True,
             ),
             mock.patch.object(
                 # A converged macro has its runTimeCommand too — the no-op check
@@ -1361,10 +1479,11 @@ class TestApplyBindingsIdempotent(QuickTestCase):
         with (
             mock.patch.object(Macros, "get_current_bindings", return_value=live),
             mock.patch.object(
-                Macros,
-                "_key_bound_to",
-                return_value=True,  # ...but sht+q IS bound
-            ) as kb,
+                macros.cmds,
+                "hotkey",
+                return_value="m_object_selectionCommand",  # ...but sht+q IS bound
+                create=True,
+            ) as hotkey,
             mock.patch.object(
                 # Converged state includes the runTimeCommand (see the sibling test).
                 macros.cmds,
@@ -1379,7 +1498,9 @@ class TestApplyBindingsIdempotent(QuickTestCase):
             Macros.apply_bindings(
                 {"m_object_selection": {"key": "sht+q", "cat": "Edit"}}
             )
-        kb.assert_called_once_with("m_object_selection", "sht+q")
+        hotkey.assert_called_once_with(
+            "q", query=True, name=True, ctl=False, alt=False, sht=True
+        )
         set_macro.assert_not_called()
         clear.assert_not_called()
         save.assert_not_called()  # target already live -> no flush
@@ -1392,8 +1513,8 @@ class TestApplyBindingsIdempotent(QuickTestCase):
         with (
             mock.patch.object(Macros, "get_current_bindings", return_value=live),
             mock.patch.object(
-                Macros,
-                "_key_bound_to",
+                Macros.HOST,
+                "holds",
                 return_value=False,  # target F2 not yet live
             ),
             mock.patch.object(Macros, "set_macro") as set_macro,
@@ -1417,7 +1538,7 @@ class TestApplyBindingsIdempotent(QuickTestCase):
         live = {"m_wireframe": {"key": "", "cat": "Display"}}
         with (
             mock.patch.object(Macros, "get_current_bindings", return_value=live),
-            mock.patch.object(Macros, "_key_bound_to", return_value=False),
+            mock.patch.object(Macros.HOST, "holds", return_value=False),
             mock.patch.object(Macros, "set_macro") as set_macro,
             mock.patch.object(Macros, "clear_hotkey") as clear,
             mock.patch.object(macros.cmds, "savePrefs", create=True),
@@ -1440,8 +1561,8 @@ class TestApplyBindingsIdempotent(QuickTestCase):
         with (
             mock.patch.object(Macros, "get_current_bindings", return_value=live),
             mock.patch.object(
-                Macros,
-                "_key_bound_to",
+                Macros.HOST,
+                "holds",
                 return_value=False,  # neither target live yet
             ),
             mock.patch.object(Macros, "set_macro") as set_macro,
@@ -1456,6 +1577,75 @@ class TestApplyBindingsIdempotent(QuickTestCase):
             )
         clear.assert_not_called()  # both stale chords are targets -> no clear
         self.assertEqual(set_macro.call_count, 2)
+
+
+class TestInvertSelection(MayaTkTestCase):
+    """Select inverse: every other mesh, or component of the selected meshes; while
+    the viewport is isolated, only what it shows. Added: 2026-12-22"""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("a_geo", "b_geo", "c_geo", "d_geo"):
+            cmds.polyCube(name=name)
+        cmds.group("d_geo", name="d_grp")
+
+    def _isolate(self, *nodes):
+        panel = mtk.UiUtils.get_model_panel()
+        self.addCleanup(cmds.isolateSelect, panel, state=0)
+        cmds.select(*nodes)
+        cmds.isolateSelect(panel, state=1)
+        cmds.isolateSelect(panel, addSelected=1)
+        return panel
+
+    def _inverted(self, *nodes, macro=Macros.m_invert_selection):
+        cmds.select(*nodes)
+        macro()
+        return sorted(cmds.ls(selection=True, flatten=True))
+
+    def test_not_isolated_it_takes_every_other_mesh(self):
+        cmds.hide("c_geo")
+        self.assertEqual(self._inverted("a_geo"), ["b_geo", "c_geo", "d_geo"])
+
+    @skipIfBatch()
+    def test_isolated_it_takes_only_what_the_viewport_shows(self):
+        """The request: it reached the meshes isolation leaves out."""
+        panel = self._isolate("a_geo", "b_geo", "c_geo", "d_grp")
+        cmds.hide("c_geo")
+        self.assertEqual(self._inverted("a_geo"), ["b_geo", "d_geo"], "a group's too")
+        self.assertEqual(self._inverted("a_geo", "b_geo", "d_geo"), [], "nothing left")
+        cmds.isolateSelect(panel, state=0)
+        self.assertEqual(self._inverted("a_geo"), ["b_geo", "c_geo", "d_geo"])
+
+    @skipIfBatch()
+    def test_isolated_faces_bound_the_components(self):
+        self._isolate("a_geo.f[0:2]")
+        self.assertEqual(self._inverted("a_geo.f[0]"), ["a_geo.f[1]", "a_geo.f[2]"])
+        shown = cmds.ls(
+            cmds.polyListComponentConversion("a_geo.f[0:2]", fromFace=True, toVertex=True),
+            flatten=True,
+        )
+        self.assertEqual(
+            self._inverted("a_geo.vtx[0]"), sorted(set(shown) - {"a_geo.vtx[0]"})
+        )
+        self.assertEqual(self._inverted("a_geo"), [], "the one mesh in view")
+
+    @skipIfBatch()
+    def test_a_whole_mesh_in_an_isolated_view_keeps_all_its_components(self):
+        self._isolate("a_geo", "b_geo.f[0]")
+        self.assertEqual(
+            self._inverted("a_geo.f[0]", "b_geo.f[1]"),
+            [*(f"a_geo.f[{i}]" for i in range(1, 6)), "b_geo.f[0]"],
+        )
+
+    @skipIfBatch()
+    def test_the_component_macro_keeps_to_it_too(self):
+        self._isolate("a_geo.f[0:2]")
+        cmds.selectMode(component=True)
+        self.addCleanup(cmds.selectMode, object=True)
+        cmds.selectType(allComponents=False)
+        cmds.selectType(facet=True)
+        got = self._inverted("a_geo.f[0]", macro=Macros.m_invert_component_selection)
+        self.assertEqual(got, ["a_geo.f[1]", "a_geo.f[2]"])
 
 
 class TestApplySavedMacros(_NoPrefsFlush, _TempPresetRoot, MayaTkTestCase):
@@ -1510,11 +1700,12 @@ class TestApplySavedMacros(_NoPrefsFlush, _TempPresetRoot, MayaTkTestCase):
         state with the binding but no command was skipped forever.)"""
         name, key = "m_wireframe", "3"
         Macros.set_macro(name, key=key, cat="Display")
-        if not Macros._key_bound_to(name, key):
+        if not Macros.HOST.holds(name, key):
             self.skipTest("live hotkey registry unavailable (headless)")
         cmds.runTimeCommand(name, edit=True, delete=True)  # chord survives
-        self.assertTrue(
-            Macros._key_bound_to(name, key),
+        self.assertEqual(
+            cmds.hotkey(key, query=True, name=True),
+            f"{name}Command",
             "precondition: the chord must survive the command's deletion",
         )
         Macros.apply_bindings({name: {"key": key, "cat": "Display"}})

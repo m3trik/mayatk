@@ -12,8 +12,10 @@ Tests for RigUtils class functionality including:
 - Skin cluster operations
 """
 
-import math
 import unittest
+import pythontk as ptk
+from mayatk.anim_utils._anim_utils import AnimUtils
+from mayatk.core_utils.components import Components
 from mayatk.node_utils.attributes._attributes import Attributes
 import maya.cmds as cmds
 
@@ -31,31 +33,7 @@ except ImportError:
     from mayatk.rig_utils.telescope_rig import TelescopeRig
     from mayatk.xform_utils._xform_utils import XformUtils
 
-from base_test import MayaTkTestCase
-
-
-def _face_vertex_normals(mesh):
-    """``{(face, vertex): (world normal, locked)}`` for *mesh*'s shape."""
-    import maya.api.OpenMaya as om
-
-    shape = cmds.listRelatives(mesh, shapes=True, fullPath=True, noIntermediate=True)[0]
-    sel = om.MSelectionList()
-    sel.add(shape)
-    fn = om.MFnMesh(sel.getDagPath(0))
-    out = {}
-    for f in range(fn.numPolygons):
-        for v, nid in zip(fn.getPolygonVertices(f), fn.getFaceNormalIds(f)):
-            n = om.MVector(fn.getFaceVertexNormal(f, v, om.MSpace.kWorld)).normal()
-            out[(f, v)] = (n, fn.isNormalLocked(nid))
-    return out
-
-
-def _max_angle(before, after):
-    """The largest angle (degrees) between matching face-vertex normals."""
-    return max(
-        math.degrees(math.acos(max(-1.0, min(1.0, before[k][0] * after[k][0]))))
-        for k in before
-    )
+from base_test import MayaTkTestCase, skipIfBatch
 
 
 class TestRigUtils(MayaTkTestCase):
@@ -279,13 +257,14 @@ class TestRigUtils(MayaTkTestCase):
         holder = cmds.group(empty=True, name="holder")
         cmds.xform(holder, translation=(1, 0, 0), rotation=(10, 20, 0), scale=(1.5, 1, 1.5))
         mesh = cmds.parent(mesh, holder)[0]
-        before = _face_vertex_normals(mesh)
+        before = Components.get_surface_check(mesh)
 
         RigUtils.create_locator_at_object(mesh)
 
-        after = _face_vertex_normals("imported_GEO")
-        self.assertTrue(all(locked for _, locked in after.values()), "normals unlocked")
-        self.assertLess(_max_angle(before, after), 0.01)
+        locked = cmds.polyNormalPerVertex("imported_GEO.vtx[*]", query=True, freezeNormal=True)
+        self.assertTrue(all(locked), "normals unlocked")
+        report = Components.compare_surface("imported_GEO", before, ptk.SurfaceLimits(normals=0.01))
+        self.assertEqual((report.matched, report.issues), ("number", []))
 
     def test_create_locator_at_group_leaves_contents_normals_unlocked(self):
         """Regression: the LOC freeze ran ``-normal 1`` over a group's contents and
@@ -295,16 +274,13 @@ class TestRigUtils(MayaTkTestCase):
         cmds.polySoftEdge(cyl, angle=50, ch=False)
         cmds.xform(cyl, translation=(3, 1, -2), rotation=(30, 45, 10), scale=(1, 2, 0.5))
         grp = cmds.group(cyl, name="assembly")
-        before = _face_vertex_normals(cyl)
-        self.assertFalse(any(locked for _, locked in before.values()))
+        self.assertFalse(any(cmds.polyNormalPerVertex(f"{cyl}.vtx[*]", query=True, freezeNormal=True)))
 
         RigUtils.create_locator_at_object(grp)
 
-        after = _face_vertex_normals(cmds.ls("part*", type="transform", long=True)[0])
-        self.assertFalse(
-            any(locked for _, locked in after.values()),
-            f"{sum(locked for _, locked in after.values())} normals locked",
-        )
+        part = cmds.ls("part*", type="transform", long=True)[0]
+        locked = cmds.polyNormalPerVertex(f"{part}.vtx[*]", query=True, freezeNormal=True)
+        self.assertFalse(any(locked), f"{sum(locked)} normals locked")
 
     def test_create_locator_at_group_preserves_position(self):
         """Verify locator is placed at the group's content center, not scene root.
@@ -338,6 +314,138 @@ class TestRigUtils(MayaTkTestCase):
             places=1,
             msg=f"Locator X should be ~10 (children center), got {loc_pos[0]}",
         )
+
+    def _world_pivot(self, node):
+        return cmds.xform(node, query=True, worldSpace=True, rotatePivot=True)
+
+    def assertRigStandsAt(self, target, point, places=4):
+        """Rig *target*: its locator stands at the world *point*, the pivot of
+        what it carries stays where it was, and no geometry moves."""
+        uuid = cmds.ls(target, uuid=True)[0]
+        pivot = self._world_pivot(target)
+        box = cmds.exactWorldBoundingBox(target)
+
+        loc = RigUtils.create_locator_at_object(target)[0]
+
+        node = cmds.ls(uuid, long=True)[0]
+        at = cmds.xform(loc, query=True, worldSpace=True, translation=True)
+        for what, got, want in (
+            ("locator", at, point),
+            ("pivot", self._world_pivot(node), pivot),
+            ("contents", cmds.exactWorldBoundingBox(node), box),
+        ):
+            for a, b in zip(got, want):
+                self.assertAlmostEqual(a, b, places=places, msg=f"{what}: {got}")
+
+    def test_create_locator_at_group_stands_on_its_pivot(self):
+        """A group's locator stands on the pivot it was given, as an object's.
+
+        Bug: a group's pivot was read, then overwritten with the center of its
+        contents' bounding box, so a pivot set at a hinge was lost.
+        Fixed: 2026-12-26
+        """
+
+        def hinge(kind, pivot):
+            cmds.file(new=True, force=True)
+            node = cmds.polyCube(name="door", width=2, height=2, depth=2)[0]
+            cmds.move(5, 1, 0, node)
+            if kind != "object":
+                node = cmds.group(node, name="door_group")
+            if kind == "group in a turned parent":
+                outer = cmds.group(node, name="outer")
+                cmds.setAttr(f"{outer}.translate", 0, 4, 0)
+                cmds.setAttr(f"{outer}.rotate", 0, 45, 20)
+            cmds.xform(node, worldSpace=True, pivots=pivot)
+            if kind == "frozen group":
+                cmds.makeIdentity(node, apply=True)
+            if kind == "keyed group":
+                cmds.setKeyframe(node, attribute="rotateY", time=1, value=0)
+                cmds.setKeyframe(node, attribute="rotateY", time=10, value=90)
+                cmds.currentTime(1, edit=True)
+            return node
+
+        for kind in (
+            "object",
+            "group",
+            "frozen group",
+            "group in a turned parent",
+            "keyed group",
+        ):
+            for pivot in ((4, 0, 0), (9, 3, -2)):  # on the contents, off them
+                with self.subTest(kind=kind, pivot=pivot):
+                    self.assertRigStandsAt(hinge(kind, pivot), pivot)
+
+    @skipIfBatch("the manipulator has custom axes in a GUI alone")
+    def test_create_locator_takes_the_manipulators_custom_axes(self):
+        """Every object selected is rigged along the axes the manipulator was
+        turned to, a group's and a second object's too.
+
+        Bug: a group was selected again before the axes were read, which clears
+        them, and the first object's pivot bake cleared them for the next.
+        Fixed: 2026-12-26
+        """
+        for kinds in (("object",), ("group",), ("object", "object"), ("object", "group")):
+            with self.subTest(kinds=kinds):
+                cmds.file(new=True, force=True)
+                nodes, meshes = [], []
+                for i, kind in enumerate(kinds):
+                    node = cmds.polyCube(name=f"part{i}x")[0]
+                    cmds.move(5 * i, 1, 0, node)
+                    meshes.append(cmds.ls(node, uuid=True)[0])
+                    if kind == "group":
+                        node = cmds.group(node, name=f"holder{i}x")
+                    nodes.append(node)
+
+                def points():
+                    return [
+                        v
+                        for uuid in meshes
+                        for v in cmds.xform(
+                            f"{cmds.ls(uuid, long=True)[0]}.vtx[*]",
+                            query=True,
+                            worldSpace=True,
+                            translation=True,
+                        )
+                    ]
+
+                before = points()
+                cmds.select(nodes)
+                cmds.setToolTo("moveSuperContext")
+                cmds.manipPivot(o=(0, 30, 0))
+
+                locators = RigUtils.create_locator_at_object(nodes)
+
+                self.assertEqual(len(locators), len(kinds))
+                for loc in locators:
+                    turn = cmds.xform(loc, query=True, worldSpace=True, rotation=True)
+                    for a, b in zip(turn, (0, 30, 0)):
+                        self.assertAlmostEqual(a, b, places=3, msg=f"{loc}: {turn}")
+                self.assertLess(max(abs(a - b) for a, b in zip(before, points())), 1e-4)
+
+    def test_create_locator_at_nothing_rigs_nothing(self):
+        """An empty list is no objects, never the whole scene. Fixed: 2026-12-26"""
+        before = sorted(cmds.ls(dag=True, long=True))
+        self.assertEqual(RigUtils.create_locator_at_object([]), [])
+        self.assertEqual(sorted(cmds.ls(dag=True, long=True)), before)
+
+    def test_create_locator_at_group_standing_on_the_origin(self):
+        """A group whose contents stand around the origin keeps its pivot
+        there, as an object modeled on the floor does. Fixed: 2026-12-26"""
+        cube = self.create_test_cube("floor_cube")
+        cmds.move(0, 0.5, 0, cube)
+        grp = cmds.group(empty=True, name="floor_group")
+        cmds.parent(cube, grp)
+        self.assertRigStandsAt(grp, (0, 0, 0))
+
+    def test_create_locator_at_group_with_nothing_to_measure(self):
+        """Contents with no extent have no center: the rig stands on the pivot.
+        Their inverted box averaged to the scene root. Fixed: 2026-12-26"""
+        grp = cmds.group(
+            cmds.group(empty=True, name="inner_group"), name="hollow_group"
+        )
+        cmds.setAttr(f"{grp}.translate", 3, 2, 1)
+        cmds.xform(grp, worldSpace=True, pivots=(3, 2, 1))
+        self.assertRigStandsAt(grp, (3, 2, 1))
 
     def test_create_locator_at_group_with_transforms(self):
         """Verify locator matches position for a group that has non-zero transforms."""
@@ -387,27 +495,7 @@ class TestRigUtils(MayaTkTestCase):
 
     _RIG_AFFIXES = dict(grp_suffix="_GRP", loc_suffix="_LOC", obj_suffix="_GEO")
 
-    @staticmethod
-    def _world_samples(uuid, frames=(1, 4, 7, 10)):
-        """``{frame: world matrix}`` of the node *uuid* names, wherever it is."""
-        out = {}
-        for frame in frames:
-            cmds.currentTime(frame, edit=True)
-            node = cmds.ls(uuid, long=True)[0]
-            out[frame] = cmds.xform(node, query=True, worldSpace=True, matrix=True)
-        cmds.currentTime(frames[0], edit=True)
-        return out
-
-    def assertWorldMotionKept(self, uuid, before, places=4):
-        after = self._world_samples(uuid, tuple(before))
-        for frame, matrix in before.items():
-            for a, b in zip(matrix, after[frame]):
-                self.assertAlmostEqual(
-                    a,
-                    b,
-                    places=places,
-                    msg=f"world moved at frame {frame}: {matrix} -> {after[frame]}",
-                )
+    _RIG_FRAMES = (1, 4, 7, 10)
 
     def _keyed_cube(self, name="keyed_cube"):
         """A cube keyed tx 5 (f1) / 15 (f10) -- the entry's repro."""
@@ -430,11 +518,11 @@ class TestRigUtils(MayaTkTestCase):
         """
         cube = self._keyed_cube()
         uuid = cmds.ls(cube, uuid=True)[0]
-        before = self._world_samples(uuid)
+        before = AnimUtils.get_motion_check(cmds.ls(uuid), self._RIG_FRAMES)
 
         RigUtils.create_locator_at_object(cube, **self._RIG_AFFIXES)
 
-        self.assertWorldMotionKept(uuid, before)
+        self.assertMoves(before, stray=5e-5)
         geo = cmds.ls(uuid, long=True)[0]
         self.assertEqual(geo, "|keyed_cube_GRP|keyed_cube_LOC|keyed_cube_GEO")
         # The curve still drives the channel it was keyed on.
@@ -474,14 +562,14 @@ class TestRigUtils(MayaTkTestCase):
         cmds.setAttr(f"{outer}.scale", 2, 2, 2)
         cmds.currentTime(1, edit=True)
         uuid = cmds.ls(cube, uuid=True)[0]
-        before = self._world_samples(uuid)
+        before = AnimUtils.get_motion_check(cmds.ls(uuid), self._RIG_FRAMES)
         pivot = cmds.xform(
             cmds.ls(uuid, long=True)[0], query=True, worldSpace=True, rotatePivot=True
         )
 
         RigUtils.create_locator_at_object(cube, **self._RIG_AFFIXES)
 
-        self.assertWorldMotionKept(uuid, before)
+        self.assertMoves(before, stray=5e-5)
         self.assertEqual(
             cmds.ls(uuid, long=True)[0],
             "|outer|spun_cube_GRP|spun_cube_LOC|spun_cube_GEO",
@@ -492,7 +580,7 @@ class TestRigUtils(MayaTkTestCase):
 
     def test_create_locator_at_object_places_the_locator_in_a_metre_scene(self):
         """In a scene working in meters a keyed object's locator sits on its
-        pivot, and a group's on its contents' centre: the pivot and the box
+        pivot, and a group's on its own (here its contents' center, then a hinge): they
         are read in the working unit, the matrix placing the locator is in
         the internal centimeter -- mixed, the locator landed at 1/100 of the
         distance. Fixed: 2026-10-19
@@ -502,12 +590,12 @@ class TestRigUtils(MayaTkTestCase):
         cube = self._keyed_cube("metre_cube")
         cmds.setAttr(f"{cube}.rotatePivot", 0.5, 0.5, 0.5)
         uuid = cmds.ls(cube, uuid=True)[0]
-        before = self._world_samples(uuid)
+        before = AnimUtils.get_motion_check(cmds.ls(uuid), self._RIG_FRAMES)
         pivot = cmds.xform(cube, query=True, worldSpace=True, rotatePivot=True)
 
         RigUtils.create_locator_at_object(cube, **self._RIG_AFFIXES)
 
-        self.assertWorldMotionKept(uuid, before)
+        self.assertMoves(before, stray=5e-5)
         loc = cmds.xform(
             "metre_cube_LOC", query=True, worldSpace=True, translation=True
         )
@@ -527,6 +615,10 @@ class TestRigUtils(MayaTkTestCase):
         )
         for a, b in zip(loc, centre):
             self.assertAlmostEqual(a, b, places=4)
+
+        hinged = cmds.group(self.create_test_cube("metre_door"), name="metre_hinge")
+        cmds.xform(hinged, worldSpace=True, pivots=(4, 1, 0))
+        self.assertRigStandsAt(hinged, (4, 1, 0))
 
     def _restore_frozen_rig(self, name, unit, pivot_source):
         """A rig built at (10, 5, 0) cm in a container 300 cm off the origin,
@@ -595,11 +687,11 @@ class TestRigUtils(MayaTkTestCase):
         cmds.parentConstraint(driver, self.cube, maintainOffset=True)
         cmds.currentTime(1, edit=True)
         uuid = cmds.ls(self.cube, uuid=True)[0]
-        before = self._world_samples(uuid)
+        before = AnimUtils.get_motion_check(cmds.ls(uuid), self._RIG_FRAMES)
 
         RigUtils.create_locator_at_object(self.cube, **self._RIG_AFFIXES)
 
-        self.assertWorldMotionKept(uuid, before)
+        self.assertMoves(before, stray=5e-5)
 
     def test_create_locator_at_keyed_group_keeps_its_contents_motion(self):
         """A keyed GROUP keeps its channels, and its contents are not flattened.
@@ -613,12 +705,11 @@ class TestRigUtils(MayaTkTestCase):
         cmds.setKeyframe(grp, attribute="translateY", time=10, value=6)
         cmds.currentTime(1, edit=True)
         uuids = [cmds.ls(n, uuid=True)[0] for n in (child, grp)]
-        before = [self._world_samples(u) for u in uuids]
+        before = AnimUtils.get_motion_check(cmds.ls(uuids), self._RIG_FRAMES)
 
         RigUtils.create_locator_at_object(grp, **self._RIG_AFFIXES)
 
-        for uuid, samples in zip(uuids, before):
-            self.assertWorldMotionKept(uuid, samples)
+        self.assertMoves(before, stray=5e-5)
         child_path = cmds.ls(uuids[0], long=True)[0]
         self.assertEqual(
             [round(v, 6) for v in cmds.getAttr(f"{child_path}.translate")[0]],
@@ -661,12 +752,11 @@ class TestRigUtils(MayaTkTestCase):
         grp = cmds.group(keyed, static, name="mixed_group")
         cmds.setAttr(f"{grp}.translate", 1, 2, 3)
         uuids = [cmds.ls(n, uuid=True)[0] for n in (keyed, static, grp)]
-        before = [self._world_samples(u) for u in uuids]
+        before = AnimUtils.get_motion_check(cmds.ls(uuids), self._RIG_FRAMES)
 
         RigUtils.create_locator_at_object(grp, **self._RIG_AFFIXES)
 
-        for uuid, samples in zip(uuids, before):
-            self.assertWorldMotionKept(uuid, samples)
+        self.assertMoves(before, stray=5e-5)
         self.assertAlmostEqual(
             cmds.getAttr(f"{cmds.ls(uuids[0], long=True)[0]}.translateX", time=10),
             15.0,
@@ -703,13 +793,13 @@ class TestRigUtils(MayaTkTestCase):
         cmds.setAttr(f"{outer}.rotateZ", 25)
         cmds.currentTime(1, edit=True)
         uuid = cmds.ls(cube, uuid=True)[0]
-        before = self._world_samples(uuid)
+        before = AnimUtils.get_motion_check(cmds.ls(uuid), self._RIG_FRAMES)
         opm = cmds.getAttr(f"{cmds.ls(uuid, long=True)[0]}.offsetParentMatrix")
 
         locs = RigUtils.create_locator_at_object(cube, **self._RIG_AFFIXES)
         RigUtils.remove_locator(locs)
 
-        self.assertWorldMotionKept(uuid, before)
+        self.assertMoves(before, stray=5e-5)
         geo = cmds.ls(uuid, long=True)[0]
         self.assertEqual(geo, "|outer|keyed_cube_GEO")
         for a, b in zip(opm, cmds.getAttr(f"{geo}.offsetParentMatrix")):
@@ -734,8 +824,7 @@ class TestRigUtils(MayaTkTestCase):
         cmds.setKeyframe(cube, attribute="rotateY", time=1, value=30)
         cmds.setKeyframe(cube, attribute="rotateY", time=10, value=120)
         cmds.currentTime(1, edit=True)
-        frames = (1, 4, 7, 10)
-        authored = self._world_samples(cmds.ls(cube, uuid=True)[0], frames)
+        authored = AnimUtils.get_motion_check(cube, self._RIG_FRAMES)
 
         locs = RigUtils.create_locator_at_object(cube, **self._RIG_AFFIXES)
 
@@ -760,7 +849,7 @@ class TestRigUtils(MayaTkTestCase):
                 os.remove(fbx)
         imported = cmds.ls("keyed_cube_GEO", long=True)
         self.assertEqual(len(imported), 1)
-        self.assertWorldMotionKept(cmds.ls(imported[0], uuid=True)[0], authored)
+        self.assertMoves(authored, imported, stray=5e-5)
 
     def test_remove_locator(self):
         """Test remove_locator method."""
@@ -924,6 +1013,70 @@ class TestRigUtils(MayaTkTestCase):
         self.assertTrue(cmds.getAttr(f"{a}.tx", lock=True), "a.tx lock was lost")
         self.assertTrue(cmds.getAttr(f"{a}.ry", lock=True), "a.ry lock was lost")
         self.assertFalse(cmds.getAttr(f"{b}.tx", lock=True), "b was wrongly locked")
+
+    def _locked(self, node, attr):
+        return cmds.getAttr(f"{node}.{attr}", lock=True)
+
+    def test_a_locators_locks_are_its_own(self):
+        """Bug: what was asked of a locator was done to the first transform under it, and with none to nothing."""
+        for under in (None, self.cube):
+            with self.subTest(under):
+                loc = cmds.spaceLocator()[0]
+                if under:
+                    under = cmds.parent(under, loc, relative=True)[0]
+                    cmds.setAttr(f"{under}.tz", lock=True)
+                cmds.setAttr(f"{loc}.tx", lock=True)
+                state = Attributes.get_lock_state([loc])
+                self.assertEqual([loc], list(state))
+                self.assertEqual((True, False), (state[loc]["tx"], state[loc]["tz"]))
+                with Attributes.temporarily_unlock([loc]):
+                    cmds.setAttr(f"{loc}.tx", 5)
+                    self.assertTrue(not under or self._locked(under, "tz"))
+                self.assertTrue(self._locked(loc, "tx"))
+                Attributes.set_lock_state(loc, rotate=True, sx=True)
+                self.assertTrue(self._locked(loc, "ry") and self._locked(loc, "sx"))
+                self.assertFalse(under and self._locked(under, "ry"))
+                Attributes.set_lock_state(loc, lock_state=state)
+                self.assertFalse(self._locked(loc, "ry"))
+
+    def test_a_lock_on_a_whole_compound_is_lifted_and_put_back(self):
+        """Bug: under a locked ``.rotate`` a channel stays locked whatever it says itself, so none was freed."""
+        cube = self.cube
+        for scope in (None, ["rx"], ["rotateX", "translateY"], ["rotate"], ("rotate", "rotateX", "rotateY", "rotateZ")):
+            with self.subTest(scope):
+                cmds.setAttr(f"{cube}.ry", lock=True)
+                cmds.setAttr(f"{cube}.rotate", lock=True)
+                with Attributes.temporarily_unlock([cube], scope):
+                    cmds.setAttr(f"{cube}.rx", 10)
+                self.assertTrue(self._locked(cube, "rotate"))
+                cmds.setAttr(f"{cube}.rotate", lock=False)  # what each says itself is as it was
+                self.assertEqual([False, True, False], [self._locked(cube, a) for a in ("rx", "ry", "rz")])
+
+    def test_the_lock_state_lifts_a_compounds_lock(self):
+        cube = self.cube
+        cmds.setAttr(f"{cube}.rotate", lock=True)
+        state = Attributes.get_lock_state([cube])[cube]
+        self.assertEqual((True, True, False), (state["rx"], state["rotate"], state["translate"]))
+        self.assertTrue(self._locked(cube, "rx"))
+        self.assertEqual(state, Attributes.get_lock_state([cube], unlock=True)[cube])
+        self.assertEqual([False] * 3, [self._locked(cube, a) for a in ("rx", "ry", "rz")])
+        Attributes.set_lock_state(cube, lock_state={cube: state})
+        self.assertEqual([True] * 3, [self._locked(cube, a) for a in ("rx", "ry", "rz")])
+        cmds.setAttr(f"{cube}.rotate", lock=True)
+        Attributes.set_lock_state(cube, rx=False)
+        self.assertEqual([False, True, True], [self._locked(cube, a) for a in ("rx", "ry", "rz")])
+        cmds.setAttr(f"{cube}.rotate", lock=True)
+        Attributes.set_lock_state(cube, rotate=False)
+        self.assertEqual([False] * 3, [self._locked(cube, a) for a in ("rx", "ry", "rz")])
+
+    def test_remove_locator_frees_all_it_held(self):
+        """Not the first alone."""
+        loc = cmds.spaceLocator(name="held_LOC")[0]
+        held = [cmds.parent(cmds.polyCube(name=f"held{i}")[0], loc)[0] for i in range(2)]
+        for node in held:
+            cmds.setAttr(f"{node}.translate", lock=True)
+        RigUtils.remove_locator(loc)
+        self.assertEqual([False] * 2, [self._locked(node, "tx") for node in held])
 
     def _build_telescope(self, segment_count=3, end_pos=(0, 10, 0), **kwargs):
         """Build a telescope rig test scene: base at origin, end at *end_pos*,
@@ -1495,7 +1648,6 @@ class TestRigUtils(MayaTkTestCase):
         mesh's XML forever. Added: 2026-10-13"""
         import os
 
-        import pythontk as ptk
 
         cmds.select(cl=True)
         j1 = cmds.joint(p=(0, -1, 0))
@@ -1516,6 +1668,22 @@ class TestRigUtils(MayaTkTestCase):
             if not f.startswith(".")
         ]
         self.assertEqual(left, [], "the scratch folder outlived the rebind")
+
+    def test_rebind_skin_clusters_keeps_the_weights_to_the_last_digit(self):
+        """They went through a file, which had three decimals of each and none under a thousandth."""
+        from mayatk.rig_utils.skinning import SkinUtils
+
+        cmds.select(cl=True)
+        joints = [cmds.joint(p=(0, y, 0)) for y in (-1, 0, 1)]
+        skin = cmds.skinCluster(joints, self.cube, toSelectedBones=True)[0]
+        given = [w for v in range(8) for w in (0.0004, v / 21, 0.9996 - v / 21)]
+        SkinUtils.set_weights(skin, given, normalize=False)
+
+        RigUtils.rebind_skin_clusters([self.cube])
+
+        kept, _ = SkinUtils.get_weights(SkinUtils.get_skin_cluster(self.cube))
+        for before, after in zip(given, kept):
+            self.assertAlmostEqual(before, after, places=7)
 
     def test_rebind_skin_clusters_keeps_the_skinning_settings(self):
         """A dual-quaternion skin rebinds dual-quaternion, its non-rigid
@@ -1538,6 +1706,53 @@ class TestRigUtils(MayaTkTestCase):
         self.assertTrue(cmds.getAttr(f"{new_skin}.dqsSupportNonRigid"))
         self.assertEqual(cmds.getAttr(f"{new_skin}.maxInfluences"), 2)
         self.assertTrue(cmds.getAttr(f"{new_skin}.maintainMaxInfluences"))
+
+    def _bound(self):
+        cmds.select(cl=True)
+        joints = [cmds.joint(p=(0, y, 0)) for y in (-1, 1)]
+        return cmds.skinCluster(joints, self.cube, toSelectedBones=True)[0], joints
+
+    def test_rebind_skin_clusters_keeps_what_drives_the_skin(self):
+        """Keys on the envelope and a driven bind went with the old cluster, their curve and all."""
+        skin, joints = self._bound()
+        cmds.setKeyframe(skin, attribute="envelope", time=1, value=0.0)
+        cmds.setKeyframe(skin, attribute="envelope", time=10, value=1.0)
+        cmds.connectAttr(f"{joints[1]}.worldInverseMatrix[0]", f"{skin}.bindPreMatrix[1]")
+
+        result = RigUtils.rebind_skin_clusters([self.cube])
+
+        self.assertEqual(result["rebound"], [self.cube])
+        rebound = cmds.ls(cmds.listHistory(self.cube), type="skinCluster")
+        self.assertEqual(rebound, [skin])
+        self.assertEqual(cmds.keyframe(skin, attribute="envelope", query=True, valueChange=True), [0.0, 1.0])
+        self.assertEqual(cmds.listConnections(f"{skin}.bindPreMatrix[1]"), [joints[1]])
+
+    def test_rebind_skin_clusters_keeps_the_skins_place_among_the_deformers(self):
+        """One that moves the mesh after the skin did it before the new one, on the mesh as it was bound."""
+        skin, joints = self._bound()
+        after = cmds.cluster(f"{self.cube}.vtx[0:3]")
+        cmds.setAttr(f"{after[1]}.rotateY", 40)
+        cmds.setAttr(f"{joints[1]}.rotateZ", 35)
+        points = f"{self.cube}.vtx[*]"
+        stood = cmds.xform(points, query=True, worldSpace=True, translation=True)
+
+        RigUtils.rebind_skin_clusters([self.cube])
+
+        deformers = [n for n in cmds.listHistory(self.cube, pruneDagObjects=True) if n in (skin, after[0])]
+        self.assertEqual(deformers, [after[0], skin])
+        now = cmds.xform(points, query=True, worldSpace=True, translation=True)
+        self.assertLess(max(abs(a - b) for a, b in zip(stood, now)), 1e-5)
+
+    def test_rebind_skin_clusters_is_one_undo_step(self):
+        skin, _ = self._bound()
+        first = cmds.ls(skin, uuid=True)
+        cmds.undoInfo(state=True, infinity=True)
+
+        RigUtils.rebind_skin_clusters([self.cube])
+        self.assertNotEqual(cmds.ls(skin, uuid=True), first)
+        cmds.undo()
+
+        self.assertEqual(cmds.ls(cmds.ls(type="skinCluster"), uuid=True), first)
 
     def test_rebind_skin_clusters_no_skin_cluster(self):
         """A mesh with no skinCluster is reported under 'no_skin_cluster'."""

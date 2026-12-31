@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import maya.api.OpenMaya as om2
 import maya.cmds as cmds
+import mayatk as mtk
 import pythontk as ptk
 
 from base_test import MayaTkTestCase
@@ -76,6 +77,39 @@ class TestWalksHeedEsc(MayaTkTestCase):
                     with self.assertRaises(ptk.OperationCancelled):
                         walk()
                 self.assertEqual(cmds.currentTime(query=True), 1)
+
+
+class TestWalksLeaveWhatWasSet(MayaTkTestCase):
+    """What only looks at the frames leaves what a person set and did not key: the frame put back
+    played the keys over it. Not so the motion and deform checks, by their own rule
+    (``test_motion_check``). Fixed: 2026-12-29"""
+
+    def test_each_walk_leaves_what_a_person_set_and_did_not_key(self):
+        cmds.playbackOptions(min=1, max=20)
+        group = cmds.group(empty=True, name="late")
+        for time, value in ((1, 0), (20, 5)):
+            cmds.setKeyframe(group, attribute="translateX", time=time, value=value)
+        group = cmds.ls(group, long=True)[0]
+        cube = cmds.ls(cmds.parent(cmds.polyCube(name="loose")[0], group)[0], long=True)[0]
+        cmds.setAttr(f"{cube}.inheritsTransform", False)
+        uuid, frames = cmds.ls(cube, uuid=True)[0], [1, 20]
+        for name, look in {
+            "sample_locals": lambda: WorldFitBake.sample_locals([(cube, uuid, group, False)], frames),
+            "similarity_ancestors": lambda: WorldFitBake.similarity_ancestors([cube], frames),
+            "get_non_orthogonal_local": lambda: mtk.TransformDiagnostics.get_non_orthogonal_local([cube], frames=frames),
+        }.items():
+            with self.subTest(walk=name):
+                cmds.currentTime(7)
+                cmds.setAttr(f"{group}.translateX", 9)
+                look()
+                self.assertEqual((cmds.getAttr(f"{group}.translateX"), cmds.currentTime(query=True)), (9.0, 7.0))
+        with self.subTest(walk="non_inheriting"):  # it walks only where the parent stands at the origin now
+            cmds.setKeyframe(group, attribute="translateY", time=1, value=0)
+            cmds.setKeyframe(group, attribute="translateY", time=20, value=5)
+            cmds.currentTime(7)
+            cmds.setAttr(f"{group}.translate", 0, 0, 0)
+            self.assertTrue(WorldFitBake.non_inheriting([cube], frames))
+            self.assertEqual(cmds.getAttr(f"{group}.translate")[0], (0.0, 0.0, 0.0))
 
 
 class TestNonInheriting(MayaTkTestCase):

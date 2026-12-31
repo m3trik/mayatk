@@ -16,12 +16,20 @@ Tests for NodeUtils class functionality including:
 """
 
 import unittest
+from unittest import mock
+import maya.api.OpenMaya as om
 import maya.cmds as cmds
 import maya.mel as mel
 import mayatk as mtk
+import numpy as np
+import pythontk as ptk
+from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.node_utils._node_utils import NodeUtils
+from mayatk.node_utils._shape_record import ShapeRecord
+from mayatk.node_utils._skin_record import SkinRecord
 from mayatk.node_utils.attributes._attributes import Attributes
 from base_test import MayaTkTestCase
+from test_separate_objects import SkinnedMeshes
 
 
 class TestNodeUtils(MayaTkTestCase):
@@ -583,6 +591,47 @@ class TestNodeUtils(MayaTkTestCase):
         self.assertFalse(NodeUtils.node_is(self.cyl_shape, "transform"))
         self.assertTrue(NodeUtils.node_is(self.cyl, "transform"))
 
+    def test_node_tests_answer_each_kind_of_input(self):
+        """A name answers with a bool, a list or tuple with one per node, and
+        ``filter`` with the nodes that pass; a missing node passes no test."""
+        joints = [cmds.joint(name=f"j{i}", position=(i, 0, 0)) for i in range(2)]
+        handle, effector = cmds.ikHandle(startJoint=joints[0], endEffector=joints[1])
+        curve = cmds.curve(point=[(0, 0, 0), (1, 0, 0)], degree=1)
+        path = cmds.pathAnimation(self.cyl, curve=curve)
+        cube = cmds.polyCube(name="cube")[0]
+        constraint = cmds.pointConstraint(joints[0], cube)[0]
+        expression = cmds.expression(string="cube.scaleX = 1 + time")
+        for value in (0, 1):
+            cmds.setDrivenKeyframe(
+                "cube.scaleY", currentDriver="j0.scaleX", driverValue=value, value=value
+            )
+        driven = cmds.listConnections("cube.scaleY", type="animCurve")[0]
+        cmds.setKeyframe(cube, attribute="scaleZ", time=1)
+        keyed = cmds.listConnections("cube.scaleZ", type="animCurve")[0]
+        cmds.setAttr(f"{constraint}.nodeState", 1)
+
+        for test, passes, fails in (
+            (NodeUtils.is_constraint, constraint, cube),
+            (NodeUtils.is_expression, expression, cube),
+            (NodeUtils.is_ik_effector, effector, handle),
+            (NodeUtils.is_ik_handle, handle, effector),
+            (NodeUtils.is_motion_path, path, curve),
+            (NodeUtils.is_driven_key_curve, driven, keyed),
+            (NodeUtils.is_muted, constraint, cube),
+        ):
+            with self.subTest(test=test.__name__):
+                self.assertIs(test(passes), True)
+                self.assertIs(test(fails), False)
+                self.assertEqual(test([passes]), [True])
+                self.assertEqual(test([fails, passes]), [False, True])
+                self.assertEqual(sorted(test((fails, passes))), [False, True])
+                self.assertEqual(test([passes, "missing"]), [True, False])
+                self.assertEqual(test("missing"), [])
+                self.assertEqual(test([]), [])
+                self.assertEqual(test([fails, passes], filter=True), [passes])
+                self.assertEqual(test(passes, filter=True), [passes])
+                self.assertEqual(test(fails, filter=True), [])
+
     # -------------------------------------------------------------------------
     # Attribute Operations
     # -------------------------------------------------------------------------
@@ -600,6 +649,30 @@ class TestNodeUtils(MayaTkTestCase):
         """has_attr returns True only for attrs that exist on the node."""
         self.assertTrue(Attributes.has_attr(self.cyl, "translateX"))
         self.assertFalse(Attributes.has_attr(self.cyl, "doesNotExist"))
+
+    def test_has_attr_answers_as_attribute_query_does_without_asking_it(self):
+        """A Pack of 20 shadow planes made 5182 ``attributeQuery`` calls, 0.4 to 2 ms
+        each: more than half its time. Added: 2026-12-25"""
+        cube = cmds.ls(cmds.polyCube(name="askedCube")[0], long=True)[0]
+        cmds.addAttr(cube, longName="mine", shortName="mn", attributeType="double")
+        cmds.addAttr(cube, longName="pair", attributeType="compound", numberOfChildren=2)
+        for name in ("pairA", "pairB"):
+            cmds.addAttr(cube, longName=name, attributeType="double", parent="pair")
+        cmds.addAttr(cube, longName="links", attributeType="message", multi=True)
+        cmds.aliasAttr("nick", f"{cube}.mine")
+        names = ("mine", "mn", "pair", "pairA", "links", "nick", "tx", "translate", "nope", "")
+        # A shape's attribute is not its transform's, as ``objExists`` has it.
+        asked = [(cube, name) for name in (*names, "castsShadows")]
+        asked += [("askedCubeShape", "castsShadows"), ("lambert1", "outColorR")]
+        expected = [bool(cmds.attributeQuery(a, node=n, exists=True)) for n, a in asked]
+        self.assertEqual(sum(expected), 10)
+        with mock.patch.object(cmds, "attributeQuery", side_effect=AssertionError("asked")):
+            self.assertEqual([Attributes.has_attr(n, a) for n, a in asked], expected)
+        for group in ("one", "two"):
+            cmds.parent(cmds.spaceLocator(name="both")[0], cmds.group(empty=True, name=group))
+        for lost in ("noSuchNode", "both"):
+            with self.assertRaises(TypeError):
+                Attributes.has_attr(lost, "translateX")
 
     def test_set_plug_unlocks_when_forced(self):
         """set_plug bypasses a lock when force=True and re-locks afterwards."""
@@ -979,6 +1052,17 @@ class TestNodeUtils(MayaTkTestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0].split("|")[-1], inst.split("|")[-1])
 
+    def test_an_instance_of_a_skinned_mesh_that_loses_the_skin_is_named(self):
+        mesh, _joints, skin = self.create_skinned_mesh("uninst_skinned")
+        inst = cmds.instance(mesh, name="uninst_other")[0]
+        with mock.patch.object(cmds, "warning") as warned:
+            NodeUtils.uninstance(inst)
+        self.assertIn("uninst_other lost the skin", str(warned.call_args_list))
+        self.assertEqual(self.assertSkinIntact(mesh), skin)
+        with mock.patch.object(cmds, "warning") as warned:
+            NodeUtils.uninstance(mesh)
+        warned.assert_not_called()
+
     def test_uninstance_is_one_undo_step(self):
         """The fork cuts the instance link through ``MFnDagNode.removeChild``:
         recorded, so one undo re-links the instance and one redo forks it
@@ -1234,6 +1318,25 @@ class TestNodeUtils(MayaTkTestCase):
         self.assertGreater(
             len(cmds.listRelatives(shape, allParents=True, fullPath=True) or []), 1
         )
+
+    def test_replace_with_instances_registers_a_target_of_another_material(self):
+        """The matcher tells meshes apart by the materials their faces wear and by how
+        they are drawn; an instance is as its source here, so a frozen turned target of
+        another material is laid where it was all the same. Added: 2026-12-24"""
+        src = cmds.polyCube(name="src", width=4, height=2, depth=1)[0]
+        tgt = cmds.duplicate(src)[0]
+        cmds.setAttr(f"{tgt}.rotateZ", 90)
+        cmds.makeIdentity(tgt, apply=True, rotate=True)
+        group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name="otherSG")
+        cmds.sets(tgt, edit=True, forceElement=group)
+        shape = cmds.listRelatives(tgt, shapes=True, fullPath=True)[0]
+        cmds.setAttr(f"{shape}.castsShadows", False)
+
+        instances = mtk.NodeUtils.replace_with_instances([src, tgt])
+
+        got = mtk.XformUtils.get_bounding_box(instances[0], "size", world_space=True)
+        for axis, g, w in zip("xyz", got, (2.0, 4.0, 1.0)):
+            self.assertAlmostEqual(g, w, places=3, msg=f"world size {axis}")
 
     def test_replace_with_instances_center_pivot_without_freeze(self):
         """center_pivot must act even when freeze_transforms is False —
@@ -2203,6 +2306,900 @@ class TestDeleteHistory(MayaTkTestCase):
 
         self.assertSkinIntact(skinned)
         self.assertEqual(self._poly_history(plain), [])
+
+
+class TestDeleteHistoryKeepsASkin(SkinnedMeshes, MayaTkTestCase):
+    """``NodeUtils.delete_history`` on a skin that was modeled over: Maya's bake rounds the weights, blends the
+    vertices a split made like another vertex, and those made anew not at all."""
+
+    def setUp(self):
+        super().setUp()
+        self.body, self.joints, self.skin = self.create_skinned_mesh("dhBody")
+        rows = np.random.default_rng(3).random((cmds.polyEvaluate(self.body, vertex=True), len(self.joints)))
+        mtk.SkinUtils.set_weights(self.skin, (rows / rows.sum(axis=1, keepdims=True)).ravel(), normalize=False)
+        cmds.setAttr(f"{self.skin}.skinningMethod", 2)  # each vertex goes by dual quaternions as far as it says
+        SkinRecord.write_blend(self.skin, np.random.default_rng(4).uniform(0.2, 0.8, len(rows)))
+        self._pose(self.joints, 40)
+        self.own = self._held()
+
+    def _held(self):
+        """A row a vertex: its weights, and its blend."""
+        record = SkinRecord(self.skin)
+        return np.column_stack([record.weights, record.blend])
+
+    def _went(self):
+        """Where the rig takes the mesh, in two poses."""
+        here = self._corners(self.body)
+        self._pose(self.joints, -25)
+        there = self._corners(self.body)
+        self._pose(self.joints, 40)
+        return here, there
+
+    def _split(self, **moved):
+        cmds.polyChipOff(f"{self.body}.f[0:20]", duplicate=False, keepFacesTogether=True, **moved)
+
+    def _rows_off(self, rows):
+        """How far each of *rows* is from the nearest one the skin was given."""
+        return np.abs(rows[:, None] - self.own[None]).max(axis=2).min(axis=1)
+
+    def _delete_history(self):
+        self.assertEqual(NodeUtils.delete_history(self.body), [self.body])
+        self.assertEqual(cmds.listHistory(self.body, pruneDagObjects=True), [self.skin])
+        self.assertEqual(cmds.getAttr(f"{self.skin}.normalizeWeights"), 1)
+        return self._held()
+
+    def test_split_vertices_and_those_left_by_deleted_faces_hold_what_they_held(self):
+        for kind, model in (
+            ("split", self._split),
+            ("deleted", lambda: cmds.delete(f"{self.body}.f[0:20]")),
+            ("deleted by a node", lambda: cmds.polyDelFacet(f"{self.body}.f[0:20]")),
+        ):
+            with self.subTest(kind=kind):
+                self.setUp()
+                model()
+                here, there = self._went()
+                held = self._delete_history()
+                self.assertEqual(self._rows_off(held).max(), 0)
+                now, then = self._went()
+                self.assertLess(np.linalg.norm(now - here, axis=1).max(), 1e-5)
+                self.assertLess(np.linalg.norm(then - there, axis=1).max(), 1e-5)
+
+    def test_vertices_moved_beside_deleted_faces_hold_what_they_held(self):
+        """No vertex has another number: where it was is not asked."""
+        cmds.polyDelFacet(f"{self.body}.f[30]")
+        cmds.polyMoveVertex(f"{self.body}.vtx[0:40]", translate=(0, 0.1, 0))
+        np.testing.assert_array_equal(self._delete_history(), self.own)
+
+    def test_split_vertices_moved_apart_hold_what_they_held(self):
+        self._split(localTranslateZ=0.3)
+        self.assertEqual(self._rows_off(self._delete_history()).max(), 0)
+
+    def test_two_vertices_in_one_place_each_hold_their_own(self):
+        """A seam: which of the two a vertex was is told by the weights Maya hands it."""
+        self._split()
+        self.own = self._delete_history()  # the seam's vertices are the skin's own now
+        apart = np.random.default_rng(5).random(self.own.shape)
+        apart[:, :-1] /= apart[:, :-1].sum(axis=1, keepdims=True)
+        mtk.SkinUtils.set_weights(self.skin, apart[:, :-1].ravel(), normalize=False)
+        SkinRecord.write_blend(self.skin, apart[:, -1])
+        self.own = self._held()
+        cmds.polyDelFacet(f"{self.body}.f[0:4]")
+        here, there = self._went()
+        self.assertEqual(self._rows_off(self._delete_history()).max(), 0)
+        now, then = self._went()
+        self.assertLess(np.linalg.norm(now - here, axis=1).max(), 1e-5)
+        self.assertLess(np.linalg.norm(then - there, axis=1).max(), 1e-5)
+
+    def test_vertices_made_anew_blend_as_the_skin_does_there(self):
+        """Maya blended them not at all: 0, on a skin that has no less than 0.2 anywhere."""
+        cmds.polyExtrudeFacet(f"{self.body}.f[30:32]", localTranslateZ=0.2, ch=True)
+        held = self._delete_history()
+        new = self._rows_off(held) > 0
+        self.assertEqual(new.sum(), len(held) - len(self.own))
+        np.testing.assert_allclose(held[:, :-1].sum(axis=1), 1, atol=1e-6)
+        self.assertGreater(held[new, -1].min(), 0.2 - 1e-9)
+        self.assertLess(held[new, -1].max(), 0.8 + 1e-9)
+
+    def _layers(self, name, gap):
+        """Two waving sheets *gap* apart as one mesh, looking at each other as two lips do, and its skin: the
+        upper one goes with the first joint alone, the lower one with the second."""
+        sheets = [cmds.polyPlane(sx=12, sy=12 + more, w=10, h=10, ch=False)[0] for more in (0, 1)]
+        cmds.rotate(180, 0, 0, sheets[0])
+        cmds.move(0, gap, 0, sheets[0])
+        mesh = cmds.polyUnite(sheets, ch=False, name=name)[0]
+        fn = CoreUtils.get_mfn_mesh(mesh)
+        points = np.array(fn.getPoints())
+        points[:, 1] += 0.4 * np.sin(points[:, 0]) * np.cos(points[:, 2])
+        fn.setPoints(om.MPointArray(points.tolist()))
+        skin = cmds.skinCluster(self.joints[:2], mesh, tsb=True)[0]
+        upper = np.arange(len(points)) < 13 * 13
+        SkinRecord.write(skin, np.stack([upper, ~upper], axis=1), None)
+        return mesh, skin
+
+    def _layer_of(self, mesh):
+        """Which vertices of a :meth:`_layers` mesh are the upper sheet's, by what they are joined to."""
+        fn = CoreUtils.get_mfn_mesh(mesh)
+        edges = [fn.getEdgeVertices(edge) for edge in range(fn.numEdges)]
+        part = np.asarray(ptk.MathUtils.connected_components(fn.numVertices, np.array(edges)))
+        self.assertEqual(len(np.unique(part)), 2)
+        height = np.array(SkinRecord(SkinRecord.cluster_of(mesh)).rest)[:, 1]
+        return part == max(np.unique(part), key=lambda each: height[part == each].mean())
+
+    def test_a_reduced_lip_keeps_its_own_weights(self):
+        """Maya gave most of what a reduction moved the weights of the other lip."""
+        for act in (
+            lambda mesh: cmds.polyReduce(mesh, version=0, percentage=50),
+            lambda mesh: mtk.EditUtils.decimate([mesh], target=50.0, preserve_quads=False),
+        ):
+            mesh, skin = self._layers("dhLips", 0.1)
+            act(mesh)
+            NodeUtils.delete_history(mesh)
+            upper, held = self._layer_of(mesh), SkinRecord(skin).weights
+            np.testing.assert_allclose(held, np.stack([upper, ~upper], axis=1), atol=1e-6)
+
+    def test_what_is_pulled_far_out_of_the_surface_keeps_what_maya_gives_it(self):
+        """A face of one rod pulled near another rod stays with its own: the nearest place is the other's."""
+        rods = [cmds.polyCube(sy=6, h=6, ch=False)[0] for _ in range(2)]
+        cmds.move(2, 0, 0, rods[1])
+        mesh = cmds.polyUnite(rods, ch=False, name="dhRods")[0]
+        skin = cmds.skinCluster(self.joints[:2], mesh, tsb=True)[0]
+        first = np.arange(2 * 28) < 28
+        SkinRecord.write(skin, np.stack([first, ~first], axis=1), None)
+        fn = CoreUtils.get_mfn_mesh(mesh)
+        inner = [face for face in range(26) if fn.getPolygonNormal(face).x > 0.9]
+        cmds.polyExtrudeFacet([f"{mesh}.f[{face}]" for face in inner[2:4]], localTranslateZ=0.8, divisions=2)
+        NodeUtils.delete_history(mesh)
+        held = SkinRecord(skin).weights
+        self.assertEqual(held.sum(axis=0).round(6).tolist(), [28 + 12, 28])
+
+    def test_a_vertex_made_anew_keeps_to_the_influence_limit(self):
+        ends = np.eye(len(self.joints))[np.arange(len(self.own)) % len(self.joints)]
+        SkinRecord.write(self.skin, ends, None)  # one influence a vertex, another one beside it
+        cmds.setAttr(f"{self.skin}.maxInfluences", 1)
+        cmds.setAttr(f"{self.skin}.maintainMaxInfluences", True)
+        cmds.polyReduce(self.body, version=0, percentage=30)
+        held = self._delete_history()[:, :-1]
+        self.assertEqual((held > 0).sum(axis=1).max(), 1)
+        np.testing.assert_allclose(held.sum(axis=1), 1, atol=1e-6)
+
+    def test_a_skin_over_another_holds_too(self):
+        cmds.select(clear=True)
+        over = cmds.skinCluster([cmds.joint(), cmds.joint(p=(1, 0, 0))], self.body, tsb=True, multi=True)[0]
+        above = SkinRecord(over).weights
+        self._split()
+        NodeUtils.delete_history(self.body)
+        self.assertEqual(self._rows_off(self._held()).max(), 0)
+        now = SkinRecord(over).weights
+        self.assertEqual(np.abs(now[:, None] - above[None]).max(axis=2).min(axis=1).max(), 0)
+
+    def test_one_undo_takes_it_back_and_a_redo_does_it_again(self):
+        self._split()
+        history = cmds.listHistory(self.body, pruneDagObjects=True)
+        here = self._corners(self.body)
+        after = self._delete_history()
+        cmds.undo()
+        self.assertEqual(cmds.listHistory(self.body, pruneDagObjects=True), history)
+        np.testing.assert_array_equal(self._held(), self.own)
+        np.testing.assert_allclose(self._corners(self.body), here, atol=1e-6)
+        cmds.redo()
+        self.assertEqual(cmds.listHistory(self.body, pruneDagObjects=True), [self.skin])
+        np.testing.assert_array_equal(self._held(), after)
+
+    def test_nothing_is_read_where_no_skin_was_modeled_over(self):
+        plain = cmds.polyCube(name="dhShaped")[0]
+        cmds.blendShape(cmds.duplicate(plain)[0], plain)
+        cmds.polyChipOff(f"{plain}.f[0:1]", duplicate=False)
+        with mock.patch.object(SkinRecord, "__init__", side_effect=AssertionError("read")):
+            self.assertEqual(NodeUtils.delete_history([plain, self.body]), [plain, self.body])
+
+
+class TestDeleteHistoryComesBack(MayaTkTestCase):
+    """``NodeUtils.delete_history`` undone, on a deformed mesh of several materials: undone, Maya's own bake
+    left a second mesh in the object's place, and the undo queue empty."""
+
+    def _box(self, deformer="skin"):
+        """A box of 54 faces in two materials, its faces and vertices in a set, and then deformed."""
+        cmds.file(new=True, force=True)
+        box = cmds.polyCube(name="box", sx=3, sy=3, sz=3, ch=False)[0]
+        self._paint(box)
+        cmds.sets(f"{box}.f[0:9]", f"{box}.vtx[0:9]", name="picked")
+        cmds.sets(f"{box}.vtx[20:30]", name="corners")
+        if deformer == "skin":
+            cmds.select(clear=True)
+            joints = [cmds.joint(name=f"bone{y}", position=(0, y, 0)) for y in (0, 1)]
+            cmds.skinCluster(joints, box, toSelectedBones=True)
+        else:
+            target = cmds.duplicate(box)[0]
+            cmds.move(0, 0.2, 0, f"{target}.vtx[0:5]", relative=True)
+            cmds.blendShape(target, box, weight=(0, 0.5))
+            cmds.delete(target)
+        cmds.flushUndo()
+        return box
+
+    @staticmethod
+    def _paint(box, bare=(), red="f[0:19]", green="f[20:53]"):
+        for name, faces in (("red", red), ("green", green)):
+            group = cmds.sets(name=name, renderable=True, noSurfaceShader=True, empty=True)
+            cmds.sets(f"{box}.{faces}", edit=True, forceElement=group)
+        for faces in bare:
+            cmds.sets(f"{box}.{faces}", remove="green")
+
+    @staticmethod
+    def _read(box):
+        """Every object as it is drawn and picked: each instance's points, faces, and what each wears."""
+        cmds.dgdirty(allPlugs=True)  # what is asked for is worked out, not remembered
+        found = {"shapes": len(cmds.listRelatives(box, shapes=True, noIntermediate=True, fullPath=True))}
+        for path in cmds.ls(type="mesh", noIntermediate=True, allPaths=True, long=True):
+            fn = mtk.CoreUtils.get_mfn_mesh(path)
+            groups, faces = fn.getConnectedShaders(fn.dagPath().instanceNumber())
+            names = [om.MFnDependencyNode(group).name() for group in groups] + [None]
+            corners = [list(array) for array in fn.getVertices()]
+            found[path] = [names[face] for face in faces], np.round(np.array(fn.getPoints()), 4).tolist(), corners
+        for name in cmds.ls("picked", "corners"):
+            found[name] = sorted(cmds.ls(cmds.sets(name, query=True) or [], flatten=True))
+        return found
+
+    @staticmethod
+    def _cut(box):
+        cmds.polyDelFacet(f"{box}.f[0:4]")
+
+    def _comes_back(self, box, act):
+        """Do *act*, undo it once and do it again: what it made, in between what was there."""
+        before = self._read(box)
+        cmds.flushUndo()
+        act(box)
+        made = self._read(box)
+        self.assertEqual(made["shapes"], before["shapes"])
+        cmds.undo()
+        self.assertEqual(self._read(box), before)
+        cmds.redo()
+        self.assertEqual(self._read(box), made)
+        return before, made
+
+    def test_one_undo_gives_the_mesh_back(self):
+        for deformer in ("skin", "blend shape"):
+            for edit in ("none", "over", "in the same step"):
+                with self.subTest(deformer=deformer, edit=edit):
+                    box = self._box(deformer)
+                    if edit == "over":
+                        self._cut(box)
+
+                    @mtk.CoreUtils.undoable
+                    def act(box):
+                        if edit == "in the same step":
+                            self._cut(box)
+                        self.assertEqual(NodeUtils.delete_history(box), [box])
+
+                    before, made = self._comes_back(box, act)
+                    if edit != "in the same step":
+                        self.assertEqual(made, before)
+                    kinds = [cmds.nodeType(node) for node in cmds.listHistory(box, pruneDagObjects=True)]
+                    self.assertFalse([kind for kind in kinds if kind.startswith("poly")])
+
+    def test_a_tool_that_bakes_comes_back_with_one_undo(self):
+        for deformer in ("skin", "blend shape"):
+            for tool in (
+                lambda box: mtk.EditUtils.decimate([box], percentage=50),
+                lambda _box: mtk.MeshDiagnostics.cleanup_meshes(repair=True, checks=["quads"], delete_history=True),
+            ):
+                with self.subTest(deformer=deformer):
+                    box = self._box(deformer)
+                    cmds.delete("picked")  # Maya's own triangulate, undone, leaves a set more faces than it had
+                    cmds.select(box)
+                    before, made = self._comes_back(box, tool)
+                    path = "|box|boxShape"
+                    self.assertNotEqual(len(made[path][0]), len(before[path][0]))
+                    self.assertEqual(set(made[path][0]), {"red", "green"})
+
+    def _histories(self):
+        """Meshes made in many ways, a deformer in each: a function each that makes one and returns its transform."""
+
+        def skin(mesh):
+            cmds.select(clear=True)
+            joints = cmds.ls("bone0", "bone1") or [cmds.joint(name=f"bone{y}", position=(0, y, 0)) for y in (0, 1)]
+            cmds.skinCluster(joints, mesh, toSelectedBones=True)
+            return mesh
+
+        def cluster(mesh):
+            cmds.cluster(mesh)
+            return mesh
+
+        def shaped(mesh, live=False):
+            target = cmds.duplicate(mesh, name="target")[0]
+            cmds.move(0, 0.3, 0, f"{target}.vtx[0:3]", relative=True)
+            cmds.blendShape(target, mesh, weight=(0, 0.5))
+            return mesh if live else cmds.delete(target) or mesh
+
+        def cube(name="box", ch=True):
+            mesh = cmds.polyCube(name=name, sx=3, sy=3, sz=3, ch=ch)[0]
+            self._paint(mesh)
+            return mesh
+
+        def picked(mesh):
+            cmds.sets(f"{mesh}.f[3:12]", f"{mesh}.vtx[3:12]", name="picked")
+            cmds.sets(f"{mesh}.e[3:12]", name="corners")
+            return mesh
+
+        def cut(mesh, faces="f[2:6]"):
+            cmds.polyDelFacet(f"{mesh}.{faces}")
+            return mesh
+
+        def modeled(mesh, act, *args, **kwargs):
+            act(*args, **kwargs)
+            return mesh
+
+        def united():
+            sheets = [cmds.polyPlane(sx=2, sy=2)[0] for _ in range(2)]
+            cmds.move(3, 0, 0, sheets[1])
+            for sheet in sheets:
+                self._paint(sheet, red="f[0:1]", green="f[2:3]")
+            return cmds.polyUnite(sheets, ch=True, name="box")[0]
+
+        def wrapped(command):
+            skin(picked(cube("body")))
+            cloth = cube("cloth")
+            cmds.select(cloth, "body")
+            mel.eval(command)
+            return cloth
+
+        return {
+            "made by a node": lambda: skin(cube()),
+            "in sets": lambda: skin(picked(cube())),
+            "faces deleted before": lambda: skin(cut(picked(cube()))),
+            "faces deleted before, no node": lambda: skin(cut(cube(ch=False))),
+            "a material no face is left of": lambda: skin(cut(cube(), "f[0:19]")),
+            "modeled before and after": lambda: cut(skin(cut(picked(cube()))), "f[10:12]"),
+            "united": lambda: cluster(united()),
+            "united, then faces deleted": lambda: cluster(cut(united(), "f[1]")),
+            "beveled": lambda: modeled(cube(), lambda: skin(cmds.polyBevel3("box.e[0:8]", offset=0.05) and "box")),
+            "extruded, then deleted": lambda: skin(
+                cut(modeled(cube(), cmds.polyExtrudeFacet, "box.f[0:3]", localTranslateZ=0.2), "f[30:33]")
+            ),
+            "collapsed": lambda: skin(modeled(cube(), cmds.polyCollapseFacet, "box.f[4]")),
+            "two deformers, modeled between": lambda: cluster(picked(cut(shaped(cube())))),
+            "a target that is still there": lambda: shaped(cube(), live=True),
+            "given materials after the bind": lambda: cut(modeled(skin(cube()), self._paint, "box")),
+            "a mark is locked": lambda: modeled(skin(cube()), cmds.lockNode, cmds.ls(type="groupParts")),
+            "a set of sets": lambda: skin(modeled(picked(cube()), cmds.sets, "picked", "corners", name="both")),
+            "wrapped": lambda: cut(wrapped("CreateWrap")),
+            "wrapped by nearness": lambda: wrapped("ProximityWrap"),
+        }
+
+    def test_whatever_made_the_mesh_it_loses_nothing_and_comes_back(self):
+        """Not of the mesh, nor of any other in the scene: its materials, sets, points and faces."""
+        for name, make in self._histories().items():
+            with self.subTest(history=name):
+                cmds.file(new=True, force=True)
+                mesh = make()
+                before, made = self._comes_back(mesh, NodeUtils.delete_history)
+                self.assertEqual(made, before)
+
+    def test_what_each_shape_and_each_instance_wears_stays(self):
+        box = self._box()
+        twin = cmds.instance(box, name="twin")[0]
+        self._paint(twin, bare=["f[50:53]"])  # makes red1 and green1; four faces wear nothing
+        second = cmds.polyCube(name="second", sx=3, sy=3, sz=3, ch=False)[0]
+        self._paint(second)
+        cmds.parent(cmds.listRelatives(second, shapes=True, fullPath=True)[0], box, shape=True, relative=True)
+        cmds.skinCluster("bone0", "bone1", cmds.listRelatives(box, shapes=True, noIntermediate=True)[1], tsb=True)
+        before, made = self._comes_back(box, NodeUtils.delete_history)
+        self.assertEqual(made, before)
+
+    def test_a_bake_maya_refuses_changes_nothing(self):
+        box = self._box()
+        self._cut(box)
+        before = self._read(box)
+        with mock.patch.object(cmds, "bakePartialHistory", side_effect=RuntimeError("no")):
+            self.assertEqual(NodeUtils.delete_history(box), [])
+        self.assertEqual(self._read(box), before)
+
+    def test_a_mesh_made_of_several_a_skin_moves_is_left_and_named(self):
+        """Maya's bake of a combine keeps the parts no skin moves alone, and of a boolean nothing."""
+        for name, make in (("polyUnite", cmds.polyUnite), ("polyCBoolOp", cmds.polyCBoolOp)):
+            for skinned in (0, 1):
+                with self.subTest(made_by=name, skinned=skinned):
+                    box = self._box()
+                    other = cmds.polyCube(name="other", width=0.4, depth=3, ch=False)[0]
+                    self._paint(other, red="f[0:2]", green="f[3:5]")
+                    both = make(*((box, other) if not skinned else (other, box)), ch=True, name="both")[0]
+                    before = self._read(both)
+                    with mock.patch.object(cmds, "warning") as warned:
+                        self.assertEqual(NodeUtils.delete_history(both), [])
+                    self.assertIn("skinCluster1", warned.call_args[0][0])
+                    self.assertEqual(self._read(both), before)
+                    self.assertTrue(cmds.ls(cmds.listHistory(both), type="skinCluster"))
+
+
+class TestDeleteHistoryOfWhatIsUnder(SkinnedMeshes, MayaTkTestCase):
+    """``NodeUtils.delete_history`` on what has deformed meshes under it: Maya's takes the history of those too, so
+    a character lost its skin by its group."""
+
+    def _kid(self, name):
+        """A mesh with history over a blend shape and a skin, free to go under another."""
+        cmds.select(clear=True)
+        joints = [cmds.joint(name=f"{name}_joint{y}", position=(0, y, 0)) for y in (0, 3)]
+        mesh = cmds.polyCylinder(name=name, radius=1, height=6, sx=8, sy=6, ch=False)[0]
+        self._shape(mesh, "smile", {v: (0, 0, 1) for v in range(24, 32)}, f"{name}_shapes")
+        cmds.skinCluster(joints, mesh, toSelectedBones=True, name=f"{name}_skin")
+        for channel in ("translate", "rotate", "scale"):
+            for axis in "XYZ":
+                cmds.setAttr(f"{mesh}.{channel}{axis}", lock=False)
+        cmds.polyTriangulate(mesh)
+        self._pose(joints, 35)
+        return mesh
+
+    def test_a_mesh_under_it_keeps_what_deforms_it(self):
+        for name, make in (
+            ("group", lambda: cmds.group(empty=True, name="lead")),
+            ("mesh", lambda: cmds.polyCube(name="lead")[0]),
+            ("deformed mesh", lambda: self._kid("lead")),
+        ):
+            with self.subTest(under=name):
+                cmds.file(new=True, force=True)
+                lead, kid, plain = make(), self._kid("kid"), cmds.polySphere(name="plain", sx=6, sy=4)[0]
+                cmds.parent(kid, plain, lead, relative=True)
+                shown = [kid, plain] if name == "group" else [lead, kid, plain]
+                plugs = [f"{node}.smile" for node in cmds.ls(type="blendShape")]
+                through = self._through(shown, plugs)
+                with mock.patch.object(cmds, "warning") as warned:
+                    self.assertEqual(NodeUtils.delete_history(lead), [lead])
+                self.assertFalse(warned.called)
+                self.assertGoThrough(shown, through)
+                for mesh in shown:
+                    deformed = [] if mesh == plain or name == "mesh" and mesh == lead else ["skin", "shapes"]
+                    left = cmds.listHistory(self.live_shape(mesh), pruneDagObjects=True) or []
+                    self.assertEqual(left, [f"{mesh}_{each}" for each in deformed])
+
+    def test_without_the_deformers_all_of_it_goes(self):
+        lead = cmds.group(self._kid("kid"), name="lead")
+        self.assertEqual(NodeUtils.delete_history(lead, preserve_deformers=False), [lead])
+        self.assertFalse(cmds.listHistory(self.live_shape("kid"), pruneDagObjects=True))
+
+    def test_a_tool_that_clears_a_mesh_leaves_the_rigged_one_under_it(self):
+        def rigged(mesh):
+            cmds.select(clear=True)
+            cmds.skinCluster(cmds.joint(name=f"{mesh}_root"), mesh, toSelectedBones=True)
+
+        def unshared():
+            NodeUtils.uninstance("lead", delete_history=True)
+
+        def bound():
+            rigged("other")
+            mtk.SkinUtils.add_to_skin("other", "lead", combine=False)
+
+        for name, use in (
+            ("transfer_normals", lambda: mtk.Components.transfer_normals(["other", "lead"])),
+            ("transfer_uvs", lambda: mtk.UvUtils.transfer_uvs("other", "lead")),
+            ("replace_with_instances", lambda: NodeUtils.replace_with_instances(["lead", "other"])),
+            ("uninstance", unshared),
+            ("add_to_skin", bound),
+        ):
+            with self.subTest(tool=name):
+                cmds.file(new=True, force=True)
+                for mesh in ("lead", "other"):
+                    cmds.polySphere(name=mesh, sx=8, sy=6)
+                if use is unshared:  # first: Maya crashes at the delete of an instance that has the rigged one too
+                    rigged("lead")
+                    cmds.instance("lead", name="again")
+                cmds.parent(self._kid("kid"), "lead", relative=True)
+                use()
+                kid = cmds.ls("kid", long=True)[0]
+                left = cmds.listHistory(self.live_shape(kid), pruneDagObjects=True) or []
+                self.assertLessEqual({"kid_skin", "kid_shapes"}, set(left))
+
+
+class TestDeleteHistoryKeepsShapes(MayaTkTestCase):
+    """``NodeUtils.delete_history`` on a blend shape that was modeled over: Maya does the modeling again on each
+    target and pairs the vertices by number, so after a reduction each went where another one is."""
+
+    WEIGHTS = (0, 0.5, 1)
+
+    @staticmethod
+    def _target(mesh, name="smile", at=(3, -1, 3), way=(0, 1.5, 0.6), reach=3.0):
+        """A copy of *mesh* with a smooth bulge that goes *way* round the place *at*."""
+        target = cmds.duplicate(mesh, name=name)[0]
+        fn = CoreUtils.get_mfn_mesh(target)
+        points = np.array(fn.getPoints())[:, :3]
+        much = np.clip(1 - np.linalg.norm(points - at, axis=1) / reach, 0, None)
+        fn.setPoints(om.MPointArray((points + much[:, None] * way).tolist()))
+        return target
+
+    def _face(self, sx=24, sy=16, live=False, **kwargs):
+        """A ball under a blendShape of one target, half on."""
+        cmds.file(new=True, force=True)
+        face = cmds.polySphere(name="face", radius=5, sx=sx, sy=sy, ch=False)[0]
+        smile = self._target(face)
+        cmds.blendShape(smile, face, name="shapes", weight=(0, 0.5), **kwargs)
+        if not live:
+            cmds.delete(smile)
+        cmds.flushUndo()
+        return face
+
+    @classmethod
+    def _went(cls, mesh, read, targets=("shapes.smile",)):
+        """What *read* makes of *mesh* and the key it is filed by: each of *targets* in turn at each of
+        :attr:`WEIGHTS`, the others off. Nothing of it is on the undo queue."""
+        with CoreUtils.undo_disabled():
+            had, found = {plug: cmds.getAttr(plug) for plug in targets}, {}
+            for key in ((each, weight) for each in targets for weight in cls.WEIGHTS):
+                for plug in targets:
+                    cmds.setAttr(plug, key[1] if plug == key[0] else 0)
+                found[key] = read(mesh, key)
+            for plug, value in had.items():
+                cmds.setAttr(plug, value)
+        return found
+
+    @staticmethod
+    def _points(mesh, _key=None):
+        return np.array(CoreUtils.get_mfn_mesh(mesh).getPoints(om.MSpace.kWorld))[:, :3]
+
+    def _surfaces(self, mesh, targets=("shapes.smile",)):
+        return self._went(mesh, lambda m, _key: mtk.Components.get_shape_check(m), targets)
+
+    def assertGoesWith(self, mesh, whole, targets=("shapes.smile",), more=0.6):
+        """At every weight *mesh* lies on what it was made of (*whole*, its :meth:`_surfaces`) as near as it does
+        with every target off, and *more* percent of the size; no face is turned over that was not then."""
+        reports = self._went(mesh, lambda m, key: mtk.Components.compare_shape(m, whole[key]), targets)
+        for (target, weight), report in reports.items():
+            with self.subTest(target=target, weight=weight):
+                self.assertLess(report.stray, reports[target, 0].stray + more)
+                self.assertLessEqual(set(report.turned), set(reports[target, 0].turned))
+
+    @staticmethod
+    def _held(at=0):
+        return ShapeRecord("shapes", at)
+
+    def test_it_goes_with_its_target_at_every_weight(self):
+        for name, act in (
+            ("reduced", lambda face: cmds.polyReduce(face, version=1, percentage=60)),
+            ("reduced the older way", lambda face: cmds.polyReduce(face, version=0, percentage=50)),
+            ("cut", lambda face: cmds.polyCut(face, cutPlaneCenter=(0, 0.13, 0), cutPlaneRotate=(80, 0, 0))),
+            ("decimate", lambda face: mtk.EditUtils.decimate([face], target=40.0, preserve_quads=False)),
+        ):
+            with self.subTest(how=name):
+                face = self._face()
+                whole = self._surfaces(face)
+                act(face)
+                NodeUtils.delete_history(face)
+                self.assertEqual(cmds.listHistory(face, pruneDagObjects=True), ["shapes"])
+                self.assertGoesWith(face, whole)
+
+    def test_what_maya_works_out_right_is_left_as_it_is(self):
+        """A smoothed or an extruded vertex: the place it stands on says less than the modeling of the target."""
+        for name, act in (
+            ("smoothed", lambda face: cmds.polySmooth(face, divisions=1)),
+            ("extruded", lambda face: cmds.polyExtrudeFacet(f"{face}.f[80:90]", localTranslateZ=0.15)),
+            ("extruded far", lambda face: cmds.polyExtrudeFacet(f"{face}.f[80:90]", localTranslateZ=1.5)),
+            ("beveled", lambda face: cmds.polyBevel3(f"{face}.e[150:160]", offset=0.05)),
+        ):
+            with self.subTest(how=name):
+                baked = []
+                for bake in (NodeUtils.delete_history, lambda f: cmds.bakePartialHistory(f, prePostDeformers=True)):
+                    face = self._face(20, 14)
+                    act(face)
+                    bake(face)
+                    baked.append(self._went(face, self._points))
+                for key, points in baked[0].items():
+                    np.testing.assert_allclose(points, baked[1][key], atol=1e-5)
+
+    def _paint(self):
+        """Weights of every kind on the vertices of ``face``; and a delta of its own for each, but where they are
+        read from a mesh."""
+        count, some = len(self._held().rest), np.random.default_rng(7)
+        for plugs in () if self._held().links() else self._held().deltas:
+            ShapeRecord.write_deltas(plugs, some.uniform(-0.2, 0.2, (count, 3)))
+        targets = "shapes.inputTarget[0]"
+        for plug in (
+            "shapes.weightList[0].weights",
+            f"{targets}.baseWeights",
+            f"{targets}.inputTargetGroup[0].targetWeights",
+        ):
+            ShapeRecord.write_painted(plug, some.uniform(0.2, 0.8, count))
+
+    def _rows(self):
+        """A row a vertex: its deltas, and the weights painted on it."""
+        held = self._held()
+        count = len(held.rest)
+        return held.rest, np.column_stack([*held.deltas.values(), *(each[:count] for each in held.painted.values())])
+
+    def test_vertices_that_were_there_hold_what_they_held(self):
+        for name, act in (
+            ("deleted", lambda: cmds.polyDelFacet("face.f[60:130]")),
+            ("split", lambda: cmds.polyChipOff("face.f[60:80]", duplicate=False, keepFacesTogether=True)),
+            ("a few taken out", lambda: cmds.polyReduce("face", version=0, percentage=10)),
+        ):
+            with self.subTest(how=name):
+                face = self._face(20, 14)
+                self._paint()
+                rest, rows = self._rows()
+                act()
+                NodeUtils.delete_history(face)
+                now, held = self._rows()
+                self.assertEqual(held.shape[1], 6)
+                apart = np.abs(now[:, None] - rest[None]).max(axis=2)
+                still = apart.min(axis=1) == 0
+                self.assertGreater(still.sum(), 20)
+                np.testing.assert_array_equal(held[still], rows[apart.argmin(axis=1)[still]])
+                self.assertGreater(held[:, 3:].min(), 0.2 - 1e-6)  # those made anew: between what is round them
+                self.assertLess(held[:, 3:].max(), 0.8 + 1e-6)
+
+    def test_in_betweens_go_with_it_too(self):
+        for kind in ("absolute", "relative"):
+            with self.subTest(kind=kind), mock.patch.object(type(self), "WEIGHTS", (0, 0.25, 0.5, 0.75, 1)):
+                face = self._face(live=True)
+                between = self._target(face, "half_smile", way=(1.0, 0.3, 0))
+                cmds.blendShape(
+                    "shapes", edit=True, inBetween=True, inBetweenType=kind, target=(face, 0, between, 0.5)
+                )
+                cmds.delete("smile", between)
+                whole = self._surfaces(face)
+                cmds.polyReduce(face, version=1, percentage=60)
+                NodeUtils.delete_history(face)
+                self.assertGoesWith(face, whole)
+                items = cmds.getAttr("shapes.inputTarget[0].inputTargetGroup[0].inputTargetItem", multiIndices=True)
+                self.assertEqual(items, [5500, 6000])
+
+    def test_each_target_of_each_node_goes_with_it(self):
+        face = self._face()
+        for name, at, way in (("frown", (-3, 1, 3), (0, -1.5, 0.6)), ("blink", (0, 4, 3), (0, -1, 0))):
+            added = self._target(face, name, at, way)
+            if name == "frown":
+                cmds.blendShape("shapes", edit=True, target=(face, 1, added, 1.0))
+            else:
+                cmds.blendShape(added, face, name="more")
+            cmds.delete(added)
+        targets = ("shapes.smile", "shapes.frown", "more.blink")
+        whole = self._surfaces(face, targets)
+        cmds.polyReduce(face, version=1, percentage=60)
+        NodeUtils.delete_history(face)
+        self.assertGoesWith(face, whole, targets)
+
+    def test_a_target_that_is_a_mesh_is_left_alone(self):
+        """Maya did the modeling to it as well, and put a new shape in its place."""
+        for name, act, linked in (
+            ("same vertices", lambda: cmds.polyTriangulate("face"), True),
+            ("other vertices", lambda: cmds.polyReduce("face", version=1, percentage=60), False),
+        ):
+            with self.subTest(how=name):
+                face = self._face(live=True)
+                whole = self._surfaces(face)
+                target = cmds.ls("smile", dag=True, long=True), self._points("smile"), cmds.polyEvaluate("smile")
+                act()
+                with mock.patch.object(cmds, "warning") as warned:
+                    NodeUtils.delete_history(face)
+                self.assertGoesWith(face, whole)
+                now = cmds.ls("smile", dag=True, long=True), self._points("smile"), cmds.polyEvaluate("smile")
+                self.assertEqual(now[::2], target[::2])
+                np.testing.assert_array_equal(now[1], target[1])
+                self.assertEqual(bool(self._held().links()), linked)
+                self.assertEqual(warned.called, not linked)
+                if linked:
+                    before = self._points(face)
+                    cmds.move(0, 5, 0, "smile", "smile.vtx[200]", relative=True)
+                    self.assertAlmostEqual(np.abs(self._points(face) - before).max(), 2.5, 4)
+                else:
+                    self.assertIn("smile", warned.call_args[0][0])
+
+    def test_what_deforms_a_target_is_not_of_the_mesh(self):
+        """It is in the history of the mesh too, with other vertices than the mesh has."""
+        for name, deform in (
+            ("a blend shape", lambda: cmds.blendShape(self._target("smile", "raised"), "smile", name="own")),
+            ("a skin", lambda: cmds.skinCluster(cmds.joint(name="bone"), "smile", toSelectedBones=True, name="own")),
+        ):
+            with self.subTest(of=name):
+                face = self._face(20, 14, live=True)
+                cmds.select(clear=True)
+                deform()
+                whole, target = self._surfaces(face), self._points("smile")
+                cmds.polyReduce(face, version=1, percentage=40)
+                NodeUtils.delete_history(face)
+                self.assertGoesWith(face, whole)
+                np.testing.assert_array_equal(self._points("smile"), target)
+                self.assertTrue(cmds.ls(cmds.listHistory("smile"), "own"))
+
+    def test_its_keys_names_and_drivers_stay(self):
+        face = self._face(20, 14)
+        frown = self._target(face, "frown")
+        cmds.blendShape("shapes", edit=True, target=(face, 1, frown, 1.0))
+        cmds.delete(frown)
+        for time, value in ((1, 0), (10, 1)):
+            cmds.setKeyframe("shapes.smile", time=time, value=value)
+        cmds.connectAttr(cmds.spaceLocator(name="handle")[0] + ".translateX", "shapes.frown")
+        had = cmds.listConnections("shapes.weight", plugs=True, connections=True), cmds.aliasAttr("shapes", query=True)
+        cmds.polyReduce(face, version=1, percentage=40)
+        NodeUtils.delete_history(face)
+        now = cmds.listConnections("shapes.weight", plugs=True, connections=True), cmds.aliasAttr("shapes", query=True)
+        self.assertEqual(now, had)
+        self.assertEqual(cmds.keyframe("shapes.smile", query=True, valueChange=True), [0, 1])
+
+    def test_it_sets_no_key_with_auto_key_on(self):
+        """Maya's bake keys a weight that was set since the frame last changed."""
+        face = self._face(20, 14)
+        for time in (1, 10):
+            cmds.setKeyframe("shapes.smile", time=time, value=time / 10)
+        cmds.currentTime(5)
+        cmds.setAttr("shapes.smile", 0.7)
+        self.addCleanup(cmds.autoKeyframe, state=cmds.autoKeyframe(query=True, state=True))
+        for state in (True, False):
+            cmds.polySmooth(face)
+            cmds.autoKeyframe(state=state)
+            NodeUtils.delete_history(face)
+            self.assertEqual(cmds.keyframe("shapes.smile", query=True), [1, 10])
+            self.assertAlmostEqual(cmds.getAttr("shapes.smile"), 0.7)
+            self.assertEqual(cmds.autoKeyframe(query=True, state=True), state)
+
+    def test_a_skin_beside_it_goes_with_it_too(self):
+        """Over the blend shape or under it, the rig posed."""
+        for order in ("skin over", "skin under"):
+            with self.subTest(order=order), mock.patch.object(type(self), "WEIGHTS", (0, 1)):
+                cmds.file(new=True, force=True)
+                face = cmds.polySphere(name="face", radius=5, sx=24, sy=16, ch=False)[0]
+                smile = self._target(face)
+                cmds.select(clear=True)
+                joints = [cmds.joint(name=f"bone{y}", position=(0, y, 0)) for y in (-4, 1)]
+                steps = [
+                    lambda: cmds.blendShape(smile, face, name="shapes", weight=(0, 0.5)),
+                    lambda: cmds.skinCluster(joints, face, toSelectedBones=True, name="skin"),
+                ]
+                for step in steps if order == "skin over" else steps[::-1]:
+                    step()
+                cmds.delete(smile)
+                held = [node for node in cmds.listHistory(face, pruneDagObjects=True) if node in ("shapes", "skin")]
+                self.assertEqual(held, ["skin", "shapes"] if order == "skin over" else ["shapes", "skin"])
+                cmds.setAttr(f"{joints[1]}.rotateZ", 35)
+                posed = self._surfaces(face)
+                cmds.setAttr(f"{joints[1]}.rotateZ", 0)
+                whole = self._surfaces(face)
+                cmds.polyReduce(face, version=1, percentage=60)
+                NodeUtils.delete_history(face)
+                self.assertGoesWith(face, whole)
+                cmds.setAttr(f"{joints[1]}.rotateZ", 35)
+                self.assertGoesWith(face, posed)
+
+    def test_modeling_that_leaves_the_vertices_alone_changes_nothing(self):
+        """Not in a node that is turned down, or painted, either: Maya made that part of the target, each time."""
+        for name, act in (
+            ("its uvs", lambda: cmds.polyEditUV("face.map[0:20]", uValue=0.1)),
+            ("its normals", lambda: cmds.polySoftEdge("face", angle=0)),
+        ):
+            for live, envelope in ((True, 1), (False, 1), (False, 0.3), (False, 0)):
+                with self.subTest(what=name, live=live, envelope=envelope):
+                    face = self._face(20, 14, live=live)
+                    self._paint()
+                    (rest, rows), went = self._rows(), self._went(face, self._points)
+                    cmds.setAttr("shapes.envelope", envelope)
+                    act()
+                    self.assertEqual(NodeUtils.delete_history(face), [face])
+                    self.assertEqual(cmds.getAttr("shapes.envelope"), np.float32(envelope))
+                    cmds.setAttr("shapes.envelope", 1)
+                    now, held = self._rows()
+                    np.testing.assert_array_equal(now, rest)
+                    np.testing.assert_array_equal(held, rows)
+                    self.assertEqual(bool(self._held().links()), live)
+                    for key, points in self._went(face, self._points).items():
+                        np.testing.assert_array_equal(points, went[key])
+
+    def test_a_bake_that_maya_refuses_changes_nothing(self):
+        face = self._face(20, 14, live=True)
+        self._paint()
+        cmds.setAttr("shapes.envelope", 0.5)
+        cmds.polyTriangulate(face)
+        had = self._rows()[1], self._points(face), self._held().links()
+        with mock.patch.object(cmds, "bakePartialHistory", side_effect=RuntimeError("refused")):
+            self.assertEqual(NodeUtils.delete_history(face), [])
+        now = self._rows()[1], self._points(face), self._held().links()
+        np.testing.assert_array_equal(now[0], had[0])
+        np.testing.assert_array_equal(now[1], had[1])
+        self.assertEqual(now[2], had[2])
+
+    def test_a_target_in_another_space_goes_with_it(self):
+        """In the frames of the surface, which are others where the faces are; and in a transform's space."""
+        for space in ("surface", "transform"):
+            for name, act in (
+                ("triangulated", lambda: cmds.polyTriangulate("face")),
+                ("reduced", lambda: cmds.polyReduce("face", version=1, percentage=60)),
+            ):
+                with self.subTest(space=space, how=name), mock.patch.object(type(self), "WEIGHTS", (0, 1)):
+                    face = self._face(20, 14, tangentSpace=space == "surface")
+                    if space == "transform":
+                        group = "shapes.inputTarget[0].inputTargetGroup[0]"
+                        cmds.setAttr(f"{group}.postDeformersMode", 2)
+                        cmds.spaceLocator(name="space")
+                        cmds.connectAttr("space.worldMatrix[0]", f"{group}.targetMatrix")
+                        cmds.setAttr("space.rotateZ", 70)
+                    whole = self._surfaces(face)
+                    act()
+                    NodeUtils.delete_history(face)
+                    self.assertGoesWith(face, whole)
+                    cmds.dgdirty(allPlugs=True)  # as a file that is opened: nothing is remembered
+                    self.assertGoesWith(face, whole)
+
+    def test_an_instance_shows_the_same(self):
+        face = self._face()
+        whole = self._surfaces(face)
+        twin = cmds.instance(face, name="twin")[0]
+        cmds.move(20, 0, 0, twin)
+        cmds.polyReduce(face, version=1, percentage=60)
+        NodeUtils.delete_history(twin)
+        self.assertGoesWith(face, whole)
+        for points, beside in zip(*(self._went(mesh, self._points).values() for mesh in (face, twin))):
+            np.testing.assert_allclose(points + (20, 0, 0), beside, atol=1e-5)
+
+    def test_one_undo_takes_it_back_and_a_redo_does_it_again(self):
+        def read(mesh):
+            held, shown = self._held(), [self._points(each) for each in (mesh, *cmds.ls("smile"))]
+            arrays = [*shown, *self._went(mesh, self._points).values(), *held.deltas.values(), *held.painted.values()]
+            return arrays, sorted(held.links())
+
+        for space in (False, True):
+            for live in (False, True):
+                with self.subTest(live=live, in_frames=space):
+                    face = self._face(20, 14, live=live, tangentSpace=space)
+                    if not space:
+                        self._paint()
+                    cmds.polyReduce(face, version=1, percentage=50)
+                    read(face)
+                    cmds.flushUndo()
+                    states = [read(face)]
+                    NodeUtils.delete_history(face)
+                    states.append(read(face))
+                    for again, state in ((cmds.undo, 0), (cmds.redo, 1), (cmds.undo, 0)):
+                        again()
+                        (arrays, links), (had, linked) = read(face), states[state]
+                        self.assertEqual(links, linked)
+                        for now, then in zip(arrays, had):
+                            np.testing.assert_array_equal(now, then)
+                    self.assertEqual(len(cmds.ls(type="mesh", noIntermediate=True)), 2 if live else 1)
+
+
+class TestDeleteHistoryKeepsMaterials(MayaTkTestCase):
+    """What Maya's own Delete History takes off a boolean's faces, where a mesh in it had no history and several
+    materials: ``NodeUtils.delete_history`` puts it back."""
+
+    def _cut(self):
+        """A box of 54 faces in two materials, a third box cut out of it."""
+        cmds.file(new=True, force=True)
+        box = cmds.polyCube(name="box", sx=3, sy=3, sz=3, ch=False)[0]
+        cutter = cmds.polyCube(name="cutter", width=0.5, height=0.5, depth=3, ch=False)[0]
+        for name, faces in (("red", "box.f[0:19]"), ("green", "box.f[20:53]"), ("blue", cutter)):
+            cmds.sets(name=name, renderable=True, noSurfaceShader=True, empty=True)
+            cmds.sets(faces, edit=True, forceElement=name)
+        cut = cmds.polyCBoolOp(box, cutter, op=2, ch=True, name="cut")[0]
+        cmds.flushUndo()
+        return cut
+
+    @staticmethod
+    def _worn():
+        found = {}
+        for path in cmds.ls("cut*", type="mesh", noIntermediate=True, allPaths=True, long=True):
+            fn = mtk.CoreUtils.get_mfn_mesh(path)
+            groups, faces = fn.getConnectedShaders(fn.dagPath().instanceNumber())
+            names = [om.MFnDependencyNode(group).name() for group in groups] + [None]
+            found[path] = [names[face] for face in faces]
+        return found
+
+    def test_a_booleans_faces_keep_theirs(self):
+        for asked in ("the mesh", "its group", "its shape", "an instance"):
+            with self.subTest(asked=asked):
+                cut = self._cut()
+                if asked == "an instance":
+                    cmds.sets(cmds.instance(cut, name="cut_twin")[0], edit=True, forceElement="blue")
+                node = {
+                    "its group": lambda: cmds.group(cut, name="held"),
+                    "its shape": lambda: cmds.listRelatives(cut, shapes=True, noIntermediate=True)[0],
+                }.get(asked, lambda: cut)()
+                worn = self._worn()
+                self.assertEqual(set(worn[min(worn, key=len)]), {"red", "green", "blue"})
+                cmds.flushUndo()
+
+                self.assertEqual(NodeUtils.delete_history(node), [node])
+
+                self.assertEqual(self._worn(), worn)
+                cmds.undo()
+                self.assertEqual(self._worn(), worn)
+                self.assertTrue(cmds.ls(cmds.listHistory(cut), type="polyCBoolOp"))
+                cmds.redo()
+                self.assertEqual(self._worn(), worn)
 
 
 class TestIncomingConnections(MayaTkTestCase):

@@ -105,6 +105,8 @@ class TestShelfBootstrapOwnsItsSwitchboard(_InstancesSandbox):
                 MayaUiHandler,
                 _install_deprecation_sink=inert,
                 _install_record_path_rebase=inert,
+                _install_asset_content=inert,
+                _install_shadow_preview=inert,
                 _install_cancel_provider=inert,
             ),
         ):
@@ -137,6 +139,8 @@ class TestHostWindowDeclared(_InstancesSandbox):
                     MayaUiHandler,
                     _install_deprecation_sink=inert,
                     _install_record_path_rebase=inert,
+                    _install_asset_content=inert,
+                    _install_shadow_preview=inert,
                     _install_cancel_provider=inert,
                 ),
             ):
@@ -163,6 +167,8 @@ class TestHostWindowDeclared(_InstancesSandbox):
                 MayaUiHandler,
                 _install_deprecation_sink=inert,
                 _install_record_path_rebase=inert,
+                _install_asset_content=inert,
+                _install_shadow_preview=inert,
                 _install_cancel_provider=inert,
             ),
         ):
@@ -226,6 +232,8 @@ class TestCancelProviderInstalled(unittest.TestCase):
                 MayaUiHandler,
                 _install_deprecation_sink=inert,
                 _install_record_path_rebase=inert,
+                _install_asset_content=inert,
+                _install_shadow_preview=inert,
             ),
         ):
             MayaUiHandler()

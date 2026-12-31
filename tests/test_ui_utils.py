@@ -173,6 +173,26 @@ class TestLogLinks(MayaTkTestCase):
         self.assertTrue(mtk.UiUtils.dispatch_log_link(QtCore.QUrl(href)))
         self.assertEqual(cmds.ls(selection=True), [sg])
 
+    def test_a_registered_link_action_gets_the_links_query(self):
+        """A part above the UI utilities adds its link action by registering it
+        (the composition root registers the WebXR preview's ``preview``), so
+        the utilities name none of those parts. Added: 2026-12-18"""
+        from qtpy import QtCore
+
+        handler = mock.Mock(return_value=True)
+        saved = dict(mtk.UiUtils._LINK_ACTIONS)
+        self.addCleanup(mtk.UiUtils._LINK_ACTIONS.update, saved)
+        self.addCleanup(mtk.UiUtils._LINK_ACTIONS.clear)
+        mtk.UiUtils.register_link_action("probe", handler)
+        logger = mock.Mock()
+
+        url = QtCore.QUrl("action://probe?path=a.glb")
+        self.assertTrue(mtk.UiUtils.dispatch_log_link(url, logger=logger))
+        handler.assert_called_once_with({"path": ["a.glb"]}, logger)
+        self.assertFalse(
+            mtk.UiUtils.dispatch_log_link(QtCore.QUrl("action://unregistered?x=1"))
+        )
+
 
 class TestToolRegistry(MayaTkTestCase):
     """UiUtils.get_tool_types / set_tool / current_tool -- the mirror of

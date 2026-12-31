@@ -43,6 +43,7 @@ Maya.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -66,15 +67,14 @@ _TEMPLATE_DIR = _PKG_DIR / "templates"
 # the settings of its own (``TOOLS``), which ``params_defaults()`` gathers beside these.
 DEFAULTS: Dict[str, Any] = {
     "SCOPE": "selected",
-    "INCLUDE_MATERIALS": True,
-    "APPLY_UNIT_SCALE": True,
+    # What a transfer offers, whichever door it goes through, but for the shader, which is
+    # Maya's to make. No row for how rigs travel and how the keys baked are thinned: a panel
+    # asks where the send has rig logic.
+    **{name: value for name, value in ptk.TransferOptions.params().items() if name != "SHADER_TYPE"},
+    # A selection is sent as it stands, and with its motion where that is asked for.
     "INCLUDE_ANIMATION": False,
-    # No row: a panel asks where the send has rig logic (``ptk.RIG_MODES``).
-    "RIG_MODE": "auto",
-    "INCLUDE_LIGHTS": True,
-    "INCLUDE_SCENE_DATA": True,
-    "TRIANGULATE": False,
-    "CLEAR_SCENE": False,
+    # A send opens an app of its own: what it starts with is no scene of the person's.
+    "CLEAR_SCENE": True,
     "FRAME_VIEW": False,
 }
 
@@ -224,7 +224,15 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         except ImportError:  # no Qt -- pythontk's plain Python-literal formatting
             context = super().render_context(params)
         context.update(self.toolkit_context(_TEMPLATE_DIR / "_landing.py"))
+        context["SCENE_NAME"] = repr(self._scene_name())
         return context
+
+    @staticmethod
+    def _scene_name() -> str:
+        """What this scene is called, by its file: ``"untitled"`` before its first save."""
+        import maya.cmds as cmds
+
+        return Path(cmds.file(query=True, sceneName=True) or "").stem or "untitled"
 
     # ------------------------------------------------------------------ payload
     def _includes_animation(self, params: Dict[str, Any]) -> bool:
@@ -246,7 +254,6 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         *,
         still: bool = False,
         beside: Optional[Callable[[List[str]], List[str]]] = None,
-        told: Optional[Callable[[List[str], "ptk.MaReading"], Dict[str, Any]]] = None,
     ) -> Optional["ptk.Payload"]:
         """Write *objects* as Maya's own scene file (:class:`mayatk.MaSaving`), which
         Blender's side reads whole; what a request turns off is left unread there.
@@ -262,15 +269,13 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             request: The run's request.
             still: One pose, whatever the request asks of motion.
             beside: Given what is sent, other nodes written with it.
-            told: Given what is sent and the file's reading, sections for the
-                document beside the scene.
 
         Returns:
             The payload, or ``None`` for a failure already said.
         """
         from mayatk import MaSaving
 
-        rig_mode = request.params.get("RIG_MODE") or "auto"
+        rig_mode = request.params.get("RIG_MODE") or "rig"
         if rig_mode not in ptk.RIG_MODES:
             raise ValueError(f"RIG_MODE must be one of {ptk.RIG_MODES}, not {rig_mode!r}")
         if not self.toolkit.roots():
@@ -280,13 +285,11 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             )
             return None
         path = request.get("payload_path") or self._make_payload_path(self.payload_extension(request))
-        objects = self._settled(objects)
         try:
             notices = MaSaving.save(
                 [*objects, *(beside(objects) if beside else [])],
                 path,
                 animation=not still and self._includes_animation(request.params),
-                told=(lambda reading: told(objects, reading)) if told else None,
             )
         except (OSError, RuntimeError, ValueError) as error:
             self.logger.error(f"The scene could not be saved for Blender: {error}")
@@ -295,10 +298,24 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
             self.logger.warning(notice)
         return ptk.Payload(primary=path)
 
+    @staticmethod
+    def importer():
+        """The engine CLASS that pulls a file of the other app into this scene:
+        :class:`BlenderSceneImport`. Twin of blendertk's ``MayaBridge.importer``.
+
+        Its ``import_scene(src)`` reads a .blend through Blender's Python (an installed
+        Blender with no window, else the ``bpy`` module) as a ``.ma``, an .fbx and a USD as
+        they are, and converts a glTF to a ``.ma`` (``ptk.MeshConvert.gltf_to_ma``, no Blender);
+        ``SCENE_EXTENSIONS`` are the scene files it converts.
+        """
+        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
+
+        return BlenderSceneImport
+
     def has_rig_logic(self, objects: Sequence[str]) -> bool:
         """Whether rig logic moves what a send of *objects* ships
         (``RigCensus.has_rig_logic``): the question a panel asks before
-        it offers ``RIG_MODE`` ``"rig"``; a scope with none sends ``"auto"``
+        it offers its other ``RIG_MODE`` choices; a scope with none sends ``"rig"``
         unasked. A probe that fails answers True: its cost is one question,
         never a rig sent as a bake unasked."""
         from mayatk.env_utils.rig_census import RigCensus
@@ -310,6 +327,50 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
                 "Could not tell whether the send has rig logic: asking.", exc_info=True
             )
             return True
+
+    #: The way back of :meth:`check_trip`, run in a mayapy the tooling starts.
+    _TRIP_BACK = (
+        "import json\n"
+        "import maya.cmds as cmds\n"
+        "from mayatk import BlenderSceneImport, SceneCensus\n"
+        "cmds.file(new=True, force=True)\n"
+        "BlenderSceneImport().import_scene({blend!r}, rig_mode={rig_mode!r}, use_cache=False, reduce_keys=False)\n"
+        "cmds.currentTime({frame!r})\n"
+        "with open({out!r}, 'w', encoding='utf-8') as fh:\n"
+        "    json.dump(SceneCensus.of_scene().to_dict(), fh)\n"
+    )
+
+    def check_trip(self, objects: Optional[Sequence[str]] = None, rig_mode: str = "rig") -> List["ptk.CensusDifference"]:
+        """Send *objects* (the scene where None) to Blender and back, and say how what
+        returns differs from what left (``ptk.SceneCensus.differences``; none: intact).
+
+        The way back lands in a mayapy the tooling starts (``MayaSceneFiles``), never in
+        this scene, which the check leaves as it was. Twin of blendertk's
+        ``MayaBridge.check_trip``.
+
+        Raises:
+            RuntimeError: The send or the way back failed (the log says why).
+        """
+        import maya.cmds as cmds
+
+        from mayatk.env_utils.maya_scene_files import MayaSceneFiles
+        from mayatk.env_utils.scene_census import SceneCensus
+
+        frame = cmds.currentTime(query=True)
+        before = SceneCensus.of_scene(objects)
+        with ptk.TempArtifacts.scoped("trip_check") as tmp:
+            blend, out = tmp.path(extension=".blend"), tmp.path(extension=".json")
+            sent = self.save_as(blend, None if objects is None else list(objects), params={"RIG_MODE": rig_mode, "INCLUDE_ANIMATION": True})
+            if not sent or not os.path.exists(blend):
+                raise RuntimeError("The send to Blender failed: its log says why.")
+            code = self._TRIP_BACK.format(blend=blend, rig_mode=rig_mode, frame=frame, out=out)
+            catalog = ptk.OperationCatalog.discover(["mayatk.operations"], hosts={"maya": MayaSceneFiles.operation_host()})
+            back = catalog.run("maya.python.exec", {"code": code}, apply=True)
+            if not back.ok or not os.path.exists(out):
+                raise RuntimeError(f"The way back from Blender failed: {back.error}")
+            with open(out, encoding="utf-8") as fh:
+                after = SceneCensus.from_dict(json.load(fh))
+        return after.differences(before)
 
     @classmethod
     def default_output_path(cls, template: str) -> str:
@@ -326,11 +387,12 @@ class BlenderBridge(MayaExportMixin, ptk.ScriptLaunchBridge):
         honored verbatim): no template is named here, so the next ``auto`` recipe works
         without touching this.
         """
-        import maya.cmds as cmds
-
         ext = cls.template_output_ext(cls.template_path(template))
-        stem = Path(cmds.file(query=True, sceneName=True) or "").stem or "untitled"
-        return ptk.TempArtifacts("blender_bridge").path(extension=ext, name=stem)
+        return ptk.TempArtifacts("blender_bridge").path(extension=ext, name=cls._scene_name())
+
+#: The bridge to the other app, by the one name both toolkits give theirs: a panel
+#: that serves both hosts asks the toolkit for it (blendertk's is its MayaBridge).
+ForeignSceneBridge = BlenderBridge
 
 # -----------------------------------------------------------------------------
 
@@ -342,8 +404,8 @@ if __name__ == "__main__":
         sel = cmds.ls(selection=True, long=True) or []
     except ModuleNotFoundError:
         sel = []
-    # bridge.send(sel)                                       # additive import
-    # bridge.send(sel, params={"CLEAR_SCENE": True})         # clean-slate / replace scene
+    # bridge.send(sel)                                       # into an empty scene
+    # bridge.send(sel, params={"CLEAR_SCENE": False})        # into the startup file's scene
     # bridge.send(sel, params={"FRAME_VIEW": True})          # import + frame in view
     # bridge.send(sel, params={"INCLUDE_MATERIALS": False})  # geometry only
     # bridge.save_as("C:/out/asset.blend")                   # whole scene -> .blend (blocking)

@@ -94,6 +94,18 @@ class TestCreateLocatorTypeAffix(MayaTkTestCase):
             f"{cmds.listRelatives('USER_POS_GRP|USER_POS_LOC', children=True)}",
         )
 
+    def test_a_node_maya_will_not_rename_keeps_its_name(self):
+        """A startup camera's rename raised with its rig half built, and left the
+        rest of the selection without one. Fixed: 2026-12-26"""
+        cube = cmds.polyCube(name="part")[0]
+
+        locators = RigUtils.create_locator_at_object(["persp", cube], loc_suffix="_LOC")
+
+        self.assertEqual(
+            [loc.rsplit("|", 1)[-1] for loc in locators], ["persp_LOC", "part_LOC"]
+        )
+        self.assertTrue(cmds.objExists("persp_LOC|persp"))
+
     def test_mesh_child_is_unchanged(self):
         """The common case still lands on the mesh affix (no regression)."""
         RigUtils.create_locator_at_object(cmds.polyCube(name="widget")[0])

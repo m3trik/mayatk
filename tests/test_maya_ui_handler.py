@@ -67,24 +67,32 @@ class TestMayaUiHandlerLogLinkRegistration(unittest.TestCase):
     """Lock the log-link dependency-inversion wiring MayaUiHandler.__init__ does.
 
     That registration is wrapped in try/except (never block UI startup), so a
-    drifted import path would be swallowed silently. This exercises the exact
-    import + registration the handler performs, so a move of
-    ``UiUtils.dispatch_log_link`` fails loudly here (the blendertk suite covers
+    drifted import path would be swallowed silently. This calls the handler's own
+    ``wire_log_links``, so a moved name fails loudly here (the blendertk suite covers
     the full-construction path; MayaUiHandler.__init__ needs a GUI Maya).
     """
 
-    def test_dispatch_log_link_registers_with_uitk(self):
-        from uitk.bridge.slots import _ParamPanelSlotsInternal, ParamPanelSlots
+    def test_the_wiring_routes_links_to_the_parts_that_act_on_them(self):
+        """uitk's log panel reaches ``UiUtils.dispatch_log_link``, and that
+        reaches the WebXR preview's ``preview`` (registered, so the UI
+        utilities name no part above them; 2026-12-18)."""
+        from uitk.bridge.slots import _ParamPanelSlotsInternal
+        from mayatk.env_utils.webxr_preview import WebXrPreview
         from mayatk.ui_utils._ui_utils import UiUtils
+        from mayatk.ui_utils.maya_ui_handler import MayaUiHandler
 
         registry = _ParamPanelSlotsInternal._LOG_LINK_HANDLERS
-        saved = list(registry)
+        saved, actions = list(registry), dict(UiUtils._LINK_ACTIONS)
         try:
             registry.clear()
-            ParamPanelSlots.register_log_link_handler(UiUtils.dispatch_log_link)
+            UiUtils._LINK_ACTIONS.clear()
+            MayaUiHandler.wire_log_links()
             self.assertIn(UiUtils.dispatch_log_link, registry)
+            self.assertEqual(UiUtils._LINK_ACTIONS["preview"], WebXrPreview.open_link)
         finally:
             registry[:] = saved
+            UiUtils._LINK_ACTIONS.clear()
+            UiUtils._LINK_ACTIONS.update(actions)
 
 
 class TestMayaUiHandlerDeprecationSink(unittest.TestCase):

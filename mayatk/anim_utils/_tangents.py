@@ -77,14 +77,11 @@ class _TangentInternal:
         """
         if t is None:
             return None
-        q = {"query": True, "time": (t, t)}
-        got = [
-            cmds.keyTangent(crv, **q, **{f"{side}{field}": True})
-            for field in ("TangentType", "Angle", "Weight")
-        ]
-        if not all(got):
-            return None
-        return got[0][0], float(got[1][0]), float(got[2][0])
+        # One call for the three, a third of the time: Maya answers them in this
+        # order, whichever way they are asked.
+        fields = {f"{side}{f}": True for f in ("Angle", "Weight", "TangentType")}
+        got = cmds.keyTangent(crv, query=True, time=(t, t), **fields)
+        return (got[2], float(got[0]), float(got[1])) if got else None
 
     @staticmethod
     def _set_smart_tangents(
@@ -607,75 +604,23 @@ class _TangentInternal:
             geometry.  Restoring angle on an auto tangent would silently
             convert it to ``"fixed"``, breaking auto-computation.
             """
+            step = "stepnext" if side == "in" else "step"
+            other = "out" if side == "in" else "in"
+
+            def edit(**kw):
+                cmds.keyTangent(curve, edit=True, time=time_arg, **kw)
+
             try:
-                if side == "in":
-                    # Preserve out-tangent
-                    ott = cmds.keyTangent(
-                        curve, q=True, time=time_arg, outTangentType=True
-                    )
-                    restore_geometry = ott and ott[0] == "fixed"
-                    if restore_geometry:
-                        oa = cmds.keyTangent(
-                            curve, q=True, time=time_arg, outAngle=True
-                        )
-                        ow = cmds.keyTangent(
-                            curve, q=True, time=time_arg, outWeight=True
-                        )
-                    cmds.keyTangent(
-                        curve,
-                        edit=True,
-                        time=time_arg,
-                        lock=False,
-                        inTangentType="stepnext",
-                    )
-                    # Restore out-tangent type (always)
-                    if ott:
-                        cmds.keyTangent(
-                            curve, edit=True, time=time_arg, outTangentType=ott[0]
-                        )
-                    # Restore angle/weight only for "fixed" tangents
-                    if restore_geometry:
-                        if oa is not None:
-                            cmds.keyTangent(
-                                curve, edit=True, time=time_arg, outAngle=oa[0]
-                            )
-                        if ow is not None:
-                            cmds.keyTangent(
-                                curve, edit=True, time=time_arg, outWeight=ow[0]
-                            )
-                else:  # side == "out"
-                    # Preserve in-tangent
-                    itt = cmds.keyTangent(
-                        curve, q=True, time=time_arg, inTangentType=True
-                    )
-                    restore_geometry = itt and itt[0] == "fixed"
-                    if restore_geometry:
-                        ia = cmds.keyTangent(curve, q=True, time=time_arg, inAngle=True)
-                        iw = cmds.keyTangent(
-                            curve, q=True, time=time_arg, inWeight=True
-                        )
-                    cmds.keyTangent(
-                        curve,
-                        edit=True,
-                        time=time_arg,
-                        lock=False,
-                        outTangentType="step",
-                    )
-                    # Restore in-tangent type (always)
-                    if itt:
-                        cmds.keyTangent(
-                            curve, edit=True, time=time_arg, inTangentType=itt[0]
-                        )
-                    # Restore angle/weight only for "fixed" tangents
-                    if restore_geometry:
-                        if ia is not None:
-                            cmds.keyTangent(
-                                curve, edit=True, time=time_arg, inAngle=ia[0]
-                            )
-                        if iw is not None:
-                            cmds.keyTangent(
-                                curve, edit=True, time=time_arg, inWeight=iw[0]
-                            )
+                kept = cls.tangent_half(curve, time_arg[0], other)
+                # A broken key is not unlocked again: the undo would make it whole.
+                whole = cmds.keyTangent(curve, q=True, time=time_arg, lock=True)
+                unlock = {"lock": False} if whole == [True] else {}
+                edit(**unlock, **{f"{side}TangentType": step})
+                if kept:
+                    edit(**{f"{other}TangentType": kept[0]})
+                    if kept[0] == "fixed":
+                        edit(**{f"{other}Angle": kept[1]})
+                        edit(**{f"{other}Weight": kept[2]})
             except RuntimeError as e:
                 cmds.warning(
                     f"step_keys: tangent edit on {curve} at {time_arg} failed "

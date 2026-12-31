@@ -34,6 +34,7 @@ import maya.cmds as cmds
 import pythontk as ptk
 from base_test import MayaTkTestCase
 
+from mayatk.anim_utils._anim_utils import AnimUtils
 from mayatk.rig_utils.articulated_rig import ArticulatedRig, ArticulatedRigGrab
 from mayatk.rig_utils.articulated_rig._solver_expression import (
     SolverExpression,
@@ -392,9 +393,15 @@ class TestTeardown(ArticulatedRigCase):
             for p in PARTS
         }
         rig = self.build()
+        # A control's tag is found through its control, never held by the rig: a
+        # trip to Blender, which has no tag, returned the rig's links to them lost.
+        owned = cmds.listConnections(f"{rig.group}.{ArticulatedRig.NODES_ATTR}") or []
+        self.assertFalse(cmds.ls(owned, type="controller"))
+        self.assertTrue(cmds.ls(type="controller"))
         rig.set_state([10.0] * len(rig.state()), key=False)
         cmds.move(3, 4, 5, rig.end_control, relative=True)
         rig.teardown()
+        self.assertFalse(cmds.ls(type="controller"))
         self.assertAtRest()
         for part in PARTS:
             self.assertEqual(cmds.listRelatives(part, parent=True), ["ARM"])
@@ -1214,37 +1221,131 @@ class TestSceneGlue(ArticulatedRigCase):
         self.assertEqual(again.group_uuid, rig.group_uuid)
         self.assertEqual(rig.group_uuid, cmds.ls(rig.group, uuid=True)[0])
 
+    def test_a_referenced_rig_is_posed_by_its_controls(self):
+        """Its joints and controls have the reference's namespace, which its plan has
+        not: none was found. Fixed: 2026-12-27"""
+        artifacts = ptk.TempArtifacts("articulated_rig_referenced", policy="scoped")
+        self.addCleanup(artifacts.cleanup)
+        pose = [5.0] * len(self.build().state())
+        cmds.file(rename=os.path.join(artifacts.dir_path(), "rig.ma"))
+        path = cmds.file(save=True, type="mayaAscii")
+        cmds.file(new=True, force=True)
+        for space in ("A", "B"):
+            cmds.file(path, reference=True, namespace=space)
+        rig, other = (ArticulatedRig.for_node(cmds.ls(f"{s}:LEG_2")[0]) for s in ("A", "B"))
+        rest = other.state()
+        cmds.setAttr(f"{rig.end_control}.ikBlend", 0.0)
+        rig.set_state(pose, key=False)
+        for found, wanted in ((rig.state(), pose), (other.state(), rest)):
+            for a, b in zip(found, wanted):
+                self.assertAlmostEqual(a, b, places=3)
+        self.assertEqual(rig.joint_id_of(rig.control("LEG_2")), "LEG_2")
+
+
+class TestPartsInANamespace(ArticulatedRigCase):
+    """A rig built here on parts a reference or an import brought in, each under its
+    namespace: the plan's own names have it. Bug: every namespace was taken off before a
+    joint or a control was looked for, so none was found; and of a file referenced twice,
+    whose parts share their ids, the wrong copy's. Fixed: 2026-12-27"""
+
+    def setUp(self):
+        super().setUp()
+        artifacts = ptk.TempArtifacts("articulated_rig_spaces", policy="scoped")
+        self.addCleanup(artifacts.cleanup)
+        self.addCleanup(cmds.file, new=True, force=True)
+        for part in PARTS:  # Maya reparents no referenced node that has a referenced parent
+            cmds.parent(part, world=True)
+        cmds.delete("ASSET")
+        cmds.file(rename=os.path.join(artifacts.dir_path(), "machine.ma"))
+        self.path = cmds.file(save=True, type="mayaAscii")
+        cmds.file(new=True, force=True)
+
+    def _bring(self, space, **how):
+        cmds.file(self.path, namespace=space, **(how or {"reference": True}))
+        return {f"{space}:{p}": _world(f"{space}:{p}") for p in PARTS}
+
+    @staticmethod
+    def _rig(space, **given):
+        return ArticulatedRig.create([f"|{space}:{p}" for p in PARTS], **given)
+
+    def _holds_its_own(self, rig, space, parts=PARTS):
+        """Every part but the fixed root's is under *rig*, and none of another copy."""
+        held = {n.split("|")[-1] for n in cmds.listRelatives(rig.group, allDescendents=True, type="transform", fullPath=True)}
+        self.assertEqual({n for n in held if n.split(":")[-1] in PARTS}, {f"{space}:{p}" for p in PARTS[1:]})
+        for part in parts:
+            self.assertEqual(ArticulatedRig.for_node(f"{space}:{part}").name, rig.name, part)
+        self.assertEqual([g["node"] for g in rig.record()["grab"]], [f"{space}:{p}" for p in PARTS[1:]])
+
+    def _is_back(self, rest):
+        for part, was in rest.items():
+            self.assertEqual(cmds.ls(part, long=True), [f"|{part}"])
+            self.assertLess(_mdiff(was, _world(part)), 1e-6, part)
+
+    def test_it_is_posed_rebuilt_and_removed(self):
+        for how in ({"reference": True}, {"i": True, "mergeNamespacesOnClash": False}):
+            for given in ({"name": "arm"}, {}):  # by default after its first part, namespace and all
+                with self.subTest(how=next(iter(how)), **given):
+                    cmds.file(new=True, force=True)
+                    rest = self._bring("A", **how)
+                    rig = self._rig("A", **given)
+                    pose = [5.0] * len(rig.state())
+                    cmds.setAttr(f"{rig.end_control}.ikBlend", 0.0)
+                    rig.set_state(pose, key=False)
+                    for a, b in zip(rig.rebuild().state(), pose):
+                        self.assertAlmostEqual(a, b, places=3)
+                    self.assertEqual(rig.joint_id_of(rig.control("A:LEG_2")), "A:LEG_2")
+                    joints = {j["name"] for j in rig.record()["joints"]}
+                    self.assertEqual(joints, {rig.joint(i).split("|")[-1] for i in rig.joint_ids()}, "as the scene has them")
+                    rig.set_state([0.0] * len(pose), key=False)
+                    rig.teardown()
+                    self._is_back(rest)
+
+    def test_each_copy_of_a_file_referenced_twice(self):
+        rest = {**self._bring("A"), **self._bring("B")}
+        rigs = {space: self._rig(space, name=f"rig{space}") for space in "BA"}
+        for again in range(2):
+            for space, rig in rigs.items():
+                with self.subTest(space, again=again):
+                    self._holds_its_own(rig, space)
+                    rig.rebuild()
+        for rig in rigs.values():
+            rig.teardown()
+        self._is_back(rest)
+
+    def test_one_whose_file_is_referenced_again_later(self):
+        for renamed in (False, True):
+            with self.subTest(renamed=renamed):
+                cmds.file(new=True, force=True)
+                self._bring("A")
+                rig, space, parts = self._rig("A", name="arm"), "A", PARTS
+                other = self._bring("B")
+                if renamed:
+                    # The fixed root's part is not under the rig: its old name was all that told it.
+                    space, parts = "C", PARTS[1:]
+                    cmds.file(cmds.referenceQuery("A:BASE", filename=True), edit=True, namespace=space)
+                self._holds_its_own(rig, space, parts)
+                rig.rebuild()
+                self._holds_its_own(rig, space, parts)
+                rig.teardown()
+                self.assertEqual(cmds.ls(f"{space}:LEG_2", long=True), [f"|{space}:LEG_2"])
+                self._is_back(other)
+
 
 class TestPostRig(ArticulatedRigCase):
     def _key(self, rig, frames):
-        """Key every control at *frames*; return each part's world matrix per frame."""
+        """Key every control at *frames*; return how the parts move over them."""
         rng = random.Random(9)
         model = rig.model()
         for frame in frames:
             cmds.currentTime(frame)
             rig.set_state(self.random_state(model, rng, 30, 0.8), key=True)
-        return self._sample(frames)
-
-    @staticmethod
-    def _sample(frames):
-        out = {}
-        for frame in frames:
-            cmds.currentTime(frame)
-            out[frame] = {p: _world(p) for p in PARTS}
-        return out
-
-    def _same(self, a, b, tol=1e-4):
-        for frame in a:
-            for part in a[frame]:
-                self.assertLess(
-                    _mdiff(a[frame][part], b[frame][part]), tol, (frame, part)
-                )
+        return AnimUtils.get_motion_check(PARTS, frames)
 
     def test_a_rebuild_carries_the_animation_across(self):
         rig = self.build()
         keyed = self._key(rig, [1, 12, 24])
         rig.rebuild()
-        self._same(keyed, self._sample([1, 12, 24]))
+        self.assertMoves(keyed, stray=1e-4)
 
     def test_a_moved_rig_group_stays_moved_through_a_rebuild(self):
         rig = self.build()
@@ -1284,9 +1385,9 @@ class TestPostRig(ArticulatedRigCase):
         del links[4]
         rig = self.build(links=links)
         self.assertEqual(len(rig.joint_ids()), 4)
-        keyed = self._key(rig, [1, 12, 24])
+        self._key(rig, [1, 12, 24])
         cmds.setKeyframe(rig.end_control, attribute="translateY", time=12, value=4.0)
-        keyed = self._sample([1, 12, 24])
+        keyed = AnimUtils.get_motion_check(PARTS, [1, 12, 24])
         rig.insert_joint(
             ["LEG_4"]
         )  # its path changed: the build parented it under a joint
@@ -1298,7 +1399,7 @@ class TestPostRig(ArticulatedRigCase):
         # the head now hangs off the slide
         head = next(j for j in spec["joints"] if j["id"] == "HEAD")
         self.assertEqual(head["parent"], added["link"])
-        self._same(keyed, self._sample([1, 12, 24]))
+        self.assertMoves(keyed, stray=1e-4)
         # and it slides
         cmds.currentTime(12)
         before = _world("HEAD")

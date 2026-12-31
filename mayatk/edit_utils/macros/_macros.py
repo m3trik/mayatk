@@ -1,8 +1,8 @@
 # !/usr/bin/python
 # coding=utf-8
 import os
-import inspect
-from typing import Dict, List, Optional, Tuple
+from functools import partial
+from typing import Any, Dict, Iterable, Optional
 
 try:
     import maya.cmds as cmds
@@ -11,6 +11,8 @@ except ImportError:
     cmds = None
     mel = None
 import pythontk as ptk
+from uitk.managers.macro_manager import MacroManagerBase
+from uitk.widgets.editors.shortcut_editor import MacroEditorMixin
 
 # from this package:
 from mayatk.core_utils._core_utils import CoreUtils, BoundingBox
@@ -19,113 +21,88 @@ from mayatk.edit_utils._edit_utils import EditUtils
 from mayatk.display_utils._display_utils import DisplayUtils
 from mayatk.cam_utils._cam_utils import CamUtils
 from mayatk.ui_utils._ui_utils import UiUtils
+from mayatk.ui_utils.hotkey_collisions import HotkeyCollisions
 from mayatk.node_utils.attributes._attributes import Attributes
 
 
-class MacroManager(ptk.HelpMixin):
-    """Assign macro functions to hotkeys.
+class MayaMacroHost:
+    """Maya's hotkeys for :class:`MacroManager` (uitk's ``MacroHost``, and ``MacroEditorHost``).
 
-    Example:
-        class Macros(MacroManager):
-            '''A class that inherits from `MacroManager` and holds the actual macro functions.
-            '''
-            @staticmethod
-            def m_back_face_culling():
-                    '''Toggle Back-Face Culling.
-                    '''
-                    sel = cmds.ls(selection=True)
-                    if sel:
-                            currentPanel = getPanel(withFocus=True)
-                            state = cmds.polyOptions(sel, query=True, wireBackCulling=True)[0]
-
-                            if not state:
-                                    cmds.polyOptions(sel, gl=True, wireBackCulling=True)
-                                    Macros.setWireframeOnShadedOption(currentPanel, 0)
-                                    cmds.inViewMessage(status_message="Back-Face Culling is now <hl>OFF</hl>.>", pos='topCenter', fade=True)
-                            else:
-                                    cmds.polyOptions(sel, gl=True, backCulling=True)
-                                    Macros.setWireframeOnShadedOption(currentPanel, 1)
-                                    cmds.inViewMessage(status_message="Back-Face Culling is now <hl>ON</hl>.", pos='topCenter', fade=True)
-                    else:
-                            print(" Warning: Nothing selected. ")
-
-        #call the `set_macros` function to set a macro for functions you defined in `Macros`.
-        mtk.Macros.set_macros(
-            "m_back_face_culling,     key=1, cat=Display",
-        )
+    A macro is a ``runTimeCommand`` on a key of the active hotkey set. Both are Maya's own
+    registry, which Maya saves with the user's preferences: a binding made here shows in
+    Maya's Hotkey Editor, and one made there shows in the Macro Manager.
     """
 
-    @classmethod
-    def set_macros(cls, *args):
-        """Extends `set_macro` to accept a list of strings representing positional and keyword arguments.
+    def live(self, names: Iterable[str]) -> Dict[str, dict]:
+        """The key each macro is on in the active hotkey set, and its command's category.
+        No key outside an interactive Maya, whose registry is empty."""
+        if cmds is None:
+            return {}
+        keys = HotkeyCollisions.live_hotkey_map()
+        bindings = {}
+        for name in names:
+            cat = ""
+            try:
+                if cmds.runTimeCommand(name, exists=True):
+                    cat = cmds.runTimeCommand(name, query=True, category=True)
+            except Exception:
+                pass
+            bindings[name] = {"key": keys.get(name, ""), "cat": cat}
+        return bindings
 
-        Parameters:
-            *args (str): A variable number of strings, each containing the arguments for a single macro. Each string
-                    should be in the format "<macro name>, <positional arg1>, <positional arg2>, ..., <keyword arg1>=<value1>,
-                    <keyword arg2>=<value2>, ..."
-        Example:
-            set_macros('m_back_face_culling, key=1, cat=Display', 'm_smooth_preview, key=2, cat=Display') #Calls `set_macro` with the parsed arguments for each macro in `args`.
+    def holds(self, name: str, key: str) -> bool:
+        """Whether Maya's hotkey for *key* runs *name*, and *name* is still there to run.
+
+        Asked of the key itself: ``live_hotkey_map`` gives one of a command's several keys,
+        not always the same one. Deleting a command leaves its key bound, an error on every
+        press, so a key alone does not count.
         """
-        for string in args:
-            cls.call_with_input(cls.set_macro, string)
+        if cmds is None:
+            return False
+        ctl, alt, sht, k = ptk.HotkeyUtils.parse_key(key)
+        try:
+            bound = cmds.hotkey(k, query=True, name=True, ctl=ctl, alt=alt, sht=sht)
+            return bound == f"{name}Command" and bool(
+                cmds.runTimeCommand(name, exists=True)
+            )
+        except Exception:
+            return False
 
-    @staticmethod
-    def call_with_input(func, input_string):
-        """Parses an input string into positional and keyword arguments, and
-        calls the given function with those arguments.
+    def bind(
+        self,
+        owner: type,
+        name: str,
+        key: Optional[str],
+        cat: Optional[str] = None,
+        ann: Optional[str] = None,
+        default: bool = False,
+        delete_existing: bool = True,
+    ) -> Optional[RuntimeError]:
+        """Make the macro *name* a runtime command and put it on *key*, beside any key it
+        is on already.
 
         Parameters:
-            func (callable): The function to call.
-            input_string (str): The input string containing the arguments.
+            owner: The class the macro is a method of, which the command imports.
+            name: The command's name. It must be unique (alphanumeric characters, or
+                underscores).
+            key: The key, its modifiers first: ``"sht+z"``.
+                Modifiers: alt, ctl, sht.
+                Named keys: Up, Down, Right, Left, Home, End, Page_Up, Page_Down, Insert,
+                Return, Space, F1 to F12; and with a modifier only: Tab, Delete, Backspace.
+            cat: The command's category.
+            ann: The command's description; the first line of the macro's docstring by
+                default.
+            default: Make it a default command, which Maya does not save to preferences.
+            delete_existing: Delete a runtime command of that name first (a default one
+                cannot be, and stays as it is).
 
         Returns:
-            The result of calling `func` with the parsed arguments.
+            The error when Maya refused the command, else None.
         """
-        args, kwargs = [], {}
-        for i in input_string.split(","):
-            try:
-                key, value = i.split("=")
-                kwargs[key.strip()] = value.strip()
-            except ValueError:
-                args.append(i.strip())
-
-        return func(*args, **kwargs)
-
-    @classmethod
-    def set_macro(
-        cls, name, key=None, cat=None, ann=None, default=False, delete_existing=True
-    ):
-        """Sets a default runtime command with a keyboard shortcut.
-
-        Parameters:
-            name (str): The command name you provide must be unique. (alphanumeric characters, or underscores)
-            cat (str): catagory - Category for the command.
-            ann (str): annotation - Description of the command.
-            key (str): keyShortcut - Specify what key is being set.
-                                    key modifier values are set by adding a '+' between chars. ie. 'sht+z'.
-                                    modifiers:
-                                            alt, ctl, sht
-                                    additional valid keywords are:
-                                            Up, Down, Right, Left,
-                                            Home, End, Page_Up, Page_Down, Insert
-                                            Return, Space
-                                            F1 to F12
-                                            Tab (Will only work when modifiers are specified)
-                                            Delete, Backspace (Will only work when modifiers are specified)
-            default (bool): Indicate that this run time command is a default command. Default run time commands will not be saved to preferences.
-            delete_existing = Delete any existing (non-default) runtime commands of the given name.
-
-        Note:
-            Binds *in addition to* any chord already assigned to this macro —
-            deleting the runtime command does not release its old hotkey, so
-            rebinding here leaves the previous chord live (multi-bound).
-            :meth:`apply_bindings` handles releasing the stale chord (it diffs
-            the live registry); prefer it for rebinds.
-        """
-        command = f"if 'm_slots' not in globals(): from {cls.__module__} import {cls.__name__}; global m_slots; m_slots = {cls.__name__}();\nm_slots.{name}();"
+        command = f"if 'm_slots' not in globals(): from {owner.__module__} import {owner.__name__}; global m_slots; m_slots = {owner.__name__}();\nm_slots.{name}();"
 
         if not ann:  # if no ann is given, try using the method's docstring.
-            method = getattr(cls, name)
+            method = getattr(owner, name)
             doc = method.__doc__ or ""
             ann = doc.split("\n")[0].strip()  # use only the first line.
 
@@ -164,307 +141,89 @@ class MacroManager(ptk.HelpMixin):
         # Editor prompts to do. Best-effort: headless has no hotkey-set
         # registry (hotkeySet raises), where the hotkey call below is inert.
         try:
-            from mayatk.ui_utils.hotkey_collisions import HotkeyCollisions
-
             HotkeyCollisions.ensure_editable_hotkey_set()
         except Exception:
             pass
-        ctl, alt, sht, key = cls._parse_key(key)
+        ctl, alt, sht, key = ptk.HotkeyUtils.parse_key(key)
         cmds.hotkey(
             keyShortcut=key, name=nameCommand, ctl=ctl, alt=alt, sht=sht
         )  # set only the key press.
 
-    # ------------------------------------------------------------------
-    # Management API (UI-agnostic — fully functional without the UI)
-    # ------------------------------------------------------------------
-    # The methods below are the single source of truth for discovering,
-    # querying, applying, clearing, and persisting macro bindings. Both the
-    # ``MacroManager`` UI panel and the tentacle launch path (``Tcl.build``
-    # applies the active preset on construction, via ``apply_saved_macros``)
-    # are thin consumers; nothing here imports Qt or the switchboard. A
-    # *binding* is a ``{"key": <maya-token>, "cat": <category>}`` dict; a
-    # *binding set* maps macro name -> binding and is exactly what a preset
-    # file stores.
-
-    MACRO_PREFIX = "m_"
-    PRESET_NAME = "macro_manager"
-    PRESET_PACKAGE = "mayatk"
-    DEFAULT_PRESET = "default"
-
-    # Source tokens that should keep a fixed casing in the humanized label
-    # (e.g. ``m_toggle_UV_select_type`` -> "Toggle UV Select Type"). Tokens
-    # already upper-case in the method name (``UV``) are preserved as-is.
-    _LABEL_ACRONYMS = {"uv": "UV", "uvs": "UVs", "id": "ID", "ui": "UI", "3d": "3D"}
-
-    # Modifier order + Qt-modifier-name mapping are the ecosystem's shared,
-    # DCC-agnostic hotkey-token convention -- sourced from ``ptk.HotkeyUtils``
-    # (the SSoT, as blendertk's MacroManager does) rather than restated here.
-    _MOD_ORDER = ptk.HotkeyUtils.MOD_ORDER
-    _QT_MOD_MAP = ptk.HotkeyUtils.QT_MOD_MAP
-
-    @classmethod
-    def list_available_macros(cls) -> Dict[str, str]:
-        """Discover every ``m_*`` macro callable, mapped to its annotation.
-
-        Returns:
-            ``{macro_name: first_docstring_line}`` sorted by name. DCC-free —
-            pure class introspection, so the UI can populate its table without
-            a live Maya.
-        """
-        macros: Dict[str, str] = {}
-        for name in dir(cls):
-            if not name.startswith(cls.MACRO_PREFIX):
-                continue
-            try:
-                attr = inspect.getattr_static(cls, name)
-            except AttributeError:
-                continue
-            func = (
-                attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
-            )
-            if not callable(func):
-                continue
-            doc = (getattr(func, "__doc__", "") or "").strip()
-            macros[name] = doc.split("\n")[0].strip() if doc else ""
-        return dict(sorted(macros.items()))
-
-    @classmethod
-    def macro_label(cls, name: str) -> str:
-        """Humanize a macro name for display, e.g. ``m_back_face_culling`` ->
-        "Back Face Culling" (acronyms like ``UV`` / ``ID`` are preserved)."""
-        return ptk.HotkeyUtils.humanize_label(
-            name, prefix=cls.MACRO_PREFIX, acronyms=cls._LABEL_ACRONYMS
-        )
-
-    @classmethod
-    def macro_category(cls, name: str) -> str:
-        """Default category for a macro, derived from the ``*Macros`` mixin that
-        defines it (e.g. a method on :class:`DisplayMacros` -> ``"Display"``).
-
-        The defining mixin is the single source of truth for a macro's category,
-        so every discoverable macro has a sensible default with no per-macro
-        annotation to maintain. Returns ``""`` when *name* isn't defined on a
-        ``*Macros`` mixin.
-        """
-        for klass in cls.__mro__:
-            kname = klass.__name__
-            if kname.endswith("Macros") and kname != "Macros" and name in vars(klass):
-                stem = kname[: -len("Macros")]
-                return cls._LABEL_ACRONYMS.get(stem.lower(), stem)
-        return ""
-
-    @classmethod
-    def list_categories(cls) -> List[str]:
-        """Sorted distinct default categories across all discoverable macros.
-
-        Derived from the ``*Macros`` mixins (via :meth:`macro_category`) so the
-        category set never drifts from the code organization — adding a new
-        ``<Domain>Macros`` mixin contributes its category automatically.
-        """
-        cats = {cls.macro_category(name) for name in cls.list_available_macros()}
-        cats.discard("")
-        return sorted(cats)
-
-    @classmethod
-    def macro_help(cls, name: str) -> str:
-        """Return a macro's full (dedented) docstring — the single source of
-        truth for its UI tooltip. Empty string when the macro has no docstring."""
-        try:
-            attr = inspect.getattr_static(cls, name)
-        except AttributeError:
-            return ""
-        func = attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
-        return (inspect.getdoc(func) or "").strip()
-
-    @classmethod
-    def get_current_bindings(cls) -> Dict[str, dict]:
-        """Return the *live* key + category for every available macro.
-
-        Reads Maya's actual hotkey registry (via
-        :func:`mayatk.ui_utils.hotkey_collisions.live_hotkey_map`) and the live
-        ``runTimeCommand`` category, so the result reflects bindings made through
-        this panel *and* Maya's own Hotkey Editor — the "just works after you set
-        it" contract. Outside an interactive Maya the live registry is empty, so
-        every macro reports no key.
-
-        Returns:
-            ``{macro_name: {"key": str, "cat": str}}`` for every available macro.
-            Unbound macros report an empty ``key``; ``cat`` falls back to the
-            mixin-derived default (:meth:`macro_category`) so it is never empty.
-        """
-        live: Dict[str, str] = {}
-        if cmds is not None:
-            try:
-                from mayatk.ui_utils.hotkey_collisions import HotkeyCollisions
-
-                live = HotkeyCollisions.live_hotkey_map()
-            except Exception:
-                live = {}
-
-        bindings: Dict[str, dict] = {}
-        for name in cls.list_available_macros():
-            cat = ""
-            if cmds is not None:
-                try:
-                    if cmds.runTimeCommand(name, exists=True):
-                        cat = cmds.runTimeCommand(name, query=True, category=True) or ""
-                except Exception:
-                    pass
-            # Fall back to the mixin-derived default so every macro has a
-            # category even when unbound / no live runTimeCommand category.
-            bindings[name] = {
-                "key": live.get(name, ""),
-                "cat": cat or cls.macro_category(name),
-            }
-        return bindings
-
-    @classmethod
-    def _key_bound_to(cls, name: str, key: str) -> bool:
-        """True when Maya's live hotkey for *key* invokes *name*'s command.
-
-        A deterministic, per-key check — unlike
-        :func:`~mayatk.ui_utils.hotkey_collisions.live_hotkey_map`, which returns
-        only ONE of a multi-bound command's chords (and not always the same one).
-        Used to decide whether a macro's desired binding is already in place
-        without re-applying it. False outside an interactive Maya.
-        """
-        if cmds is None or not key:
-            return False
-        ctl, alt, sht, k = cls._parse_key(key)
-        try:
-            return (
-                cmds.hotkey(k, query=True, name=True, ctl=ctl, alt=alt, sht=sht) or ""
-            ) == f"{name}Command"
-        except Exception:
-            return False
-
-    @classmethod
-    def apply_bindings(cls, bindings: Dict[str, dict]) -> None:
-        """Apply a binding set ``{name: {"key", "cat"}}``.
-
-        An entry with a falsy ``key`` clears that macro's hotkey instead of
-        setting one. ``set_macro`` remains the single low-level applier.
-        Resilient per entry — one bad chord logs and continues rather than
-        aborting the rest of the preset.
-
-        Idempotent: each entry is diffed against the live hotkey registry and
-        only *actual* differences are (re)applied. This is what makes the
-        launch-time re-apply (``apply_saved_macros`` from the DCC entry point)
-        the deterministic source of truth without churn — a preset that already
-        matches Maya's live bindings is a no-op. Re-applying an unchanged
-        binding otherwise recreates its ``runTimeCommand`` and forces a prefs
-        flush, spamming the Script Editor with "Saving hotkeys…" on every launch
-        even though nothing changed.
-
-        A rebind (target key differs from the live one) releases the stale
-        chord first, since ``set_macro`` only *adds* a binding — otherwise the
-        command stays multi-bound and never converges. The stale chord is left
-        alone when it is itself a target key of this same preset, because a
-        (chord-swapping / -chaining) sibling binding will claim it.
-
-        Prefs are flushed only when at least one binding was applied (a
-        ``cmds.hotkey`` edit lives only in the in-memory set; Maya persists
-        hotkeys on a *clean* exit only, so a crash would otherwise lose the
-        applied set — but with nothing applied there is nothing to persist).
-        """
-        # Read the live registry once, but only when there is something to
-        # diff — the shipped ``default`` preset is empty, so the common launch
-        # path would otherwise scan the registry for nothing.
-        live = cls.get_current_bindings() if (cmds is not None and bindings) else {}
-        # Normalized keys this preset assigns — a stale chord in this set will be
-        # re-claimed by its target binding, so clearing it would clobber that.
-        target_keys = {
-            cls._normalize_key(s["key"])
-            for s in (bindings or {}).values()
-            if isinstance(s, dict) and s.get("key")
-        }
-        changed = False
-        for name, spec in (bindings or {}).items():
-            if not isinstance(spec, dict):
-                continue
-            key = spec.get("key")
-            cat = spec.get("cat")
-            current = live.get(name, {})
-            live_key = current.get("key", "")
-            try:
-                if not key:
-                    if not live_key:
-                        continue  # already unbound — nothing to clear
-                    cls.clear_hotkey(name)
-                    changed = True
-                    continue
-                # No-op when the TARGET chord is already live for this command
-                # AND the category matches. Query the target key DIRECTLY rather
-                # than trusting ``live_key`` (from live_hotkey_map): a command
-                # bound to several chords (e.g. an extra key added in Maya's
-                # Hotkey Editor) collapses to ONE, non-deterministically-chosen
-                # entry in live_hotkey_map. When that entry isn't the preset key,
-                # the old ``normalize(live_key) == normalize(key)`` check
-                # spuriously failed and re-applied + savePrefs'd — on some
-                # launches but not others, which is why the "Saving hotkeys…"
-                # spam looked random. The per-key query is deterministic.
-                key_matches = cls._key_bound_to(name, key)
-                if key_matches:
-                    # …and the runTimeCommand must actually exist: deleting a
-                    # command does NOT release its chord (see set_macro's
-                    # multi-bound note), so a stale binding can still point at
-                    # the vanished nameCommand — a key that ERRORS on press.
-                    # Treating that as "already applied" would skip the
-                    # re-registration that heals it.
-                    try:
-                        key_matches = bool(cmds.runTimeCommand(name, exists=True))
-                    except Exception:
-                        pass
-                cat_matches = not cat or cat == current.get("cat")
-                if key_matches and cat_matches:
-                    continue
-                if (
-                    live_key
-                    and cls._normalize_key(live_key) != cls._normalize_key(key)
-                    and cls._normalize_key(live_key) not in target_keys
-                ):
-                    # Rebinding to a different chord: release the old one first.
-                    # set_macro only *adds* a binding, so without this the
-                    # command stays multi-bound — the stale chord keeps firing
-                    # the macro. Skip when the stale chord is a target key of
-                    # this preset: a sibling binding will claim it (chord swap /
-                    # chain), so clearing here would clobber that.
-                    cls.clear_hotkey(name, key=live_key)
-                cls.set_macro(name, key=key, cat=cat)
-                changed = True
-            except Exception as error:  # one bad chord must not abort the set
-                print(f"# Error: {__file__}: apply_bindings({name}): {error} #")
-        if cmds is not None and changed:
-            try:
-                cmds.savePrefs(hotkeys=True)
-            except Exception:
-                pass  # headless / batch: nothing to persist
-
-    @classmethod
-    def clear_hotkey(cls, name: str, key: Optional[str] = None) -> None:
-        """Unbind ``name``'s hotkey (the runtime command itself is kept).
-
-        When *key* is omitted it is resolved from the active/``default`` preset
-        so the correct chord is released.
-        """
+    def release(self, name: str, key: Optional[str] = None) -> None:
+        """Clear *key*, or the key Maya has *name* on now. The runtime command stays."""
         if cmds is None:
             return
-        if key is None:  # resolve the live key Maya currently has bound
-            try:
-                from mayatk.ui_utils.hotkey_collisions import HotkeyCollisions
-
-                key = HotkeyCollisions.live_hotkey_map().get(name)
-            except Exception:
-                key = None
+        if key is None:
+            key = HotkeyCollisions.live_hotkey_map().get(name)
         if not key:
             return
-        ctl, alt, sht, k = cls._parse_key(key)
+        ctl, alt, sht, k = ptk.HotkeyUtils.parse_key(key)
         try:
             cmds.hotkey(
                 keyShortcut=k, name="", releaseName="", ctl=ctl, alt=alt, sht=sht
             )
         except RuntimeError as error:
             print(f"# Error: {__file__}: clear_hotkey({name}): {error} #")
+
+    def persist(self) -> None:
+        """Save the hotkeys now: Maya itself does only on a clean exit, so a crash would
+        lose them."""
+        try:
+            cmds.savePrefs(hotkeys=True)
+        except Exception:
+            pass  # headless / batch: nothing to persist
+
+    def key_id(self, key: str) -> str:
+        """A letter in either case is one key; Maya's named keys are spelled one way."""
+        return key.lower() if len(key) == 1 else key
+
+    def editor_options(self, owner: type, parent: Any) -> Dict[str, Any]:
+        """Maya's main window, and a check of every hotkey in Maya but *owner*'s, which the
+        editor reports itself."""
+        if parent is None:
+            try:
+                parent = UiUtils.get_main_window()
+            except Exception:
+                pass
+        return {
+            "parent": parent,
+            "collision_checker": partial(
+                HotkeyCollisions.maya_collision_checker,
+                ignore=lambda command: command.startswith(owner.MACRO_PREFIX),
+            ),
+        }
+
+
+class MacroManager(MacroManagerBase, MacroEditorMixin, ptk.HelpMixin):
+    """The hotkeys of the macros in Maya: uitk's ``MacroManagerBase`` over
+    :class:`MayaMacroHost`.
+
+    What there is, what is bound, the presets and the editor are the shared class's, the
+    same in every application. The active preset is applied as tentacle launches
+    (``apply_saved_macros``).
+
+    Example:
+        mtk.Macros.set_macros("m_back_face_culling, key=1, cat=Display")
+    """
+
+    HOST = MayaMacroHost()
+    PRESET_PACKAGE = "mayatk"
+    PRESETS_DIR = os.path.join(os.path.dirname(__file__), "presets")
+    EDITOR_NAMESPACE = "macro_editor_maya"
+
+    @classmethod
+    def set_macros(cls, *args):
+        """Extends `set_macro` to accept a list of strings representing positional and keyword arguments.
+
+        Parameters:
+            *args (str): A variable number of strings, each containing the arguments for a single macro. Each string
+                    should be in the format "<macro name>, <positional arg1>, <positional arg2>, ..., <keyword arg1>=<value1>,
+                    <keyword arg2>=<value2>, ..."
+        Example:
+            set_macros('m_back_face_culling, key=1, cat=Display', 'm_smooth_preview, key=2, cat=Display') #Calls `set_macro` with the parsed arguments for each macro in `args`.
+        """
+        for string in args:
+            cls.call_with_input(cls.set_macro, string)
 
     @classmethod
     def unset_macro(cls, name: str, key: Optional[str] = None) -> None:
@@ -481,39 +240,6 @@ class MacroManager(ptk.HelpMixin):
             print(f"# Error: {__file__}: unset_macro({name}): {error} #")
 
     @classmethod
-    def find_conflicts(cls, bindings: Dict[str, dict]) -> Dict[str, List[str]]:
-        """Return ``{normalized_key: [macro, ...]}`` for keys bound more than once."""
-        from collections import defaultdict
-
-        by_key: Dict[str, List[str]] = defaultdict(list)
-        for name, spec in (bindings or {}).items():
-            key = spec.get("key") if isinstance(spec, dict) else None
-            if key:
-                by_key[cls._normalize_key(key)].append(name)
-        return {k: v for k, v in by_key.items() if len(v) > 1}
-
-    # --- key-format helpers (pure string, DCC-free -- delegate to the shared,
-    # DCC-agnostic ptk.HotkeyUtils SSoT rather than reimplementing) -------
-
-    @staticmethod
-    def _parse_key(key: str) -> Tuple[bool, bool, bool, str]:
-        """Split a Maya key token into ``(ctl, alt, sht, key)``.
-
-        Modifiers (``ctl``/``alt``/``sht``) are matched case-insensitively; the
-        remaining token is the key itself (e.g. ``"i"``, ``"F3"``).
-        """
-        return ptk.HotkeyUtils.parse_key(key)
-
-    @classmethod
-    def _normalize_key(cls, key: str) -> str:
-        """Canonical form of a key token (sorted modifiers, lowercased letter)."""
-        ctl, alt, sht, k = cls._parse_key(key)
-        present = {"ctl": ctl, "alt": alt, "sht": sht}
-        mods = [m for m in cls._MOD_ORDER if present[m]]
-        k = k.lower() if len(k) == 1 else k
-        return "+".join(mods + [k])
-
-    @classmethod
     def qt_sequence_to_maya_key(cls, sequence: str) -> str:
         """Convert a Qt key-sequence string (``"Ctrl+Shift+I"``) to a Maya token.
 
@@ -525,290 +251,6 @@ class MacroManager(ptk.HelpMixin):
     def maya_key_to_qt_sequence(cls, key: str) -> str:
         """Convert a Maya key token (``"ctl+sht+i"``) to a Qt key-sequence string."""
         return ptk.HotkeyUtils.key_to_qt_sequence(key)
-
-    # --- preset persistence (PresetStore-backed, DCC-free) ------------
-
-    @classmethod
-    def _builtin_presets_dir(cls) -> str:
-        """The shipped read-only preset tier — single source for both the
-        headless :meth:`_preset_store` and the editor's preset row."""
-        return os.path.join(os.path.dirname(__file__), "presets")
-
-    @classmethod
-    def _preset_store(cls) -> "ptk.PresetStore":
-        """Two-tier store: shipped ``presets/`` + a writable user tier.
-
-        Resolves to the same files the UI's ``uitk.PresetManager`` uses (relative
-        ``preset_dir="mayatk/macro_manager"``), so headless and GUI share one
-        source of truth.
-        """
-        return ptk.PresetStore(
-            cls.PRESET_NAME,
-            package=cls.PRESET_PACKAGE,
-            builtin_dir=cls._builtin_presets_dir(),
-        )
-
-    @classmethod
-    def list_presets(cls) -> List[str]:
-        """Return all preset names (built-in + user, user shadows built-in)."""
-        return cls._preset_store().list()
-
-    @classmethod
-    def load_preset(cls, name: str) -> Dict[str, dict]:
-        """Return the binding set stored under *name* (``_meta`` stripped)."""
-        data = cls._preset_store().load(name)
-        return {k: v for k, v in data.items() if k != "_meta"}
-
-    @classmethod
-    def save_preset(cls, name: str, bindings: Optional[Dict[str, dict]] = None) -> str:
-        """Save *bindings* (default: the current bindings) as user preset *name*.
-
-        Sets *name* as the active preset and returns the written path (as str).
-        """
-        if bindings is None:
-            bindings = cls.get_current_bindings()
-        data: Dict[str, object] = {"_meta": {"version": 1}}
-        data.update(bindings)
-        store = cls._preset_store()
-        path = store.save(name, data)
-        store.active = name
-        return str(path)
-
-    @classmethod
-    def delete_preset(cls, name: str) -> bool:
-        """Delete a *user* preset (built-ins are read-only). Returns success."""
-        return cls._preset_store().delete(name)
-
-    @classmethod
-    def get_active_preset(cls) -> Optional[str]:
-        """The last-selected/applied preset name, or ``None``."""
-        return cls._preset_store().active
-
-    @classmethod
-    def set_active_preset(cls, name: Optional[str]) -> None:
-        """Set (or clear, with ``None``) the active-preset pointer."""
-        cls._preset_store().active = name
-
-    @classmethod
-    def apply_saved_macros(cls, name: Optional[str] = None) -> None:
-        """Apply a saved preset/template's bindings to Maya on demand.
-
-        This is **not** a startup requirement — hotkeys set through the Macro
-        Manager are registered as non-default ``runTimeCommand`` + ``hotkey``
-        entries, which Maya persists and restores on its own. Use this to apply
-        a named template explicitly (e.g. the shipped ``default`` set) from the
-        UI or a pipeline.
-
-        Resolution order: explicit *name* -> the persisted active preset ->
-        the shipped ``default`` template. A stale active pointer falls back to
-        ``default``. Loading an explicit *name* makes it active.
-        """
-        store = cls._preset_store()
-        target = name or store.active or cls.DEFAULT_PRESET
-        try:
-            bindings = cls.load_preset(target)
-        except (KeyError, ValueError, OSError):
-            if target == cls.DEFAULT_PRESET:
-                return
-            try:
-                bindings = cls.load_preset(cls.DEFAULT_PRESET)
-            except (KeyError, ValueError, OSError):
-                return
-        cls.apply_bindings(bindings)
-        if name:
-            store.active = name
-
-    # ------------------------------------------------------------------
-    # Shortcut-editor glue (the unified uitk ShortcutEditor)
-    # ------------------------------------------------------------------
-    # The Macro Manager UI is the shared uitk ``ShortcutEditor`` launched over
-    # this controller through a ``RegistrySwitchboardFacade``: categories
-    # render as the editor's group combobox and its header-menu preset row
-    # fronts the same ``PresetStore`` that ``apply_saved_macros`` applies at
-    # startup. The methods below are the facade's provider callables — plain
-    # data in/out, no Qt — and only :meth:`show_editor` imports uitk (lazily),
-    # so the module surface stays Qt-free. Replaces the retired bespoke
-    # ``macro_manager`` panel; categories are code-defined (the ``*Macros``
-    # mixin is their SSoT), no longer editable per-row in the UI.
-
-    _editor = None  # cached ShortcutEditor window (rebuilt if Qt-destroyed)
-    _default_bindings_cache = None  # shipped 'default' preset (static/session)
-
-    @classmethod
-    def _default_bindings(cls) -> Dict[str, dict]:
-        """The shipped ``default`` preset's binding set (cached — the built-in
-        tier is static for the session). Empty when the preset is absent."""
-        if cls._default_bindings_cache is None:
-            try:
-                cls._default_bindings_cache = cls.load_preset(cls.DEFAULT_PRESET)
-            except (KeyError, ValueError, OSError):
-                cls._default_bindings_cache = {}
-        return cls._default_bindings_cache
-
-    @classmethod
-    def editor_categories(cls) -> List[str]:
-        """Mixin-derived categories plus any custom category carried by the
-        live bindings — the editor's group list (its "UI" dimension)."""
-        cats = set(cls.list_categories())
-        for spec in cls.get_current_bindings().values():
-            if spec.get("cat"):
-                cats.add(spec["cat"])
-        return sorted(cats)
-
-    @classmethod
-    def get_editor_registry(cls, category: str) -> List[dict]:
-        """Editor-shaped entries for every macro in *category*.
-
-        The dict shape of ``Switchboard.get_shortcut_registry`` (what
-        ``ShortcutEditor._build_row`` consumes), with keys converted to Qt
-        sequences. Native hotkeys fire DCC-wide, so every entry reports a
-        fixed ``application`` scope — which also makes the editor's built-in
-        collision checker treat same-key macros in *different* categories as
-        the genuine conflicts they are. ``default`` comes from the shipped
-        ``default`` preset (usually unbound), so the editor's modified
-        coloring and per-row reset reproduce the old panel's
-        reset-to-default behavior.
-        """
-        bindings = cls.get_current_bindings()
-        defaults = cls._default_bindings()
-        entries = []
-        for name, summary in cls.list_available_macros().items():
-            spec = bindings.get(name, {})
-            if (spec.get("cat") or cls.macro_category(name)) != category:
-                continue
-            default_key = (defaults.get(name) or {}).get("key", "")
-            entries.append(
-                {
-                    "method": name,
-                    "name": cls.macro_label(name),
-                    "doc": summary,
-                    "current": cls.maya_key_to_qt_sequence(spec.get("key", "")),
-                    "default": cls.maya_key_to_qt_sequence(default_key),
-                    "current_scope": "application",
-                    "default_scope": "application",
-                    "scope_editable": False,
-                }
-            )
-        return sorted(entries, key=lambda e: e["name"].lower())
-
-    @classmethod
-    def apply_editor_binding(cls, name: str, sequence: str) -> None:
-        """Apply a Qt key sequence captured in the editor (``""`` clears).
-
-        Releases the previous chord first (``set_macro`` only *adds* — see its
-        multi-bound note) and keeps the macro's current category. Matches the
-        old panel's persistence semantics: the edit lives in Maya's in-memory
-        hotkey set (flushed on a clean exit); presets remain the durable
-        snapshot the startup applier restores.
-        """
-        new_key = cls.qt_sequence_to_maya_key(sequence)
-        current = cls.get_current_bindings().get(name, {})
-        old_key = current.get("key", "")
-        if old_key and (
-            not new_key or cls._normalize_key(old_key) != cls._normalize_key(new_key)
-        ):
-            cls.clear_hotkey(name, key=old_key)
-        if new_key:
-            cls.set_macro(name, key=new_key, cat=current.get("cat") or None)
-
-    @classmethod
-    def export_bindings(cls) -> Dict[str, dict]:
-        """The persist-worthy subset of the live bindings — every macro with a
-        hotkey, plus any whose category differs from its mixin-derived default
-        (so a re-categorization survives save/load even while unbound). The
-        preset ``value_provider``; exactly the shape a preset file stores.
-        """
-        out: Dict[str, dict] = {}
-        for name, spec in cls.get_current_bindings().items():
-            key = spec.get("key", "")
-            cat = spec.get("cat", "")
-            if key or (cat and cat != cls.macro_category(name)):
-                out[name] = {"key": key, "cat": cat}
-        return out
-
-    @classmethod
-    def import_bindings(cls, data: Optional[Dict[str, dict]]) -> int:
-        """Apply a loaded binding set (the preset ``value_applier``): release
-        any live key the set doesn't cover, then apply the rest."""
-        data = data or {}
-        for name, spec in cls.get_current_bindings().items():
-            if spec.get("key") and name not in data:
-                cls.clear_hotkey(name, key=spec["key"])
-        cls.apply_bindings(data)
-        return len(data)
-
-    @classmethod
-    def _editor_preset_config(cls) -> Dict[str, object]:
-        """The editor preset row's config — the same store ``apply_saved_macros``
-        applies at startup, so a preset saved from the editor is what the next
-        session restores."""
-        return {
-            "dir_name": cls.PRESET_NAME,
-            "package": cls.PRESET_PACKAGE,
-            "builtin_dir": cls._builtin_presets_dir(),
-            "value_provider": cls.export_bindings,
-            "value_applier": cls.import_bindings,
-        }
-
-    @classmethod
-    def show_editor(cls, parent=None):
-        """Open the Macro Manager — the unified uitk ``ShortcutEditor`` over
-        this controller.
-
-        Opens on the flat all-categories view (the category combobox filters);
-        double-click a Shortcut cell to capture a chord. The header-menu
-        preset row reads/writes the same store ``apply_saved_macros`` applies
-        at DCC startup, and a Maya-wide collision checker warns when a chord
-        is already taken by *any* Maya hotkey (managed macros excluded — the
-        editor's built-in checker already reports those, with a clear option).
-        Qt/uitk are imported here, on demand, so the module stays Qt-free.
-        """
-        from uitk.widgets.editors.shortcut_editor import (
-            RegistrySwitchboardFacade,
-            ShortcutEditor,
-        )
-        from mayatk.ui_utils import hotkey_collisions
-
-        if parent is None:
-            try:
-                from mayatk.ui_utils._ui_utils import UiUtils
-
-                parent = UiUtils.get_main_window()
-            except Exception:
-                parent = None
-
-        # Native macro hotkeys are DCC-global — a per-row scope toggle would
-        # render as all-inert badges, so the column is dropped outright.
-        cls._editor = ShortcutEditor.open_over_facade(
-            lambda: RegistrySwitchboardFacade(
-                groups=cls.editor_categories,
-                get_entries=cls.get_editor_registry,
-                apply_binding=lambda _group, method, sequence, _scope=None: (
-                    cls.apply_editor_binding(method, sequence)
-                ),
-                settings_namespace="macro_editor_maya",
-                logger_name="mayatk.macro_editor",
-                editor_title="Macro Manager",
-                editor_status_text="Assign hotkeys to mayatk macros.",
-                ui_column_label="Category",
-                ui_combo_prefix="Category:  ",
-                default_show_all=True,
-                preset_config=cls._editor_preset_config(),
-            ),
-            existing=cls._editor,
-            parent=parent,
-            hide_columns=ShortcutEditor.COL_SCOPE,
-            collision_checker=lambda seq, scope, ui, method: (
-                hotkey_collisions.HotkeyCollisions.maya_collision_checker(
-                    seq,
-                    scope,
-                    ui,
-                    method,
-                    ignore=lambda cmd: cmd.startswith(cls.MACRO_PREFIX),
-                )
-            ),
-        )
-        return cls._editor
 
 
 class DisplayMacros:
@@ -1333,9 +775,7 @@ class DisplayMacros:
 
     @classmethod
     def m_shading(cls) -> None:
-        """Toggles viewport display mode between wireframe, smooth shaded with textures off,
-        and smooth shaded with textures on. The transitions occur in the order mentioned.
-        """
+        """Cycle viewport shading: Wireframe -> Smooth Shaded -> Textured."""
         panel = UiUtils.get_model_panel(with_focus=True)
         if not panel:
             return
@@ -1382,8 +822,9 @@ class DisplayMacros:
 
     @classmethod
     def m_lighting(cls) -> None:
-        """Toggles viewport lighting between different states: default, all lights, active lights,
-        and flat lighting. If the lighting mode is not one of these states, it resets to the default state.
+        """Cycle viewport lighting: Default -> All Lights -> Active Lights -> Flat.
+
+        If the lighting mode is not one of these states, it resets to the default state.
         """
         panel = UiUtils.get_model_panel(with_focus=True)
         if not panel:
@@ -1443,6 +884,14 @@ class DisplayMacros:
         ("White", (1.0, 1.0, 1.0)),
     )
 
+    # Maya's UV Editor fills its canvas with the solid color, whether or not the
+    # viewports show the gradient, and has no background setting of its own (measured
+    # by pixels, 2025). So the solid color never goes near white: a step with every
+    # channel above the first value (White) is shown through the gradient, both ends its
+    # color, and under any gradient the solid color is the second (Maya's factory one).
+    UV_EDITOR_BRIGHTEST = 0.75
+    UV_EDITOR_NEUTRAL = (0.36, 0.36, 0.36)
+
     @staticmethod
     def _is_gradient(color) -> bool:
         """True for a :attr:`BACKGROUND_CYCLE` color that is a (top, bottom) pair of
@@ -1456,34 +905,36 @@ class DisplayMacros:
         With the gradient on, only the gradient steps are candidates (the solid color
         stays stored underneath it, so the color query alone can't tell), and the
         nearest by its top and bottom colors is taken, hue included, since that is all
-        that tells the blue gradient from the gray one. Otherwise the nearest solid
-        step by value is taken. Either way a background set by something else (Maya's
+        that tells the blue gradient from the gray one. Otherwise, or where both ends of
+        the gradient are one color (how White is shown), the nearest solid step by value
+        is taken. Either way a background set by something else (Maya's
         own Alt+B, :class:`~mayatk.ui_utils.style_setter._style_setter.StyleSetter`, a
         hand-picked color) still resolves onto the cycle, and the next press advances
         from there instead of restarting it.
         """
         cycle = cls.BACKGROUND_CYCLE
         if cmds.displayPref(query=True, displayGradient=True):
-            shown = (
-                cmds.displayRGBColor("backgroundTop", query=True)[:3]
-                + cmds.displayRGBColor("backgroundBottom", query=True)[:3]
-            )
-            steps = [i for i, (_, c) in enumerate(cycle) if cls._is_gradient(c)]
-            return min(
-                steps,
-                key=lambda i: sum(
-                    abs(a - b)
-                    for a, b in zip(cycle[i][1][0] + cycle[i][1][1], shown)
-                ),
-            )
-        value = sum(cmds.displayRGBColor("background", query=True)[:3]) / 3.0
+            top = cmds.displayRGBColor("backgroundTop", query=True)[:3]
+            bottom = cmds.displayRGBColor("backgroundBottom", query=True)[:3]
+            if top != bottom:
+                steps = [i for i, (_, c) in enumerate(cycle) if cls._is_gradient(c)]
+                return min(
+                    steps,
+                    key=lambda i: sum(
+                        abs(a - b)
+                        for a, b in zip(cycle[i][1][0] + cycle[i][1][1], top + bottom)
+                    ),
+                )
+            solid = top
+        else:
+            solid = cmds.displayRGBColor("background", query=True)[:3]
+        value = sum(solid) / 3.0
         steps = [i for i, (_, c) in enumerate(cycle) if not cls._is_gradient(c)]
         return min(steps, key=lambda i: abs(sum(cycle[i][1]) / 3.0 - value))
 
     @classmethod
     def m_cycle_background(cls) -> str:
-        """Cycle the viewport background: Maya's Alt+B cycle plus a gray gradient,
-        Mid Gray and White.
+        """Cycle the viewport background: gradients, black, grays and white.
 
         Extends the built-in ``cycleBackgroundColor`` (gradient / black / dark gray /
         light gray) with the steps a modeling or lookdev pass actually reaches for: a
@@ -1495,6 +946,9 @@ class DisplayMacros:
         (``backgroundTop``/``backgroundBottom``), so the "Gradient" step is always
         Maya's factory blue, whatever gradient colors were set before.
 
+        The UV Editor never turns white: it follows the black and gray steps, and shows
+        a neutral gray while the viewports show White or a gradient.
+
         Returns:
             The label of the background that was applied, or ``""`` in batch mode
             (the display commands are GUI-only).
@@ -1505,14 +959,15 @@ class DisplayMacros:
             return ""
 
         label, color = cls.BACKGROUND_CYCLE[index]
-        if cls._is_gradient(color):
-            top, bottom = color
+        top, bottom = color if cls._is_gradient(color) else (color, color)
+        gradient = top != bottom or min(color) > cls.UV_EDITOR_BRIGHTEST
+        if gradient:
             cmds.displayRGBColor("backgroundTop", *top)
             cmds.displayRGBColor("backgroundBottom", *bottom)
-            cmds.displayPref(displayGradient=True)
-        else:
-            cmds.displayRGBColor("background", *color)
-            cmds.displayPref(displayGradient=False)
+        cmds.displayRGBColor(
+            "background", *(cls.UV_EDITOR_NEUTRAL if gradient else color)
+        )
+        cmds.displayPref(displayGradient=gradient)
         # Maya's own cycle keeps this optionVar in step with the pref; so do we, or
         # the saved preference drifts from what the viewport is actually showing.
         cmds.optionVar(
@@ -1653,8 +1108,9 @@ class EditMacros:
 
     @staticmethod
     def m_paste_and_rename() -> None:
-        """Paste and rename by removing 'pasted__' prefix and reference file names,
-        and handle grouping for the pasted objects elegantly.
+        """Paste, without the 'pasted__' prefix and reference file names.
+
+        Handles grouping for the pasted objects elegantly.
         """
         # Get a list of all nodes in the scene before pasting
         before_paste = set(cmds.ls())
@@ -1819,7 +1275,9 @@ class SelectionMacros:
 
     @staticmethod
     def m_invert_selection() -> None:
-        """Invert the current selection of geometry or components."""
+        """Invert the current selection of geometry or components.
+
+        While the viewport is isolated, within what it shows."""
         objects = cmds.ls(selection=True, flatten=True)
 
         if not objects:
@@ -1830,9 +1288,9 @@ class SelectionMacros:
 
         # Components have a "node.type[index]" format; bare nodes don't.
         if "." in first and "[" in first:
-            EditUtils.invert_components(select=True)
+            EditUtils.invert_components(select=True, isolated=True)
         else:
-            EditUtils.invert_geometry(select=True)
+            EditUtils.invert_geometry(select=True, isolated=True)
 
     @staticmethod
     @CoreUtils.selected
@@ -1920,7 +1378,9 @@ class SelectionMacros:
 
     @staticmethod
     def m_invert_component_selection() -> None:
-        """Invert the component selection on the currently selected objects."""
+        """Invert the component selection on the currently selected objects.
+
+        While the viewport is isolated, within what it shows."""
         if not cmds.selectMode(query=1, component=1):  # component select mode
             return "Error: Selection must be at the component level."
 
@@ -1948,7 +1408,7 @@ class SelectionMacros:
                 allFaces = cmds.filterExpand(obj + ".f[*]", sm=34) or []
                 invert += {f for f in allFaces if f not in selectedFaces}
 
-        cmds.select(invert, replace=1)
+        cmds.select(DisplayUtils.filter_isolated(invert), replace=1)
 
 
 class UiMacros:

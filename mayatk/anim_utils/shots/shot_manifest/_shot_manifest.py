@@ -7,15 +7,14 @@ assessment orchestration all live once, pure, in
 ``pythontk.core_utils.engines.shots.manifest``; this module subclasses that
 engine's :class:`~pythontk.ShotManifest` and overrides only its scene hooks:
 
-- ``_resolve_fps`` → ``cmds.currentUnit`` (via :class:`AudioUtils`);
+- ``_scene_fps`` → ``cmds.currentUnit`` (via :class:`AudioUtils`);
 - ``_measure_audio`` → source-path / registered-track probe against scene FPS;
-- ``_audio_grow_duration`` → the Maya-bound ``behaviors.compute_duration``;
 - name resolution → the store's ``resolve_member`` (one transform's long DAG
   name -- exactly, else a namespaced reference by its leaf; several are
   ambiguous), which the engine's ``_resolve_object`` asks;
 - ``_discover_scene_objects`` / ``_filter_to_animated`` → animCurve walks;
-- assess seams (``_object_exists`` / ``_verify_behavior`` / ``_keyframe_range``
-  / ``_audio_exists``) → ``cmds`` / audio-track queries;
+- assess seams (``_object_exists`` / ``_keyframe_range`` / ``_audio_exists``) →
+  ``cmds`` / audio-track queries;
 - the placing hooks (``_placement_scene`` / ``_placement_target`` measure the
   scene, ``_make_helper`` / ``_pose_helper`` make or move what
   ``ptk.ManifestPlacement.plan`` says, ``_helper_pose`` reads one back) → the
@@ -24,9 +23,9 @@ engine's :class:`~pythontk.ShotManifest` and overrides only its scene hooks:
 - ``_ensure_state`` → the Emissive Groups model: the group a row's Target
   wears gets the tool's default states where it has none, so a ``set`` row's
   state is one the delivery carries;
-- ``apply_behaviors`` / ``_apply_one`` → :func:`behaviors.apply_to_shots` /
-  ``apply_behavior`` keying fades, highlights and audio onto each shot's
-  objects from the scene's effect recipe (``store.effect_recipe``);
+- ``_behaviors`` → the Maya-bound ``Behaviors``, through which the engine keys
+  fades, highlights and audio onto each shot's objects from the scene's effect
+  recipe (``store.effect_recipe``), verifies them and sizes an audio step;
 - ``_key_samples`` / ``_delete_keys`` → a behavior's anim-curve keys -- what a
   build claims as its own and releases;
 - ``_placed_clip_keys`` → a track's clip keys exactly where a build puts
@@ -42,7 +41,6 @@ CSV/behavior helpers are called as ``ManifestModel.parse_csv`` etc.
 """
 
 import contextlib
-import functools
 import logging
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -136,14 +134,6 @@ class _ShotManifestInternal(object):
         box = _cmds.exactWorldBoundingBox(shapes)
         return box[:3], box[3:]
 
-    @staticmethod
-    def _scene_fps() -> float:
-        """Scene FPS, or 24 when Maya is unavailable."""
-        try:
-            return float(AudioUtils.get_fps())
-        except Exception:
-            return 24.0
-
 
 class ShotManifest(_EngineShotManifest, _ShotManifestInternal):
     """:class:`pythontk.ShotManifest` with the scene hooks bound to Maya.
@@ -155,17 +145,13 @@ class ShotManifest(_EngineShotManifest, _ShotManifestInternal):
 
     # ---- scene hooks -------------------------------------------------------
 
-    def _resolve_fps(self) -> float:
-        """Return scene FPS, or 24 when Maya is unavailable.
-
-        Cached per instance; cleared at the top of ``update`` so a
-        single build call queries ``cmds.currentUnit`` once instead of
-        twice per shot.
-        """
-        if self._fps_cache is not None:
-            return self._fps_cache
-        self._fps_cache = _ShotManifestInternal._scene_fps()
-        return self._fps_cache
+    @staticmethod
+    def _scene_fps() -> float:
+        """Scene FPS, or 24 when Maya is unavailable."""
+        try:
+            return float(AudioUtils.get_fps())
+        except Exception:
+            return 24.0
 
     def _measure_audio(self, obj: BuilderObject) -> Optional[float]:
         """Audio-clip length in frames via source path or registered track."""
@@ -180,44 +166,18 @@ class ShotManifest(_EngineShotManifest, _ShotManifestInternal):
 
         return ShotSequencer(store=self.store)
 
-    def _audio_grow_duration(self, audio_objs: List[BuilderObject]) -> float:
-        """Content-driven duration for an existing audio step.
+    def _behaviors(self):
+        """Maya's ``Behaviors``: they key, verify and size what the engine asks
+        for (sizing a clip resolves its registered track and probes the file).
 
-        Routes through the Maya-bound ``behaviors.compute_duration`` (which
-        resolves registered track paths and probes files itself) — imported
-        lazily from the package, the established mock seam.
+        Imported on use from the package, the seam tests patch
+        (``...behaviors.Behaviors``).
         """
         from mayatk.anim_utils.shots.shot_manifest.behaviors import Behaviors
 
-        return Behaviors.compute_duration(audio_objs, fallback=0.0)
+        return Behaviors
 
-    # ---- behavior application / audio rewire ------------------------------
-
-    def apply_behaviors(self) -> Dict[str, list]:
-        """Apply detected behaviors to Maya objects (fades, highlights, audio
-        clips), each keyed from the scene's effect recipe.
-
-        Lazy package imports preserve the ``...behaviors.apply_behavior`` /
-        ``...behaviors.apply_to_shots`` mock seams.
-        """
-        from mayatk.anim_utils.shots.shot_manifest.behaviors import Behaviors
-
-        # Shots a build keeps (locked, or edited by hand) get no behavior
-        # pass, and behavior types turned off or marked are neither keyed nor
-        # released (``sync`` marks the marked ones).
-        return Behaviors.apply_to_shots(
-            self._behavior_shots(),
-            apply_fn=functools.partial(
-                Behaviors.apply_behavior, recipe=self.recipe, fps=self._resolve_fps()
-            ),
-            store=self.store,
-            resolve_fn=lambda name: self._resolve_object(name)[0],
-            conflict_fn=lambda node, b, s, e: bool(self.unowned_keys(node, b, s, e)),
-            release_fn=lambda shot, name, b: self.release_authored(
-                shot.shot_id, name, b
-            ),
-            skip_behaviors=self.unkeyed_behaviors,
-        )
+    # ---- audio rewire ------------------------------------------------------
 
     @staticmethod
     def rewire_audio(tracks: Optional[List[str]] = None) -> Dict[str, List[str]]:
@@ -251,28 +211,6 @@ class ShotManifest(_EngineShotManifest, _ShotManifestInternal):
 
         return _cmds.objExists(name)
 
-    def _verify_behavior(
-        self,
-        obj: str,
-        behavior: str,
-        start: float,
-        end: float,
-        anchor_override: Optional[float] = None,
-    ) -> bool:
-        # Lazy package import — the established ``...behaviors.verify_behavior``
-        # mock seam.
-        from mayatk.anim_utils.shots.shot_manifest.behaviors import Behaviors
-
-        return Behaviors.verify_behavior(
-            obj,
-            behavior,
-            start,
-            end,
-            anchor_override=anchor_override,
-            recipe=self.recipe,
-            fps=self._resolve_fps(),
-        )
-
     def _keyframe_range(self, obj_name: str) -> Optional[Tuple[float, float]]:
         return self._default_keyframe_range(obj_name)
 
@@ -287,10 +225,9 @@ class ShotManifest(_EngineShotManifest, _ShotManifestInternal):
         """Keys in ``[start, end]`` on the plugs *behavior* keys on *obj*
         (``Behaviors._behavior_plugs``), by anim-curve name."""
         import maya.cmds as _cmds
-        from mayatk.anim_utils.shots.shot_manifest.behaviors import Behaviors
 
         out: List[Tuple[str, float]] = []
-        for plug in Behaviors._behavior_plugs(obj, behavior):
+        for plug in self._behaviors()._behavior_plugs(obj, behavior):
             for crv in _cmds.keyframe(plug, q=True, name=True) or []:
                 for t in _cmds.keyframe(crv, q=True, time=(start, end), tc=True) or []:
                     out.append((crv, t))
@@ -343,11 +280,6 @@ class ShotManifest(_EngineShotManifest, _ShotManifestInternal):
             if kind == "camera" or "light" in classes:
                 return False
         return True
-
-    def _apply_one(self, node: str, behavior: str, start: float, end: float, **kwargs):
-        from mayatk.anim_utils.shots.shot_manifest.behaviors import Behaviors
-
-        return Behaviors.apply_behavior(node, behavior, start, end, **kwargs)
 
     def _ensure_state(self, target: str, state: str) -> Tuple[str, str]:
         """Make sure the emissive groups *target* wears have the state *state*:
@@ -445,6 +377,7 @@ class ShotManifest(_EngineShotManifest, _ShotManifestInternal):
         """
         import maya.cmds as _cmds
         from mayatk.rig_utils._rig_utils import RigUtils
+        from mayatk.xform_utils._xform_utils import XformUtils
 
         made = None
         try:
@@ -456,7 +389,7 @@ class ShotManifest(_EngineShotManifest, _ShotManifestInternal):
                 _cmds.setAttr(shape + ".focalLength", ptk.ManifestPlacement.focal_length(film))
             else:
                 made = RigUtils.create_locator(name=name, size=plan.size)
-            _cmds.xform(made, worldSpace=True, matrix=self._internal_matrix(plan))
+            XformUtils.set_object_matrix(made, self._internal_matrix(plan), world=True)
             # Parented as the scene stands at its step: it rides its part from there.
             made = _cmds.parent(made, plan.rides)[0]
         except Exception:
@@ -479,11 +412,12 @@ class ShotManifest(_EngineShotManifest, _ShotManifestInternal):
     def _pose_helper(self, name: str, plan: "ptk.HelperPlan") -> bool:
         """Helper *name* put where *plan* says, under the parent it has now."""
         import maya.cmds as _cmds
+        from mayatk.xform_utils._xform_utils import XformUtils
 
         found = _cmds.ls(name, long=True, type="transform") or []
         if len(found) != 1:
             return False
-        _cmds.xform(found[0], worldSpace=True, matrix=self._internal_matrix(plan))
+        XformUtils.set_object_matrix(found[0], self._internal_matrix(plan), world=True)
         return True
 
     def _helper_pose(self, name: str) -> Optional[List[float]]:

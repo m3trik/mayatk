@@ -65,6 +65,8 @@ class _MaSettlingInternal:
                 continue
             self.text.put(node, plug, *([bool(rows[0])] if plug == "visibility" else [float(rows[0])]))
             self.parts.play(node, plug, self.frames, rows, self.CHANNELS.get(plug[:-1], "animCurveTU"))
+        kinds = {self.text.nodes[uid].name: kind for uid, (kind, _channels) in moved.items()}
+        self.notices.append(ptk.MaUnread.told(kinds, "object lands", "objects land", "as a key a frame: only Maya works out what moves it"))
 
     def _matrix(self, node: Any, plug: str, rows: Any) -> None:
         """Play a matrix: composed of what it is made of, each part keyed."""

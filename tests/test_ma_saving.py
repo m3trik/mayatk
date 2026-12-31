@@ -5,6 +5,7 @@ and what only Maya works out, stated in that file by ``MaSettling``. What a read
 of it is held by ``m3trik/tests/rig_transfer``."""
 
 import os
+from unittest import mock
 
 import maya.api.OpenMaya as om
 import maya.cmds as cmds
@@ -87,16 +88,14 @@ class TestSaving(_Case):
         self.assertFalse(reading.said.carries("native"))
         self.assertNotIn("native", reading.manifest())
 
-    def test_what_its_caller_tells_of_it_goes_by_the_files_own_names(self):
+    def test_two_nodes_of_one_name_keep_it(self):
         for parent in ("one", "two"):
             group = cmds.group(empty=True, name=parent)
             cmds.parent(cmds.polyCube(name="twin", constructionHistory=False)[0], group)
-        MaSaving.save(
-            ["|one", "|two"], self.path, told=lambda reading: {"lightmap": {"exclude": [reading.spell("|two|twin")], "claims": {}}}
-        )
+        MaSaving.save(["|one", "|two"], self.path)
         reading = ptk.MaReading(self.path)
         # Two nodes of one name keep it, and are told apart by their paths.
-        self.assertEqual(reading.said.get("lightmap")["exclude"], ["two|twin"])
+        self.assertEqual(reading.spell("|two|twin"), "two|twin")
         self.assertEqual(sorted(n.name for n in reading.nodes.nodes.values() if n.name.startswith("twin")), ["twin", "twin"])
 
     def test_a_texture_is_found_from_the_scene_it_was_taken_from(self):
@@ -175,6 +174,24 @@ class TestSaving(_Case):
                 MaSaving.save(["|kept"], self.path)
 
 
+class TestRewriting(_Case):
+    def test_a_binary_scene_becomes_text_in_place_of_what_was_there(self):
+        """A program that reads the old file for a moment is waited out."""
+        cmds.polyCube(name="crate")
+        binary = os.path.join(self.folder, "scene.mb").replace("\\", "/")
+        cmds.file(rename=binary)
+        cmds.file(save=True, type="mayaBinary", force=True)
+        with open(self.path, "w", encoding="ascii") as fh:
+            fh.write("old")
+        with open(self.path, "rb") as reader, mock.patch("time.sleep", side_effect=lambda _: reader.close()):
+            if os.name != "nt":  # a reader blocks no rename there
+                reader.close()
+            self.assertEqual(MaSaving.rewrite(binary, self.path), [])
+            self.assertTrue(reader.closed, "the write met the reader")
+        self.assertTrue(ptk.MaText.load(self.path).find("crate"))
+        self.assertEqual([n for n in os.listdir(self.folder) if ".part" in n], [])
+
+
 class TestSettling(_Case):
     def settled(self, span=(1, 10)):
         """The open scene's file with what only Maya works out stated in it, and what was
@@ -218,10 +235,15 @@ class TestSettling(_Case):
 
     def test_a_deformer_that_moves_is_played_by_shapes(self):
         cmds.polySphere(name="ball", subdivisionsX=8, subdivisionsY=6)
-        cmds.lattice("ball", name="cage", divisions=(2, 3, 2), objectCentered=True)
-        cmds.setKeyframe("cageLattice", attribute="sy", time=1, value=2)
-        cmds.setKeyframe("cageLattice", attribute="sy", time=10, value=4)
+        # One no reader works out: a lattice, a cluster, a bend and a soft modification cross as themselves.
+        cmds.polyCube(name="onto")
+        wrap = cmds.deformer("ball", type="shrinkWrap")[0]
+        cmds.connectAttr("ontoShape.worldMesh[0]", f"{wrap}.targetGeom")
+        cmds.setAttr(f"{wrap}.projection", 4)  # to the closest point
+        cmds.setKeyframe(wrap, attribute="envelope", time=1, value=0)
+        cmds.setKeyframe(wrap, attribute="envelope", time=10, value=1)
         truth = {frame: self.points("ball", frame) for frame in (1, 4, 10)}
+        self.assertGreater(np.abs(np.subtract(truth[10], truth[1])).max(), 0.1)
         self.assertEqual(self.settled(), [])
         cmds.file(self.path, open=True, force=True)
         for frame, points in truth.items():
@@ -244,7 +266,7 @@ class TestSettling(_Case):
 
         truth = {frame: place(frame) for frame in (1, 5, 10)}
         self.assertNotEqual(truth[1], None)
-        self.assertEqual(self.settled(), [])
+        self.assertEqual(self.settled(), ["1 object (late) lands as a key a frame: only Maya works out what moves it (frameCache)."])
         cmds.file(self.path, open=True, force=True)
         for frame, value in truth.items():
             self.assertAlmostEqual(place(frame), value, 4)

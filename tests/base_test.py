@@ -350,6 +350,10 @@ class MayaTkTestCase(unittest.TestCase):
             cmds.file(new=True, force=True)
         except Exception as e:
             print(f"Warning: Could not create new scene: {e}")
+        # Preferences, which a new scene does not reset: a test that set one leaves it to the next.
+        if cmds.upAxis(q=True, axis=True) != "y":
+            cmds.upAxis(axis="y")
+        cmds.autoKeyframe(state=False)
         self.open_throwaway_project()
         self._fbx_state_at_setup = self._fbx_export_hook_state()
 
@@ -439,6 +443,40 @@ class MayaTkTestCase(unittest.TestCase):
                 if attempt < attempts - 1:
                     time.sleep(delay)
         raise last
+
+    @staticmethod
+    def beneath_a_turned_parent(*nodes: str) -> list:
+        """*nodes* under one new group, moved, turned and scaled unevenly, which carries
+        them along; their long paths."""
+        parent = cmds.group(empty=True, name="turned#")
+        cmds.xform(parent, translation=(4, 0, 2), rotation=(20, 30, 0), scale=(1, 2, 1.5))
+        return [
+            cmds.ls(cmds.parent(node, parent, relative=True)[0], long=True)[0]
+            for node in nodes
+        ]
+
+    def assertRedone(self, edit):
+        """Run *edit* as one undo step and return its answer: an undo puts each
+        transform back where it stood in the world, and a redo where *edit* left it."""
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        def stand():
+            nodes = cmds.ls(type="transform", long=True)
+            return {n: cmds.xform(n, query=True, worldSpace=True, matrix=True) for n in nodes}
+
+        before = stand()
+        with CoreUtils.undo_chunk():
+            made = edit()
+        after = stand()
+        self.assertNotEqual(before, after, "the edit placed nothing")
+        for step, wanted in ((cmds.undo, before), (cmds.redo, after)):
+            step()
+            now = stand()
+            self.assertEqual(sorted(wanted), sorted(now))
+            for node, place in wanted.items():
+                apart = max(abs(a - b) for a, b in zip(place, now[node]))
+                self.assertLess(apart, 1e-4, f"{node} after {step.__name__}")
+        return made
 
     def assertNodeExists(self, node_name: str, msg: str = None):
         """Assert that a Maya node exists."""
@@ -571,6 +609,21 @@ class MayaTkTestCase(unittest.TestCase):
                 msg or f"'{mesh}' lost its skinCluster (deformer history deleted)."
             )
         return found[0]
+
+    def assertMoves(self, original, objects=None, frames=None, from_first=False, **limits):
+        """Assert *objects* (by default its own) move as *original* does, an
+        ``AnimUtils.get_motion_check``: to 1e-3 cm of any point of one and of
+        those a meter out along its axes, unless *limits* (``ptk.MotionLimits``)
+        say otherwise. Each of *objects* has to be there, whatever the limits."""
+        import pythontk as ptk
+
+        gone = [name for name in ptk.make_iterable(objects) if not cmds.ls(name)]
+        if gone:
+            raise AssertionError(f"Nothing goes by {', '.join(gone)}: there is no motion to hold.")
+        limits = ptk.MotionLimits(**{"stray": 1e-3, **limits})
+        report = mayatk.AnimUtils.compare_motion(objects, original, limits, frames, from_first)
+        if not report.ok or not report.judged:
+            raise AssertionError(str(report))
 
     def get_test_callback(self):
         """Get a test callback function that captures messages."""

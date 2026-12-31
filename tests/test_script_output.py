@@ -210,6 +210,65 @@ class TestScriptOutput(unittest.TestCase):
                     pass
 
 
+    def test_many_lines_written_at_once_are_mirrored_in_one_copy(self):
+        """Each write copied the Script Editor's whole text, so a tool that logs much took
+        longer with each line. Added: 2026-12-24"""
+        module = self._import_script_output()
+        from qtpy import QtWidgets
+
+        copies = []
+
+        class Source(QtWidgets.QPlainTextEdit):
+            def toPlainText(self):
+                copies.append(1)
+                return super().toPlainText()
+
+        source, target = Source(), QtWidgets.QPlainTextEdit()
+        source.setPlainText("before")
+        mirror = module._TextMirror(source, target)
+        self.assertEqual(target.toPlainText(), "before", "what was there shows at once")
+        copies.clear()
+        for i in range(200):
+            source.appendPlainText(f"line {i}")
+        self.assertEqual(copies, [], "nothing is copied while the tool still writes")
+        self._until(lambda: target.toPlainText().endswith("line 199"))
+        self.assertTrue(target.toPlainText().endswith("line 199"))
+        self.assertEqual(len(copies), 1)
+        self.assertTrue(target.textCursor().atEnd(), "the last line is in view")
+        # Text that keeps coming is shown as it comes, not only once it stops.
+        for i in range(12):
+            source.appendPlainText(f"more {i}")
+            self._until(lambda: False, seconds=mirror.INTERVAL_MS / 2000)
+        self.assertIn("more 5", target.toPlainText())
+
+    def _until(self, done, seconds=5.0):
+        """Run the event loop until *done* answers True, at most *seconds*."""
+        import time
+
+        end = time.monotonic() + seconds
+        while not done() and time.monotonic() < end:
+            self._app.processEvents()
+            time.sleep(0.005)
+
+    def test_clear_empties_the_mirror_and_the_script_editor(self):
+        """*Clear* on the console empties what it mirrors too, or the next line
+        printed brings all of it back."""
+        module = self._import_script_output()
+        output = MagicMock()
+        console = MagicMock(output=output, REPORTER=module.ScriptConsole.REPORTER)
+        with unittest.mock.patch.object(module, "cmds") as cmds, unittest.mock.patch.object(
+            module, "mel"
+        ) as mel:
+            cmds.control.return_value = False
+            module.ScriptConsole._clear_reporter(console)
+            mel.eval.assert_called_once_with("ScriptEditor;")  # there to be emptied
+            cmds.cmdScrollFieldReporter.side_effect = RuntimeError("not there")
+            module.ScriptConsole._clear_reporter(console)  # said, not raised
+        output.clear.assert_called_with()
+        cmds.cmdScrollFieldReporter.assert_called_with(
+            "cmdScrollFieldReporter1", edit=True, clear=True
+        )
+
     def test_a_bare_toggle_opens_the_docked_layout(self):
         """A bare ``toggle()`` -- the shared Editors panel's Script Output button --
         creates the console in ``TOGGLE_DEFAULTS``' layout; keywords override one by

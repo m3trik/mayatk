@@ -142,8 +142,16 @@ class _CoreUtilsInternal(object):
             target = parent[0] if isinstance(parent, (list, tuple)) else parent
             try:
                 nodes = new_node if isinstance(new_node, (list, tuple)) else [new_node]
-                for n in nodes:
-                    cmds.parent(str(n), target)
+                for n in map(str, nodes):
+                    # A locked channel, as a skin locks its mesh's, would keep its
+                    # value, and the mesh go where its new parent takes it.
+                    placing = ("translate", "rotate", "scale", "shear")
+                    held = [a for a in cmds.listAttr(n, locked=True) or [] if a.startswith(placing)]
+                    for attr in held:
+                        cmds.setAttr(f"{n}.{attr}", lock=False)
+                    n = (cmds.parent(n, target) or [n])[0]
+                    for attr in held:
+                        cmds.setAttr(f"{n}.{attr}", lock=True)
             except Exception as e:
                 cmds.warning(f"Failed to re-parent combined mesh: {e}")
         for temp_null_uuid in temp_nulls:
@@ -286,6 +294,25 @@ class _CoreUtilsInternal(object):
                             lo[axis] = min(lo[axis], value)
                             hi[axis] = max(hi[axis], value)
         return BoundingBox(lo, hi)
+
+    @staticmethod
+    def _played_values() -> Dict[str, Union[int, float]]:
+        """``{plug: value}`` of each number that keys over time play, by an animation layer or a pair
+        blend too: what Maya lets a person set, until the time moves."""
+        curves = cmds.ls(type=("animCurveTA", "animCurveTL", "animCurveTT", "animCurveTU")) or []
+        blends = set(cmds.ls(type=("animBlendNodeBase", "pairBlend")) or [])
+        found, seen, fed = {}, set(), [f"{curve}.output" for curve in curves]
+        while fed:
+            targets = cmds.listConnections(fed, source=False, destination=True, plugs=True, skipConversionNodes=True) or []
+            through = {plug.split(".", 1)[0] for plug in targets} & blends - seen
+            found.update(dict.fromkeys(plug for plug in targets if plug.split(".", 1)[0] not in blends))
+            seen |= through
+            fed = sorted(through)
+        values = {}
+        for plug in found:
+            with contextlib.suppress(RuntimeError):  # a message: a blend's to its layer
+                values[plug] = cmds.getAttr(plug)
+        return {plug: value for plug, value in values.items() if isinstance(value, (int, float))}
 
 
 class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
@@ -582,7 +609,8 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         ``duplicate``, ``createNode`` (without ``skipSelect``) and shading-node
         creation leave the new node selected, so a tool that runs them
         mid-operation hands the user's next action the wrong scope. Nodes the
-        block deleted are dropped from the restore; an emptied selection is
+        block deleted are dropped from the restore, those it renamed or gave
+        another parent are found again (by UUID); an emptied selection is
         cleared rather than left on a stray node; a selected set comes back
         as the set, not its members. The restore is guarded -- logged, never
         raised (:meth:`teardown_guard`): it runs in callers' ``finally``
@@ -593,11 +621,22 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
             ...     cmds.duplicate(material)
         """
         selection = cmds.ls(selection=True, long=True) or []
+        nodes = list(dict.fromkeys(s.partition(".")[0] for s in selection))
+        uuids = dict(zip(nodes, cmds.ls(nodes, uuid=True) or [])) if nodes else {}
+
+        def found(selected: str) -> List[str]:
+            """*selected* under the path its node has now; none for one deleted."""
+            if cmds.objExists(selected):
+                return [selected]
+            node, dot, component = selected.partition(".")
+            paths = cmds.ls(uuids.get(node, ""), long=True) or []
+            return [f"{paths[0]}{dot}{component}"] if len(paths) == 1 else []
+
         try:
             yield selection
         finally:
             with CoreUtils.teardown_guard(logging.getLogger(__name__), "selection"):
-                survivors = [s for s in selection if cmds.objExists(s)]
+                survivors = [now for s in selection for now in found(s)]
                 if survivors:
                     cmds.select(survivors, replace=True, noExpand=True)
                 else:
@@ -628,6 +667,39 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
             with CoreUtils.teardown_guard(logging.getLogger(__name__), "frame"):
                 if cmds.currentTime(query=True) != frame:
                     cmds.currentTime(frame)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def preserved_unkeyed():
+        """Put back what a person set of what keys play and did not key, after a block that
+        walks the timeline: a time set gives each plug the value it plays, and the time set
+        back gives that again, not theirs. Mirror of ``btk.CoreUtils.preserved_unkeyed``.
+
+        Around :meth:`preserved_frame`, or what sets the time back itself; where a tool that
+        only reads or writes a file begins, as a decorator too. Not around one that changes
+        keys for good: what they played is put back. No undo step, and no key where Maya sets
+        keys by itself.
+
+        Example:
+            >>> with CoreUtils.preserved_unkeyed(), CoreUtils.preserved_frame():
+            ...     cmds.currentTime(10)
+        """
+        stood = _CoreUtilsInternal._played_values()
+        try:
+            yield
+        finally:
+            with CoreUtils.teardown_guard(logging.getLogger(__name__), "values not keyed"):
+                moved = {plug: value for plug, value in stood.items() if cmds.objExists(plug) and cmds.getAttr(plug) != value}
+                if moved:
+                    keying = cmds.autoKeyframe(query=True, state=True)
+                    with CoreUtils.undo_disabled():
+                        cmds.autoKeyframe(state=False)
+                        try:
+                            for plug, value in moved.items():
+                                with contextlib.suppress(RuntimeError):  # locked, or held by a connection since
+                                    cmds.setAttr(plug, value)
+                        finally:
+                            cmds.autoKeyframe(state=keying)
 
     @staticmethod
     @contextlib.contextmanager
@@ -856,8 +928,10 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
             def _get_single(node):
                 node = str(node)
                 if cmds.objectType(node) == "transform":
-                    shapes = (
-                        cmds.listRelatives(node, shapes=True, noIntermediate=True) or []
+                    # By path: another object of the same name has a shape of
+                    # the same name.
+                    shapes = cmds.listRelatives(
+                        node, shapes=True, noIntermediate=True, fullPath=True
                     )
                     if shapes:
                         node = shapes[0]

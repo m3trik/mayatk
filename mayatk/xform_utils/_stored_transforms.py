@@ -13,6 +13,10 @@ history (composed with whatever the user did since) back into the local
 channels. Tracking T/R/S separately keeps composition clean regardless of which
 channels the user freezes (you can freeze T, then R, and unfreeze them
 independently without rotation entangling the translation).
+
+Every translation in here is in centimeters, the unit of the matrices and points
+it is composed with; the channels it is read from and written to are in the
+scene's working unit.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ except Exception:
 
 from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.core_utils.undo_recorder import UndoRecorder
+from mayatk.core_utils.units import Units
 from mayatk.node_utils.attributes._attributes import Attributes
 from mayatk.xform_utils.matrices import Matrices
 
@@ -51,9 +56,9 @@ class _StoredTransformsInternal:
         ``rotatePivotTranslate`` / ``scalePivotTranslate`` (left non-zero by
         ``makeIdentity``), so the matrix translation row may not match the
         channel value.  For freeze/unfreeze accumulation we want the channel
-        values — what the user sees and edits.
+        values — what the user sees and edits, the translation in centimeters.
         """
-        t_raw = cmds.getAttr(f"{node}.translate")[0]
+        t_raw = Units.convert(cmds.getAttr(f"{node}.translate")[0], "working", "cm")
         r_raw = cmds.getAttr(f"{node}.rotate")[0]
         s_raw = cmds.getAttr(f"{node}.scale")[0]
         rot_order = cmds.getAttr(f"{node}.rotateOrder") or 0
@@ -91,7 +96,11 @@ class _StoredTransformsInternal:
 
     @staticmethod
     def _read_bake_t(node, t_attr):
-        """Read the stored translation bake as an ``MVector``; identity if missing/unset."""
+        """The stored translation bake as an ``MVector``, in centimeters; identity if missing/unset.
+
+        A stamp with no unit marker is of before 2026-12-23: plain numbers in
+        the unit its scene works in.
+        """
         if not cmds.objExists(f"{node}.{t_attr}"):
             return om.MVector(0.0, 0.0, 0.0)
         raw = cmds.getAttr(f"{node}.{t_attr}")
@@ -99,11 +108,16 @@ class _StoredTransformsInternal:
             raw = raw[0]
         if raw is None or any(v is None for v in raw):
             return om.MVector(0.0, 0.0, 0.0)
+        if not cmds.objExists(f"{node}.{_StoredTransformsInternal._cm_marker(t_attr)}"):
+            raw = Units.convert(raw, Units.scene(), "cm")
         return om.MVector(raw[0], raw[1], raw[2])
 
     @staticmethod
     def _read_bake_r(node, r_attr):
-        """Read the stored rotation bake as an ``MQuaternion``; identity if missing/unset."""
+        """Read the stored rotation bake as an ``MQuaternion``; identity if missing/unset.
+
+        Three angles, or the matrix a stamp of before 2026-12-23 holds.
+        """
         if not cmds.objExists(f"{node}.{r_attr}"):
             return om.MQuaternion()
         raw = cmds.getAttr(f"{node}.{r_attr}")
@@ -111,6 +125,8 @@ class _StoredTransformsInternal:
             raw = [v for row in raw for v in row]
         if raw is None or any(v is None for v in raw):
             return om.MQuaternion()
+        if len(raw) == 3:
+            return om.MEulerRotation([math.radians(v) for v in raw]).asQuaternion()
         mat = om.MMatrix(list(raw))
         return om.MTransformationMatrix(mat).rotation(asQuaternion=True)
 
@@ -127,21 +143,47 @@ class _StoredTransformsInternal:
         return [raw[0], raw[1], raw[2]]
 
     @staticmethod
+    def _cm_marker(t_attr):
+        """Attr whose presence says the translation bake *t_attr* is in centimeters.
+
+        A ``double3``, the stamp's own type: a scene conversion carries it with
+        the stamp, and Maya's FBX writer ships neither (it ships an attribute
+        that could hold the unit itself: a true length, a string).
+        """
+        return t_attr[: -len("bake")] + "cm"
+
+    @staticmethod
     def _write_bake_t(node, t_attr, t_vec):
+        """Write *t_vec*, in centimeters, and say so."""
         if not cmds.objExists(f"{node}.{t_attr}"):
             cmds.addAttr(node, ln=t_attr, dt="double3", keyable=False)
+        marker = f"{node}.{_StoredTransformsInternal._cm_marker(t_attr)}"
+        unmarked = not cmds.objExists(marker)
+        if unmarked:
+            cmds.addAttr(node, ln=marker.rpartition(".")[2], dt="double3", keyable=False)
+            cmds.setAttr(marker, 1.0, 1.0, 1.0, type="double3")
         plug = f"{node}.{t_attr}"
-        cmds.setAttr(plug, t_vec[0], t_vec[1], t_vec[2], type="double3")
+        try:
+            cmds.setAttr(plug, t_vec[0], t_vec[1], t_vec[2], type="double3")
+        except RuntimeError:  # locked: the old stamp stands, in its own unit
+            if unmarked:
+                cmds.deleteAttr(marker)
+            raise
         if cmds.getAttr(plug, keyable=True) or cmds.getAttr(plug, channelBox=True):
             cmds.setAttr(plug, keyable=False, channelBox=False)
 
     @staticmethod
     def _write_bake_r(node, r_attr, r_quat):
-        if not cmds.objExists(f"{node}.{r_attr}"):
-            cmds.addAttr(node, ln=r_attr, at="matrix", keyable=False)
+        """Write *r_quat* as degrees about X, Y and Z, in that order: a ``double3``
+        as the rest of the stamp is, which a scene conversion carries (a matrix
+        it passes over)."""
         plug = f"{node}.{r_attr}"
-        flat = _StoredTransformsInternal._mmatrix_to_flat(r_quat.asMatrix())
-        cmds.setAttr(plug, *flat, type="matrix")
+        if cmds.objExists(plug) and cmds.getAttr(plug, type=True) == "matrix":
+            cmds.deleteAttr(plug)
+        if not cmds.objExists(plug):
+            cmds.addAttr(node, ln=r_attr, dt="double3", keyable=False)
+        angles = [math.degrees(v) for v in r_quat.asEulerRotation()]
+        cmds.setAttr(plug, *angles[:3], type="double3")
         if cmds.getAttr(plug, keyable=True) or cmds.getAttr(plug, channelBox=True):
             cmds.setAttr(plug, keyable=False, channelBox=False)
 
@@ -158,6 +200,17 @@ class _StoredTransformsInternal:
     def _bake_attr_names(prefix):
         """``(t_attr, r_attr, s_attr)`` triple used by store/restore/clear/has."""
         return f"{prefix}_T_bake", f"{prefix}_R_bake", f"{prefix}_S_bake"
+
+    @staticmethod
+    def _delete_stamp(node, *attrs):
+        """Delete those of the stamp attributes *attrs* that *node* has, locked
+        ones too. Returns whether it had any."""
+        plugs = [f"{node}.{a}" for a in attrs if cmds.objExists(f"{node}.{a}")]
+        for plug in plugs:
+            if cmds.getAttr(plug, lock=True):
+                cmds.setAttr(plug, lock=False)
+            cmds.deleteAttr(plug)
+        return bool(plugs)
 
     @staticmethod
     def _opm_marker_name(prefix):
@@ -235,7 +288,8 @@ class _StoredTransformsInternal:
             if cmds.attributeQuery("rotateAxis", node=node, exists=True):
                 cmds.setAttr(f"{node}.rotateAxis", 0.0, 0.0, 0.0, type="double3")
 
-            cmds.setAttr(f"{node}.translate", t_vec.x, t_vec.y, t_vec.z, type="double3")
+            t = Units.convert([t_vec.x, t_vec.y, t_vec.z], "cm", "working")
+            cmds.setAttr(f"{node}.translate", *t, type="double3")
             cmds.setAttr(f"{node}.scale", s_vec[0], s_vec[1], s_vec[2], type="double3")
 
             rot_order = cmds.getAttr(f"{node}.rotateOrder") or 0
@@ -770,7 +824,6 @@ class _StoredTransformsInternal:
             plans.append(
                 (
                     obj,
-                    (has_t, has_r, has_s),
                     (target_t, target_r, target_s),
                     (world_rp, world_sp),
                 )
@@ -805,7 +858,6 @@ class _StoredTransformsInternal:
 
         for (
             obj,
-            (has_t, has_r, has_s),
             (target_t, target_r, target_s),
             (world_rp, world_sp),
         ) in plans:
@@ -826,18 +878,12 @@ class _StoredTransformsInternal:
             # later freeze doesn't double-apply them.  Channels not yet
             # restored keep their bake history for future calls.
             if delete_attrs:
-                if "translate" in target_channels and has_t:
-                    if cmds.getAttr(f"{obj}.{t_attr}", lock=True):
-                        cmds.setAttr(f"{obj}.{t_attr}", lock=False)
-                    cmds.deleteAttr(f"{obj}.{t_attr}")
-                if "rotate" in target_channels and has_r:
-                    if cmds.getAttr(f"{obj}.{r_attr}", lock=True):
-                        cmds.setAttr(f"{obj}.{r_attr}", lock=False)
-                    cmds.deleteAttr(f"{obj}.{r_attr}")
-                if "scale" in target_channels and has_s:
-                    if cmds.getAttr(f"{obj}.{s_attr}", lock=True):
-                        cmds.setAttr(f"{obj}.{s_attr}", lock=False)
-                    cmds.deleteAttr(f"{obj}.{s_attr}")
+                if "translate" in target_channels:
+                    cls._delete_stamp(obj, t_attr, cls._cm_marker(t_attr))
+                if "rotate" in target_channels:
+                    cls._delete_stamp(obj, r_attr)
+                if "scale" in target_channels:
+                    cls._delete_stamp(obj, s_attr)
 
             restored.append(obj)
 
@@ -850,21 +896,14 @@ class _StoredTransformsInternal:
     def _clear_stored_transforms(cls, objects, prefix):
         """Body of :meth:`XformUtils.clear_stored_transforms`."""
         cleared: List[str] = []
-        # The OPM marker is part of the same stamp — leaving it behind would
+        # The markers are part of the same stamp — an OPM one left behind would
         # make a later restore route a node with no history down the OPM path.
-        attr_names = cls._bake_attr_names(prefix) + (cls._opm_marker_name(prefix),)
+        names = cls._bake_attr_names(prefix)
+        attr_names = names + (cls._cm_marker(names[0]), cls._opm_marker_name(prefix))
         for obj in (
             cmds.ls(CoreUtils.as_strings(objects), type="transform", long=True) or []
         ):
-            removed_any = False
-            for attr in attr_names:
-                if cmds.attributeQuery(attr, node=obj, exists=True):
-                    plug = f"{obj}.{attr}"
-                    if cmds.getAttr(plug, lock=True):
-                        cmds.setAttr(plug, lock=False)
-                    cmds.deleteAttr(plug)
-                    removed_any = True
-            if removed_any:
+            if cls._delete_stamp(obj, *attr_names):
                 cleared.append(obj)
         if cleared:
             print(
@@ -971,17 +1010,17 @@ class _StoredTransformsInternal:
             return None
 
         t_attr, r_attr, s_attr = cls._bake_attr_names(prefix)
-        if not any(
-            cmds.attributeQuery(attr, node=resolved, exists=True)
-            for attr in (t_attr, r_attr, s_attr)
-        ):
+        held = om.MFnDependencyNode(
+            om.MGlobal.getSelectionListByName(resolved).getDependNode(0)
+        )
+        if not any(map(held.hasAttribute, (t_attr, r_attr, s_attr))):
             return None
 
         t_vec = cls._read_bake_t(resolved, t_attr)
         r_quat = cls._read_bake_r(resolved, r_attr)
         s_vec = cls._read_bake_s(resolved, s_attr)
         return {
-            "translate": [t_vec.x, t_vec.y, t_vec.z],
+            "translate": Units.convert([t_vec.x, t_vec.y, t_vec.z], "cm", "working"),
             "rotate": r_quat,
             "scale": list(s_vec),
             "matrix": cls._compose_local(t_vec, r_quat, s_vec),

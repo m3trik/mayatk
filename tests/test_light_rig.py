@@ -25,10 +25,7 @@ def _arnold_loadable() -> bool:
 
 
 # A 1x1 PNG, so a gobo's texture is a real file.
-_PNG = bytes.fromhex(
-    "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
-    "0000000c4944415408d763f8ffff3f0005fe02fea7d6a0f90000000049454e44ae426082"
-)
+_PNG = ptk.ImgUtils.encode_png(bytes((255, 255, 255)), 1, 1, channels=3)
 
 #: A Maya point or spot light of intensity 1 is 4e-4 nits (the factor table).
 _SPOT_NITS = 4e-4
@@ -443,7 +440,7 @@ class TestLightRig(_SceneCase):
         for got, want in zip(spot["translate"], (0.1, 2.0, 0.3)):
             self.assertAlmostEqual(got, want, places=6)
         self.assertTrue(
-            self.LightRig._same_rotation(spot["rotateXYZ"], 0, [-30, 45, 0], 0, 1e-6),
+            self.LightRig._same_rotation(spot["rotateXYZ"], [-30, 45, 0], 1e-6),
             spot["rotateXYZ"],
         )
         maya = spot["attrs"]["maya"]
@@ -746,7 +743,7 @@ class TestLightRig(_SceneCase):
         for got, want in zip(spot["translate"], (0.1, 2.0, 0.3)):
             self.assertAlmostEqual(got, want, places=5)
         self.assertTrue(
-            self.LightRig._same_rotation(spot["rotateXYZ"], 0, [-30, 45, 0], 0, 1e-5),
+            self.LightRig._same_rotation(spot["rotateXYZ"], [-30, 45, 0], 1e-5),
             spot["rotateXYZ"],
         )
         self.assertAlmostEqual(spot["shaping:cone:angle"], 16.5, places=3)

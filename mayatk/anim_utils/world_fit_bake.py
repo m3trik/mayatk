@@ -139,7 +139,7 @@ class WorldFitBake:
             selection.add(node)
             dag_paths[node] = selection.getDagPath(0)
         held: Dict[Tuple[str, str], "om2.MMatrix"] = {}
-        with CoreUtils.preserved_frame():
+        with CoreUtils.preserved_unkeyed(), CoreUtils.preserved_frame():
             for frame in frames:
                 ptk.CancelScope.check()  # Esc on a panel's armed scope
                 cmds.currentTime(frame)
@@ -515,7 +515,7 @@ class WorldFitBake:
             for node, parent in still.items():
                 for frame in moving[parent]:
                     judged_at.setdefault(frame, []).append(node)
-            with CoreUtils.preserved_frame():
+            with CoreUtils.preserved_unkeyed(), CoreUtils.preserved_frame():
                 for frame in frames:  # the caller's order
                     judged = [n for n in judged_at.pop(frame, ()) if n not in placed]
                     if not judged:
@@ -614,7 +614,7 @@ class WorldFitBake:
             except RuntimeError:
                 verdict[candidate] = False
 
-        with CoreUtils.preserved_frame():
+        with CoreUtils.preserved_unkeyed(), CoreUtils.preserved_frame():
             for frame in list(frames) if frames else [None]:
                 if frame is not None:
                     ptk.CancelScope.check()  # Esc on a panel's armed scope

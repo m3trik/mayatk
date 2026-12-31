@@ -341,7 +341,7 @@ class TextureBaker(ptk.LoggingMixin):
         reflections must. *hide* names meshes the camera sees through while
         they still shade the room (objects that move: a probe is the static
         room). The scene's imagers (exposure, tonemap, denoise) are ignored:
-        a bake's maps get none (RTT applies none), and the probe is read
+        a bake's maps get none (:meth:`_pinned_render_settings`), and the probe is read
         beside them, at their level. Nothing in the scene is left changed, the
         selection included.
 
@@ -424,15 +424,13 @@ class TextureBaker(ptk.LoggingMixin):
 
             # Unlicensed, a batch render aborts where a bake renders
             # watermarked: the probe renders as the maps it rides with do --
-            # and without the imagers RTT never applies to them: a batch
-            # render runs the scene's chain, and an exposure or a tonemap
-            # there moved the probe off its maps' level.
+            # and without the scene's imagers, pinned off with the rest above:
+            # an exposure or a tonemap moved the probe off its maps' level.
             pin(
                 "defaultArnoldRenderOptions",
                 AASamples=self._camera_samples(),
                 aovMode=0,
                 abortOnLicenseFail=0,
-                ignoreImagers=1,
             )
             pin("defaultArnoldDriver", ai_translator="exr", mergeAOVs=1)
             pin(
@@ -1866,9 +1864,16 @@ class TextureBaker(ptk.LoggingMixin):
         # surfaces shifted most).
         # Only a stale .tx is kept out (:meth:`_stale_tx_aside`). A
         # render_settings entry can still ask for either.
+        # No imager: MtoA 5.4 runs the scene's on a render to texture and 5.5
+        # does not, so one scene baked two ways. Under 5.4.5 an exposure of 3
+        # baked 8 times too bright, and the denoiser MtoA gives a scene rang
+        # along each island's border: 1% down both sides of every joint of a
+        # room's tiles, 0.1% without it (2026-12-26). What a map needs denoised
+        # its caller does, knowing where the island ends.
         settings = {
             "autotx": False,
             "use_existing_tiled_textures": True,
+            "ignoreImagers": True,
             **(self.render_settings or {}),
         }
         settings.update(self._device_settings())

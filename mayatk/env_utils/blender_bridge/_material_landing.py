@@ -9,9 +9,10 @@ One part of what :class:`~mayatk.env_utils.blender_bridge._scene_import.BlenderS
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from functools import partial
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 import pythontk as ptk
 
@@ -38,6 +39,27 @@ class _MaterialLanding:
     def __init__(self, logger: Any) -> None:
         self.logger = logger
 
+    @staticmethod
+    def stood_for(path: str) -> Dict[str, List[str]]:
+        """``{shader type: its materials}`` of the ``.ma`` at *path*: each it states as another
+        shader, which :meth:`rebuild` would make as itself (a StingrayPBS, whose graph only its
+        plug-in fills). Read off the file's lines, with no Maya."""
+        from mayatk.mat_utils.mat_manifest import MatManifest
+
+        codec, node = ptk.MaText.codec(path), ""
+        named = re.compile(r'createNode \w+ -n "([^"]*)"')
+        mark = re.compile(rf'\s*setAttr .*"\.{ptk.MaShaders.SOURCE}" -type "string" "(\w+)"')
+        found: Dict[str, List[str]] = {}
+        with open(path, encoding=codec, errors="replace") as fh:
+            for line in fh:
+                if line.startswith("createNode"):
+                    node = (named.match(line) or ("", ""))[1]
+                    continue
+                stands = ptk.MaShaders.SOURCE in line and mark.match(line)
+                if stands and stands[1] in MatManifest.SHADERS and stands[1] != ptk.MaShading.SHADER:
+                    found.setdefault(stands[1], []).append(node)
+        return found
+
     def rebuild(
         self,
         manifest: Any,
@@ -45,11 +67,10 @@ class _MaterialLanding:
         shader_type: str = "auto",
         media_home: Optional[str] = None,
     ) -> None:
-        """Rebuild the materials of a ``.ma`` that need another shader, or images prepared
-        for one.
+        """Rebuild the materials of a ``.ma`` on another shader, where one is asked for, or
+        where one stands for a shader a file cannot hold.
 
-        Each arrived built as its entry states it, a ``standardSurface``
-        (``ptk.MaShading``), and stays where that is the shader asked for. The entry is the
+        Each arrived whole, as the shader the file holds, and stays that one. The entry is the
         material as its source read it (``ptk.MaterialReading.entry``): its maps, and the
         values its shader holds beside them (``props``), which are set on the
         rebuilt shader wherever no map placed here drives the channel
@@ -70,13 +91,14 @@ class _MaterialLanding:
         so a person relinks the one path. What cannot be placed is logged by
         material: what the source's reader could not read, a file left
         unwired, a map this shader has no input for. An entry that places
-        nothing and states no value keeps the material that arrived (logged); one whose
+        nothing and states no value keeps the material that arrived (logged), and so
+        does one the scene drives (``MatManifest.driven``: a rig, or keys); one whose
         images could not be placed is built from its values, and warned of by
         name. Per-entry failures degrade, never abort the import.
 
         *shader_type* selects which shader the rebuild targets: ``auto``, the
-        one each material's images need (``MatManifest.shader_for``: a shader
-        that binds whole images alone would name files the source never did),
+        one a material stands for (``ptk.MaShaders.SOURCE``: a StingrayPBS, which
+        only its plug-in makes), every other staying as it arrived,
         or one for every material (``standard_surface`` / ``open_pbr`` /
         ``stingray`` -- ``GameShader``'s vocabulary); see :meth:`_rebuild_material` for the fallback when this
         Maya cannot build the requested one.
@@ -87,11 +109,6 @@ class _MaterialLanding:
         from mayatk.mat_utils.shader_converter import ShaderConverter
 
         manifest = ptk.HandoffManifest.of(manifest)
-        if manifest.unreadable or manifest.refused:
-            why = manifest.refused or f"Texture manifest unreadable ({manifest.path})."
-            self.logger.warning(f"{why} Keeping the materials that arrived.")
-            return
-
         # Imported shading engines by the MATERIAL's short name -- the Maya
         # analog of blendertk's slot scan. Restricting to NEW nodes keeps a
         # pre-existing same-named scene material out of the swap.
@@ -134,7 +151,10 @@ class _MaterialLanding:
             try:
                 arrived = [sg for sgs in target_sgs(name).values() for sg in sgs]
                 if not arrived:
-                    self.logger.warning(f"{name}: no shading group came with it.")
+                    # One named as Maya's own shader wears the group every scene has, as
+                    # Maya made it (``ptk.MaShading.material``): none comes with it.
+                    if name not in ptk.MaShading.DEFAULT_SHADERS:
+                        self.logger.warning(f"{name}: no shading group came with it.")
                     continue
                 if not any(cmds.sets(sg, query=True) for sg in arrived):
                     self.logger.info(f"{name}: no face wears it; left out.")
@@ -144,7 +164,16 @@ class _MaterialLanding:
                     continue
                 for line in entry.get("unread") or ():
                     self.logger.info(f"{name}: not read at its source: {line}")
-                target = shader_type if shader_type and shader_type != "auto" else MatManifest.shader_for(entry)
+                shaders = cmds.listConnections([f"{sg}.surfaceShader" for sg in arrived], destination=False) or []
+                if any(MatManifest.driven(shader) for shader in shaders):
+                    # A rebuild replaces it, and what drives it would end at the one replaced.
+                    self.logger.info(f"{name}: the scene drives it (a rig, or keys); kept as it arrived.")
+                    continue
+                chosen = shader_type if shader_type and shader_type != "auto" else None
+                source = entry.get("shader_type")
+                if not chosen and (source not in MatManifest.SHADERS or all(cmds.nodeType(shader) == source for shader in shaders)):
+                    continue  # the file made it as the shader it is, or as near as Maya has one
+                target = chosen or MatManifest.shader_for(entry)
                 if any(stated.get("uv") for stated in entry.get("maps") or ()):
                     continue  # an engine places no image: what arrived has each as it is tiled
                 # The node type the rebuild targets, for what it builds with nodes.
@@ -214,7 +243,7 @@ class _MaterialLanding:
                 # Purge FIRST: the source material's name is only free once the one
                 # it clashed with is gone.
                 self._purge_orphans(replaced)
-                self._claim_material_name(new_sg, name)
+                self._claim_node_names(self._claim_material_name(new_sg, name), entry)
                 self.logger.info(f"Rebuilt material {name} from {built} into {swapped} shading group(s).")
             except Exception as e:
                 self.logger.warning(f"Manifest entry {name} skipped: {e}")
@@ -499,6 +528,34 @@ class _MaterialLanding:
                         cmds.delete(node)
             except Exception as e:  # noqa: BLE001
                 self.logger.debug(f"Orphan purge skipped: {e}")
+
+    @staticmethod
+    def _claim_node_names(sg: str, entry: Mapping[str, Any]) -> None:
+        """Give the nodes behind *sg* the names *entry* states of them: each map's
+        ``names`` and the material's ``group``.
+
+        A node built while the material it replaces still held its name got Maya's
+        clash spelling of it (``crate_tex1``), as the material's own did
+        (:meth:`_claim_material_name`); the purge has freed the name since. Which node
+        is which is read off the rebuilt material (``MatManifest.reading``: each map
+        names its nodes by what they are), never guessed from a spelling. A name still
+        taken is left to its holder.
+        """
+        import maya.cmds as cmds
+
+        from mayatk.mat_utils.mat_manifest import MatManifest
+
+        shaders = cmds.listConnections(f"{sg}.surfaceShader", source=True, destination=False) or []
+        if not shaders:
+            return
+        built = {stated["channel"]: stated.get("names") or {} for stated in MatManifest.reading(shaders[0])["maps"]}
+        for stated in entry.get("maps") or ():
+            has = built.get(stated.get("channel")) or {}
+            for what, name in (stated.get("names") or {}).items():
+                want = ptk.MaText.spelled(str(name))
+                if has.get(what) not in (None, want) and not cmds.objExists(want):
+                    cmds.rename(has[what], want)
+        MatManifest.name_group(shaders[0], entry.get("group"))
 
     @staticmethod
     def _claim_material_name(sg: str, desired: str) -> str:

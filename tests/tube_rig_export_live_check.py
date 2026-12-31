@@ -17,7 +17,7 @@ REPARENTS joints and neutralizes OPM / segmentScaleCompensate / joint orients to
 write TRS keys, then restores all of it. That restore is the thing to distrust,
 and this measures both halves:
 
-  A. after the flatten, do the bind joints still occupy the same WORLD matrices?
+  A. after the flatten, do the bind joints still move as they did (``ptk.MotionCheck``)?
      (that product is what ships)
   B. after ``run_deferred_restores``, is the rig BACK -- parents, OPM connection
      AND source plug, segmentScaleCompensate, joint orients, worlds?
@@ -50,6 +50,8 @@ import maya.standalone
 maya.standalone.initialize(name="python")
 
 import maya.cmds as cmds  # noqa: E402
+import pythontk as ptk  # noqa: E402
+from mayatk.anim_utils._anim_utils import AnimUtils  # noqa: E402
 
 WORLD_TOLERANCE = 1e-3  # cm; the flatten is exact to ~1e-14 in practice
 
@@ -72,21 +74,6 @@ def opm_driven_joints():
                 out.append(j)
         except RuntimeError:
             continue
-    return out
-
-
-def worlds(nodes, frames):
-    out, restore = {}, cmds.currentTime(query=True)
-    try:
-        for t in frames:
-            cmds.currentTime(t, edit=True)
-            for n in nodes:
-                if cmds.objExists(n):
-                    out[(n, t)] = cmds.xform(
-                        n, query=True, worldSpace=True, matrix=True
-                    )
-    finally:
-        cmds.currentTime(restore, edit=True)
     return out
 
 
@@ -117,15 +104,15 @@ def rig_state(nodes):
     return state
 
 
-def max_deviation(before, after):
-    worst, where = 0.0, None
-    for key, matrix in before.items():
-        if key not in after:
-            continue
-        dev = max(abs(a - b) for a, b in zip(matrix, after[key]))
-        if dev > worst:
-            worst, where = dev, key
-    return worst, where
+def farthest(motion):
+    """How far any joint is from *motion*, in cm, printed with where: 0.0 with none off."""
+    report = AnimUtils.compare_motion(None, motion, ptk.MotionLimits(stray=0.0, missing=None))
+    if report.missing:
+        print(f"    gone, and not measured: {', '.join(name.rsplit('|', 1)[-1] for name in report.missing)}")
+    worst = max(report.strays, key=lambda stray: stray.distance)
+    if worst.distance:
+        print(f"    worst: {worst.name.rsplit('|', 1)[-1]} @ frame {worst.frame:g}")
+    return worst.distance
 
 
 def main():
@@ -158,7 +145,7 @@ def main():
     tm.objects = roots
     tm._live_objects = lambda: tm.objects
 
-    before_worlds = worlds(joints, frames)
+    motion = AnimUtils.get_motion_check(joints, frames, curves=False)
     before_state = rig_state(joints)
 
     print("=== A. flatten_sheared_chains() ===")
@@ -167,17 +154,13 @@ def main():
     for line in (messages or [])[:4]:
         print(f"    {line}")
 
-    flat_dev, flat_where = max_deviation(before_worlds, worlds(joints, frames))
+    flat_dev = farthest(motion)
     print(f"\n  world preservation: {flat_dev:.6g}")
-    if flat_where:
-        print(f"    worst: {flat_where[0].rsplit('|', 1)[-1]} @ frame {flat_where[1]}")
 
     print("\n=== B. run_deferred_restores() ===")
     tm.run_deferred_restores()
-    rest_dev, rest_where = max_deviation(before_worlds, worlds(joints, frames))
+    rest_dev = farthest(motion)
     print(f"  world restoration: {rest_dev:.6g}")
-    if rest_where:
-        print(f"    worst: {rest_where[0].rsplit('|', 1)[-1]} @ frame {rest_where[1]}")
 
     after_state = rig_state(joints)
     diffs = []

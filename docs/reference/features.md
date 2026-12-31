@@ -32,6 +32,7 @@ A tool's name links to its guide; each guide covers both hosts. Signatures are r
 | Key and curve queries | both | The curves that drive objects, key times and ranges, the authored scene range, a driver traced back to the animation that moves it |
 | Playhead and range | both | Reads and sets the current frame, fits the playback range to the keys, parses time specs for the key tools |
 | Bake to keys | both | Bakes chosen objects' animation to plain keys; Blender also bakes driven shape-key weights |
+| Motion check | both | Reads how objects move before a change (`AnimUtils.get_motion_check`) and says after it whether they still do (`AnimUtils.compare_motion`): each object that strays, how far, at which frame, and the key that does it; attributes and the curves themselves on request |
 | Curve snapshot | Maya | Stashes the curves driving some objects before a destructive edit and puts them back exactly, names and connections included |
 | Animation layers | Maya | Creates, lists and deletes override or additive layers |
 | Animation report, hidden objects | Blender | A per-object animation summary as records, CSV or HTML; evaluating objects at any frame though keyed visibility hides them |
@@ -90,7 +91,7 @@ A tool's name links to its guide; each guide covers both hosts. Signatures are r
 |---|---|---|
 | [Color ID](https://github.com/m3trik/tentacle/blob/main/docs/tools/color_id.md) | both | Color-codes objects across material, outliner, wireframe and vertex channels, selects by color within a tolerance, resets; one undo step each |
 | [Exploded view](https://github.com/m3trik/tentacle/blob/main/docs/tools/exploded_view.md) | both | Pushes objects apart to see inside, each one's position stored on it so it returns exactly, after a reopen too |
-| Visibility and isolation | both | Shows and hides objects and tests whether a node truly renders, its parents included; Maya adds new nodes to every isolated viewport |
+| Visibility and isolation | both | Shows and hides objects and tests whether a node truly renders, its parents included; Maya adds new nodes to every isolated viewport, and tells which nodes and components one shows |
 | X-ray, wireframe, template | both | Toggled on objects or on everything else, the first object deciding for the group |
 | Smooth preview | both | The smooth-mesh preview level, or a Subdivision Surface modifier's in Blender |
 | Overlays and shading | both | Component IDs, normals, soft edges, the default-material override, the UV checker and distortion, on every viewport |
@@ -105,8 +106,12 @@ A tool's name links to its guide; each guide covers both hosts. Signatures are r
 | [Bevel](https://github.com/m3trik/tentacle/blob/main/docs/tools/bevel.md), [bridge](https://github.com/m3trik/tentacle/blob/main/docs/tools/bridge.md) | both | Bevels edges and bridges loops with the host's own tools, previewed live |
 | [Curtain](https://github.com/m3trik/tentacle/blob/main/docs/tools/curtain.md) | both | Drapes a pleated curtain from a rail (a curve, edges, locators or a generated rail), with a rig to adjust it |
 | [Dynamic pipe](https://github.com/m3trik/tentacle/blob/main/docs/tools/dynamic_pipe.md) | both | A pipe that follows a chain of handles you move |
-| Combine and separate | both | Joins meshes (per material too), splits loose parts, groups and ungroups keeping world transforms |
+| Combine and separate | both | Joins meshes (per material too), splits loose parts, groups and ungroups keeping world transforms; skinned meshes stay skinned, and what cannot is named |
 | Merge, weld and boolean | both | Merges vertices by tolerance or in pairs, drags one vertex onto another (a modal tool in Blender), detaches, booleans and wedges |
+| Straighten topology | both | Takes the twist out of tubes and runs uneven edge lines straight on any mesh of quads, keeping its shape and bends; rounds near-circular loops and evens out their spacing on request |
+| Shape check | both | Holds a changed mesh to its original (`Components.compare_shape`): how far it strays and where, faces turned over, parts lost, holes opened or filled |
+| Surface check | both | Says whether a changed mesh still carries what its original did besides its shape (`Components.compare_surface`): normals, hard edges, vertex colors and the material of each face, how far off, on which faces and how much of the surface, after an edit, a reduction or a trip through a file |
+| Trial | both | For whoever writes a tool: tries it over some fifty awkward scenes (instanced, locked, skinned, hidden, in meters) and names the conditions that break it (`Trial`) |
 | Subdivision and reduction | both | Triangulates, quadrangulates, subdivides, turns smooth preview into polygons, decimates and dissolves planar faces |
 | [Snap](https://github.com/m3trik/tentacle/blob/main/docs/tools/snap.md) | both | Vertices to the closest target vertex, onto a surface at an offset, or to the grid |
 | Overlaps | both | Duplicate overlapping objects and coincident faces, checked against the animation so parked props aren't flagged |
@@ -129,7 +134,7 @@ A tool's name links to its guide; each guide covers both hosts. Signatures are r
 | [DCC Bridge](https://github.com/m3trik/tentacle/blob/main/docs/tools/dcc_bridge.md) | both | Sends the selection to the other app, writes its native scene with no window, imports its scenes, and carries the rig (rebuilt where it can be), the lights and the scene's settings; Maya also imports glTF with no Blender |
 | [WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/reference/webxr_preview.md) | both | The selection in a browser or headset tab that swaps on each push, built by the exporter's own GLB pipeline |
 | Unity bridge | both | The exporter's checked delivery handed to a Unity project through the Unity Scripts app |
-| [Hierarchy Sync](https://github.com/m3trik/tentacle/blob/main/docs/tools/hierarchy_sync.md) | both | Diffs a scene against a reference and repairs it: stubs, quarantine, renames, reparents, objects pulled in fresh; each repair one undo step |
+| [Hierarchy Sync](https://github.com/m3trik/tentacle/blob/main/docs/tools/hierarchy_sync.md) | both | Diffs a scene against a reference and repairs it: stubs, quarantine, renames, reparents, objects pulled in fresh; a repair or a pull is one undo step |
 | Scene-data sidecar | both | Each export's record of what it shipped, kept in a per-user store and never beside the file: the baseline the next export's hierarchy check compares against, the same on both hosts |
 | [Reference Manager](https://github.com/m3trik/tentacle/blob/main/docs/tools/reference_manager.md) | both | References (Maya) or linked libraries (Blender) behind one panel: add, remove, convert, import, and the workspace's scene files |
 | [Workspaces](https://github.com/m3trik/tentacle/blob/main/docs/tools/workspaces.md) | both | Project folders that serve Maya and Blender alike: found, created, switched and templated, with a map of them all |
@@ -186,7 +191,7 @@ A tool's name links to its guide; each guide covers both hosts. Signatures are r
 | [Channels](https://github.com/m3trik/tentacle/blob/main/docs/tools/channels.md) | both | The Channels panel's engine: shared attributes, connections, values, keys, locks and freezes |
 | Instances | both | Finds, creates and breaks instances; an instanced shape edited without moving its siblings |
 | Node queries | both | Types, parents, children, shapes, sets (collections in Blender), locks, a selection summary |
-| Deformer-safe history | Maya | History deleted without unbinding skins or blendShapes, and an error raised if a block would unbind one |
+| Deformer-safe history | Maya | History deleted with every skin and blendShape kept as it was, and an error raised if a block would unbind one |
 | Attributes, render nodes | Maya | Attributes created, set, connected, locked and preset; shaders and textures created with their placement and shading group |
 | Maya node types on Empties | Blender | An Empty marked as the Maya locator or group it stands for |
 
@@ -219,6 +224,7 @@ A tool's name links to its guide; each guide covers both hosts. Signatures are r
 | Joints, bones and binding | both | Chains read and inverted, skins rebound keeping weights, Quick Rig or HumanIK (Maya) and Rigify (Blender) |
 | Drivers and constraints | Blender | Bone constraints, Spline IK, tracking and child-of constraints and distance drivers, one call each |
 | Skinning | Maya | Binding, weight files, copy and mirror, delta mush, and analytic weights along a curve that don't pinch on twist |
+| Deformation check | both | Says whether a changed mesh still deforms as its original does (`compare_deform`, on `SkinUtils` in Maya and `RigUtils` in Blender): each vertex held wrong, how far off, and by which joint, without posing anything; frames or poses of your own show what is no weight |
 | IK handles | Maya | IK handles and pole vectors, and which handles drive a joint |
 
 ## ui_utils
@@ -240,14 +246,15 @@ A tool's name links to its guide; each guide covers both hosts. Signatures are r
 
 | Feature | Hosts | What it does |
 |---|---|---|
-| [Texture Combine](https://github.com/m3trik/tentacle/blob/main/docs/tools/texture_combine.md) | both | Several materials into one atlas and one material, in place; the originals recorded, so a combine restores exactly or re-reads into the same layout |
+| [Texture Combine](https://github.com/m3trik/tentacle/blob/main/docs/tools/texture_combine.md) | both | Several materials into one atlas and one material, in place; the scene records what each picture was painted from, so a combine is undone at any time, or painted again into the same layout |
 | Texture Transfer | both | Textures moved between UV layouts by texel remap: no rays, no bake |
 | Unwrap and unfold | both | Auto-unwrap (hard surface or organic), unfold along seams, cylinder and tube unwraps, with what blocked reported |
 | Packing | both | Shells packed into UDIM tiles without re-cutting, under one no-overlap check, as one undo step |
 | [Shell layout](https://github.com/m3trik/tentacle/blob/main/docs/tools/shell_xform.md) | both | Orient, align, distribute, gather, randomize, straighten, move, rotate, scale and mirror shells; UDIM tiles and gutters |
 | Stacking, pins and seams | both | Shells stacked (by similar shape too) and unstacked, pins set and weighted, seams cut and sewn, hard edges cut |
 | Texel density | both | Read and set for a map size |
-| Lightmap UVs and UV sets | both | A packed lightmap UV set at channel 1; UV sets reordered and cleaned |
+| Lightmap UVs and UV sets | both | A packed lightmap UV set at channel 1, one that can already be baked through kept as it is; UV sets reordered and cleaned |
+| UV check | both | Says whether a layout is sound (`UvUtils.get_uv_check`): faces with no UVs, squeezed to nothing, outside the square or on one another; and whether a changed mesh still has its UVs (`UvUtils.compare_uvs`), each told by face |
 | UV layout hand-off, transfer | both | UV layouts applied from another app, the layout exported as an image, UVs copied between meshes of different topology |
 | [RizomUV bridge](https://github.com/m3trik/tentacle/blob/main/docs/tools/rizom_bridge.md) | both | Meshes sent to RizomUV or round-tripped headlessly (pack, unwrap, optimize), the UVs brought back |
 | UV budget, UV snapshot | Maya | How many maps a set of surfaces needs at what texel density; the UV set backed up before a destructive step |

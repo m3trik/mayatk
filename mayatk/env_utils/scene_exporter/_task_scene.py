@@ -89,8 +89,7 @@ class _SceneTasksMixin(_TaskDataMixin):
             if (
                 ws_root
                 and os.path.isdir(ws_root)
-                and os.path.normcase(os.path.normpath(original_cwd))
-                != os.path.normcase(os.path.normpath(ws_root))
+                and not ptk.FileUtils.is_same_file(original_cwd, ws_root)
             ):
                 self.stage_deferred_restore("cwd", lambda: os.chdir(original_cwd))
                 os.chdir(ws_root)
@@ -869,17 +868,11 @@ class _SceneTasksMixin(_TaskDataMixin):
                     cmds.reorder(found[0], front=True)
 
     def lod_omitted(self) -> frozenset:
-        """The names of the nodes the write leaves out though its scope holds
+        """The paths of the nodes the write leaves out though its scope holds
         them -- Most Detailed Only's lower levels and all under them -- which
         no record may name (``FbxUtils.export_context(omit=)``)."""
         drop = (self._lod_plan or {}).get("drop") or []
-        if not drop:
-            return frozenset()
-        names = set()
-        for path in cmds.ls(drop, long=True) or []:
-            for node in [path] + (cmds.listRelatives(path, allDescendents=True, fullPath=True) or []):
-                names.add(node.rsplit("|", 1)[-1])
-        return frozenset(names)
+        return frozenset(cmds.ls(drop, dag=True, long=True) or ()) if drop else frozenset()
 
     def lod_write_selection(self, selection: List[str]) -> List[str]:
         """*selection* without the levels :meth:`prepare_lods` left out.
@@ -1084,7 +1077,7 @@ class _SceneTasksMixin(_TaskDataMixin):
                     scale_plugs[parent] = [
                         dep.findPlug(a, False) for a in ("scaleX", "scaleY", "scaleZ")
                     ]
-                with CoreUtils.preserved_frame():
+                with CoreUtils.preserved_unkeyed(), CoreUtils.preserved_frame():
                     for frame in frames:
                         cmds.currentTime(frame, edit=True)
                         for parent, children in driven.items():
@@ -1288,7 +1281,7 @@ class _SceneTasksMixin(_TaskDataMixin):
                 continue
             opm_plugs[node] = dep.findPlug("offsetParentMatrix", False)
         out: Dict[str, float] = {}
-        with CoreUtils.preserved_frame():
+        with CoreUtils.preserved_unkeyed(), CoreUtils.preserved_frame():
             for frame in frames:
                 cmds.currentTime(frame, edit=True)
                 cum: Dict[str, float] = {}

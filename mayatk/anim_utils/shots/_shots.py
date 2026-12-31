@@ -870,11 +870,14 @@ class MayaShotsHost(_MayaShotsHostInternal):
         name = f"shotSeq_{''.join(label.split())}_{next(cls._chunk_seq)}"
         cmds.undoInfo(openChunk=True, chunkName=name)
         try:
-            yield edit
-            # Only for an edit that changed what the store alone holds: one
-            # that changed nothing must not cost the user a dead Ctrl+Z.
-            if edit.changed:
-                cls._record_undo_step()
+            try:
+                yield edit
+            finally:
+                # Only for an edit that changed what the store alone holds --
+                # a refused one too: one that changed nothing must not cost
+                # the user a dead Ctrl+Z.
+                if edit.changed:
+                    cls._record_undo_step()
         finally:
             cmds.undoInfo(closeChunk=True)
             top = cls.undo_queue_top()
@@ -1036,26 +1039,14 @@ class _MayaShotTransfer(object):
 
     @staticmethod
     def curve_key(node: str, label: str) -> Optional[str]:
-        """The animCurve driving ``node.label``, through a unitConversion; else ``None``."""
+        """The first animCurve keying ``node.label`` (:meth:`AnimUtils.channel_curves`);
+        else ``None``."""
         if cmds is None:
             return None
-        plug = f"{node}.{label}"
-        if not cmds.objExists(plug):
-            return None
-        curves = cmds.listConnections(plug, type="animCurve", s=True, d=False) or []
-        if curves:
-            return curves[0]
-        upstream = cmds.listConnections(plug, s=True, d=False) or []
-        if upstream and cmds.nodeType(upstream[0]) == "unitConversion":
-            curves = (
-                cmds.listConnections(
-                    f"{upstream[0]}.input", type="animCurve", s=True, d=False
-                )
-                or []
-            )
-            if curves:
-                return curves[0]
-        return None
+        from mayatk.anim_utils._anim_utils import AnimUtils
+
+        channels = AnimUtils.channel_curves(f"{node}.{label}")
+        return channels[0][1] if channels else None
 
     @staticmethod
     def key_exists(curve: str, time: float) -> bool:
@@ -1111,10 +1102,11 @@ class _MayaShotTransfer(object):
     def write_audio(clips: List[Dict[str, Any]]) -> int:
         """Land transfer ``audio`` clips as tracks (``AudioUtils.add_clip``),
         composited once at the end; a track already here is left alone, so a
-        re-apply and the scene's own clips are never doubled."""
+        re-apply and the scene's own clips are never doubled. Several clips of
+        one name are one track's spans."""
         from mayatk.audio_utils._audio_utils import AudioUtils
 
-        added = 0
+        added, made = 0, set()
         for clip in clips or []:
             raw = str(clip.get("name") or "")
             path = str(clip.get("file") or "")
@@ -1122,8 +1114,9 @@ class _MayaShotTransfer(object):
                 continue
             try:
                 track_id = AudioUtils.normalize_track_id(raw or path)
-                if AudioUtils.has_track(track_id):
+                if track_id not in made and AudioUtils.has_track(track_id):
                     continue
+                made.add(track_id)
                 AudioUtils.add_clip(
                     path,
                     float(clip.get("start") or 0.0),

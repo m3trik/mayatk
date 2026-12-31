@@ -19,6 +19,8 @@ try:
 except Exception:
     cmds = mel = om = None
 
+from typing import List
+
 import pythontk as ptk
 
 from mayatk.core_utils._core_utils import BoundingBox, CoreUtils
@@ -241,32 +243,66 @@ class _PlacementInternal:
         )
         return list(cls.get_bounding_box(targets, "center"))
 
+    @staticmethod
+    def _movable(objects, tool: str) -> List[str]:
+        """The transforms of *objects* that may move, by long path; one whose translation is
+        locked (a skin locks its mesh's), or that something but its own keys places (a constraint, a
+        driver) and would put back, is left out and said."""
+        movable, locked, placed = [], [], []
+        for node in cmds.ls(CoreUtils.as_strings(objects), transforms=True, long=True) or []:
+            plugs = [f"{node}.translate{axis}" for axis in "XYZ"]
+            fed = cmds.listConnections(
+                [*plugs, f"{node}.translate"], source=True, destination=False, skipConversionNodes=True
+            )
+            kinds = [cmds.nodeType(source) for source in fed or []]
+            if any(cmds.getAttr(plug, lock=True) for plug in plugs):
+                locked.append(node)
+            elif not all(kind.startswith(("animCurveT", "animBlend")) for kind in kinds):
+                placed.append(node)
+            else:
+                movable.append(node)
+        for held, why in ((locked, "is locked"), (placed, "is played by a constraint or a driver")):
+            if held:
+                names = ", ".join(CoreUtils.short_name(node) for node in held)
+                cmds.warning(f"Skipping {tool}: the translation of {names} {why}.")
+        return movable
+
+    @staticmethod
+    def _stays_put(node: str) -> bool:
+        """Whether *node* stays where a tool puts it: nothing locks, places or plays its transform."""
+        channels = [f"{node}.{c}{axis}" for c in ("translate", "rotate", "scale") for axis in ("", "X", "Y", "Z")]
+        return not (
+            any(cmds.getAttr(channel, lock=True) for channel in channels)
+            or cmds.listConnections(channels, source=True, destination=False)
+            or cmds.listRelatives(node, type="constraint")  # one that a layer or keys are blended with
+        )
+
+    @staticmethod
+    def _exact_bounds(obj) -> List[float]:
+        """*obj*'s world bounds, lows then highs, as it is now, hidden too. What has none (a joint, an
+        empty group) is where its pivot is."""
+        bounds = cmds.exactWorldBoundingBox(obj, calculateExactly=True)
+        if bounds[0] > bounds[3]:
+            return cmds.xform(obj, q=True, rotatePivot=True, worldSpace=True) * 2
+        return bounds
+
     @classmethod
     def _drop_to_grid(cls, objects, align, origin, center_pivot, freeze_transforms):
         """Body of :meth:`XformUtils.drop_to_grid`."""
-        targets = (
-            cmds.ls(CoreUtils.as_strings(objects), transforms=True, long=True) or []
-        )
+        targets = cls._movable(objects, "drop_to_grid")
+        up = "xyz".index(cmds.upAxis(q=True, axis=True))
         for obj in targets:
-            osPivot = cmds.xform(obj, q=True, rotatePivot=True, objectSpace=True)
-            wsPivot = cmds.xform(obj, q=True, rotatePivot=True, worldSpace=True)
-
-            cmds.xform(obj, centerPivots=True)
-            plane = cmds.polyPlane(name="temp#")[0]
-
-            if not origin:
-                cmds.xform(
-                    plane,
-                    translation=(wsPivot[0], 0, wsPivot[2]),
-                    absolute=True,
-                    ws=True,
-                )
-
-            cmds.align(obj, plane, atl=True, x="Mid", y=align, z="Mid")
-            cmds.delete(plane)
-
-            if not center_pivot:
-                cmds.xform(obj, rotatePivot=osPivot, objectSpace=True)
+            pivot = cmds.xform(obj, q=True, rotatePivot=True, worldSpace=True)
+            low_high = cls._exact_bounds(obj)
+            move = []
+            for axis in range(3):
+                low, high = low_high[axis], low_high[axis + 3]
+                stands = {"Min": low, "Max": high}.get(align) if axis == up else None
+                stands = (low + high) / 2 if stands is None else stands
+                move.append((0 if origin or axis == up else pivot[axis]) - stands)
+            cmds.move(*move, obj, relative=True, worldSpace=True)
+            if center_pivot:
+                cls._center_on_geometry(obj)
 
         if freeze_transforms and targets:
             # Through the engine, not raw makeIdentity: the drop is a real
@@ -354,12 +390,16 @@ class _PlacementInternal:
     @classmethod
     def _reset_translation(cls, objects):
         """Body of :meth:`XformUtils.reset_translation`."""
-        for obj in cmds.ls(CoreUtils.as_strings(objects), long=True) or []:
-            pos = cmds.objectCenter(obj)
-            cls.drop_to_grid(obj, origin=True, center_pivot=True)
+        for obj in cls._movable(objects, "reset_translation"):
+            # The way back is the pivot's: it keeps its place on the mesh all along, where the bounds
+            # Maya gives a deformed mesh, or one with children, change with the frame they are read in.
+            cls._center_on_geometry(obj)
+            was = cmds.xform(obj, q=True, rotatePivot=True, worldSpace=True)
+            cls.drop_to_grid(obj, origin=True, center_pivot=False)
             # Engine path (store=True): the translate bake is reversible.
             cls.freeze_transforms(obj, translate=True, force=True)
-            cmds.xform(obj, translation=pos)
+            now = cmds.xform(obj, q=True, rotatePivot=True, worldSpace=True)
+            cmds.move(*(a - b for a, b in zip(was, now)), obj, relative=True, worldSpace=True)
 
     @classmethod
     def _set_translation_to_pivot(cls, node):
@@ -712,15 +752,8 @@ class _PlacementInternal:
 
         delta = src_mat.inverse() * tgt_mat
 
-        current_mat = om.MMatrix(
-            cmds.xform(object_to_move[0], q=True, matrix=True, worldSpace=True)
-        )
-        new_mat = current_mat * delta
-        cmds.xform(
-            object_to_move[0],
-            matrix=cls._mmatrix_to_flat(new_mat),
-            worldSpace=True,
-        )
+        current_mat = cls._get_object_matrix(object_to_move[0], True)
+        cls._set_object_matrix(object_to_move[0], current_mat * delta, True)
 
     @staticmethod
     def _is_overlapping(a, b, tolerance):
@@ -953,6 +986,13 @@ class _PlacementInternal:
             flat = list(value)
         if len(flat) != 16:
             raise ValueError(f"set_object_matrix expected 16 elements, got {len(flat)}")
+        if world:
+            # Maya redoes a world matrix as if the parent stood at the origin, so the
+            # local one is what is set; beneath a parent scaled to nothing there is none.
+            path = om.MSelectionList().add(str(node)).getDagPath(0)
+            above = Matrices.safe_inverse(path.exclusiveMatrix())
+            if above is not None:
+                flat, world = list(om.MMatrix(flat) * above), False
         flag = {"worldSpace": True} if world else {"objectSpace": True}
         cmds.xform(str(node), matrix=flat, **flag)
 
@@ -1074,6 +1114,7 @@ class _PlacementInternal:
             else:
                 target = index
             cmds.setAttr(f"{node}.rotateOrder", target)
+            cls._own_curves(node, ("rotateX", "rotateY", "rotateZ"))
             for t, solved in zip(times, cls._resolve_in_order(poses, target)):
                 for axis, value in zip("xyz", (solved.x, solved.y, solved.z)):
                     cmds.setKeyframe(

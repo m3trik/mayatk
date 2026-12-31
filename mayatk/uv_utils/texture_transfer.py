@@ -44,7 +44,8 @@ belongs here.
 
 import os
 from collections import Counter
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from operator import itemgetter
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     import maya.cmds as cmds
@@ -67,8 +68,77 @@ except ImportError:  # pragma: no cover
     np = None
 
 
+class _PairingHost(ptk.PureMeshPairingHost):
+    """What :class:`pythontk.MeshPairing` asks of Maya's meshes (a
+    :class:`pythontk.MeshPairingHost`); a mesh is its transform's name."""
+
+    def topology(self, mesh) -> Tuple["np.ndarray", "np.ndarray", "np.ndarray"]:
+        fn = _TextureTransferInternal._mesh_fn(mesh)
+        counts, verts = fn.getVertices()
+        return counts, verts, np.asarray(fn.getPoints(om.MSpace.kWorld))[:, :3]
+
+    def face_count(self, mesh) -> int:
+        return _TextureTransferInternal._mesh_fn(mesh).numPolygons
+
+    def label(self, mesh) -> str:
+        """Its leaf name, under as many parents as tell it from another."""
+        return next(iter(cmds.ls(mesh) or []), CoreUtils.leaf_name(mesh))
+
+    def pair_by_name(self, targets: Sequence[str], sources: Sequence[str]) -> Dict[str, str]:
+        """Target -> source, by the longest matching TAIL of their DAG paths --
+        the leaf name, then its parents -- so ``|tgt|chairA|seat_GEO`` pairs
+        with ``|src|chairA|seat_GEO``, never ``|src|chairB|seat_GEO``. A
+        best match two sources tie for (one leaf under parents that match
+        nothing) and no shared leaf at all go by order."""
+
+        def tail(node) -> List[str]:
+            return [part for part in str(node).split("|") if part][::-1]
+
+        def shared(a, b) -> int:
+            n = 0
+            for x, y in zip(tail(a), tail(b)):
+                if x != y:
+                    break
+                n += 1
+            return n
+
+        pairs: Dict[str, str] = {}
+        rest_t: List[str] = []
+        used = set()
+        for t in targets:
+            scored = [(shared(t, s), s) for s in sources if s not in used]
+            best = max((n for n, _s in scored), default=0)
+            hits = [s for n, s in scored if n == best]
+            if best and len(hits) == 1:
+                pairs[t] = hits[0]
+                used.add(hits[0])
+            else:
+                rest_t.append(t)
+        rest_s = [s for s in sources if s not in used]
+        if len(rest_t) != len(rest_s):
+            raise ValueError(
+                f"cannot pair {len(rest_t)} target(s) with {len(rest_s)} "
+                "source(s): give them matching names or equal counts"
+            )
+        pairs.update(zip(rest_t, rest_s))
+        return pairs
+
+    def mesh(self, given) -> str:
+        return str(given)
+
+    def correspondence(self, target, source, **uv_sets) -> Dict[str, Any]:
+        return TextureTransfer.correspondence(target, source, **uv_sets)
+
+    def face_materials(self, mesh) -> Tuple[List[str], "np.ndarray"]:
+        return TextureTransfer.face_materials(mesh)
+
+    def source_spec(self, material) -> Dict[str, Any]:
+        return TextureTransfer.source_spec(material)
+
+
 class _TextureTransferInternal:
-    """Host-side helpers: correspondence, material lookup, IO."""
+    """Host-side helpers: correspondence, material lookup, IO. A mesh given
+    as several is read through ``_parts``, :class:`pythontk.MeshPairing`'s."""
 
     # ------------------------------------------------------------ meshes
     @staticmethod
@@ -95,51 +165,6 @@ class _TextureTransferInternal:
         slot_mask = np.repeat(mapped, vc)
         out[slot_mask] = np.asarray(uids, dtype=np.int64)
         return out
-
-    @staticmethod
-    def _parts(mesh) -> list:
-        """*mesh* as its parts: a tuple / list is several meshes that together
-        form ONE mesh, in concatenation order (see :meth:`pair_sources`)."""
-        return list(mesh) if isinstance(mesh, (list, tuple)) else [mesh]
-
-    @classmethod
-    def _topology(cls, mesh) -> Tuple["np.ndarray", "np.ndarray", "np.ndarray"]:
-        """``(counts, verts, world points)`` of *mesh* -- or of its parts joined
-        end to end, the way Combine joins them (vertex indices offset)."""
-        counts, verts, points = [], [], []
-        for part in cls._parts(mesh):
-            fn = cls._mesh_fn(part)
-            c, v = fn.getVertices()
-            counts.append(np.asarray(c, dtype=np.int64))
-            verts.append(np.asarray(v, dtype=np.int64) + sum(map(len, points)))
-            points.append(np.asarray(fn.getPoints(om.MSpace.kWorld))[:, :3])
-        return np.concatenate(counts), np.concatenate(verts), np.concatenate(points)
-
-    @classmethod
-    def topology_matches(cls, a, b) -> Tuple[bool, str]:
-        """``(ok, why)`` -- same polygon vertex lists on both meshes.
-
-        Either side may be a tuple of meshes: their parts joined in order.
-        """
-        ca, va, pa = cls._topology(a)
-        cb, vb, pb = cls._topology(b)
-        if len(ca) != len(cb) or len(pa) != len(pb):
-            return False, (
-                f"{len(ca)} faces / {len(pa)} verts vs {len(cb)} / {len(pb)}"
-            )
-        if not np.array_equal(ca, cb):
-            return False, "per-face vertex counts differ"
-        if not np.array_equal(va, vb):
-            return False, "face vertex order differs"
-        return True, ""
-
-    @classmethod
-    def positions_match(cls, a, b, tolerance: float = 1e-4) -> bool:
-        """World-space vertices coincide (either side may be a tuple of parts)."""
-        pa, pb = cls._topology(a)[2], cls._topology(b)[2]
-        if pa.shape != pb.shape:
-            return False
-        return float(np.abs(pa - pb).max()) <= tolerance
 
     @classmethod
     def auto_source_uv_set(cls, obj) -> str:
@@ -298,6 +323,45 @@ class _TextureTransferInternal:
         """``{channel: absolute texture path}`` for the material's mapped slots."""
         return dict(MatManifest._process_material(material))
 
+    @classmethod
+    def source_spec(cls, material: str) -> Dict[str, Any]:
+        """What a transfer reads of *material*, as plain data: its ``name``,
+        its ``maps``, the ``constants`` of its unmapped channels, the
+        ``scales`` of maps written on another scale than their output is read
+        on (a weight-unit specular map, written out as a level), and ``wrap``,
+        how its picture goes on past its edge along U and V
+        (:attr:`pythontk.UvTransfer.WRAPS`)."""
+        specs = {"constants": cls.material_constant, "scales": ShaderAttributeMap.texture_scale}
+        read = {
+            key: {
+                channel: value
+                for channel in ptk.UvTransfer.CHANNEL_TOKENS
+                for value in [of(material, channel)]
+                if value is not None
+            }
+            for key, of in specs.items()
+        }
+        return {
+            "name": material,
+            "maps": cls.material_maps(material),
+            **read,
+            "wrap": cls._wrap(material),
+        }
+
+    @staticmethod
+    def _wrap(material: str) -> Tuple[str, str]:
+        """How *material*'s picture goes on past its edge along U and V: as the
+        file node of its base color says, or of the first channel it has."""
+        nodes = MatManifest._channel_file_nodes(material)
+        node = nodes.get("baseColor") or next(iter(nodes.values()), None)
+
+        def along(axis: str) -> str:
+            if node and not cmds.getAttr(f"{node}.wrap{axis}"):
+                return "clamp"
+            return "mirror" if node and cmds.getAttr(f"{node}.mirror{axis}") else "repeat"
+
+        return along("U"), along("V")
+
     @staticmethod
     def _is_surface_shader(node: str) -> bool:
         """Whether *node* is a surface shader, by classification."""
@@ -322,29 +386,35 @@ class _TextureTransferInternal:
         return os.path.normcase(os.path.abspath(path))
 
     @classmethod
-    def _file_readers(cls, paths) -> Dict[str, set]:
-        """``{path: surface shaders a file node reading it feeds}`` for *paths*
-        (an in-place run's candidates, :meth:`_plan_in_place`).
-
-        A file node is resolved and walked only when its file NAME is a
-        candidate's: the scene's other textures cost one ``getAttr`` each.
-        """
+    def _file_nodes(cls, paths) -> Dict[str, List[str]]:
+        """``{path: the file nodes that read it}`` for *paths*. A node is resolved
+        only when its file NAME is one's: the scene's other textures cost one
+        ``getAttr`` each."""
         wanted = {cls._path_key(p): p for p in paths}
         names = {os.path.basename(k) for k in wanted}
-        readers: Dict[str, set] = {}
+        found: Dict[str, List[str]] = {}
         for node in cmds.ls(type="file") or []:
             raw = cmds.getAttr(f"{node}.fileTextureName") or ""
             if os.path.normcase(os.path.basename(raw)) not in names:
                 continue
             resolved = MatUtils._paths_from_file_nodes([node], absolute=True)
             path = wanted.get(cls._path_key(resolved[0])) if resolved else None
-            if path is None:
-                continue
-            downstream = cmds.listHistory(node, future=True, pruneDagObjects=True)
-            readers.setdefault(path, set()).update(
-                n for n in downstream or [] if cls._is_surface_shader(n)
-            )
-        return readers
+            if path is not None:
+                found.setdefault(path, []).append(node)
+        return found
+
+    @classmethod
+    def _file_readers(cls, paths) -> Dict[str, set]:
+        """``{path: surface shaders a file node reading it feeds}`` for *paths*
+        (an in-place run's candidates, :meth:`_plan_in_place`)."""
+        return {
+            path: {
+                n
+                for n in cmds.listHistory(nodes, future=True, pruneDagObjects=True) or []
+                if cls._is_surface_shader(n)
+            }
+            for path, nodes in cls._file_nodes(paths).items()
+        }
 
     @classmethod
     def _wearers(cls, material: str) -> set:
@@ -360,8 +430,8 @@ class _TextureTransferInternal:
         """Long paths of the transforms *nodes* name -- transforms, shapes, or
         components of either, however the caller spelled them."""
         out = set()
-        for member in nodes:
-            for node in cmds.ls(str(member).split(".")[0], long=True) or []:
+        for name in {str(member).split(".")[0] for member in nodes}:
+            for node in cmds.ls(name, long=True) or []:
                 if cmds.nodeType(node) != "transform":
                     node = (
                         cmds.listRelatives(node, parent=True, fullPath=True) or [node]
@@ -371,16 +441,20 @@ class _TextureTransferInternal:
 
     @classmethod
     def _members(cls, sg: str) -> set:
-        """Long paths of the transforms with faces in shading group *sg*."""
-        return cls._transforms(cmds.sets(sg, query=True) or [])
+        """Long paths of the transforms with faces in shading group *sg* (a sewn
+        shell can leave its UV points there, which show nothing)."""
+        held = cmds.sets(sg, query=True) or []
+        return cls._transforms([member for member in held if ".map[" not in member])
 
     @classmethod
     def _owners(cls, jobs: Dict[str, Dict[str, Any]]) -> set:
-        """Long paths of the run's targets and every instance of their shapes:
-        an instance shares a target's UVs, so it IS the target, never a
-        bystander whose look the run would change."""
+        """Long paths of the run's targets (its jobs' ``members`` and ``owners``)
+        and every instance of their shapes: an instance shares a target's UVs, so it
+        IS the target, never a bystander whose look the run would change."""
+        members = [m for job in jobs.values() for m in job.get("members") or []]
         targets = cls._transforms(
-            obj for job in jobs.values() for obj, _mat in job.get("members") or []
+            [obj for obj, _mat in members]
+            + [obj for job in jobs.values() for obj in job.get("owners") or []]
         )
         shapes = (
             cmds.listRelatives(
@@ -441,6 +515,9 @@ class _TextureTransferInternal:
     #: it again however it is called now: beside a mesh or group of the
     #: output's name Maya calls it ``<name>1``, and a user may rename it.
     OUTPUT_STAMP = "transferOutput"
+    #: String attribute naming the layout a result material shows, where its run gave
+    #: one (a job's ``number``): what a texture combine knows its material by.
+    LAYOUT_STAMP = "transferLayout"
 
     @classmethod
     def _stamp(cls, material: str) -> Optional[str]:
@@ -449,11 +526,17 @@ class _TextureTransferInternal:
         return cmds.getAttr(plug) if cmds.objExists(plug) else None
 
     @classmethod
-    def _set_stamp(cls, material: str, name: str) -> None:
-        """Stamp *material* as output *name* (:attr:`OUTPUT_STAMP`)."""
-        if not cmds.attributeQuery(cls.OUTPUT_STAMP, node=material, exists=True):
-            cmds.addAttr(material, longName=cls.OUTPUT_STAMP, dataType="string")
-        cmds.setAttr(f"{material}.{cls.OUTPUT_STAMP}", name, type="string")
+    def _set_stamp(cls, material: str, name: Optional[str], number: str = "") -> None:
+        """Stamp *material* as output *name* (:attr:`OUTPUT_STAMP`; ``None`` leaves
+        what it says) of the layout *number* (:attr:`LAYOUT_STAMP`; a copy of one that
+        shows a layout says so until it is told)."""
+        for stamp, value in ((cls.OUTPUT_STAMP, name), (cls.LAYOUT_STAMP, number)):
+            stated = cmds.attributeQuery(stamp, node=material, exists=True)
+            if value is None or not (value or stated):
+                continue
+            if not stated:
+                cmds.addAttr(material, longName=stamp, dataType="string")
+            cmds.setAttr(f"{material}.{stamp}", value, type="string")
 
     @classmethod
     def _holders(cls, name: str, material_name: str) -> List[str]:
@@ -471,6 +554,17 @@ class _TextureTransferInternal:
         ]
         return list(dict.fromkeys(cls._shaders_named(material_name) + stamped))
 
+    @staticmethod
+    def _delete_result(material: str) -> None:
+        """Delete *material* with its shading groups."""
+        for group in cmds.listConnections(material, type="shadingEngine") or []:
+            if cmds.objExists(group):
+                cmds.delete(group)
+        # An unregistered shader (nothing in defaultShaderList1 holds it) goes WITH its
+        # shading group.
+        if cmds.objExists(material):
+            cmds.delete(material)
+
     @classmethod
     def _replaceable(cls, material: str, name: str, owners: set) -> bool:
         """Whether *material* is output *name*'s own previous result -- this
@@ -478,13 +572,14 @@ class _TextureTransferInternal:
         (the run's targets, long transform paths).
 
         Anything else keeps the name: a material another object or a source of
-        this run wears, the run's own original (a same-mesh run READS it), and
-        every unstamped material, which may be anyone's.
+        this run wears, the run's own original (a same-mesh run READS it), a locked
+        one, and every unstamped material, which may be anyone's.
         """
         stamp = cls._stamp(material)
         return (
             bool(stamp)
             and stamp.lower() == name.lower()
+            and not cmds.lockNode(material, query=True, lock=True)[0]
             and not cls._wearers(material) - owners
         )
 
@@ -556,115 +651,12 @@ class _TextureTransferInternal:
         """
         return ShaderAttributeMap.read_constant(material, channel, texture_units=True)
 
-    @staticmethod
-    def pair_by_name(targets: Sequence[str], sources: Sequence[str]) -> Dict[str, str]:
-        """Target -> source, by the longest matching TAIL of their DAG paths --
-        the leaf name, then its parents -- so ``|tgt|chairA|seat_GEO`` pairs
-        with ``|src|chairA|seat_GEO``, never ``|src|chairB|seat_GEO``. A
-        best match two sources tie for (one leaf under parents that match
-        nothing) and no shared leaf at all go by order."""
 
-        def tail(node) -> List[str]:
-            return [part for part in str(node).split("|") if part][::-1]
+class TextureTransfer(ptk.LoggingMixin, ptk.MeshPairing, _TextureTransferInternal):
+    """Move textures between UV layouts of the same mesh(es) -- see module doc.
+    Which mesh a transfer reads for which is :class:`pythontk.MeshPairing`'s."""
 
-        def shared(a, b) -> int:
-            n = 0
-            for x, y in zip(tail(a), tail(b)):
-                if x != y:
-                    break
-                n += 1
-            return n
-
-        pairs: Dict[str, str] = {}
-        rest_t: List[str] = []
-        used = set()
-        for t in targets:
-            scored = [(shared(t, s), s) for s in sources if s not in used]
-            best = max((n for n, _s in scored), default=0)
-            hits = [s for n, s in scored if n == best]
-            if best and len(hits) == 1:
-                pairs[t] = hits[0]
-                used.add(hits[0])
-            else:
-                rest_t.append(t)
-        rest_s = [s for s in sources if s not in used]
-        if len(rest_t) != len(rest_s):
-            raise ValueError(
-                f"cannot pair {len(rest_t)} target(s) with {len(rest_s)} "
-                "source(s): give them matching names or equal counts"
-            )
-        pairs.update(zip(rest_t, rest_s))
-        return pairs
-
-    @classmethod
-    def pair_sources(cls, targets: Sequence[str], sources: Sequence[str]) -> Dict:
-        """Target -> its source: one mesh, or the TUPLE it was combined from.
-
-        * **One source** feeds every target (re-unwrapped copies of one mesh).
-        * **As many sources as targets** (or fewer) pair one to one,
-          :meth:`pair_by_name`.
-        * **More sources than targets** means a target was combined from
-          several (Mesh > Combine): each target takes the sources whose
-          topologies, joined in some order, are exactly its own
-          (:meth:`pythontk.UvTransfer.concatenation_order` -- positions tell
-          identical pieces apart), as a tuple in that order. Sources no
-          target was built from are left out.
-
-        Raises:
-            ValueError: A target no ordering of the remaining sources builds.
-        """
-        if len(sources) == 1:
-            return {t: sources[0] for t in targets}
-        if len(sources) <= len(targets):
-            return cls.pair_by_name(targets, sources)
-        topo = [cls._topology(s) for s in sources]
-        free = list(range(len(sources)))
-        pairs: Dict = {}
-        for t in targets:
-            order = ptk.UvTransfer.concatenation_order(
-                cls._topology(t), [topo[i] for i in free]
-            )
-            if order is None:
-                raise ValueError(
-                    f"{CoreUtils.leaf_name(t)}: no combination of the "
-                    f"{len(free)} source(s) has its topology -- a combined "
-                    "target must be its sources combined, faces unedited"
-                )
-            picked = [free[i] for i in order]
-            pairs[t] = (
-                sources[picked[0]]
-                if len(picked) == 1
-                else tuple(sources[i] for i in picked)
-            )
-            free = [i for i in free if i not in picked]
-        return pairs
-
-    @classmethod
-    def find_combined(cls, meshes: Sequence[str]) -> Optional[Tuple[str, Tuple]]:
-        """The mesh among *meshes* combined from ALL the others, if any.
-
-        Reads a selection without being told which mesh is which
-        (:meth:`pythontk.UvTransfer.find_combined`): face counts first, and a
-        full topology read only when they allow a combined mesh. Needs three
-        or more meshes -- of two copies, neither is more "combined" than the
-        other.
-
-        Returns:
-            ``(target, sources in combine order)``, or ``None``.
-        """
-        meshes = list(meshes)
-        found = ptk.UvTransfer.find_combined(
-            [cls._mesh_fn(m).numPolygons for m in meshes],
-            lambda i: cls._topology(meshes[i]),
-        )
-        if found is None:
-            return None
-        i, order = found
-        return meshes[i], tuple(meshes[j] for j in order)
-
-
-class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
-    """Move textures between UV layouts of the same mesh(es) -- see module doc."""
+    HOST = _PairingHost()
 
     #: What an assigned material is (``transfer``'s *assign_from*): a copy of
     #: the target's, a copy of the source's, or the target's own, re-used.
@@ -672,7 +664,7 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
 
     #: Maya's words for what :meth:`selection_sides` reads -- the selection
     #: ORDER -- and for a mesh's UV channels: what the Texture Combine panel's
-    #: Transfer mode says (tentacle's shared panel; blendertk's twin speaks of
+    #: Transfer mode says (one panel for both hosts; blendertk's twin speaks of
     #: the active object and UV maps). Keys: ``uv`` (a channel, title case),
     #: ``uv_current`` (the one a mesh reads), ``uv_linked`` (the one its
     #: textures read), ``group`` (what nests meshes), ``instances`` (meshes
@@ -742,35 +734,6 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
         """Those of the stored *names* still in the scene, order kept. Twin of
         blendertk's (which returns the objects)."""
         return [n for n in names or () if cmds.objExists(n)]
-
-    @classmethod
-    def auto_source(cls, meshes, stored=()) -> Tuple[str, Optional[str]]:
-        """Source: Auto's reading of a selection's *meshes*: ``(mode, target)``.
-
-        ``"last"`` with the mesh combined from all the others (three or more:
-        :meth:`find_combined`) as the target; ``"stored"`` when the live
-        *stored* source meshes, none of them selected, pair with the selection
-        at matching topology; ``"uvset"`` for one mesh (its textures move
-        between its own UV sets); else ``"first"``. *target* is ``None``
-        unless the mode is ``"last"``. Twin of blendertk's.
-        """
-        if len(meshes) >= 3:
-            try:
-                found = cls.find_combined(meshes)
-            except ValueError:
-                found = None
-            if found:
-                return "last", found[0]
-        if stored and meshes and not set(stored) & set(meshes):
-            try:
-                pairs = cls.pair_sources(list(meshes), list(stored))
-                if all(cls.topology_matches(t, s)[0] for t, s in pairs.items()):
-                    return "stored", None
-            except ValueError:
-                pass
-        if len(meshes) == 1:
-            return "uvset", None
-        return "first", None
 
     @classmethod
     def selection_sides(
@@ -846,7 +809,6 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
         assign_suffix: Optional[str] = None,
         assign_shader_type: Optional[str] = None,
         assign_from: str = "target",
-        source_materials: Optional[Dict[str, Tuple[Sequence, Sequence[int]]]] = None,
     ) -> Dict[str, Dict[str, str]]:
         """Transfer the source material(s)' maps onto the target UV layout.
 
@@ -945,12 +907,6 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
                 nothing to overwrite raises (:meth:`_plan_in_place`). Ctrl+Z
                 restores the scene, not the files. Either way the assigned
                 material samples the UV set its maps were written for.
-            source_materials: ``{target: (material names, per-face index)}``
-                -- :meth:`face_materials`' own shape -- naming the material
-                each face is READ through instead of the one it wears now.
-                Keyed by the target as passed. A texture combine re-reads its
-                sources this way once the faces already wear the combined
-                result (:class:`TextureCombine`).
 
         Returns:
             ``{output label: {channel: written path}}`` -- one label per target
@@ -959,8 +915,84 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
             overlap, and overlapping groups stay one output per target
             material. Faces that wear nothing are transferred too.
         """
-        if np is None:
-            raise RuntimeError("numpy is required")
+        jobs = self.transfer_jobs(
+            targets,
+            source,
+            source_uv_set=source_uv_set,
+            target_uv_set=target_uv_set,
+            assign=assign,
+            assign_from=assign_from,
+            log=self.logger.info,
+            warn=self.logger.warning,
+        )
+        results = self.run(
+            jobs,
+            channels=channels,
+            size=size,
+            supersample=supersample,
+            padding=padding,
+            output_dir=output_dir,
+            name_format=name_format,
+            output_name=output_name,
+            normal_convention=normal_convention,
+            source_mask_from_uvs=source_mask_from_uvs,
+            assign=assign,
+            assign_prefix=assign_prefix,
+            assign_suffix=assign_suffix,
+            assign_shader_type=assign_shader_type,
+            assign_from=assign_from,
+        )
+        return dict(zip(results, map(itemgetter("maps"), results.values())))
+
+    def run(
+        self,
+        jobs: Dict[str, Dict[str, Any]],
+        *,
+        channels: Optional[Sequence[str]] = None,
+        size: Optional[int] = None,
+        supersample: int = 2,
+        padding: int = -1,
+        output_dir: Optional[str] = None,
+        name_format: str = "{material}_{channel}",
+        output_name: Optional[str] = None,
+        normal_convention: Optional[str] = None,
+        source_mask_from_uvs: bool = True,
+        assign: bool = False,
+        assign_prefix: str = "",
+        assign_suffix: Optional[str] = None,
+        assign_shader_type: Optional[str] = None,
+        assign_from: str = "target",
+        keep: Sequence[str] = (),
+        writable: Optional[Callable[[str], bool]] = None,
+        replace: Optional[Callable[[str], None]] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Write the maps of *jobs* and, with *assign*, give their faces the
+        material made of them: what :meth:`transfer` does once it has read its
+        jobs off the meshes, for a caller that holds its own.
+
+        Parameters:
+            jobs: ``{label: job}`` as :meth:`pythontk.UvTransfer.layout_jobs`
+                gives them, their ``members`` and ``uv_sets`` read by
+                :meth:`assign_results`. A caller that gives the faces their
+                material itself names whose they are in ``owners`` instead of
+                ``members``; one that knows which materials to re-use
+                (*assign_from* ``"in_place"``) names them in ``in_place``, with the
+                ``paths`` to write over. A job's ``number`` is written on its
+                material (:attr:`LAYOUT_STAMP`).
+            channels / size / ...: As :meth:`transfer`.
+            keep: Materials no output replaces though it could: something outside
+                the run reads them back. An output one holds the name of is named
+                beside it.
+            writable: Whether the file at a path may be written over, asked of each
+                there is under a name an output would take: it is named beside one
+                that may not. ``None``: any may.
+            replace: What is done with the material an output takes the place of,
+                called with its name: it frees the name. ``None``: it is deleted.
+
+        Returns:
+            ``{label: {"material": the one made or re-used (None: none),
+            "maps": {channel: written path}}}``.
+        """
         if assign_from not in self.ASSIGN_FROM:
             raise ValueError(
                 f"assign_from must be one of {self.ASSIGN_FROM}, not {assign_from!r}"
@@ -970,135 +1002,12 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
                 "assign_shader_type retypes a copy; assign_from='in_place' "
                 "re-uses the target's own material"
             )
-        targets = [str(t) for t in ptk.make_iterable(targets)]
-        if not targets:
-            raise ValueError("no target meshes")
-        sources = (
-            [str(s) for s in ptk.make_iterable(source)] if source is not None else []
-        )
-        pairs = (
-            self.pair_sources(targets, sources)
-            if sources
-            else {t: None for t in targets}
-        )
-        unused = set(sources) - {
-            s for src in pairs.values() if src is not None for s in self._parts(src)
-        }
-        if unused:
-            self.logger.warning(
-                f"{len(unused)} source(s) are part of no target and were not "
-                "read: " + ", ".join(sorted(CoreUtils.leaf_name(s) for s in unused))
-            )
-
-        out_dir = self.resolve_output_dir(output_dir)
-        results: Dict[str, Dict[str, str]] = {}
-
-        # What each target contributes, per target material: the unit of a
-        # transfer is a LAYOUT, which ptk.UvTransfer.layout_jobs groups them
-        # into by overlap. Where the target stands never enters it -- the
-        # correspondence is topological and the maps are read through the UV
-        # layouts alone, a normal map's XY included.
-        parts: List[Dict[str, Any]] = []
-        src_mat_registry: List[str] = []
-        target_sets: Dict[str, str] = {}
-        for tgt, src in pairs.items():
-            if src is not None:
-                ok, why = self.topology_matches(tgt, src)
-                if not ok:
-                    names = " + ".join(self._parts(src))
-                    raise ValueError(f"{tgt} / {names}: topology differs ({why})")
-            corr = self.correspondence(
-                tgt, src, source_uv_set=source_uv_set, target_uv_set=target_uv_set
-            )
-            if corr["dropped"]:
-                self.logger.warning(
-                    f"{CoreUtils.leaf_name(tgt)}: {corr['dropped']} triangle(s) "
-                    "have no UVs in one of the two sets and were skipped."
-                )
-            target_sets[tgt] = corr["target_uv_set"]
-            t_mats, t_face = self.face_materials(tgt)
-            given = (source_materials or {}).get(tgt)
-            if given is not None:
-                s_mats, s_face = list(given[0]), np.asarray(given[1], dtype=np.int64)
-            else:
-                s_mats, s_face = self.face_materials(src if src is not None else tgt)
-            faces = corr["faces"]
-            for name in s_mats:
-                if name not in src_mat_registry:
-                    src_mat_registry.append(name)
-            s_ids = np.array(
-                [src_mat_registry.index(m) for m in s_mats], dtype=np.int64
-            )
-            # A source that wears nothing has no ids to index (np.where reads
-            # both branches): every triangle reads -1, "nothing to transfer".
-            tri_src = (
-                np.where(s_face[faces] >= 0, s_ids[np.maximum(s_face[faces], 0)], -1)
-                if len(s_ids)
-                else np.full(len(faces), -1, dtype=np.int64)
-            )
-            tri_tgt = t_face[faces]
-            # -1: faces that wear nothing -- no shading group, or one whose
-            # shader is gone. Where texels go is the layout's business, not the
-            # material's, so they transfer like any other.
-            for ti in np.unique(tri_tgt).tolist():
-                pick = (tri_tgt == ti) & (tri_src >= 0)
-                if not pick.any():
-                    continue
-                t_mat = t_mats[ti] if ti >= 0 else None
-                parts.append(
-                    {
-                        "material": t_mat,
-                        "uv_set": corr["target_uv_set"],
-                        "src": corr["src_tris"][pick],
-                        "dst": corr["dst_tris"][pick],
-                        "ids": tri_src[pick],
-                        "members": [(tgt, t_mat)],
-                    }
-                )
-
-        if not parts:
-            raise ValueError(
-                "nothing to transfer: no UV-mapped target face reads a shaded "
-                "source face"
-            )
-
-        # Source material maps / constants, once; then hand the DCC-agnostic
-        # half (sizing, table, per-channel remap, padding, naming, saving) to
-        # pythontk.
-        source_specs = [
-            {
-                "name": m,
-                "maps": self.material_maps(m),
-                "constants": {
-                    ch: const
-                    for ch in ptk.UvTransfer.CHANNEL_TOKENS
-                    for const in [self.material_constant(m, ch)]
-                    if const is not None
-                },
-                # A map on another scale from the one its output is read on
-                # (a weight-unit specular map, written out as a level).
-                "scales": {
-                    ch: scale
-                    for ch in ptk.UvTransfer.CHANNEL_TOKENS
-                    for scale in [ShaderAttributeMap.texture_scale(m, ch)]
-                    if scale is not None
-                },
-            }
-            for m in src_mat_registry
-        ]
+        source_specs = [spec for job in jobs.values() for spec in job["sources"]]
         if not any(spec["maps"] for spec in source_specs):
             raise ValueError("no source material carries a texture map to transfer")
+        out_dir = self.resolve_output_dir(output_dir)
         in_place = assign and assign_from == "in_place"
-        # In place, each output is ONE material's: the materials it re-uses
-        # keep their own texture sets.
-        jobs = ptk.UvTransfer.layout_jobs(
-            parts, source_specs, per_material=in_place, log=self.logger.info
-        )
-        # The layout each target's maps are written for: what its result
-        # samples (assign_results binds it).
-        for job in jobs.values():
-            job["uv_sets"] = {tgt: target_sets[tgt] for tgt, _m in job["members"]}
-        if in_place:
+        if in_place and not all("in_place" in job for job in jobs.values()):
             # Decided before naming: an output that cannot be overwritten is
             # skipped -- nothing written, nothing assigned -- and said.
             skipped = self._plan_in_place(jobs)
@@ -1134,12 +1043,31 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
             )
             jobs = {relabel[label]: job for label, job in jobs.items()}
         # Each output's name -- its maps' stem AND its material's core -- is
-        # decided here, before anything is written (_output_names): a name a
+        # decided here, before anything is written (ptk.UvTransfer.output_names): a name a
         # material outside this run holds is named beside, never taken.
         if stem:
             name_format = "{material}_{channel}"
-        names, replaced = self._output_names(
-            jobs, stem, assign_prefix, suffix, out_dir, name_format, source_specs
+        owners = self._owners(jobs)
+
+        def holders(name: str, material: str) -> List[Tuple[str, bool]]:
+            return [
+                (m, m not in keep and self._replaceable(m, name, owners))
+                for m in self._holders(name, material)
+            ]
+
+        names, replaced = ptk.UvTransfer.output_names(
+            jobs,
+            stem,
+            output_dir=out_dir,
+            name_format=name_format,
+            prefix=assign_prefix,
+            suffix=suffix,
+            sources=source_specs,
+            holders=holders,
+            writable=writable,
+            # As the engine writes a file's, so maps and material agree.
+            spell=lambda text: ptk.StrUtils.sanitize(text, preserve_case=True).strip("_") or "material",
+            warn=self.logger.warning,
         )
         named = {names[label]: job for label, job in jobs.items()}
         written = ptk.UvTransfer.transfer_materials(
@@ -1163,8 +1091,7 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
             ],
             log=self.logger.info,
         )
-        results = {label: written[names[label]] for label in jobs}
-
+        created: Dict[str, str] = {}
         if assign:
             created = self.assign_results(
                 written,
@@ -1172,6 +1099,7 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
                 prefix=assign_prefix,
                 suffix=suffix,
                 assign_from=assign_from,
+                replace=replace,
             )
             if assign_shader_type and created:
                 # Retyped AFTER the maps are wired, not built on the target type
@@ -1204,7 +1132,7 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
                         continue
                     created[name] = new_mat
                     # The retype is a NEW node: the stamp crosses with the name.
-                    self._set_stamp(new_mat, name)
+                    self._set_stamp(new_mat, name, named[name].get("number") or "")
                     channels = written.get(name) or {}
                     if not channels:
                         continue
@@ -1215,7 +1143,10 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
                         f"Retyped {new_mat} to {assign_shader_type} "
                         f"({wired} of {len(channels)} map(s) wired)."
                     )
-        return results
+        return {
+            label: {"material": created.get(name), "maps": written[name]}
+            for label, name in names.items()
+        }
 
     # ----------------------------------------------------------- helpers
     @classmethod
@@ -1376,98 +1307,6 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
             job["paths"] = paths
         return skipped
 
-    def _output_names(
-        self,
-        jobs: Dict[str, Dict[str, Any]],
-        stem: str,
-        prefix: str,
-        suffix: str,
-        out_dir: str,
-        name_format: str,
-        source_specs: List[Dict[str, Any]],
-    ) -> Tuple[Dict[str, str], set]:
-        """``({label: output name}, the previous results those names replace)``.
-
-        Decided before anything is written: an output's name is its maps' stem
-        AND its material's core. A layout is named *stem* (``<stem>_<label>``
-        when there are several), else after its label -- or, where that name
-        is held, the first free ``<name>_1``, ``<name>_2``, ... It is held
-        while another output of this run took it, while any material holding
-        it (:meth:`_holders`) is not this output's own previous result
-        (:meth:`_replaceable`), or while a file it would write is a map a
-        material this run keeps reads (a source's own maps, with the output
-        folder set to theirs). ``|chairA|seat_GEO`` then ``|chairB|seat_GEO``
-        under one name -- tentacle's blank Output Name derives ``seat`` for
-        both -- deleted chairA's material and wrote its maps over chairA's.
-
-        An output that re-uses its target's material (its job's ``in_place``,
-        :meth:`_plan_in_place`) names only maps, so no material holds its name.
-        """
-        owners = self._owners(jobs)
-        key = self._path_key
-
-        def writes(name: str) -> set:
-            return {
-                key(os.path.join(out_dir, f"{file_stem}.png"))
-                for token in ptk.UvTransfer.CHANNEL_TOKENS.values()
-                for file_stem in [name_format.format(material=name, channel=token)]
-            }
-
-        # A format that never names the material writes the same files under
-        # any name, so renaming cannot steer it (the engine's avoid= still does).
-        steerable = writes("a") != writes("b")
-        names: Dict[str, str] = {}
-        replaced: set = set()
-        taken: set = set()
-        for label in jobs:
-            label_name = ptk.StrUtils.sanitize(label, preserve_case=True)
-            if stem:
-                base = stem if len(jobs) == 1 else f"{stem}_{label_name}"
-            else:
-                # A re-run's label is the result the last run assigned
-                # (`wood_TRANSFER`): named by what that was derived from, so
-                # the material, its stamp and its maps stay `wood`.
-                base = ptk.StrUtils.strip_known_affix(
-                    label_name, prefix=prefix, suffix=suffix
-                ).strip("_")
-            # Spelled as the engine writes it, so maps and material agree.
-            base = ptk.StrUtils.sanitize(base or label_name, preserve_case=True)
-            base = base.strip("_") or "material"
-            name, k = base, 0
-            while True:
-                holders = (
-                    []
-                    if jobs[label].get("in_place")
-                    else self._holders(
-                        name,
-                        ptk.StrUtils.apply_affix(name, prefix=prefix, suffix=suffix),
-                    )
-                )
-                kept_reads = {
-                    key(path)
-                    for spec in source_specs
-                    if spec["name"] not in holders
-                    for path in spec["maps"].values()
-                }
-                if (
-                    name.lower() not in taken
-                    and all(self._replaceable(m, name, owners) for m in holders)
-                    and not (steerable and writes(name) & kept_reads)
-                ):
-                    break
-                k += 1
-                name = f"{base}_{k}"
-            if k:
-                self.logger.warning(
-                    f"{base} is held outside this run -- a material another "
-                    "object or this run's source wears, or a map one reads: "
-                    f"named {name}."
-                )
-            taken.add(name.lower())
-            names[label] = name
-            replaced.update(holders)
-        return names, replaced
-
     def assign_results(
         self,
         results: Dict[str, Dict[str, str]],
@@ -1476,6 +1315,7 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
         base_name: Optional[str] = None,
         prefix: str = "",
         assign_from: str = "target",
+        replace: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, str]:
         """One ``<prefix><layout><suffix>`` material per output, on its faces.
 
@@ -1489,7 +1329,8 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
         *jobs* carries each output's ``members`` -- ``(object, target material)``
         pairs, the material ``None`` for faces that wore nothing -- so every
         face that was transferred INTO this layout, across objects and across
-        the materials the layout merged, lands on the one new material. It is
+        the materials the layout merged, lands on the one new material (a job of
+        ``owners`` alone has it made and given to no face). It is
         a copy (:meth:`new_material_from`) of the first member's material --
         or, with *assign_from* ``"source"`` (or no member wearing one), of the
         source material covering the most of the layout -- wired to the
@@ -1503,7 +1344,7 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
         else keeps it -- a material another object or a source of the run
         wears, the run's own original, any unstamped one -- and the new one is
         named beside it. :meth:`transfer` names every output past such a holder
-        before it writes (:meth:`_output_names`), so only a direct call meets
+        before it writes (:meth:`pythontk.UvTransfer.output_names`), so only a direct call meets
         one here. Every result is stamped with its name.
 
         *assign_from* ``"in_place"``: an output whose job re-uses target
@@ -1533,12 +1374,13 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
         # duplicate"); the rename comes after.
         planned: List[Tuple[str, Dict[str, str], str, str, List[str], str]] = []
         for label, channels in results.items():
-            members = jobs.get(label, {}).get("members") or []
-            if not channels or not members:
+            job = jobs.get(label, {})
+            members = job.get("members") or []
+            if channels and in_place:  # re-used, or skipped: never a copy
+                if job.get("in_place"):
+                    reusing.append((label, channels, job["in_place"]))
                 continue
-            if in_place:  # re-used, or skipped: never a copy
-                if jobs[label].get("in_place"):
-                    reusing.append((label, channels, jobs[label]["in_place"]))
+            if not channels or not (members or job.get("owners")):
                 continue
             base_mat = next((m for _obj, m in members if m), None)
             if assign_from == "source" or base_mat is None:
@@ -1594,6 +1436,7 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
                 else:
                     self.logger.info(f"{said}.")
                 self._bind_uv_sets(mat, channels, jobs[label].get("uv_sets"))
+                self._set_stamp(mat, None, jobs[label].get("number") or "")
             created[label] = kept[0]
         for label, channels, core, new_name, faces, new_mat in planned:
             # The previous result goes, and its shading groups with it: the
@@ -1613,15 +1456,9 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
                         "is kept; the result is named beside it."
                     )
                     continue
-                for old_sg in cmds.listConnections(old_mat, type="shadingEngine") or []:
-                    if cmds.objExists(old_sg):
-                        cmds.delete(old_sg)
-                # An unregistered shader (nothing in defaultShaderList1 holds
-                # it) goes WITH its shading group.
-                if cmds.objExists(old_mat):
-                    cmds.delete(old_mat)
+                (replace or self._delete_result)(old_mat)
             new_mat = cmds.rename(new_mat, new_name)
-            self._set_stamp(new_mat, core)
+            self._set_stamp(new_mat, core, jobs[label].get("number") or "")
             # A shading group of the name whose shader is gone (deleted outside
             # this tool) and that holds only these targets is that material's
             # husk: cleared, or the result comes back as `<mat>SG1` beside it.

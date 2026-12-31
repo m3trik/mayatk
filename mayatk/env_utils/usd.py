@@ -40,6 +40,7 @@ import pythontk as ptk
 from mayatk.core_utils.plugins._plugins import Plugins
 from mayatk.core_utils.units import Units
 from mayatk.env_utils._usd_joint_trees import UsdJointTrees
+from mayatk.env_utils.upstream_patches import LAYER_FRAME
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +175,12 @@ class UsdUtils(ptk.HelpMixin):
         "remapUVSetsTo": [["st", "map1"]],
     }
 
+    #: The reader's own turn and sizing of a layer, off (``upstream_patches``'
+    #: ``LAYER_FRAME``: mayaUsd has them from 0.31): :meth:`conform_roots` alone
+    #: brings a layer into the scene, the same way under every version, so a scene
+    #: saved under one opens right under another.
+    READER_CONFORM_OFF: Dict[str, Any] = {"upAxis": False, "unit": False}
+
     #: What a material's name sits on: ``material_names`` of :meth:`export` and
     #: :meth:`import_scene`.
     MATERIAL_NAMES = ("shader", "shading_group")
@@ -201,7 +208,11 @@ class UsdUtils(ptk.HelpMixin):
 
     @staticmethod
     def load_plugin():
-        """Ensure the ``mayaUsdPlugin`` plugin is loaded."""
+        """Ensure the ``mayaUsdPlugin`` plugin is loaded.
+
+        Its first load in a session where Arnold is loaded empties the undo
+        queue: Maya's own doing, which suspending undo recording does not stop.
+        """
         Plugins.load("mayaUsdPlugin")
 
     @staticmethod
@@ -229,20 +240,22 @@ class UsdUtils(ptk.HelpMixin):
         material_names: str = "shader",
         prune_static: bool = False,
         single_root: bool = False,
+        places: Optional[Dict[str, str]] = None,
     ) -> str:
         """Export to a USD file (``.usd``/``.usda``/``.usdc``/``.usdz``).
 
         An animated export (``frameRange`` in *options*) writes the layer one
         ``mayaUSDExport`` pass would, faster: see :meth:`_maya_usd_export`.
         Every ``data_export`` carrier is left out, selected or not, the
-        selection put back after (:meth:`_carriers_left_out`). The stage states
+        selection put back after (:meth:`_left_out`). The stage states
         the scene's up axis and Maya's internal unit, the centimeter
         (``metersPerUnit`` 0.01, a meter scene's too: every value, skeleton
         and camera included, stays in one unit). Each light is then written
         as its ``LightStatement`` states it, in UsdLux's terms
         (:meth:`_state_lights`). What hangs on a joint, which mayaUsd leaves
-        out, is written with it (:class:`UsdJointTrees`), and a mesh the
-        layer lacks all the same is named in a warning.
+        out, is written with it (:class:`UsdJointTrees`), as is an object whose
+        name a USD spells as another's beside it, and a mesh the layer lacks all
+        the same is named in a warning.
 
         Parameters:
             file_path: Destination path (``.usd`` appended when no USD
@@ -272,6 +285,9 @@ class UsdUtils(ptk.HelpMixin):
                 after the file, made the default prim, so a stage that
                 references the file receives all of it (:meth:`single_root`).
                 For a deliverable; a bridge payload keeps its flat layout.
+            places: Filled with which node of the scene each prim is, a joint by
+                its ``Skeleton``'s path and its own: what a delivery's records
+                point by (``ptk.UsdDelivery.package``, *places*). blendertk's too.
 
         Returns:
             The absolute path of the exported file.
@@ -300,17 +316,20 @@ class UsdUtils(ptk.HelpMixin):
         opts = dict(cls._DEFAULT_EXPORT_OPTIONS)
         opts.update(options or {})
 
-        with cls._carriers_left_out(selection_only, opts) as selection_only:
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        with cls._left_out(DataNodes.get_export_nodes(), selection_only, opts) as selection_only:
             return cls._export_layer(
-                file_path, ext, selection_only, opts, material_names, prune_static, single_root
+                file_path, ext, selection_only, opts, material_names, prune_static, single_root, places
             )
 
     @classmethod
     @contextlib.contextmanager
-    def _carriers_left_out(cls, selection_only: bool, opts: Dict[str, Any]):
-        """Select what the write carries but each ``data_export`` carrier and its
-        subtree; yield the ``selection`` flag the write then takes, and put the
-        selection back after it.
+    def _left_out(cls, carriers: List[str], selection_only: bool, opts: Dict[str, Any]):
+        """Select what the write carries but each of *carriers* and its subtree;
+        yield the ``selection`` flag the write then takes, and put the selection
+        back after it. For each ``data_export`` carrier, and what is written on
+        its own (:attr:`UsdJointTrees.twins`).
 
         A carrier holds the scene's records for the FBX hand-off and the Scene
         Exporter; mayaUsd writes it as an empty Xform (its attributes are not
@@ -322,9 +341,6 @@ class UsdUtils(ptk.HelpMixin):
         their transforms. A whole-scene write becomes that of every root but
         the startup cameras, which it leaves out unless ``defaultCameras``.
         """
-        from mayatk.node_utils.data_nodes import DataNodes
-
-        carriers = DataNodes.get_export_nodes()
         if not carriers:
             yield selection_only
             return
@@ -377,13 +393,17 @@ class UsdUtils(ptk.HelpMixin):
         material_names: str,
         prune_static: bool,
         single_root: bool,
+        places: Optional[Dict[str, str]] = None,
     ) -> str:
         """:meth:`export`'s write of *file_path* (a ``.usdz`` through a text
         layer), the scene already selected as it ships."""
+        from pxr import Sdf
+
         # What the write carries, read before it: MtoA's chaser selects
         # its own options node on a session's first Arnold write.
+        chosen = cmds.ls(selection=True, long=True) if selection_only else None
         shipped = cmds.ls(selection=True, dag=True, long=True) if selection_only else None
-        trees = UsdJointTrees(shipped, opts)
+        trees = UsdJointTrees(UsdJointTrees.under(chosen) if selection_only else None, opts)
         stem = os.path.splitext(os.path.basename(file_path))[0]
         if single_root and cls._skinned_roots(shipped, opts, trees.rigid):
             # The one case the flag is worth its cost (``single_root``).
@@ -395,8 +415,8 @@ class UsdUtils(ptk.HelpMixin):
             # rewritten in-package). Geometry/material fidelity is identical —
             # only the container differs.
             layer = store.path(extension=".usda") if packaged else file_path
-            with trees.as_transforms():
-                cls._maya_usd_export(layer, selection_only, opts, prune_static)
+            with cls._left_out(trees.twins, selection_only, opts) as selected, trees.as_transforms():
+                cls._maya_usd_export(layer, selected, opts, prune_static)
             trees.add_riders(
                 layer,
                 lambda side: cls._maya_usd_export(side, True, opts, prune_static),
@@ -408,12 +428,49 @@ class UsdUtils(ptk.HelpMixin):
                 cls.name_materials_after_shaders(layer)
             cls._state_lights(layer, shipped, opts, file_path, trees)
             cls._state_objects(layer, shipped, opts, trees)
+            stands = cls._places(layer, chosen, opts, trees) if places is not None else {}
             if single_root:  # named after the file, not the scratch layer
-                cls.single_root(layer, stem)
+                written = Sdf.Layer.FindOrOpen(layer)
+                several = len(written.rootPrims) > 1
+                root = cls.single_root(layer, stem)
+                if several:
+                    stands = {root + at: place for at, place in stands.items()}
+            if places is not None:
+                places.update(stands)
             if packaged:
                 file_path = ptk.UsdzPackager.from_layer(layer, file_path)
         logger.info(f"Exported {'USDZ' if packaged else 'USD'}: {file_path}")
         return file_path
+
+    @classmethod
+    def _places(
+        cls, layer_path: str, chosen: Optional[List[str]], opts: Dict[str, Any], trees: UsdJointTrees
+    ) -> Dict[str, str]:
+        """``{prim path: where its node stands}`` (``DataNodes.places``) of the write of
+        *chosen* (None: the scene) at *layer_path*: of each transform it carries, by each
+        path it stands at, and a joint of a ``Skeleton`` by that prim's path and its own. Two
+        written at one path are both left out."""
+        from pxr import Sdf
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        layer = Sdf.Layer.FindOrOpen(layer_path)
+        joints = set(cmds.ls(type="joint", long=True, allPaths=True) or [])
+        above = {node[:i] for node in chosen or () for i in range(1, len(node)) if node[i] == "|"}
+        chosen = None if chosen is None else set(chosen)
+        found: Dict[str, List[str]] = {}
+        for node in cmds.ls(type="transform", long=True, allPaths=True) or []:
+            names = node.split("|")
+            way = ["|".join(names[:i]) for i in range(2, len(names) + 1)]
+            if chosen is not None and node not in above and chosen.isdisjoint(way):
+                continue
+            written = trees.path(node)
+            path = cls._written_path(written, opts)
+            root = next((step for step in way if step in joints), None) if written == node else None
+            skeleton = cls._written_path(root, opts) if root else ""
+            if root and getattr(layer.GetPrimAtPath(skeleton), "typeName", "") == "Skeleton":
+                path = skeleton + path[skeleton.rindex("/") :]
+            found.setdefault(path, []).append(node)
+        return {path: DataNodes.place(nodes[0]) for path, nodes in found.items() if len(nodes) == 1}
 
     @staticmethod
     def _skinned_roots(nodes: Optional[List[str]], opts: Dict[str, Any], rigid: Iterable[str] = ()) -> List[str]:
@@ -1196,7 +1253,7 @@ class UsdUtils(ptk.HelpMixin):
         samples, or ``None`` when one of them has no prim in *layer*. *scope*
         limits the nodes asked (a selection export's :meth:`_export_scope`).
 
-        mayaUsd 0.30's ``UsdMayaPrimWriter::Write``, restated from its source: a
+        mayaUsd's ``UsdMayaPrimWriter::Write``, restated from its source: a
         prim's visibility is its node's ``visibility``, AND its transform's when
         the prim is a shape merged into it, and it is sampled when either plug is
         animated by ``UsdMayaUtil::isPlugAnimated`` -- ``MAnimUtil`` on the plug
@@ -1206,9 +1263,9 @@ class UsdUtils(ptk.HelpMixin):
         transform writes its own. Merged or
         not is read off *layer*: an unmerged shape keeps a prim of its own.
 
-        Proven on mayaUsd 0.30.0 only, and a missed prim whose first value equals
-        the fallback would pass the frame-one check: ``test_usd`` pins that
-        version, so an upgrade fails until the equivalence proof is re-run.
+        Proven on mayaUsd 0.30.0 and 0.32.0, and a missed prim whose first value
+        equals the fallback would pass the frame-one check: ``test_usd`` pins those
+        versions, so an upgrade fails until the equivalence proof is re-run.
         """
         import maya.api.OpenMaya as om
         import maya.api.OpenMayaAnim as oma
@@ -1538,6 +1595,8 @@ class UsdUtils(ptk.HelpMixin):
             The keywords to splat into ``cmds.file``.
         """
         merged = dict(cls.INTERCHANGE_IMPORT_OPTIONS, readAnimData=bool(read_animation))
+        if not LAYER_FRAME.needed:  # an older reader prints an error for an option it lacks
+            merged.update(cls.READER_CONFORM_OFF)
         merged.update(options or {})
         return {"type": cls.IMPORT_TRANSLATOR, "options": cls.options_string(merged)}
 
@@ -1636,9 +1695,13 @@ class UsdUtils(ptk.HelpMixin):
         roots = [spec.name for spec in layer.rootPrims]
         if not roots:
             return None
-        default = layer.defaultPrim.strip("/")
+        stated = default = layer.defaultPrim.strip("/")
+        if default.split("/")[0] not in roots:
+            # The writer states its first root by the node's own name, which a
+            # namespace makes no prim's ("n:crate", written as n_crate).
+            default = cls.sanitize_prim_name(default) if default else ""
         if len(roots) == 1:
-            if default.split("/")[0] == roots[0]:
+            if stated.split("/")[0] == roots[0]:
                 return None  # the root, or a prim under it, by the author's choice
             layer.defaultPrim = roots[0]
             layer.Save()
@@ -1767,7 +1830,10 @@ class UsdUtils(ptk.HelpMixin):
             options, read_animation: As :meth:`file_options`.
 
         Returns:
-            The ``cmds.file`` keywords for the read.
+            The ``cmds.file`` keywords for the read. For a layer our conform
+            turns or sizes they hold the reader's own off under every version
+            (:attr:`READER_CONFORM_OFF`): a scene stores them, and may be opened
+            next under one that converts.
 
         Raises:
             FileNotFoundError: *file_path* does not exist.
@@ -1799,6 +1865,8 @@ class UsdUtils(ptk.HelpMixin):
                 "restores dual quaternion afterwards.",
                 crashing,
             )
+        if cls.stage_conform(path):
+            options = dict(cls.READER_CONFORM_OFF, **(options or {}))
         return cls.file_options(options, read_animation)
 
     @staticmethod
@@ -2115,10 +2183,10 @@ class UsdUtils(ptk.HelpMixin):
         """``(scale, rotate_x)`` that brings *usd_path*'s stage into this scene's
         linear unit and up axis, or ``None`` when it already matches.
 
-        mayaUsd 0.30 converts neither when it reads a layer -- its importer has
-        no unit or up-axis option (checked 2026-09-23) -- so a meter / Z-up
-        layer, which is Blender's default USD export, lands 100x small and
-        lying on its side, through Maya's own File > Create Reference too.
+        What mayaUsd 0.30's reader does not do and a later one's does by itself,
+        which is turned off (``upstream_patches.LAYER_FRAME``: why, and when this
+        goes): there a meter / Z-up layer, which is Blender's default USD export,
+        lands 100x small and lying on its side.
         *scale* is the stage's meters-per-unit over Maya's INTERNAL unit, the
         centimeter, whatever unit the scene works in: the reader writes every
         distance in it ("All distance values will be imported in Maya's
@@ -2188,6 +2256,19 @@ class UsdUtils(ptk.HelpMixin):
         for root in roots:
             cmds.parent(root, group, relative=True)
         return group
+
+    @classmethod
+    def conform_reference(cls, ref_node: str, usd_path: str, name: str) -> Optional[str]:
+        """:meth:`conform_roots` for the live reference *ref_node* of *usd_path*,
+        read with :meth:`live_read_options`: its top nodes go under a group of this
+        scene's called *name*, or nowhere when the layer needs none."""
+        return cls.conform_roots(
+            cls.top_transforms(
+                cmds.referenceQuery(ref_node, nodes=True, dagPath=True) or []
+            ),
+            cls.stage_conform(usd_path),
+            name,
+        )
 
     @staticmethod
     def top_transforms(nodes: List[str]) -> List[str]:
@@ -2370,8 +2451,8 @@ class UsdUtils(ptk.HelpMixin):
             conform: Parent the imported roots under a group that brings a
                 stage in another unit or up axis into this scene's
                 (:meth:`stage_conform`, :meth:`conform_roots`); default on, so
-                a stage lands at the size and orientation it states (mayaUsd
-                converts neither). A stage in Maya's own frame (centimeters,
+                a stage lands at the size and orientation it states (mayaUsd's
+                own conversion, where it has one, is off). A stage in Maya's own frame (centimeters,
                 +Y up) needs none and gets no group. Off only for a layer
                 written for this scene in another frame on purpose.
             material_names: What carries an imported material's name --
@@ -2433,6 +2514,7 @@ class UsdUtils(ptk.HelpMixin):
         prefix = re.sub(r"\W", "_", os.path.splitext(os.path.basename(file_path))[0])
 
         from mayatk.core_utils._core_utils import CoreUtils
+        from mayatk.node_utils.data_nodes import DataNodes
 
         with CoreUtils.undo_disabled():
             restore_ns = None
@@ -2504,4 +2586,6 @@ class UsdUtils(ptk.HelpMixin):
                 )
                 if group:
                     new_nodes = CoreUtils.resolve_handles(handles) + [group]
-            return cls._build_lights(lights, new_nodes, os.path.basename(file_path))
+            new_nodes = cls._build_lights(lights, new_nodes, os.path.basename(file_path))
+            DataNodes.note_nodes(brought=new_nodes)
+            return new_nodes

@@ -2,13 +2,16 @@
 # coding=utf-8
 """Centralized Maya event subscription manager.
 
-Two kinds of Maya event sources are unified under one cleanup path:
+Three kinds of Maya event sources are unified under one cleanup path:
 
 1. ``cmds.scriptJob`` events (``SelectionChanged``, ``timeChanged``, …) —
    multiplexed so at most one ``cmds.scriptJob`` exists per event name.
 2. ``maya.api.OpenMaya.MMessage`` callbacks (``addConnectionCallback``,
    ``addAttributeChangedCallback``, …) — registered through SJM so they
    share the same ``owner`` / ``unsubscribe`` / widget-destroy machinery.
+3. ``ViewportRedrawn`` — an event of its own, dispatched after any viewport
+   draws a frame.  Maya has none for what a viewport shows: an isolate or a set
+   ``.visibility`` fires no scriptJob at all, but each redraws.
 
 Usage::
 
@@ -39,6 +42,10 @@ try:
     import maya.api.OpenMaya as om2
 except Exception:
     om2 = None
+try:
+    import maya.api.OpenMayaUI as omui2
+except Exception:
+    omui2 = None
 try:  # API 2.0 has no MFileIO
     from maya.OpenMaya import MFileIO
 except Exception:
@@ -54,6 +61,8 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 logger = logging.getLogger(__name__)
 
 _SCENE_CHANGE_EVENTS = frozenset({"SceneOpened", "NewSceneOpened"})
+# The one event here that no scriptJob backs (see _hook_viewports).
+_REDRAW_EVENT = "ViewportRedrawn"
 
 
 class _Subscription:
@@ -107,6 +116,13 @@ class ScriptJobManager:
     #: no workspace event).
     WORKSPACE_EVENTS = ("workspaceChanged",)
 
+    #: The events after which what the viewport in use shows may have changed (an
+    #: object hidden, shown or isolated, a layer switched, a material assigned,
+    #: another viewport used). They come per frame while the view moves or plays,
+    #: and from inside the draw: a listener only restarts a timer, and reads the
+    #: scene once that runs out. Twin of blendertk's ``ScriptJobManager.VIEW_EVENTS``.
+    VIEW_EVENTS = (_REDRAW_EVENT, "ModelPanelSetFocus")
+
     _instance: Optional["ScriptJobManager"] = None
 
     @classmethod
@@ -159,6 +175,7 @@ class ScriptJobManager:
         self._events: Dict[str, List[int]] = {}  # event -> [tokens]
         self._jobs: Dict[str, int] = {}  # event -> scriptJob id
         self._om_subs: Dict[int, _OMSubscription] = {}
+        self._viewports = object()  # owns the subscriptions behind _REDRAW_EVENT
         self._counter = itertools.count(1)
         # (id(widget), id(owner)) pairs — one cleanup connection per pair, so
         # several owners can share a widget without shadowing each other.
@@ -182,7 +199,8 @@ class ScriptJobManager:
         Parameters
         ----------
         event : str
-            Maya event name (``"SceneOpened"``, ``"SelectionChanged"``, …).
+            Maya event name (``"SceneOpened"``, ``"SelectionChanged"``, …) or
+            ``"ViewportRedrawn"`` (see :attr:`VIEW_EVENTS`).
         callback : callable
             Invoked with no arguments each time the event fires.
         owner : object, optional
@@ -468,14 +486,41 @@ class ScriptJobManager:
         """
         if event in self._jobs:
             return
+        if event == _REDRAW_EVENT:
+            if not self._events.get(event):
+                self._hook_viewports()
+                # One torn off since is used, so has the focus, before it
+                # alone shows something new.
+                self.subscribe(
+                    "ModelPanelSetFocus", self._hook_viewports, owner=self._viewports
+                )
+            return
         job_id = cmds.scriptJob(
             event=[event, lambda e=event: self._dispatch(e)], protected=True
         )
         self._jobs[event] = job_id
         logger.debug("ScriptJobManager: created job %d for %r", job_id, event)
 
+    def _hook_viewports(self) -> None:
+        """Have each viewport there is dispatch ``ViewportRedrawn`` as it draws.
+
+        Hooked anew each time: a hook goes with its viewport, and the next one
+        torn off may take the same name.
+        """
+        for token in [t for t, s in self._om_subs.items() if s.owner is self._viewports]:
+            self.unsubscribe(token)
+        for panel in cmds.getPanel(type="modelPanel") or []:
+            self.add_om_callback(
+                omui2.MUiMessage.add3dViewPostRenderMsgCallback,
+                panel,
+                lambda *_: self._dispatch(_REDRAW_EVENT),
+                owner=self._viewports,
+            )
+
     def _kill_job(self, event: str) -> None:
         """Kill the scriptJob for *event* and remove it from tracking."""
+        if event == _REDRAW_EVENT:
+            self.unsubscribe_all(self._viewports)
         job_id = self._jobs.pop(event, None)
         if job_id is not None:
             try:

@@ -90,13 +90,12 @@ class TestAssemblyReconstructorAPI(MayaTkTestCase):
         # polySeparate yields >= 2 nodes for a 2-shell combine
         self.assertGreaterEqual(len(result), 2)
 
-    def test_is_mesh_transform_true_for_polycube(self):
+    def test_only_a_mesh_is_a_part(self):
         cube = cmds.polyCube(name="mesh_check_cube")[0]
-        self.assertTrue(AssemblyReconstructor._is_mesh_transform(cube))
-
-    def test_is_mesh_transform_false_for_locator(self):
-        loc = cmds.spaceLocator(name="loc_check")[0]
-        self.assertFalse(AssemblyReconstructor._is_mesh_transform(loc))
+        light = cmds.listRelatives(cmds.spotLight(), parent=True)[0]
+        self.assertEqual(
+            self.recon.reassemble_assemblies([light, cube]), cmds.ls(cube, long=True)
+        )
 
 
 if __name__ == "__main__":

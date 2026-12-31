@@ -701,6 +701,9 @@ class SceneExporter(ptk.SceneExporterBase):
             # would not load to raise, before the try -- leaving the handler
             # attached (the next run wrote every line twice) and the file locked
             # on Windows.
+            # Before anything reads the scene: the export set, the checks and
+            # the tasks see it as the write will.
+            self.task_manager._stage_session()
             initialized_objs = self._initialize_objects(objects)
             if not initialized_objs:
                 self.logger.error("Export aborted: No objects available for export.")
@@ -713,6 +716,10 @@ class SceneExporter(ptk.SceneExporterBase):
                     f"(ignored: {self.preset_file})."
                 )
             elif not usd:
+                from mayatk.env_utils.fbx_utils import FbxUtils
+
+                # The preset's options, and the tasks', are this run's alone.
+                run_scope.enter_context(FbxUtils.session_options_kept())
                 self._load_run_preset(create_glb_enabled)
             if run.exclude_audio and not usd:
                 self._pin_excluded_audio()
@@ -850,6 +857,7 @@ class SceneExporter(ptk.SceneExporterBase):
                     # when Flatten Sheared Chains ran), put back after it.
                     shipped = cmds.ls(selection=True, long=True) or []
                     with (
+                        FbxUtils.write_seen(fbx_write_path),
                         FbxUtils.embed_media_write_cwd(),
                         FbxUtils.offsets_folded(
                             shipped, write_plan, logger=self.logger
@@ -860,7 +868,7 @@ class SceneExporter(ptk.SceneExporterBase):
                         CoreUtils.export_selected(
                             fbx_write_path, file_format, options="v=0;"
                         )
-                    FbxUtils.finish_write(fbx_write_path, logger=self.logger)
+                    FbxUtils.finish_write(fbx_write_path, self.logger, self._stated_records())
                     if drop_rig_apparatus:
                         # Before the GLB conversion reads the file, so both
                         # deliverables ship the same nodes and FBX2glTF --
@@ -941,9 +949,7 @@ class SceneExporter(ptk.SceneExporterBase):
                                 f"Checks Overridden: {', '.join(overridden)}"
                             )
 
-                self.logger.log_box(
-                    "EXPORT SUCCESSFUL", export_info_lines, level="SUCCESS"
-                )
+                self._log_result_box(export_info_lines)
 
                 # FBX+GLB: GLB sidecar runs after the banner so the FBX success
                 # message isn't visually preceded by an unrelated GLB error if
@@ -1135,8 +1141,7 @@ class SceneExporter(ptk.SceneExporterBase):
         over the playback range widened to cover the declared takes,
         several exported roots under one root prim named after the file, with
         *drop_rig_apparatus* less what Exclude Rig Helpers drops. The
-        package then states the records of the ``data_export`` carriers the
-        write ships on one prim of that name over the layer
+        package then states the run's records on one ``data_export`` prim over the layer
         (:meth:`_usd_records`; :meth:`UsdUtils.export` leaves the nodes
         themselves out of every layer), and carries each file the layer or a
         record names, the sounds the cues play included.
@@ -1181,16 +1186,20 @@ class SceneExporter(ptk.SceneExporterBase):
             )
         # One root prim, so a stage referencing the deliverable receives every
         # exported root and the materials they share (UsdUtils.single_root).
+        places: Dict[str, str] = {}
         written = UsdUtils.export(
             file_path=os.path.splitext(usd_path)[0] + ".usdc",
             options=options,
             selection_only=True,
             single_root=True,
+            places=places,
         )
         self.logger.info(f"USD layer written: {written}")
         if drop_rig_apparatus:  # the nodes the scene's FBX ships, and no more
             self._progress_step("Excluding rig helpers…")
-            FbxUtils.drop_rig_apparatus(written, selection, logger=self.logger)
+            FbxUtils.drop_rig_apparatus(
+                written, selection, logger=self.logger, records=self.task_manager._data_export_snapshot()
+            )
         self._author_lod_variants(written, selection)
         # The record's materials over mayaUsd's own conversion (which drops a
         # bump2d / aiNormalMap normal map); its UV sets are st, st1 by their place.
@@ -1208,21 +1217,14 @@ class SceneExporter(ptk.SceneExporterBase):
             return MaterialRecords.entries(selection), list(dirs) + EnvUtils.texture_search_dirs(), walk_root
 
         self._state_usd_materials(written, ("st",), read_inputs)
-        # Every carrier the write ships, as an FBX would: one selected, or under
-        # a selected node, the FBX shipping each selected node's whole subtree
-        # (long paths: one at the scene's root has no parent in its path).
-        carriers = [
-            (node, True, values)
-            for node, values in DataNodes.dump_export_nodes(decode=False).items()
-            if any(node == root or node.startswith(root + "|") for root in selection)
-        ]
+        records = self.task_manager.shipped_records
         # A USD holds no takes: its shots' ranges are the takes an FBX
         # would split, stated in the record (OPENUSD_TAKES, a stand-in).
-        takes = declared if carriers else ()
+        takes = declared if records else ()
         return ptk.UsdDelivery.package(
             written,
             usd_path,
-            self._usd_records(carriers, takes),
+            self._usd_records(records, takes),
             search_dirs=dirs,
             walk_root=walk_root,
             track_files=AudioUtils.track_files,
@@ -1235,6 +1237,7 @@ class SceneExporter(ptk.SceneExporterBase):
                 search_dirs=dirs,
                 logger=self.logger,
             ),
+            places=places,
             plain=self.task_manager.run.plain,
             logger=self.logger,
         )["path"]
@@ -1267,7 +1270,7 @@ class SceneExporter(ptk.SceneExporterBase):
     #: What every FBX deliverable needs, preset or not: its material media
     #: inside it. Nothing ships beside a deliverable (the user's rule,
     #: 2026-10-05); the files the scene records name follow it in after the
-    #: write (``FbxUtils.embed_dependencies``).
+    #: write (``FbxUtils.finish_deliverable``).
     _SELF_CONTAINED_FBX_OPTIONS = {"FBXExportEmbeddedTextures": True}
     #: What Exclude Audio turns off over a loaded preset or the defaults
     #: (:meth:`_pin_excluded_audio`): the FBX plug-in's own Audio include,
@@ -1433,33 +1436,32 @@ class SceneExporter(ptk.SceneExporterBase):
         content choices, never whether the deliverable's metadata can be read,
         so this pins binary over it the way :meth:`_pin_glb_requirements` pins
         what a GLB needs, and says so. A run that leaves the node out of its
-        file (``ExportRun.plain``) keeps ASCII and leaves it out of the write:
-        nothing can be taken out of an ASCII file once it is written.
+        file (``ExportRun.plain``) keeps ASCII (:meth:`_stated_records`).
 
         Returns:
             True when an ASCII setting was overridden.
         """
-        from mayatk.core_utils._core_utils import CoreUtils
         from mayatk.env_utils.fbx_utils import FbxUtils
-        from mayatk.node_utils.data_nodes import DataNodes
 
-        if not FbxUtils.export_flag("FBXExportInAscii"):
-            return False
-        shipped = cmds.ls(selection=True, long=True) or []
-        if self.task_manager.run.plain:
-            carriers = [node for node in shipped if DataNodes.is_carrier(node)]
-            if carriers:
-                cmds.select(carriers, deselect=True)
-            return False
-        if DataNodes.EXPORT not in {CoreUtils.short_name(node) for node in shipped}:
+        tasks = self.task_manager
+        if not FbxUtils.export_flag("FBXExportInAscii") or tasks.run.plain or not tasks.shipped_records:
             return False
         mel.eval("FBXExportInAscii -v false")
         self.logger.info(
             "FBX preset overridden: written binary, not ASCII -- the export "
-            f"ships '{DataNodes.EXPORT}', whose metadata Unity's ASCII reader "
+            f"ships '{ptk.SceneStoreBase.name(ptk.Scope.DELIVERABLE)}', whose metadata Unity's ASCII reader "
             "loses past ~6 KB; the preset's other settings stand."
         )
         return True
+
+    def _stated_records(self) -> Dict[str, str]:
+        """What the written FBX states (``SceneTasksBase.shipped_records``): a run that
+        leaves the data node out takes the records out once the GLB is made from the
+        file, which no pass can do to an ASCII one."""
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        left_out = self.task_manager.run.plain and FbxUtils.export_flag("FBXExportInAscii")
+        return {} if left_out else self.task_manager.shipped_records
 
     def load_fbx_export_preset(
         self, preset_file: str = None, verify: bool = False

@@ -19,6 +19,7 @@ except Exception:
 import pythontk as ptk
 
 from mayatk.core_utils._core_utils import CoreUtils
+from mayatk.core_utils.components import Components
 from mayatk.node_utils._node_utils import NodeUtils
 
 
@@ -37,7 +38,7 @@ class _AssignmentInternal:
             cmds.select(matches, replace=True)
 
     @classmethod
-    def _select_by_mat(cls, material, objects, shell, add):
+    def _select_by_mat(cls, material, objects, shell, add, scope):
         """Body of :meth:`MatUtils.select_by_mat`."""
         material = str(material)
         if not cmds.objExists(material):
@@ -48,14 +49,16 @@ class _AssignmentInternal:
             if objects
             else None
         )
-        matches = list(cls.find_by_mat_id(material, pool, shell=shell) or [])
+        matches = list(
+            cls.find_by_mat_id(material, pool, shell=shell, scope=scope) or []
+        )
         cls._select_matches(matches, add)
         return matches
 
     @classmethod
-    def _select_unassigned(cls, objects, add):
+    def _select_unassigned(cls, objects, add, scope):
         """Body of :meth:`MatUtils.select_unassigned`."""
-        matches = list(cls.find_unassigned(objects or None) or [])
+        matches = list(cls.find_unassigned(objects or None, scope=scope) or [])
         cls._select_matches(matches, add)
         return matches
 
@@ -368,7 +371,8 @@ class _AssignmentInternal:
 
         def _force(faces, sg):
             try:
-                cmds.sets([f"{tf}.f[{i}]" for i in faces], edit=True, forceElement=sg)
+                members = Components.convert_int_to_component(tf, sorted(faces), "f")
+                cmds.sets(members, edit=True, forceElement=sg)
             except Exception:
                 pass
 
@@ -392,8 +396,9 @@ class _AssignmentInternal:
             _force(uncovered, base)
 
     @classmethod
-    def _find_by_mat_id(cls, material, objects, shell):
+    def _find_by_mat_id(cls, material, objects, shell, scope):
         """Body of :meth:`MatUtils.find_by_mat_id`."""
+        in_scope = cls._in_scope(scope)
         material = str(material)
 
         if not cmds.objExists(material):
@@ -442,17 +447,29 @@ class _AssignmentInternal:
                 if objects and transform not in target_transforms:
                     continue
 
+                if in_scope:
+                    # Faces go by their transform's name; the shape is what shows.
+                    owner = cmds.ls(member, objectsOnly=True, long=True) or [node]
+                    if not in_scope(owner[0]):
+                        continue
+
                 if shell:
                     if transform not in objs_with_material:
                         objs_with_material.append(transform)
                 else:
                     objs_with_material.append(member)
 
+        if not shell and cls._mat_scope(scope) == "visible":
+            from mayatk.display_utils._display_utils import DisplayUtils
+
+            # A mesh isolated in part shows those faces alone.
+            return DisplayUtils.filter_isolated(objs_with_material)
         return objs_with_material
 
     @classmethod
-    def _find_unassigned(cls, objects, include_default):
+    def _find_unassigned(cls, objects, include_default, scope):
         """Body of :meth:`MatUtils.find_unassigned`."""
+        in_scope = cls._in_scope(scope)
         if objects:
             # ``objectsOnly`` first so a component selection resolves to its object
             # (like find_by_mat_id, which accepts components); ``dag=True`` then
@@ -465,7 +482,16 @@ class _AssignmentInternal:
                 or []
             )
         else:
-            shapes = cmds.ls(type="mesh", noIntermediate=True, long=True) or []
+            # Within a scope each instance is judged by itself: one may be hidden.
+            shapes = (
+                cmds.ls(
+                    type="mesh",
+                    noIntermediate=True,
+                    long=True,
+                    allPaths=bool(in_scope),
+                )
+                or []
+            )
 
         defaults = cls._default_material_names()
         unassigned = []
@@ -479,6 +505,8 @@ class _AssignmentInternal:
             # No materials at all -> orphaned. Otherwise unassigned only when every
             # material found is one of Maya's built-in defaults.
             if mats and not all(CoreUtils.short_name(m) in defaults for m in mats):
+                continue
+            if in_scope and not in_scope(shape):
                 continue
             parents = cmds.listRelatives(shape, parent=True, fullPath=True)
             transform = parents[0] if parents else shape

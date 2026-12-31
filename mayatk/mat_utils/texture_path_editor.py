@@ -22,6 +22,7 @@ except ImportError:
     cmds = None
 
 import os
+from functools import partial
 
 from pythontk import (
     FileCollect,
@@ -29,6 +30,7 @@ from pythontk import (
     FileUtils,
     FuzzyMatcher,
     ImgUtils,
+    LightmapRowsMixin,
     MapFactory,
     StrUtils,
 )
@@ -41,7 +43,7 @@ from mayatk.mat_utils._mat_utils import MatUtils
 from mayatk.node_utils.attributes._attributes import Attributes
 
 
-class TexturePathEditor:
+class TexturePathEditor(LightmapRowsMixin):
     """The Texture Path Editor's scene half: file nodes, their paths, and the
     commands that relocate, respell, find and rename them.
 
@@ -792,14 +794,6 @@ class TexturePathEditor:
             if not self.resolve_path(self.stored_path(node), node)[0]
         ]
 
-    @staticmethod
-    def _find_copy_answers(answers):
-        """``(source_dir, dest_dir, mode)`` of a Find & Copy answer dict. The
-        mode is normalized HERE: one read straight off a combo ("Copy" /
-        "Move") has to mean the same thing on every path in."""
-        mode = "move" if str(answers.get("mode", "")).lower() == "move" else "copy"
-        return answers.get("source_dir") or "", answers.get("dest_dir") or "", mode
-
     def plan_find_and_copy(
         self, file_nodes, answers, lightmaps=(), choices=None, progress=None
     ):
@@ -838,17 +832,15 @@ class TexturePathEditor:
             its ``kind``: ``"texture"`` (with its stored ``path``) or
             ``"lightmap"``.
         """
-        source_dir, dest_dir, mode = self._find_copy_answers(answers)
-        with self._progress(progress, f"Searching {source_dir or 'the paths'}…") as tick:
-            return FileCollect(self).plan_nodes(
-                [str(n) for n in file_nodes],
-                dest_dir,
-                search_dir=source_dir,
-                find_files=self._texture_walk(tick),
-                choices=choices,
-                kind="texture",
-                extra=self._lightmap_entries(lightmaps, source_dir, dest_dir, mode),
-            )
+        return FileCollect(self).plan_answers(
+            [str(n) for n in file_nodes],
+            answers,
+            walk=self._texture_walk,
+            choices=choices,
+            kind="texture",
+            extra=partial(self._lightmap_entries, lightmaps),
+            progress=progress,
+        )
 
     def find_and_copy_textures(
         self, file_nodes, answers, lightmaps=(), dry_run=False, progress=None, plan=None
@@ -884,18 +876,11 @@ class TexturePathEditor:
             bool: whether there was anything to do -- the signal a panel's Apply
             button is armed from, so a preview that found nothing offers nothing.
         """
-        source_dir, dest_dir, mode = self._find_copy_answers(answers)
-        rows = list(plan) if plan is not None else self.plan_find_and_copy(
+        rows = plan if plan is not None else self.plan_find_and_copy(
             file_nodes, answers, lightmaps=lightmaps, progress=progress
         )
-        return FileCollect(self, report=self._log).run(
-            rows,
-            dest_dir,
-            mode=mode,
-            dry_run=dry_run,
-            search_dir=source_dir,
-            copy=self._copy_into,
-            progress=progress,
+        return FileCollect(self, report=self._log).run_answers(
+            rows, answers, dry_run=dry_run, copy=self._copy_into, progress=progress
         )
 
     def read_elsewhere(self, nodes):
@@ -904,7 +889,9 @@ class TexturePathEditor:
         in the table's scope or not, absolute (``MatUtils._texture_reader_paths``,
         which Normalize Paths' move keeps by too). A Move copies these instead
         of taking them away -- moved, an Arnold-only file node or an unselected
-        row reading the same file was left on a deleted path."""
+        row reading the same file was left on a deleted path. What a reference
+        brings counts too, one of *nodes* or not: its own scene keeps the path."""
+        nodes = [n for n in nodes if not cmds.referenceQuery(str(n), isNodeReferenced=True)]
         return MatUtils._texture_reader_paths(nodes, *self._project_roots())
 
     def stored_form(self, path: str, file_node=None) -> str:
@@ -923,17 +910,6 @@ class TexturePathEditor:
         textures = [r for r in rows if r.get("kind") != "lightmap"]
         with CoreUtils.undo_chunk("Remap Found Textures"):
             return self._repath_nodes(textures) + self._repoint_lightmaps(maps)
-
-    def _repoint_lightmaps(self, rows) -> int:
-        """Repoint the markers of the landed lightmap rows, each map at the
-        folder it landed in (``LightmapRecords.landed_dirs``)."""
-        if not rows:
-            return 0
-        records = self._lightmap_records()
-        dirs = records.landed_dirs(r["destination"] for r in rows)
-        markers = records.repath_lightmaps(dirs)
-        self._log(f"{markers} bake marker(s) repointed.", "success")
-        return markers
 
     def _repath_nodes(self, rows) -> int:
         """Repath each texture row's file node to its destination (inside
@@ -961,15 +937,6 @@ class TexturePathEditor:
         if unchanged:
             self._log(f"{unchanged} already pointed at the destination.")
         return count
-
-    @staticmethod
-    def _progress(progress, text):
-        """``progress(text)``, or a context yielding no callback when there is none."""
-        if progress is not None:
-            return progress(text)
-        import contextlib
-
-        return contextlib.nullcontext(None)
 
     @staticmethod
     def _texture_walk(tick=None):
@@ -1003,21 +970,6 @@ class TexturePathEditor:
             delete_old=mode == "move",
             progress_callback=tick,
         )
-
-    def _lightmap_entries(self, lightmaps, source_dir, dest_dir, mode):
-        """The lightmap rows to plan beside the textures: the records' own dry
-        Collect (``LightmapRecords.relocate_lightmaps``: their search under
-        *source_dir*, the maps a move must keep)."""
-        if not lightmaps:
-            return []
-        planned = self._lightmap_records().relocate_lightmaps(
-            dest_dir,
-            source_dir=source_dir,
-            mode=mode,
-            maps=self._lightmap_maps(lightmaps),
-            dry_run=True,
-        )
-        return [dict(row, kind="lightmap") for row in planned["plan"]]
 
     # ------------------------------------------------------------------
     # Repath one node / a typed path
@@ -1479,65 +1431,6 @@ class TexturePathEditor:
             shader += f" (+{len(mats) - 2})"
         return shader, os.path.splitext(dep["map"])[0]
 
-    @staticmethod
-    def _lightmap_objects(lightmaps):
-        """The transforms the records name -- the records' scope argument."""
-        return list(
-            dict.fromkeys(o for dep in lightmaps for o in (dep.get("objects") or []))
-        )
-
-    @staticmethod
-    def _lightmap_maps(lightmaps):
-        """The file names the records carry -- a relocation's scope: a row IS
-        its file, and the reflection probe's row names no object at all."""
-        return list(dict.fromkeys(dep["map"] for dep in lightmaps))
-
-    def normalize_lightmaps(self, lightmaps, relative: bool) -> int:
-        """Re-spell the scoped lightmap markers' folders (Normalize / Make Absolute).
-
-        Files never move: inside the project the recorded folder becomes
-        workspace-relative (``relative=True``) -- what lets a teammate's copy of
-        the project, mounted on another drive, still resolve it -- or is
-        expanded to absolute (``relative=False``). A scope with no lightmaps is
-        a silent no-op.
-        """
-        if not lightmaps:
-            return 0
-        try:
-            count = self._lightmap_records().normalize_lightmap_paths(
-                self._lightmap_objects(lightmaps), relative=relative
-            )
-        except Exception as e:  # noqa: BLE001 -- the texture half already ran
-            self._log(f"Lightmap folders not rewritten: {e}", "warning")
-            return 0
-        if count:
-            self._log(
-                f"{count} lightmap marker(s) now record their folder "
-                f"{'relative to the project' if relative else 'as an absolute path'}."
-            )
-        return count
-
-    def repath_lightmap(self, dep, folder: str) -> bool:
-        """Point every marker naming *dep*'s map at *folder*.
-
-        The manual counterpart of Find & Copy's relocation (Browse for File and
-        a typed path on a lightmap row): files are not touched, the markers'
-        recorded folder changes and the FBX manifest is republished.
-        """
-        folder = str(folder or "").replace("\\", "/").rstrip("/")
-        if not folder:
-            self._log("A lightmap path needs a folder.", "warning")
-            return False
-        try:
-            count = self._lightmap_records().repath_lightmaps(
-                {dep["map"].lower(): folder}, dep.get("objects")
-            )
-        except Exception as e:  # noqa: BLE001
-            self._log(f"Failed to repath lightmap {dep['map']}: {e}", "warning")
-            return False
-        self._log(f"{dep['map']}: lightmap folder -> '{folder}' ({count} marker(s))")
-        return True
-
     def rename_lightmap(self, dep, new_name: str) -> None:
         """Rename a lightmap's file and re-stamp the markers that bind it by name.
 
@@ -1550,18 +1443,6 @@ class TexturePathEditor:
             MatUtils.rename_texture_file(dep["path"], new_name)
             self._lightmap_records().rename_lightmap(dep["map"], new_name)
         self._log(f"Renamed lightmap {dep['map']} -> {new_name}")
-
-    def lightmap_revert_scope(self, deps):
-        """``(objects, kept)``: the objects reverting *deps* would clear, and those
-        it must leave (none in Maya; blendertk leaves a linked library's)."""
-        return self._lightmap_objects([d for d in deps if d.get("objects")]), []
-
-    def revert_lightmaps(self, objects):
-        """The Lightmap Baker's Revert Selected on *objects*: their markers are
-        cleared and the manifest republished, so nothing is left bound to the
-        map (a legacy atlas UV layout is restored too); the map stays on disk.
-        One undo step. Returns the objects cleared."""
-        return self._lightmap_records().revert(list(objects))
 
     # ------------------------------------------------------------------
     # Reporting

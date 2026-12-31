@@ -1,87 +1,20 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Test Suite for mayatk.env_utils.namespace_sandbox module.
-
-Covers headless-safe surfaces:
-    - FBXImporter / MayaImporter.is_supported_file (file type dispatch)
-    - CameraTracker (camera-state diffing)
-    - NamespaceSandbox public API: get_supported_formats, _track_namespace,
-      _create_unique_namespace, _clean_namespace_name, find_objects_in_namespace,
-      cleanup_namespace, get_namespace_hierarchy
-
-Skips: actual file imports (would require fixture .ma/.mb/.fbx files and
-side-effect-heavy import paths).
-"""
+"""Test Suite for mayatk.env_utils.namespace_sandbox module: a file's objects
+imported into a namespace of their own, and gone again."""
 
 import os
 import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
-import logging
 
 import maya.cmds as cmds
 import maya.mel as mel
 
-from mayatk.env_utils.namespace_sandbox import (
-    NamespaceSandbox,
-    FBXImporter,
-    MayaImporter,
-    CameraTracker,
-)
+from mayatk.env_utils.namespace_sandbox import NamespaceSandbox
 
-from base_test import MayaTkTestCase, QuickTestCase
+from base_test import MayaTkTestCase
 
-
-_LOG = logging.getLogger("nstest")
-
-
-class TestImporterFileTypeDispatch(QuickTestCase):
-    """is_supported_file is pure path inspection."""
-
-    def setUp(self):
-        super().setUp()
-        self.fbx = FBXImporter(_LOG, dry_run=True)
-        self.maya = MayaImporter(_LOG, dry_run=True)
-
-    def test_fbx_importer_accepts_fbx(self):
-        self.assertTrue(self.fbx.is_supported_file("foo.fbx"))
-        self.assertTrue(self.fbx.is_supported_file(Path("a/b/c.FBX")))
-
-    def test_fbx_importer_rejects_others(self):
-        self.assertFalse(self.fbx.is_supported_file("foo.ma"))
-        self.assertFalse(self.fbx.is_supported_file("foo.mb"))
-        self.assertFalse(self.fbx.is_supported_file("foo.txt"))
-
-    def test_maya_importer_accepts_ma_mb(self):
-        self.assertTrue(self.maya.is_supported_file("scene.ma"))
-        self.assertTrue(self.maya.is_supported_file("scene.mb"))
-        self.assertTrue(self.maya.is_supported_file("SCENE.MA"))
-
-    def test_maya_importer_rejects_fbx(self):
-        self.assertFalse(self.maya.is_supported_file("scene.fbx"))
-
-
-class TestFbxImporterLeavesTheKeyStashAlone(QuickTestCase):
-    """A sandbox import is deleted after the compare, so it must not park a
-    file's conflicting takes in the user's Key Stash: it asks
-    ``FbxUtils.import_scene`` for the playing takes only (``stash=False``) and
-    hands over its own logger, so the warning naming the takes it left out
-    reaches the hierarchy-sync log (``test_fbx_utils`` pins that warning)."""
-
-    def test_both_imports_opt_out_through_the_sandbox_logger(self):
-        from unittest import mock
-
-        from mayatk.env_utils.fbx_utils import FbxUtils
-
-        importer = FBXImporter(_LOG, dry_run=False)
-        with mock.patch.object(FbxUtils, "import_scene", return_value=[]) as imp:
-            importer.import_with_namespace(Path("C:/x/clips.fbx"), "ns_opt", "temp_")
-            importer.import_for_analysis(Path("C:/x/clips.fbx"), "ns_opt")
-        self.assertEqual(imp.call_count, 2)
-        for call in imp.call_args_list:
-            self.assertIs(call.kwargs.get("stash"), False)
-            self.assertIs(call.kwargs.get("logger"), _LOG)
 
 class TestABlenderSceneAsAReference(MayaTkTestCase):
     """A ``.blend`` is compared with the open scene as any other reference is: converted as
@@ -139,169 +72,90 @@ class TestABlenderSceneAsAReference(MayaTkTestCase):
         self.assertEqual(self.converted, [])
 
 
-class TestCameraTracker(MayaTkTestCase):
-    """CameraTracker — diffs camera state across import boundaries."""
-
-    def setUp(self):
-        super().setUp()
-        self.tracker = CameraTracker(_LOG)
-
-    def test_initial_state_empty(self):
-        self.assertEqual(self.tracker.pre_import_cameras, set())
-        self.assertEqual(self.tracker.post_import_cameras, set())
-        self.assertEqual(self.tracker.new_cameras, set())
-
-    def test_capture_pre_import_state_returns_existing_cameras(self):
-        before = self.tracker.capture_pre_import_state()
-        self.assertIsInstance(before, set)
-        # Default Maya scene includes persp/top/front/side
-        for default in ("persp", "top", "front", "side"):
-            self.assertIn(default, before)
-
-    def test_diff_detects_new_cameras(self):
-        self.tracker.capture_pre_import_state()
-        # Add a new camera — Maya may suffix the name to keep it unique
-        new_cam = cmds.camera(name="ns_imported_cam")[0]
-
-        self.tracker.capture_post_import_state()
-        self.assertIn(new_cam, self.tracker.new_cameras)
-
-    def test_get_imported_cameras_with_namespace_filter(self):
-        self.tracker.capture_pre_import_state()
-        cmds.namespace(add="my_ns")
-        cmds.namespace(set="my_ns")
-        cmds.camera()
-        cmds.namespace(set=":")
-
-        self.tracker.capture_post_import_state()
-        filtered = self.tracker.get_imported_cameras(namespace_filter="my_ns")
-        # All filtered cameras must have the namespace prefix
-        for c in filtered:
-            self.assertIn("my_ns", c)
-
-    def test_reset_clears_all_state(self):
-        self.tracker.pre_import_cameras = {"a"}
-        self.tracker.post_import_cameras = {"b"}
-        self.tracker.new_cameras = {"c"}
-        self.tracker.reset()
-        self.assertEqual(self.tracker.pre_import_cameras, set())
-        self.assertEqual(self.tracker.post_import_cameras, set())
-        self.assertEqual(self.tracker.new_cameras, set())
-
-
-class TestNamespaceSandboxBasics(QuickTestCase):
-    """Basic state and helpers — no Maya scene required."""
-
-    def test_supported_formats(self):
-        sb = NamespaceSandbox()
-        self.assertEqual(sb.get_supported_formats(), [".ma", ".mb", ".fbx", ".blend"])
-
-    def test_track_namespace_appends(self):
-        sb = NamespaceSandbox()
-        sb._track_namespace("ns_a")
-        self.assertIn("ns_a", sb._active_namespaces)
-
-    def test_track_namespace_dedupes(self):
-        sb = NamespaceSandbox()
-        sb._track_namespace("ns_b")
-        sb._track_namespace("ns_b")
-        self.assertEqual(sb._active_namespaces.count("ns_b"), 1)
-
-    def test_create_unique_namespace_uses_default_prefix(self):
-        sb = NamespaceSandbox()
-        ns = sb._create_unique_namespace()
-        self.assertTrue(ns.startswith(NamespaceSandbox.TEMP_NAMESPACE_PREFIX))
-
-    def test_create_unique_namespace_custom_prefix(self):
-        sb = NamespaceSandbox()
-        ns = sb._create_unique_namespace(prefix="custom_")
-        self.assertTrue(ns.startswith("custom_"))
-
-    def test_clean_namespace_name_strips_namespace(self):
-        self.assertEqual(NamespaceSandbox._clean_namespace_name("ns:obj"), "obj")
-        self.assertEqual(NamespaceSandbox._clean_namespace_name("a:b:obj"), "obj")
-        self.assertEqual(NamespaceSandbox._clean_namespace_name("obj"), "obj")
-
-
-class TestImporterDispatch(QuickTestCase):
-    """_get_importer_for_file dispatches by file extension."""
-
-    def setUp(self):
-        super().setUp()
-        self.sb = NamespaceSandbox()
-
-    def test_dispatches_fbx_to_fbx_importer(self):
-        importer = self.sb._get_importer_for_file("foo.fbx")
-        self.assertIsInstance(importer, FBXImporter)
-
-    def test_dispatches_ma_to_maya_importer(self):
-        importer = self.sb._get_importer_for_file("foo.ma")
-        self.assertIsInstance(importer, MayaImporter)
-
-    def test_unknown_extension_returns_none(self):
-        self.assertIsNone(self.sb._get_importer_for_file("foo.txt"))
-
-
 class TestNamespaceCleanup(MayaTkTestCase):
-    """cleanup_import / cleanup_namespace — namespace removal logic."""
+    """What is removed of an import, and of none other."""
+
+    def test_an_undone_import_is_freed_with_the_undo_queue(self):
+        """Maya crashes on the removal of a namespace that is freed once the next scene is
+        open, so nothing in the undo of an import may keep it."""
+        import gc
+
+        from mayatk.env_utils.namespace_sandbox import _ImportRemoval
+
+        def alive():
+            return sum(isinstance(one, _ImportRemoval) for one in gc.get_objects())
+
+        gc.collect()
+        before = alive()
+        gc.disable()
+        self.addCleanup(gc.enable)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "part.ma")
+            with open(path, "w", encoding="utf-8") as file:
+                file.write('//Maya ASCII 2025 scene\ncreateNode transform -n "Grp";\n')
+            NamespaceSandbox(dry_run=False).import_with_namespace(path)
+        self.assertEqual(alive(), before + 1)
+        cmds.undo()
+        cmds.redo()
+        cmds.undo()
+        cmds.flushUndo()
+        self.assertEqual(alive(), before)
 
     def test_cleanup_unmanaged_namespace_returns_false(self):
         sb = NamespaceSandbox(dry_run=False)
         # Not in active_namespaces → returns False
         self.assertFalse(sb.cleanup_import("never_tracked"))
 
-    def test_cleanup_dry_run_returns_true_without_action(self):
-        sb = NamespaceSandbox(dry_run=True)
-        sb._track_namespace("dry_run_test")
-        self.assertTrue(sb.cleanup_import("dry_run_test"))
-
-    def test_cleanup_namespace_alias_for_cleanup_import(self):
-        sb = NamespaceSandbox(dry_run=False)
-        sb._track_namespace("aliasable")
-        # Alias should match cleanup_import behavior — namespace doesn't exist in Maya
-        self.assertTrue(sb.cleanup_namespace("aliasable"))
-
     def test_cleanup_actual_namespace_removes_it(self):
         sb = NamespaceSandbox(dry_run=False)
         cmds.namespace(add="real_ns_for_cleanup")
-        sb._track_namespace("real_ns_for_cleanup")
-
+        sb._active_namespaces.append("real_ns_for_cleanup")
         sb.cleanup_import("real_ns_for_cleanup")
         self.assertFalse(cmds.namespace(exists="real_ns_for_cleanup"))
 
+    def test_a_locked_node_does_not_keep_an_import(self):
+        """Added: 2026-12-23"""
+        sb = NamespaceSandbox(dry_run=False)
+        cmds.namespace(add="locked_import")
+        for name in "abc":
+            node = cmds.group(empty=True, name=f"locked_import:{name}")
+            cmds.lockNode(node, lock=name == "b")
+        sb._active_namespaces.append("locked_import")
+        sb.cleanup_all_namespaces()
+        self.assertFalse(cmds.namespace(exists="locked_import"))
 
-class TestFindObjectsInNamespace(MayaTkTestCase):
-    """find_objects_in_namespace — exact and fuzzy matching."""
-
-    def test_finds_exact_match(self):
-        cmds.namespace(add="find_ns")
-        cmds.namespace(set="find_ns")
-        cmds.polyCube(name="find_cube")
-        cmds.namespace(set=":")
-
-        sb = NamespaceSandbox(fuzzy_matching=False)
-        result = sb.find_objects_in_namespace("find_ns", ["find_cube"])
-        self.assertEqual(len(result), 1)
-        self.assertIn("find_cube", result[0])
-
-    def test_returns_empty_when_no_matches(self):
-        cmds.namespace(add="empty_ns")
-        sb = NamespaceSandbox(fuzzy_matching=False)
-        result = sb.find_objects_in_namespace("empty_ns", ["nothing"])
-        self.assertEqual(result, [])
+    def test_the_sweep_takes_every_import_and_nothing_else(self):
+        """Bug: Hierarchy Sync's own sweep took a namespace with the prefix
+        anywhere in its name, a person's too, moved what an import had in a
+        namespace of its own into the scene, and kept a locked node; the
+        sandbox's missed an import below another namespace and wanted an
+        instance. Fixed: 2026-12-23"""
+        for namespace in (
+            "temp_import_1",
+            "temp_import_1:char",
+            "mine",
+            "mine:temp_import_2",
+            "my_temp_import_rig",
+            "temp_import_mine",
+        ):
+            cmds.namespace(add=namespace)
+            node = cmds.group(empty=True, name=f"{namespace}:node")
+            cmds.lockNode(node, lock=namespace.startswith("temp_import_1"))
+        NamespaceSandbox.cleanup_all_temp_namespaces_force()
+        self.assertEqual(
+            sorted(cmds.ls("*node", type="transform", recursive=True)),
+            ["mine:node", "my_temp_import_rig:node", "temp_import_mine:node"],
+        )
+        spaces = cmds.namespaceInfo(":", listOnlyNamespaces=True, recurse=True)
+        self.assertEqual(
+            sorted(set(spaces) - {"UI", "shared"}),
+            ["mine", "my_temp_import_rig", "temp_import_mine"],
+        )
+        NamespaceSandbox().cleanup_all_temp_namespaces_force()  # an instance's too
 
 
 class TestImportRoundTrip(MayaTkTestCase):
-    """Real (synthetic) import round-trips through NamespaceSandbox.
-
-    Locks two regressions that the extended real-scene tests were silently
-    skipping (broken skip guards) and no unit test covered:
-      * MayaImporter must pass ``i=True`` to ``cmds.file`` — the
-        ``pm.importFile`` → ``cmds.file`` migration dropped it, so every
-        ``.ma/.mb`` import returned None.
-      * FBXImporter must isolate the import into the namespace natively,
-        without disturbing a clashing root-scene object.
-    """
+    """Files imported and removed again."""
 
     def setUp(self):
         super().setUp()
@@ -330,11 +184,244 @@ class TestImportRoundTrip(MayaTkTestCase):
             pass
         super().tearDown()
 
-    def test_maya_import_namespaced(self):
-        # Would return None before the i=True fix.
+    def _broken_scene(self):
+        """The scene again, with an error at its end."""
+        broken = os.path.join(self.tempdir, "broken.ma")
+        with open(self.ma_path) as src, open(broken, "w") as dst:
+            dst.write(
+                src.read().replace(
+                    "// End of",
+                    'createNode transform -n "AFTER";\nsetAttr ".noSuchAttr" 5;\n// End of',
+                )
+            )
+        return broken
+
+    def test_an_import_that_fails_leaves_nothing_behind(self):
+        """Bug: Maya brings in what it read of a file before an error, in a
+        namespace nobody tracked. Fixed: 2026-12-23"""
+        spaces = cmds.namespaceInfo(listOnlyNamespaces=True, recurse=True)
+        nodes = cmds.ls(dag=True)
+        sandbox = NamespaceSandbox(dry_run=False)
+        with mock.patch.object(sandbox.logger, "error") as error:
+            self.assertIsNone(sandbox.import_with_namespace(self._broken_scene()))
+        self.assertIn("broken.ma", str(error.call_args_list))
+        self.assertEqual(cmds.namespaceInfo(listOnlyNamespaces=True, recurse=True), spaces)
+        self.assertEqual(cmds.ls(dag=True), nodes)
+
+    def test_an_undo_after_an_import_that_fails_brings_none_of_it_back(self):
+        """The import empties Maya's undo queue, an error or not, so nothing of
+        a person's is lost with the removal's own steps. Added: 2026-12-23"""
+        broken = self._broken_scene()
+        cmds.undoInfo(state=True, infinity=True)
+        cmds.group(empty=True, name="MINE")
+        with self.assertRaises(RuntimeError):
+            cmds.file(broken, i=True, namespace="raw", mergeNamespacesOnClash=False)
+        self.assertTrue(cmds.undoInfo(query=True, undoQueueEmpty=True))
+        cmds.namespace(removeNamespace="raw", deleteNamespaceContent=True)
+
+        cmds.undoInfo(openChunk=True)
+        try:
+            self.assertIsNone(NamespaceSandbox(dry_run=False).import_with_namespace(broken))
+        finally:
+            cmds.undoInfo(closeChunk=True)
+        cmds.group(empty=True, name="NEXT")
+        cmds.undo()
+        self.assertFalse(cmds.objExists("NEXT"))
+        self.assertTrue(cmds.objExists("MINE"))
+        while not cmds.undoInfo(query=True, undoQueueEmpty=True):
+            cmds.undo()
+        self.assertFalse(cmds.ls("*:RT_ROOT", recursive=True))
+
+    def _temp_spaces(self):
+        spaces = cmds.namespaceInfo(":", listOnlyNamespaces=True, recurse=True)
+        return [ns for ns in spaces if ns.startswith("temp_import_")]
+
+    def test_an_import_is_an_undo_step_of_its_own(self):
+        """Bug: an undo of what was done with an import brought it into the scene
+        again, and nothing removed it. Fixed: 2026-12-24"""
+        cmds.undoInfo(state=True, infinity=True)
         sb = NamespaceSandbox(dry_run=False)
         info = sb.import_with_namespace(self.ma_path)
-        self.assertIsNotNone(info, "MayaImporter returned None (missing i=True?)")
+        box = next(t for t in info["transforms"] if t.endswith(":RT_BOX"))
+        taken = cmds.rename(cmds.parent(box, world=True)[0], ":TAKEN")
+        sb.cleanup_all_namespaces()
+        for _round in range(2):
+            for _step in range(8):  # what it was made of, last of all
+                if not cmds.undoInfo(query=True, undoQueueEmpty=True):
+                    cmds.undo()
+            self.assertFalse(cmds.ls("*RT_*", taken, recursive=True))
+            self.assertEqual(self._temp_spaces(), [])
+            while not cmds.undoInfo(query=True, redoQueueEmpty=True):
+                cmds.redo()
+            self.assertEqual(cmds.ls("*RT_*", type="transform", recursive=True), [])
+            self.assertEqual(self._temp_spaces(), [])
+            self.assertEqual(cmds.polyEvaluate(taken, vertex=True), 8)
+
+    def test_an_import_leaves_the_selection_and_the_frame(self):
+        """Bug: an FBX's import moved the current frame. Fixed: 2026-12-24"""
+        cmds.polyCube(name="MINE")
+        for source in (self.ma_path, self.fbx_path):
+            with self.subTest(source=os.path.basename(source)):
+                cmds.currentTime(7)
+                cmds.select("MINE.f[1]")
+                self.assertTrue(NamespaceSandbox(dry_run=False).import_with_namespace(source))
+                self.assertEqual(cmds.currentTime(query=True), 7)
+                self.assertEqual(cmds.ls(selection=True), ["MINE.f[1]"])
+
+    def test_an_import_has_no_note_that_a_gui_maya_rewires(self):
+        """Bug: a GUI Maya rewires the ``materialInfo`` of a material at each change
+        of it, so the undo of a pull, and its redo, stopped halfway and left the
+        import in the scene (``test_hierarchy_sync`` shows it in a GUI Maya only).
+        Fixed: 2026-12-24"""
+        box = cmds.polyCube(name="RT_WORN")[0]
+        shader = cmds.shadingNode("lambert", asShader=True, name="RT_MAT")
+        group = cmds.sets(
+            renderable=True, noSurfaceShader=True, empty=True, name="RT_SG"
+        )
+        cmds.sets(box, edit=True, forceElement=group)
+        cmds.connectAttr(f"{shader}.outColor", f"{group}.surfaceShader")
+        mine = cmds.ls(type="materialInfo")
+        self.assertTrue(mine)
+        cmds.lockNode(mine, lock=True)
+        worn = os.path.join(self.tempdir, "worn.ma")
+        cmds.select(box)
+        cmds.file(worn, exportSelected=True, type="mayaAscii", force=True)
+        with open(worn) as file:
+            self.assertIn("createNode materialInfo", file.read())
+        self.assertTrue(NamespaceSandbox(dry_run=False).import_with_namespace(worn))
+        self.assertTrue(cmds.ls("temp_import_*:RT_SG"))
+        self.assertEqual(cmds.ls(type="materialInfo"), mine)
+
+    def test_an_import_brings_no_manager(self):
+        """Bug: in a batch Maya, which has none of its own, the import's became the
+        scene's, which nothing deletes: the whole import stayed. Every file a GUI
+        Maya saves with a blend shape has them. Fixed: 2026-12-24"""
+        kinds = ("shapeEditorManager", "poseInterpolatorManager")
+        managed = os.path.join(self.tempdir, "managed.ma").replace("\\", "/")
+        with open(self.ma_path) as src, open(managed, "w") as dst:
+            made = "".join(f'createNode {kind} -n "{kind}";\n' for kind in kinds)
+            dst.write(src.read().replace("// End of", f"{made}// End of"))
+        sb = NamespaceSandbox(dry_run=False)
+        self.assertTrue(sb.import_with_namespace(managed))
+        self.assertFalse(cmds.ls("temp_import_*:*", type=kinds))
+        sb.cleanup_all_namespaces()
+        self.assertEqual(self._temp_spaces(), [])
+
+    def test_a_node_of_a_plugin_that_is_not_loaded_is_left_out(self):
+        """And named: Maya would save the scene in one format alone with it in."""
+        with open(self.ma_path) as src, open(os.path.join(self.tempdir, "ghost.ma"), "w") as dst:
+            needs = 'requires -nodeType "mtkNoSuchType" "mtkNoSuchPlugin" "1.0";\ncurrentUnit'
+            made = 'createNode mtkNoSuchType -n "GHOST";\nconnectAttr "GHOST.a" "RT_BOX.ty";\n'
+            text = src.read().replace("currentUnit", needs, 1)
+            dst.write(text.replace("// End of", f"{made}// End of"))
+        sandbox = NamespaceSandbox(dry_run=False)
+        with mock.patch.object(sandbox.logger, "warning") as warning:
+            brought = sandbox.import_with_namespace(dst.name)
+        self.assertIn("GHOST", str(warning.call_args_list))
+        self.assertTrue([node for node in brought["all_nodes"] if node.endswith(":RT_BOX")])
+        self.assertFalse(cmds.ls("*GHOST*", recursive=True))
+        self.assertFalse(cmds.ls(type="unknown"))
+
+    def test_an_import_goes_though_what_is_used_of_it_cannot_be_told(self):
+        from mayatk.env_utils._borrowed_nodes import BorrowedNodes
+
+        sb = NamespaceSandbox(dry_run=False)
+        self.assertTrue(sb.import_with_namespace(self.ma_path))
+        with mock.patch.object(BorrowedNodes, "keep", side_effect=RuntimeError("no luck")):
+            with mock.patch.object(BorrowedNodes.logger, "error") as error:
+                sb.cleanup_all_namespaces()
+        self.assertIn("no luck", str(error.call_args_list))
+        self.assertEqual(self._temp_spaces(), [])
+
+    def test_an_import_that_is_canceled_leaves_nothing(self):
+        real = cmds.file
+
+        def cancel(*args, **kwargs):
+            answer = real(*args, **kwargs)
+            if kwargs.get("i"):
+                raise KeyboardInterrupt
+            return answer
+
+        with mock.patch.object(cmds, "file", cancel):
+            with self.assertRaises(KeyboardInterrupt):
+                NamespaceSandbox(dry_run=False).import_with_namespace(self.ma_path)
+        self.assertEqual(self._temp_spaces(), [])
+        self.assertFalse(cmds.ls("*RT_*", recursive=True))
+
+    def test_an_fbx_with_namespaces_of_its_own(self):
+        """Bug: what had one was not among the transforms it brought.
+        Fixed: 2026-12-24"""
+        spaced = os.path.join(self.tempdir, "spaced.fbx").replace("\\", "/")
+        cmds.namespace(add="RIG")
+        cmds.group(empty=True, name="RIG:RT_HAND", parent=cmds.group(empty=True, name="RT_TOP"))
+        mel.eval("FBXResetExport")
+        mel.eval(f'FBXExport -f "{spaced}"')
+        cmds.file(new=True, force=True)
+        info = NamespaceSandbox(dry_run=False).import_with_namespace(spaced)
+        leaves = {t.split("|")[-1].split(":", 1)[-1] for t in info["transforms"]}
+        self.assertLessEqual({"RT_TOP", "RIG:RT_HAND"}, leaves)
+
+    def test_the_only_animation_layer_goes_with_its_import(self):
+        """Bug: Maya crashed at the next new scene once an import that brought
+        the scene's only animation layers was released. Fixed: 2026-12-24"""
+        layered = os.path.join(self.tempdir, "layered.ma").replace("\\", "/")
+        box = cmds.polyCube(name="RT_LAYERED")[0]
+        cmds.setKeyframe(box, attribute="translateX", time=1, value=0)
+        cmds.select(box)
+        layer = cmds.animLayer("RT_LAYER", addSelectedObjects=True)
+        cmds.setKeyframe(box, attribute="translateX", time=5, value=3, animLayer=layer)
+        cmds.file(rename=layered)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        cmds.file(new=True, force=True)
+        sb = NamespaceSandbox(dry_run=False)
+        self.assertTrue(sb.import_with_namespace(layered))
+        self.assertTrue(cmds.ls("*:RT_LAYER", type="animLayer"))
+        sb.cleanup_all_namespaces()
+        self.assertFalse(cmds.ls(type="animLayer"))
+        for _ in range(3):
+            cmds.file(new=True, force=True)
+            cmds.polyCube()
+
+    def test_a_persons_current_namespace_is_left_as_it_is(self):
+        """Bug: with a namespace of the person's current, the import landed in
+        it, was taken for it, and the cleanup asked for theirs.
+        Fixed: 2026-12-24"""
+        for source in (self.ma_path, self.fbx_path):
+            with self.subTest(source=os.path.basename(source)):
+                cmds.file(new=True, force=True)
+                cmds.namespace(add="mine")
+                cmds.namespace(setNamespace=":mine")
+                cmds.group(empty=True, name="KEPT")
+                sb = NamespaceSandbox(dry_run=False)
+                info = sb.import_with_namespace(source)
+                self.assertIn(info["namespace"], self._temp_spaces())
+                self.assertEqual(
+                    cmds.namespaceInfo(currentNamespace=True, absoluteName=True), ":mine"
+                )
+                sb.cleanup_all_namespaces()
+                self.assertFalse(cmds.ls("*RT_*", recursive=True))
+                self.assertEqual(self._temp_spaces(), [])
+                self.assertTrue(cmds.objExists(":mine:KEPT"))
+
+    def test_some_of_a_files_objects(self):
+        """Each comes under its own parents, and nothing beside it."""
+        cmds.parent(cmds.group(empty=True, name="KID"), cmds.group(empty=True, name="TOP"))
+        cmds.parent(cmds.group(empty=True, name="LEAF"), "KID")
+        cmds.group(empty=True, name="BESIDE")
+        path = os.path.join(self.tempdir, "some.ma").replace("\\", "/")
+        cmds.file(rename=path)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        cmds.file(new=True, force=True)
+        for below, wanted in ((False, ["KID", "TOP"]), (True, ["KID", "LEAF", "TOP"])):
+            with self.subTest(below=below), NamespaceSandbox(dry_run=False) as sandbox:
+                info = sandbox.import_with_namespace(path, ["|TOP|KID"], below=below)
+                self.assertEqual(sorted(n.rpartition(":")[2] for n in info["transforms"]), wanted)
+        self.assertEqual(self._temp_spaces(), [])
+
+    def test_maya_import_namespaced(self):
+        sb = NamespaceSandbox(dry_run=False)
+        info = sb.import_with_namespace(self.ma_path)
+        self.assertIsNotNone(info)
         ns = info["namespace"]
         leaves = {t.split("|")[-1].split(":")[-1] for t in info["transforms"]}
         self.assertIn("RT_ROOT", leaves)
@@ -387,7 +474,7 @@ class TestImportRoundTrip(MayaTkTestCase):
         cmds.file(new=True, force=True)
 
         sb = NamespaceSandbox(dry_run=False)
-        info = sb.import_with_namespace(static_fbx, force_complete_import=True)
+        info = sb.import_with_namespace(static_fbx)
         self.assertIsNotNone(info)
         leaves = {t.split("|")[-1].split(":")[-1] for t in info["transforms"]}
         self.assertEqual(

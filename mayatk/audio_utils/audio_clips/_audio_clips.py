@@ -58,7 +58,7 @@ class AudioClips(ptk.LoggingMixin):
     COMPOSITE_NODE: str = "audio_composite"
     """Canonical name for the mixed composite DG node."""
 
-    COMPOSITE_MARKER_ATTR: str = "audio_composite_owner"
+    COMPOSITE_MARKER_ATTR: str = ptk.AudioUtils.NODE_MIX
     """String attr stamped on the composite DG node."""
 
     COMPOSITE_MARKER_VALUE: str = "AudioClips"

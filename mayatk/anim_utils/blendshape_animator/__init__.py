@@ -1,8 +1,8 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Morph animation on a blendShape's in-between targets (``BlendshapeAnimator``, the facade).
+"""Morph animation on a blendShape's in-between targets (:class:`BlendshapeAnimator`).
 
-- ``Creator``, ``Applicator``: the tween meshes made, and their edits applied back to the targets.
-- ``Keyframes``: the blendShape's keys; ``Target``, ``Targets``: the tween meshes and their registry.
-- ``Validator``, ``Recovery``: a setup checked, and a corrupted one repaired.
+- ``_blendshape_animator``: pythontk's animator bound to Maya, and the recovery of a setup.
+- ``blendshape_host``: what that animator asks of Maya: the blendShape, its weight's keys, the tween meshes.
+- ``recovery``: a corrupted blendShape node rebuilt.
 """

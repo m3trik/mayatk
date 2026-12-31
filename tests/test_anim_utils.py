@@ -1561,6 +1561,23 @@ class TestAnimUtils(MayaTkTestCase):
 
         self.assertEqual(self._key_times("translateZ"), [0.0, 10.0, 50.0])
 
+    def test_flat_keys_removed_are_named_to_on_delete(self):
+        """What the shot system releases its claims on, as ``simplify_curve``
+        names its own; a look that removes nothing names nothing."""
+        crv = self._hold("translateZ", [0, 10, 20, 30, 40, 50])
+        scope = {"time_range": (10, 30), "value_tolerance": 1e-4}
+        gone = []
+
+        def on_delete(curve, frames):
+            gone.append((str(curve), list(frames)))
+
+        AnimUtils.get_redundant_flat_keys([crv], on_delete=on_delete, **scope)
+        self.assertEqual(gone, [])
+        AnimUtils.get_redundant_flat_keys(
+            [crv], remove=True, on_delete=on_delete, **scope
+        )
+        self.assertEqual(gone, [(crv, [10.0, 20.0, 30.0])])
+
     def test_flat_keys_scoped_does_not_move_the_curve(self):
         crv = self._hold("translateZ", [0, 10, 20, 30, 40, 50])
         frames = list(range(0, 51, 5))
@@ -3158,6 +3175,38 @@ class TestAnimUtils(MayaTkTestCase):
         vis = cmds.getAttr(self.cube + ".visibility", time=1)
         self.assertEqual(vis, 0)
 
+    def test_insert_keys_reports_no_key_a_locked_curve_refused(self):
+        """Bug (2026-12-25): Maya refuses without raising, so the key was
+        reported, and the shot system claimed one that was never made."""
+        loc = cmds.spaceLocator()[0]
+        for t, v in ((1, 0.0), (20, 5.0)):
+            cmds.setKeyframe(loc, attribute="translateX", time=t, value=v)
+        crv = cmds.listConnections(f"{loc}.translateX", type="animCurve")[0]
+        cmds.setAttr(f"{crv}.keyTimeValue", lock=True)
+        types = cmds.keyTangent(crv, q=True, inTangentType=True)
+        self.assertEqual(AnimUtils.insert_keys([loc], [10], report=True), [])
+        self.assertEqual(cmds.keyframe(crv, q=True), [1.0, 20.0])
+        self.assertEqual(cmds.keyTangent(crv, q=True, inTangentType=True), types)
+
+    def test_a_redo_brings_an_inserted_keys_neighbor_back_as_it_was(self):
+        """Bug (2026-12-26): Maya's redo of the insert lost the in angle of the
+        key after it, where the curve goes on straight from there."""
+        loc = cmds.spaceLocator()[0]
+        for t, v, kind in ((1, 0.0, "flat"), (11, 1.0, "linear"), (42, 0.0, "linear")):
+            cmds.setKeyframe(loc, at="translateX", t=t, v=v, itt=kind, ott=kind)
+        cmds.undoInfo(state=True)
+        AnimUtils.insert_keys([loc], [2])
+
+        def angles():
+            got = cmds.keyTangent(loc, at="translateX", q=True, inAngle=True)
+            return [round(a, 3) for a in got]
+
+        inserted = angles()
+        self.assertEqual(len(inserted), 4)
+        cmds.undo()
+        cmds.redo()
+        self.assertEqual(angles(), inserted)
+
     def test_insert_keys_plants_nothing_inside_a_hold(self):
         """A hold has no shape to preserve, so no key is planted in one:
         neither on a flat plateau nor behind a stepped key.  Measured
@@ -3375,6 +3424,28 @@ class TestAnimUtils(MayaTkTestCase):
             all(t == "step" for t in out_after),
             f"Stepped tangents corrupted after tie_keyframes: {out_after}",
         )
+
+    def test_thin_baked_keys_at_extremes_unkeys_a_channel_that_never_moves(self):
+        """The level's static pass runs before its reduction, as Optimize Keys at the
+        level runs it: a baked channel that never moves off its default is unkeyed;
+        one held elsewhere keeps its value (its curve, two keys).
+
+        Bug: ``thin_baked_keys`` at ``"extremes"`` ran the reduction alone, so a still
+        baked channel kept two keys (a transfer's "Bake to keys + optimize").
+        Fixed: 2026-12-18
+        """
+        baked = cmds.polyCube(name="baked")[0]
+        for t in range(1, 61):
+            cmds.setKeyframe(baked, attribute="translateX", time=t, value=math.sin(t * 0.1) * 3.0)
+            cmds.setKeyframe(baked, attribute="translateY", time=t, value=4.0)
+            cmds.setKeyframe(baked, attribute="rotateZ", time=t, value=0.0)
+        AnimUtils.thin_baked_keys(
+            [baked], "extremes", {"animCurveTL": 0.01, "animCurveTA": 0.001, "animCurveTU": 0.001}
+        )
+        self.assertFalse(cmds.keyframe(f"{baked}.rotateZ", q=True, keyframeCount=True))
+        self.assertEqual(cmds.keyframe(f"{baked}.translateY", q=True, keyframeCount=True), 2)
+        self.assertAlmostEqual(cmds.getAttr(f"{baked}.translateY"), 4.0)
+        self.assertLess(cmds.keyframe(f"{baked}.translateX", q=True, keyframeCount=True), 60)
 
     def test_optimize_keys_baked_only_leaves_an_authors_keys(self):
         """``baked_only``: what thins a bake leaves an author's keys as set.
@@ -6893,6 +6964,621 @@ class TestUndoContract(MayaTkTestCase):
         self.assertEqual(self._curve(recorded), self._curve(silent))
 
 
+class TestFlatKeysKeepTheMotion(MayaTkTestCase):
+    """Keys of one value are a hold only where the curve holds between them.
+
+    Bug: the flat pass read the VALUES of a run alone. Under spline or fixed
+    tangents two equal keys swing between them, so dropping the keys of such a
+    run flattened it: up to 0.44 degrees on ``SWING``, 3.1 on the bake below,
+    whose hold kept the ramp's own slope at its end. The static pass deleted
+    such a curve whole. Fixed: 2026-12-23
+    """
+
+    #: Three equal keys the curve swings through, under spline tangents.
+    SWING = ((0, 8), (5, 0), (8, 0), (12, 0), (16, -3), (20, 5))
+    #: A bake: up, still, down, a key on every frame.
+    BAKE = tuple(
+        [(t, t * 0.5) for t in range(11)]
+        + [(t, 5.0) for t in range(11, 61)]
+        + [(60 + t, 5 - t * 0.5) for t in range(1, 11)]
+    )
+    TOLERANCE = 0.001
+
+    def _keyed(self, keys, attr="rotateX", tangent="spline", weighted=False):
+        """``(plug, curve)`` of a new cube keyed so; ``"fixed"`` tangents are the
+        spline ones, frozen."""
+        cube = cmds.polyCube(constructionHistory=False)[0]
+        for t, v in keys:
+            cmds.setKeyframe(cube, attribute=attr, time=t, value=v)
+        plug = f"{cube}.{attr}"
+        curve = cmds.listConnections(plug, type="animCurve")[0]
+        if weighted:
+            cmds.keyTangent(curve, edit=True, weightedTangents=True)
+        for kind in ("spline", "fixed") if tangent == "fixed" else (tangent,):
+            cmds.keyTangent(curve, inTangentType=kind, outTangentType=kind)
+        return plug, curve
+
+    def test_a_static_turn_is_judged_in_degrees(self):
+        """The API's radians were held to it: 0.1 took a turn of 5 degrees for none.
+        Fixed: 2026-12-23
+        """
+        _, turned = self._keyed(((0, 0), (10, 5)), tangent="linear")
+        _, still = self._keyed(((0, 0), (10, 0.05)), tangent="linear")
+        found = mtk.AnimUtils.get_static_curves([turned, still], value_tolerance=0.1)
+        self.assertEqual(found, [still])
+
+    #: ``{name: keys}`` of moves keyed on every frame.
+    BAKES = {
+        "bump": [(t, 5 - abs(t - 10) * 0.5) for t in range(21)],
+        "sine": [(t, 10 * math.sin(t / 30)) for t in range(300)],
+        "ease between holds": [
+            (t, 40 * u * u * (3 - 2 * u))
+            for t, u in ((t, min(max((t - 60) / 40, 0), 1)) for t in range(160))
+        ],
+    }
+
+    def test_simplify_stays_within_its_tolerance(self):
+        """``filterCurve`` reads its precision in radians on a turn, and measures at
+        the keys alone, by tangents the keys it drops then change: at 0.001 a sine of
+        10 degrees went 0.44 off, and an ease after a hold 1.3. Fixed: 2026-12-23
+        """
+        for name, keys in self.BAKES.items():
+            for attr in ("rotateX", "translateX"):
+                for near in (0.001, 0.01, 0.1):
+                    with self.subTest(name=name, attr=attr, tolerance=near):
+                        plug, crv = self._keyed(keys, attr, "auto")
+                        moved = self._moved(
+                            plug,
+                            lambda: AnimUtils.simplify_curve([crv], value_tolerance=near),
+                            end=len(keys) + 5,
+                        )
+                        self.assertLess(moved, 1.01 * near)
+                        self.assertLess(len(self._times(plug)), 0.7 * len(keys))
+
+    def test_optimize_simplifies_past_a_hold_within_its_tolerance(self):
+        """The flat pass took a hold's keys first, and the filter then saw nothing of
+        what it did to the hold. After it, with the whole tolerance again, a ripple of
+        that size went two tolerances off. Fixed: 2026-12-24"""
+        for name, keys, near, share in (
+            ("hold", self.BAKES["ease between holds"], 0.001, 0.3),
+            ("hold", self.BAKES["ease between holds"], 0.1, 0.3),
+            (
+                "ripple, then a move",
+                [(t, 0.1 * math.sin(0.7 * t) + max(0, t - 140)) for t in range(160)],
+                0.1,
+                0.3,
+            ),
+        ):
+            with self.subTest(name=name, tolerance=near):
+                plug, _crv = self._keyed(keys, "rotateX", "auto")
+                moved = self._moved(
+                    plug,
+                    lambda: self._optimize(plug, simplify_tolerance=near, simplify_keys=True),
+                    end=len(keys) + 5,
+                )
+                self.assertLess(moved, 1.01 * near)
+                self.assertLess(len(self._times(plug)), share * len(keys))
+
+    def test_simplify_has_a_tolerance_of_its_own(self):
+        """One number drove it and the flat pass, so thinning a capture meant calling
+        its small moves holds. Added: 2026-12-24"""
+        sway = self.BAKES["sine"]
+        near_still = [(t, 0.02 * (t % 2)) for t in range(40)]
+        for given, near in (({}, AnimUtils.SIMPLIFY_TOLERANCE), ({"simplify_tolerance": 0.1}, 0.1)):
+            with self.subTest(given=given):
+                plug, _crv = self._keyed(sway, "rotateX", "auto")
+                moved = self._moved(
+                    plug, lambda: self._optimize(plug, simplify_keys=True, **given), end=305
+                )
+                self.assertLess(moved, 1.01 * near)
+                self.assertGreater(moved, 0.1 * near)  # it is used, not the flat pass's
+                still, crv = self._keyed(near_still, "translateX", "linear")
+                self._optimize(still, simplify_keys=True, **given)
+                self.assertTrue(cmds.objExists(crv), "a small move is no static curve")
+
+    def test_a_simplified_curve_spends_what_is_left_of_the_flat_tolerance(self):
+        """Simplify on kept holds that the same call drops with it off."""
+        ripple = [(t, 0.2 * (t % 2) + max(0, t - 60)) for t in range(80)]
+        left = {}
+        for simplify in (False, True):
+            plug, _crv = self._keyed(ripple, "translateX", "linear")
+            moved = self._moved(
+                plug, lambda: self._optimize(plug, value_tolerance=0.5, simplify_keys=simplify)
+            )
+            self.assertLess(moved, 0.51)
+            left[simplify] = len(self._times(plug))
+        self.assertLessEqual(left[True], left[False])
+        self.assertLess(left[False], 40)
+
+    def test_simplify_keeps_the_play_between_keys_set_apart(self):
+        """Keys set eight frames apart, by hand: the filter saw the keys alone."""
+        ease = self.BAKES["ease between holds"][::8]
+        sine = self.BAKES["sine"][::8]
+        for name, keys, shape in (
+            ("ease", ease, {}),
+            ("sine", sine, {}),
+            ("sine, weighted", sine, {"weighted": True}),
+            ("line with a step", [(t * 10, t) for t in range(7)], {"tangent": "linear"}),
+        ):
+            for near in (0.001, 0.1):
+                with self.subTest(name=name, tolerance=near):
+                    plug, crv = self._keyed(keys, **{"tangent": "auto", **shape})
+                    if "step" in name:
+                        cmds.keyTangent(crv, edit=True, time=(30, 30), outTangentType="step")
+                    moved = self._moved(
+                        plug,
+                        lambda: AnimUtils.simplify_curve([crv], value_tolerance=near),
+                        end=320,
+                    )
+                    self.assertLess(moved, 1.01 * near)
+
+    def test_simplify_leaves_the_tangent_types_where_no_key_went(self):
+        """A key whose neighbors both stay is as it was set; one left facing a gap
+        holds its slope, which its own type would solve anew."""
+        keys = [(0, 0), (10, 8), (20, -4), (30, 6)] + [(t, 6 + (t - 30)) for t in range(40, 71, 10)]
+        plug, crv = self._keyed(keys, "translateX", "auto")
+        moved = self._moved(plug, lambda: AnimUtils.simplify_curve([crv]))
+        self.assertLess(moved, 1.01 * AnimUtils.SIMPLIFY_TOLERANCE)
+        times = self._times(plug)
+        self.assertLess(len(times), len(keys))
+        kinds = dict(zip(times, cmds.keyTangent(crv, query=True, outTangentType=True)))
+        self.assertEqual([kinds[t] for t in (0, 10, 20)], ["auto"] * 3)
+
+    def test_simplify_drops_a_stepped_key_that_repeats_the_one_before(self):
+        """The step before it holds on past it; what follows plays as it did, and a
+        step to another value, or out of the selection, keeps its key."""
+        keys = [(0, 1), (10, 1), (20, 1), (30, 1), (40, 0), (50, 6), (60, -4), (70, 3)]
+        for name, kwargs, left in (
+            ("all", {}, [0, 40, 50, 60, 70]),
+            ("range", {"time_range": (10, 40)}, [0, 10, 40, 50, 60, 70]),
+        ):
+            with self.subTest(name=name):
+                plug, crv = self._keyed(keys, "translateX", "auto")
+                cmds.keyTangent(crv, edit=True, index=(4, 7), outTangentType="spline")
+                cmds.keyTangent(crv, edit=True, index=(0, 3), outTangentType="step")
+                told = []
+                moved = self._moved(
+                    plug,
+                    lambda: AnimUtils.simplify_curve(
+                        [crv], on_delete=lambda _c, t: told.extend(t), **kwargs
+                    ),
+                )
+                self.assertLess(moved, 1e-6)
+                self.assertEqual(self._times(plug), left)
+                self.assertEqual(sorted(told), sorted({t for t, _v in keys} - set(left)))
+
+    def test_simplify_undoes_in_one_step_and_leaves_nothing_behind(self):
+        """The curve it tries on a copy, and the node that copy drives, are gone."""
+        for name, keys in (("bake", self.BAKES["sine"]), ("apart", self.BAKES["sine"][::8])):
+            with self.subTest(name=name):
+                plug, crv = self._keyed(keys, "rotateX", "auto")
+                nodes = set(cmds.ls())
+
+                def state():
+                    kinds = cmds.keyTangent(crv, query=True, inTangentType=True, outTangentType=True)
+                    return self._times(plug), kinds
+
+                before = state()
+                cmds.undoInfo(state=True)
+                AnimUtils.simplify_curve([crv], value_tolerance=0.1)
+                self.assertLess(len(self._times(plug)), len(keys))
+                self.assertEqual(set(cmds.ls()), nodes)
+                cmds.undo()
+                self.assertEqual(state(), before)
+                self.assertEqual(set(cmds.ls()), nodes)
+
+    def _slope(self, curve, key, **angles):
+        cmds.keyTangent(
+            curve, index=(key, key), inTangentType="fixed", outTangentType="fixed"
+        )
+        cmds.keyTangent(curve, index=(key, key), lock=False)
+        cmds.keyTangent(curve, edit=True, index=(key, key), **angles)
+
+    def _moved(self, plug, call, start=-5, end=80):
+        """How far *call* moved *plug*, over every frame."""
+
+        def played():
+            return [cmds.getAttr(plug, time=t) for t in range(start, end)]
+
+        before = played()
+        call()
+        return max(abs(a - b) for a, b in zip(before, played()))
+
+    def _times(self, plug):
+        return cmds.keyframe(plug, query=True, timeChange=True) or []
+
+    def _optimize(self, plug, **kwargs):
+        AnimUtils.optimize_keys([plug.split(".")[0]], quiet=True, **kwargs)
+
+    def test_a_run_the_curve_swings_through_keeps_its_keys(self):
+        for attr in ("rotateX", "translateX", "scaleX"):
+            for tangent in ("spline", "fixed"):
+                for weighted in (False, True):
+                    with self.subTest(attr=attr, tangent=tangent, weighted=weighted):
+                        plug, _crv = self._keyed(self.SWING, attr, tangent, weighted)
+                        moved = self._moved(plug, lambda: self._optimize(plug))
+                        self.assertEqual(self._times(plug), [t for t, _v in self.SWING])
+                        self.assertLess(moved, 1e-6)
+
+    def test_a_run_that_holds_still_loses_its_keys(self):
+        for tangent in ("auto", "clamped", "plateau", "linear", "flat", "step"):
+            with self.subTest(tangent=tangent):
+                plug, _crv = self._keyed(self.SWING, tangent=tangent)
+                moved = self._moved(plug, lambda: self._optimize(plug))
+                self.assertEqual(self._times(plug), [0.0, 5.0, 12.0, 16.0, 20.0])
+                self.assertLess(moved, 1e-6)
+
+    def test_the_tolerance_is_in_centimeters_in_any_scene(self):
+        """The same curve in meters: the tangents' rise is read in centimeters,
+        as the values are. A swing inside the tolerance is a hold."""
+        for unit, scale in (("cm", 1.0), ("m", 0.01)):
+            cmds.currentUnit(linear=unit)
+            for size, left in ((0.1, 6), (0.001, 5)):  # swings 0.044 and 0.0004 cm
+                with self.subTest(unit=unit, size=size):
+                    keys = [(t, v * size * scale) for t, v in self.SWING]
+                    plug, _crv = self._keyed(keys, "translateX")
+                    moved = self._moved(plug, lambda: self._optimize(plug))
+                    self.assertEqual(len(self._times(plug)), left)
+                    self.assertLess(moved / scale, self.TOLERANCE)
+
+    def test_a_swinging_span_parts_the_run(self):
+        """What holds on either side of it is still cleaned."""
+        plug, curve = self._keyed([(t, 0) for t in range(0, 80, 10)] + [(80, 5)], tangent="auto")
+        self._slope(curve, 3, outAngle=20)
+        self._slope(curve, 4, inAngle=20)
+
+        moved = self._moved(plug, lambda: self._optimize(plug), end=85)
+
+        self.assertEqual(self._times(plug), [0.0, 30.0, 40.0, 70.0, 80.0])
+        self.assertLess(moved, 1e-6)
+
+    def test_a_bakes_hold_stays_still_when_its_ends_carry_a_slope(self):
+        """A bake whose tangents are fixed holds a slope at each end of its hold,
+        which moves nothing over one frame and everything over fifty."""
+        for weighted in (False, True):
+            for scoped in (False, True):
+                with self.subTest(weighted=weighted, scoped=scoped):
+                    plug, curve = self._keyed(self.BAKE, tangent="fixed", weighted=weighted)
+                    scope = {"time_range": (10, 60)} if scoped else {}
+                    moved = self._moved(
+                        plug,
+                        lambda: AnimUtils.get_redundant_flat_keys([curve], remove=True, **scope),
+                    )
+                    self.assertEqual(len(self._times(plug)), 22)
+                    self.assertLess(moved, 1e-6)
+
+    def test_a_scope_asks_what_the_whole_curve_does(self):
+        for tangent in ("spline", "fixed"):
+            for scope in ({"time_range": (5, 12)}, {"selected_only": True}):
+                with self.subTest(tangent=tangent, scope=scope):
+                    plug, curve = self._keyed(self.SWING, tangent=tangent)
+                    cmds.selectKey(curve, replace=True, time=(8, 8))
+                    moved = self._moved(
+                        plug,
+                        lambda: AnimUtils.get_redundant_flat_keys([curve], remove=True, **scope),
+                    )
+                    self.assertEqual(len(self._times(plug)), 6)
+                    self.assertLess(moved, 1e-6)
+
+    def test_a_stepped_span_holds_and_a_curved_one_beside_it_does_not(self):
+        for stepped in (1, 2):
+            with self.subTest(stepped=stepped):
+                plug, curve = self._keyed(self.SWING)
+                cmds.keyTangent(curve, index=(stepped, stepped), outTangentType="step")
+                moved = self._moved(plug, lambda: self._optimize(plug))
+                self.assertEqual(len(self._times(plug)), 6)
+                self.assertLess(moved, 1e-6)
+
+    def test_the_curve_behind_a_layer_is_asked_too(self):
+        plug, _crv = self._keyed(self.SWING)
+        node = plug.split(".")[0]
+        cmds.select(node)
+        cmds.animLayer("swing_layer", addSelectedObjects=True)
+        for t, v in self.SWING:
+            cmds.setKeyframe(node, attribute="rotateX", time=t, value=v, animLayer="swing_layer")
+        curves = AnimUtils.objects_to_curves([node], through_blends=True)
+        for curve in curves:
+            cmds.keyTangent(curve, inTangentType="spline", outTangentType="spline")
+
+        moved = self._moved(plug, lambda: self._optimize(plug))
+
+        self.assertGreater(len(curves), 1, "fixture: the layer has a curve of its own")
+        self.assertLess(moved, 1e-6)
+
+    def test_a_static_curve_plays_one_value(self):
+        """Equal keys on a curve that swings between them, or that runs on along
+        a slope past its ends, are not a static curve."""
+        cases = {
+            "swings": (lambda c: [self._slope(c, i, inAngle=30, outAngle=30) for i in (0, 1)], "constant"),
+            "runs on before": (lambda c: self._slope(c, 0, inAngle=30), "linear"),
+            "runs on after": (lambda c: self._slope(c, 1, outAngle=30), "linear"),
+        }
+        for name, (shape, infinity) in cases.items():
+            with self.subTest(name):
+                plug, curve = self._keyed([(0, 0), (20, 0)], "translateX", "auto")
+                shape(curve)
+                if infinity == "linear":
+                    cmds.setAttr(f"{curve}.preInfinity", 1)
+                    cmds.setAttr(f"{curve}.postInfinity", 1)
+                moved = self._moved(plug, lambda: self._optimize(plug), end=30)
+                self.assertTrue(cmds.objExists(curve))
+                self.assertLess(moved, 1e-6)
+        plug, curve = self._keyed([(0, 0), (20, 0)], "translateX", "auto")
+        cmds.setAttr(f"{curve}.postInfinity", 1)  # runs on level: static
+        self._optimize(plug)
+        self.assertFalse(cmds.objExists(curve))
+
+    def test_a_driven_curve_that_swings_is_not_static(self):
+        driver, driven = (cmds.polyCube(constructionHistory=False)[0] for _ in range(2))
+        for at in (0, 10):
+            cmds.setDrivenKeyframe(
+                f"{driven}.tx", currentDriver=f"{driver}.tx", driverValue=at, value=0
+            )
+        curve = cmds.listConnections(f"{driven}.tx", type="animCurve", source=True, destination=False)[0]
+        self.assertIn(curve, AnimUtils.get_static_curves([curve]))  # level: static
+        for key in (0, 1):
+            self._slope(curve, key, inAngle=45, outAngle=45)
+        self.assertEqual(AnimUtils.get_static_curves([curve]), [])
+
+    def test_a_bake_is_not_asked_for_its_tangents(self):
+        """No tangent moves a frame that has a key of its own: the pass reads
+        none on a curve keyed on every frame, whose keys run to millions."""
+        _plug, curve = self._keyed(self.BAKE, tangent="spline")
+        with patch.object(AnimUtils, "_span_strays", side_effect=AssertionError):
+            AnimUtils.get_redundant_flat_keys([curve], remove=True)
+        self.assertEqual(cmds.keyframe(curve, query=True, keyframeCount=True), 22)
+
+    def test_extremes_holds_an_authors_curve_within_its_bound(self):
+        """Keys frames apart are no samples of what plays between them: the
+        reduction read them as a bake's, and refit up to 1.0 away from an
+        11-unit move it promises to hold within 1%."""
+        for tangent in ("spline", "fixed", "auto"):
+            with self.subTest(tangent=tangent):
+                plug, _crv = self._keyed(self.SWING, tangent=tangent)
+                moved = self._moved(plug, lambda: self._optimize(plug, value_tolerance=-1))
+                self.assertLess(moved, 0.12)
+
+    #: ``{name: call(plug, curve)}``: every pass that takes keys, by its own door.
+    PASSES = {
+        "static": lambda plug, crv: cmds.delete(AnimUtils.get_static_curves([crv]) or cmds.createNode("transform")),
+        "flat": lambda plug, crv: AnimUtils.get_redundant_flat_keys([crv], remove=True),
+        "simplify": lambda plug, crv: AnimUtils.simplify_curve([crv]),
+        "extremes": lambda plug, crv: AnimUtils.reduce_to_extremes([crv], quiet=True),
+        "optimize": lambda plug, crv: AnimUtils.optimize_keys([crv], quiet=True, simplify_keys=True),
+        "optimize to extremes": lambda plug, crv: AnimUtils.optimize_keys([crv], quiet=True, value_tolerance=-1),
+    }
+
+    def test_a_rotation_read_as_one_keeps_its_keys(self):
+        """Maya plays the three curves of a quaternion rotation as one, and takes a key
+        of a synchronized Euler one from all three: a pass that judged each alone
+        turned the object by 92 and by 48 degrees. Fixed: 2026-12-24
+        """
+        turns = {0: (0, 0, 0), 10: (0, 40, 0), 20: (0, 40, 70), 30: (0, 80, 70), 40: (0, 0, 0)}
+        for kind in ("euler", "quaternion", "quaternionSlerp", "quaternionSquad"):
+            for tangent in ("linear", "auto"):
+                for name, call in self.PASSES.items():
+                    with self.subTest(kind=kind, tangent=tangent, call=name):
+                        node = cmds.polyCube(constructionHistory=False)[0]
+                        plugs = [f"{node}.rotate{axis}" for axis in "XYZ"]
+                        for t, turn in turns.items():
+                            for plug, v in zip(plugs, turn):
+                                cmds.setKeyframe(plug, time=t, value=v)
+                        curves = [cmds.listConnections(p, type="animCurve")[0] for p in plugs]
+                        cmds.keyTangent(curves, inTangentType=tangent, outTangentType=tangent)
+                        cmds.rotationInterpolation(curves, convert=kind)
+
+                        def played():
+                            return [cmds.getAttr(p, time=t) for p in plugs for t in range(41)]
+
+                        before = played()
+                        for plug, crv in zip(plugs, curves):
+                            call(plug, crv)
+                        self.assertLess(max(abs(a - b) for a, b in zip(before, played())), 1e-6)
+                        # A still channel plays no part in a rotation of three angles.
+                        dropped = kind == "euler" and name not in ("flat", "simplify", "extremes")
+                        for crv in curves[1 if dropped else 0 :]:
+                            self.assertEqual(self._times(crv), list(turns))
+
+    def _locks(self):
+        """``{name: lock(plug, curve)}``: the ways a curve is held against edits."""
+
+        def layer(plug, crv):
+            cmds.select(plug.split(".")[0])
+            cmds.animLayer("above", addSelectedObjects=True)
+            cmds.animLayer("BaseAnimation", edit=True, lock=True)
+
+        return {
+            "node": lambda plug, crv: cmds.lockNode(crv, lock=True),
+            "keys": lambda plug, crv: cmds.setAttr(f"{crv}.keyTimeValue", lock=True),
+            "layer": layer,
+        }
+
+    def test_a_locked_curve_stays_as_it_is(self):
+        """Its keys were taken all the same, or counted as gone, or the pass failed on
+        it; one asked for by name is said to be locked. Fixed: 2026-12-24"""
+        still, moving = ((0, 0), (5, 0), (10, 0)), ((0, 0), (5, 0), (10, 0), (15, 3))
+        for lock, hold in self._locks().items():
+            for name, call in self.PASSES.items():
+                for keys in (still, moving):
+                    with self.subTest(lock=lock, call=name, keys=len(keys)):
+                        cmds.file(new=True, force=True)
+                        plug, crv = self._keyed(keys, "translateX", "linear")
+                        _, free = self._keyed(moving, "translateX", "linear")
+                        hold(plug, crv)
+                        if lock == "layer":
+                            cmds.select(free)
+                        kinds = cmds.keyTangent(crv, query=True, inTangentType=True)
+                        with patch.object(cmds, "warning") as warned:
+                            call(plug, crv)
+                        self.assertEqual(self._times(crv), [t for t, _v in keys])
+                        self.assertEqual(cmds.keyTangent(crv, query=True, inTangentType=True), kinds)
+                        self.assertEqual(warned.call_count, 1)
+                        self.assertIn(crv, warned.call_args[0][0])
+
+    def test_a_locked_curve_is_passed_over_in_silence_where_its_node_was_named(self):
+        """And no key of it is told of; the free curve beside it is thinned."""
+        plug, crv = self._keyed(((0, 0), (5, 0), (10, 0)), "translateX", "linear")
+        node = plug.split(".")[0]
+        for t, v in ((0, 0), (5, 0), (10, 0), (15, 3)):
+            cmds.setKeyframe(node, attribute="translateY", time=t, value=v)
+        cmds.lockNode(crv, lock=True)
+        told = []
+        with patch.object(cmds, "warning") as warned:
+            self._optimize(plug, on_delete=lambda c, _t: told.append(c))
+        warned.assert_not_called()
+        self.assertEqual(self._times(crv), [0, 5, 10])
+        self.assertEqual(self._times(f"{node}.translateY"), [0, 10, 15])
+        self.assertEqual(len(told), 1)
+        self.assertNotIn(crv, told)
+
+    def test_a_locked_layer_holds_its_own_curves_alone(self):
+        plug, base = self._keyed(((0, 0), (5, 0), (10, 0), (15, 3)), "translateX", "linear")
+        node = plug.split(".")[0]
+        cmds.select(node)
+        cmds.animLayer("held", addSelectedObjects=True)
+        for t, v in ((0, 0), (5, 0), (10, 0), (15, 3)):
+            cmds.setKeyframe(node, attribute="translateX", time=t, value=v, animLayer="held")
+        above = cmds.animLayer("held", query=True, animCurves=True)[0]
+        cmds.animLayer("held", edit=True, lock=True)
+        self._optimize(plug)
+        self.assertEqual(self._times(above), [0, 5, 10, 15])
+        self.assertEqual(self._times(base), [0, 10, 15])
+
+    def test_extremes_ask_every_frame_between_keys(self):
+        """Two gaps the sampling had: a span of one frame to one and a half, and one
+        the curve crosses in a straight line, over which a cubic was refit."""
+        for name, keys, tangent in (
+            ("short span", ((0, 0), (1.5, 0), (3, 0), (4.5, 10)), "auto"),
+            ("lines set apart", [(t, 10 * math.sin(t / 6)) for t in range(0, 61, 5)], "linear"),
+        ):
+            with self.subTest(name=name):
+                plug, crv = self._keyed(keys, "translateX", tangent)
+                if name == "short span":
+                    for key in (0, 1):
+                        self._slope(crv, key, inAngle=70, outAngle=70)
+                played = [cmds.getAttr(plug, time=t) for t in range(61)]
+                moved = self._moved(plug, lambda: self._optimize(plug, value_tolerance=-1))
+                self.assertLess(moved, 0.0101 * (max(played) - min(played)))
+
+    def test_extremes_hold_a_driven_curve_between_its_keys(self):
+        """A driver stops anywhere: the straight lines between its keys count too."""
+        driver, driven = (cmds.polyCube(constructionHistory=False)[0] for _ in range(2))
+        for at in range(0, 61, 5):
+            cmds.setDrivenKeyframe(
+                f"{driven}.tx", currentDriver=f"{driver}.tx", driverValue=at, value=10 * math.sin(at / 6)
+            )
+        crv = cmds.listConnections(f"{driven}.tx", type="animCurve", source=True, destination=False)[0]
+        cmds.keyTangent(crv, inTangentType="linear", outTangentType="linear")
+
+        def played():
+            out = []
+            for at in range(241):
+                cmds.setAttr(f"{driver}.tx", at / 4)
+                out.append(cmds.getAttr(f"{driven}.tx"))
+            return out
+
+        before = played()
+        AnimUtils.reduce_to_extremes([crv], quiet=True)
+        self.assertLess(max(abs(a - b) for a, b in zip(before, played())), 0.0101 * 20)
+
+    def test_extremes_run_on_past_the_keys_as_before(self):
+        """A linear infinity follows the end key's own slope, which the refit wrote
+        over: 100 units off a hundred frames on."""
+        for side in ("pre", "post"):
+            for unit in ("cm", "m"):
+                for angle, attr in ((0, "translateX"), (30, "translateX"), (30, "rotateX")):
+                    with self.subTest(side=side, unit=unit, angle=angle, attr=attr):
+                        cmds.currentUnit(linear=unit)
+                        plug, crv = self._keyed([(1, 0), (2, -1), (3, -2), (4, -3)], attr, "flat")
+                        self._slope(crv, 0, inAngle=angle)
+                        self._slope(crv, 3, outAngle=angle)
+                        cmds.setAttr(f"{crv}.{side}Infinity", 1)
+                        moved = self._moved(
+                            plug, lambda: self._optimize(plug, value_tolerance=-1), start=-99, end=104
+                        )
+                        self.assertEqual(self._times(plug), [1, 4])
+                        self.assertLess(moved, 0.0301)
+
+    def test_a_hold_at_the_end_runs_on_past_the_keys_as_before(self):
+        """The end key's outer tangent was solved from the neighbor that went."""
+        for side, key, into, out in (("pre", 0, "plateau", "linear"), ("post", 4, "linear", "plateau")):
+            with self.subTest(side=side):
+                keys = [(0, 0), (1, 0.0009), (6, 0.0005), (11, 0), (12, 0.0009)]
+                plug, crv = self._keyed(keys, "translateX", "linear")
+                cmds.keyTangent(crv, index=(key, key), inTangentType=into, outTangentType=out)
+                cmds.setAttr(f"{crv}.{side}Infinity", 1)
+                moved = self._moved(plug, lambda: self._optimize(plug), start=-200, end=212)
+                self.assertLess(len(self._times(plug)), 5)
+                self.assertLess(moved, self.TOLERANCE)
+
+    def test_an_overreaching_handle_is_asked_what_it_does(self):
+        """A weighted handle over three spans long is pulled in by a rule of Maya's
+        that lets the short one beside it grow: 0.3 off, read as 0.0004."""
+        keys = ((0, 0), (30, 0), (60, 0), (80, 5))
+        plug, crv = self._keyed(keys, "translateX", "auto", weighted=True)
+        self._slope(crv, 0, outAngle=0)
+        self._slope(crv, 1, inAngle=5)
+        cmds.keyTangent(crv, edit=True, index=(0, 1), weightLock=False)
+        cmds.keyTangent(crv, edit=True, index=(0, 0), outWeight=90)
+        cmds.keyTangent(crv, edit=True, index=(1, 1), inWeight=0.01)
+        moved = self._moved(plug, lambda: self._optimize(plug), end=85)
+        self.assertLess(moved, self.TOLERANCE)
+
+    def test_the_tolerance_is_in_degrees_in_any_scene(self):
+        """In a scene of radians the flat pass took 0.05 degrees for a hold, and the
+        static one a turn that far from its rest."""
+        for angle, scale in (("deg", 1.0), ("rad", math.radians(1))):
+            with self.subTest(angle=angle):
+                cmds.currentUnit(angle=angle)
+                keys = [(0, 0), (10, 0.04 * scale), (20, 0), (30, 0.04 * scale), (40, 5 * scale)]
+                plug, _crv = self._keyed(keys, "rotateX", "linear")
+                moved = self._moved(plug, lambda: self._optimize(plug)) / scale
+                self.assertEqual(len(self._times(plug)), 5)
+                self.assertLess(moved, self.TOLERANCE)
+                _, off_rest = self._keyed([(t, 0.04 * scale) for t in (0, 10)], "rotateX", "linear")
+                self.assertEqual(AnimUtils.get_static_curves([off_rest], value_tolerance=0.001), [])
+
+    def test_a_cycle_off_the_frames_replays_what_plays_between_them(self):
+        """A period of 11.5 frames: the second round shows the curve half a frame on,
+        between two keys no frame of the first round fell in."""
+        for name, call in self.PASSES.items():
+            with self.subTest(call=name):
+                keys = [(1, 0), (2, 0), (3, 0), (4, 0), (5, 5), (9, 1), (12.5, 0)]
+                plug, crv = self._keyed(keys, "translateX", "auto")
+                self._slope(crv, 1, inAngle=0, outAngle=70)
+                self._slope(crv, 2, inAngle=70, outAngle=0)
+                for side in ("pre", "post"):
+                    cmds.setAttr(f"{crv}.{side}Infinity", 3)
+                moved = self._moved(plug, lambda: call(plug, crv), start=-30, end=60)
+                self.assertLess(moved, self.TOLERANCE)
+
+    def test_a_deleted_curve_leaves_the_value_its_frames_showed(self):
+        """Maya leaves what the curve plays at the current time, which stood between two
+        frames after a change of rate."""
+        for now, gone in ((5, True), (1.5, False)):
+            with self.subTest(now=now):
+                plug, crv = self._keyed([(1, 0), (2, 0), (9, 0)], "translateX", "auto")
+                self._slope(crv, 0, outAngle=70)
+                self._slope(crv, 1, inAngle=70)
+                cmds.currentTime(now)
+                moved = self._moved(plug, lambda: self._optimize(plug))
+                self.assertLess(moved, 1e-6)
+                self.assertEqual(cmds.objExists(crv), not gone)
+
+    def test_a_curve_on_a_clock_of_its_own_is_asked_every_span(self):
+        """A time warp shows the curve between the frames of its keys."""
+        plug, crv = self._keyed([(1, 0), (2, 0), (3, 0), (4, 0), (5, 5), (12, 0)], "translateX", "auto")
+        self._slope(crv, 1, inAngle=0, outAngle=70)
+        self._slope(crv, 2, inAngle=70, outAngle=0)
+        warp = cmds.createNode("animCurveTT")
+        for t in (0, 100):
+            cmds.setKeyframe(warp, time=t, value=t * 0.4)
+        cmds.keyTangent(warp, inTangentType="linear", outTangentType="linear")
+        cmds.connectAttr(f"{warp}.output", f"{crv}.input")
+        moved = self._moved(plug, lambda: self._optimize(plug), start=0, end=30)
+        self.assertLess(moved, self.TOLERANCE)
+
+
 class TestOptimizeLevelResolution(MayaTkTestCase):
     """``AnimUtils.OPTIMIZE_LEVELS`` -- the one table every consumer reads.
 
@@ -7263,6 +7949,18 @@ class TestGetKeyCurves(MayaTkTestCase):
             self.assertEqual(
                 curve.pre_infinity, {"cycleRelative": "cycle_offset"}.get(mode, mode)
             )
+
+    def test_a_line_past_an_end_follows_its_tangent_whatever_the_key(self):
+        """Bug, fixed 2026-12-24: a stepped first key read as holding before it, and a straight
+        end key, which Maya leaves level, as going on along its span."""
+        for in_type in ("spline", "linear", "auto", "clamped", "plateau", "flat"):
+            for out_type in self.OUT_TYPES:
+                crv = self._curve()
+                cmds.keyTangent(crv, edit=True, inTangentType=in_type, outTangentType=out_type)
+                plug = cmds.listConnections(f"{crv}.output", plugs=True)[0]
+                cmds.setInfinity(plug, preInfinite="linear", postInfinite="linear")
+                self._assert_matches_maya(crv, -30.0, 60.0, 1.37)
+                self._assert_written_back(crv)
 
     def _assert_written_back(self, crv):
         """*crv* read, written onto a fresh curve of other keys, read again:

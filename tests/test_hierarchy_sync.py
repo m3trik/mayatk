@@ -11,7 +11,9 @@ Tests for HierarchySync class functionality including:
 - Optional real-world scene testing
 """
 
+import contextlib
 import os
+import stat
 import unittest
 from pathlib import Path
 
@@ -45,15 +47,14 @@ def _pm_undo_chunk():
 
 
 # --- end shims ---
-from mayatk import HierarchySync, NamespaceSandbox
+from mayatk import CoreUtils, HierarchySync, NamespaceSandbox
 from mayatk.env_utils.hierarchy_sync._hierarchy_sync import (
     MayaObjectMatcher,
     ObjectSwapper,
     HierarchyMapBuilder,
 )
-from mayatk.env_utils.hierarchy_sync.hierarchy_sync_session import (
-    HierarchySyncSession,
-)
+from mayatk.env_utils._scene_text import SceneText
+from mayatk.env_utils.hierarchy_sync.hierarchy_sync_session import HierarchySyncSession
 
 from base_test import MayaTkTestCase, skipUnlessExtended, TEST_ASSETS, asset_path
 
@@ -74,6 +75,16 @@ _PRODUCTION_SCENE = Path(
 def _asset(*parts):
     """A machine-local fixture as a Path; legacy names resolve (base_test.TestAssets)."""
     return Path(asset_path(*parts))
+
+
+def _replace(swapper, existing, replacement):
+    """Replace *existing* as a merge does, if it may be; whether it was."""
+    why = swapper._why_preserved(existing) or swapper._hand_over_keys(
+        existing, replacement
+    )
+    if not why:
+        swapper._delete_replaced(existing)
+    return not why
 
 
 class TestHierarchySync(MayaTkTestCase):
@@ -1166,14 +1177,6 @@ class TestHierarchySync(MayaTkTestCase):
         self.assertEqual(len(roots), 1)
         self.assertEqual(roots[0], root)
 
-        # _collect_object_and_children
-        result_list = []
-        processed_set = set()
-        swapper._collect_object_and_children(root, result_list, processed_set)
-        self.assertEqual(len(result_list), 2)
-        self.assertIn(root, result_list)
-        self.assertIn(child, result_list)
-
         # _integrate_object (unified replacement for _process_as_root_object,
         # _process_with_hierarchy, etc.)
         # Test single-object integration: namespaced node gets placed and renamed
@@ -1276,9 +1279,7 @@ class TestHierarchySync(MayaTkTestCase):
 
         # Import reference scene using NamespaceSandbox
         sandbox = NamespaceSandbox(dry_run=False)
-        import_info = sandbox.import_with_namespace(
-            str(reference_scene), force_complete_import=True
-        )
+        import_info = sandbox.import_with_namespace(str(reference_scene))
 
         self.assertIsNotNone(import_info, "Failed to import reference scene")
         self.assertIn(
@@ -1335,9 +1336,7 @@ class TestHierarchySync(MayaTkTestCase):
         _pm_open_file(str(current_scene), force=True)
 
         sandbox = NamespaceSandbox(dry_run=False)
-        info = sandbox.import_with_namespace(
-            str(reference_scene), force_complete_import=True
-        )
+        info = sandbox.import_with_namespace(str(reference_scene))
         self.assertIsNotNone(info, "Failed to import reference scene")
 
         ref_objs = [
@@ -1492,9 +1491,7 @@ class TestHierarchySync(MayaTkTestCase):
         _pm_open_file(str(current_scene), force=True)
 
         sandbox = NamespaceSandbox(dry_run=False)
-        info = sandbox.import_with_namespace(
-            str(reference_fbx), force_complete_import=True
-        )
+        info = sandbox.import_with_namespace(str(reference_fbx))
         self.assertIsNotNone(info, "Failed to import FBX reference")
 
         ref_objs = [
@@ -1643,9 +1640,7 @@ class TestHierarchySync(MayaTkTestCase):
 
         # --- Phase 2: Run the exact same import the Diff button uses ---
         sandbox = NamespaceSandbox(dry_run=False)
-        import_info = sandbox.import_with_namespace(
-            str(reference_fbx), force_complete_import=True
-        )
+        import_info = sandbox.import_with_namespace(str(reference_fbx))
 
         self.assertIsNotNone(import_info, "FBX import failed")
         imported = import_info.get("transforms", [])
@@ -1752,9 +1747,7 @@ class TestHierarchySync(MayaTkTestCase):
 
         # --- Run import ---
         sandbox = NamespaceSandbox(dry_run=False)
-        import_info = sandbox.import_with_namespace(
-            str(reference_fbx), force_complete_import=True
-        )
+        import_info = sandbox.import_with_namespace(str(reference_fbx))
 
         self.assertIsNotNone(import_info, "Towing assembly FBX import failed")
 
@@ -1822,9 +1815,7 @@ class TestHierarchySync(MayaTkTestCase):
         _pm_open_file(str(current_scene), force=True)
 
         sandbox = NamespaceSandbox(dry_run=False)
-        info = sandbox.import_with_namespace(
-            str(reference_fbx), force_complete_import=True
-        )
+        info = sandbox.import_with_namespace(str(reference_fbx))
         self.assertIsNotNone(info, "Failed to import FBX reference")
 
         default_cams = frozenset({"persp", "top", "front", "side"})
@@ -2055,9 +2046,7 @@ class TestHierarchySync(MayaTkTestCase):
 
         # Import reference and analyze
         sandbox = NamespaceSandbox(dry_run=False)
-        info = sandbox.import_with_namespace(
-            str(reference_scene), force_complete_import=True
-        )
+        info = sandbox.import_with_namespace(str(reference_scene))
         self.assertIsNotNone(info)
 
         ref_objs = info.get("transforms", [])
@@ -2145,9 +2134,7 @@ class TestHierarchySync(MayaTkTestCase):
 
         # Import reference
         sandbox = NamespaceSandbox(dry_run=False)
-        info = sandbox.import_with_namespace(
-            str(reference_scene), force_complete_import=True
-        )
+        info = sandbox.import_with_namespace(str(reference_scene))
         self.assertIsNotNone(info)
 
         ref_objs = info.get("transforms", [])
@@ -2858,9 +2845,7 @@ class TestHierarchySync(MayaTkTestCase):
         before = self._snapshot_scene_animation()
 
         sandbox = NamespaceSandbox(dry_run=False)
-        info = sandbox.import_with_namespace(
-            str(reference_scene), force_complete_import=True
-        )
+        info = sandbox.import_with_namespace(str(reference_scene))
         self.assertIsNotNone(info)
 
         ref_objs = info.get("transforms", [])
@@ -3007,48 +2992,8 @@ class TestSessionRepair(MayaTkTestCase):
 # ---------------------------------------------------------------------------
 
 
-class TestCachedReferenceImport(MayaTkTestCase):
-    """The reference a ``HierarchySyncSession`` holds: one import, reused while
-    its file is unchanged and its nodes exist, released on demand.
-    Added: 2026-03-08
-    """
-
-    def setUp(self):
-        super().setUp()
-        self.session = HierarchySyncSession()
-
-    def test_cached_reference_starts_none(self):
-        """Nothing is held by a fresh session."""
-        self.assertIsNone(self.session._cached_reference_import)
-        self.assertFalse(self.session.is_loaded(self._temp_path("none.ma")))
-
-    def test_clear_analysis_clears_cached_import(self):
-        """clear_analysis drops the analysis and releases the held import.
-
-        Added: 2026-03-08
-        """
-        self.session._cached_reference_import = {
-            "path": "/fake/path.ma",
-            "sandbox": None,
-            "transforms": [],
-        }
-        self.session.diff_result = {"missing": ["a"]}
-        self.session.clear_analysis()
-        self.assertIsNone(self.session._cached_reference_import)
-        self.assertIsNone(self.session.diff_result)
-
-    def test_is_loaded_names_the_held_file_only(self):
-        """is_loaded is what keeps an analysis across a tree refresh: True for
-        the held file (any spelling that resolves to it), False otherwise."""
-        held = self._temp_path("held.ma")
-        self.session._cached_reference_import = {
-            "path": str(Path(held).resolve()),
-            "sandbox": None,
-            "transforms": [],
-        }
-        self.assertTrue(self.session.is_loaded(held))
-        self.assertFalse(self.session.is_loaded(self._temp_path("other.ma")))
-        self.assertFalse(self.session.is_loaded(""))
+class TestSessionOverSceneObjects(MayaTkTestCase):
+    """A session's analysis, and the scene its panel shows."""
 
     def test_analysis_survives_on_the_session(self):
         """An analysis stays on the session until it is cleared.
@@ -3057,6 +3002,7 @@ class TestCachedReferenceImport(MayaTkTestCase):
         the same reference path (the panel now asks ``is_loaded`` first).
         Added: 2026-03-08
         """
+        session = HierarchySyncSession()
         if not cmds.namespace(exists="ref"):
             cmds.namespace(add="ref")
         root_cur = cmds.group(empty=True, name="root")
@@ -3076,109 +3022,3084 @@ class TestCachedReferenceImport(MayaTkTestCase):
             filter_cameras=True,
             filter_lights=True,
         )
-        self.session.hierarchy_sync = manager
-        self.session.diff_result = diff
+        session.hierarchy_sync = manager
+        session.diff_result = diff
 
         self.assertIn("root|child_b", diff["missing"])
-        self.assertFalse(self.session.fuzzy_matching)
-        self.assertIn("root|child_b", self.session.diff_result["missing"])
+        self.assertFalse(session.fuzzy_matching)
+        self.assertIn("root|child_b", session.diff_result["missing"])
 
-    def test_cleanup_cached_reference_import_noop_when_none(self):
-        """release_reference is safe to call when nothing is held.
+    def test_the_scenes_nodes_are_all_but_the_default_cameras(self):
+        """Bug: an object in an instanced group was shown under one of its parents
+        alone. Fixed: 2026-12-24"""
+        cmds.group(empty=True, name="KID", parent=cmds.group(empty=True, name="CSN"))
+        cmds.instance("CSN", name="TWIN")
+        cmds.namespace(add="temp_import_rig")  # a person's
+        cmds.group(empty=True, name="temp_import_rig:MINE")
+        self.assertEqual(
+            sorted(HierarchySyncSession().current_scene_nodes()),
+            ["|CSN", "|CSN|KID", "|TWIN", "|TWIN|KID", "|temp_import_rig:MINE"],
+        )
 
-        Added: 2026-03-08
-        """
-        self.session._cached_reference_import = None
-        self.session.release_reference()
-        self.assertIsNone(self.session._cached_reference_import)
 
-    def test_stale_mtime_bypasses_cache(self):
-        """Cache is bypassed when the reference file has been modified on disk.
+class TestSessionOverAReferenceFile(MayaTkTestCase):
+    """A ``HierarchySyncSession`` from the file to the repair and the pull: the
+    reference imported, diffed, copied out of and gone again.
+    Added: 2026-12-23
+    """
 
-        Bug: the cached import only checked whether the first cached transform
-        still existed; if the external file was updated after import, the
-        stale in-scene objects would be reused silently.
-        Fixed: 2026-04-10
-        """
+    #: The scene each case starts from.
+    BEFORE = ["|HSF_ROOT", "|HSF_ROOT|HSF_EXTRA", "|HSF_ROOT|HSF_KEPT"]
+
+    def setUp(self):
+        super().setUp()
         import tempfile
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.reference = os.path.join(folder.name, "master.ma").replace("\\", "/")
+        self._build("HSF_ROOT", "HSF_KEPT", "HSF_LOST")
+        cmds.file(rename=self.reference)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        cmds.file(new=True, force=True)
+        self._build("HSF_ROOT", "HSF_KEPT", "HSF_EXTRA")
+        cmds.undoInfo(state=True, infinity=True)
+        cmds.flushUndo()
+        self.session = HierarchySyncSession()
+
+    @staticmethod
+    def _build(root, *children):
+        cmds.group(empty=True, name=root)
+        for child in children:
+            cmds.group(empty=True, name=child, parent=root)
+
+    @staticmethod
+    def _imports():
+        """The temporary namespaces in the scene."""
+        prefix = NamespaceSandbox.TEMP_NAMESPACE_PREFIX
+        spaces = cmds.namespaceInfo(listOnlyNamespaces=True, recurse=True) or []
+        return [ns for ns in spaces if ns.startswith(prefix)]
+
+    def _scene(self):
+        """The scene's own nodes, by path."""
+        return sorted(self.session.current_scene_nodes())
+
+    def test_analyze_holds_the_file_and_nothing_in_the_scene(self):
+        self.assertTrue(self.session.analyze(self.reference, fuzzy_matching=False))
+        self.assertEqual(self.session.diff_result["missing"], ["HSF_ROOT|HSF_LOST"])
+        self.assertEqual(self.session.diff_result["extra"], ["HSF_ROOT|HSF_EXTRA"])
+        self.assertTrue(self.session.is_loaded(self.reference))
+        self.assertEqual(
+            sorted(self.session.load_reference(self.reference)),
+            ["|HSF_ROOT", "|HSF_ROOT|HSF_KEPT", "|HSF_ROOT|HSF_LOST"],
+        )
+        self.assertEqual(self._scene(), self.BEFORE)
+        self.assertEqual(self._imports(), [])
+        self.session.clear_analysis()
+        self.assertFalse(self.session.is_loaded(self.reference))
+
+    def test_a_live_repair_is_one_undo(self):
+        cmds.group(empty=True, name="HSF_MINE")
+        self.assertTrue(self.session.analyze(self.reference, fuzzy_matching=False))
+        self.assertTrue(self.session.repair(dry_run=True))
+        self.assertFalse(cmds.objExists("HSF_LOST"))
+        self.assertTrue(self.session.repair(dry_run=False))
+        self.assertTrue(cmds.objExists("HSF_ROOT|HSF_LOST"))
+        self.assertTrue(cmds.objExists("_QUARANTINE|HSF_EXTRA"))
+        self.assertIsNone(self.session.diff_result)
+        self.assertTrue(self.session.load_reference(self.reference))  # the panel's
+        cmds.undo()
+        self.assertEqual(self._scene(), sorted([*self.BEFORE, "|HSF_MINE"]))
+        cmds.undo()
+        self.assertEqual(self._scene(), self.BEFORE)
+
+    def test_a_pull_that_brings_nothing_leaves_the_last_edit_to_undo(self):
+        """Bug: a dry pull imported the reference to match in it. That emptied
+        the undo queue, and an undo then put the import in the scene; so did a
+        pull with nothing to bring. Fixed: 2026-12-23"""
+        cmds.group(empty=True, name="HSF_MINE")
+        for targets, dry_run, answer in (
+            (["HSF_LOST"], True, True),
+            (["ZZ9"], True, False),
+            (["ZZ9"], False, False),
+        ):
+            report = self.session.pull(targets, self.reference, dry_run=dry_run)
+            self.assertIs(bool(report), answer)
+        cmds.undo()
+        self.assertEqual(self._scene(), self.BEFORE)
+
+    def test_a_pull_is_one_undo_step(self):
+        """One undo takes back what came in, and what it came from stays gone."""
+        self.assertTrue(self.session.analyze(self.reference, fuzzy_matching=False))
+        self.assertTrue(self.session.pull(["HSF_LOST"], self.reference, dry_run=False))
+        self.assertIsNone(self.session.diff_result)
+        self.assertTrue(cmds.objExists("|HSF_ROOT|HSF_LOST"))
+        self.assertEqual(self._imports(), [])
+        self.assertTrue(self.session.load_reference(self.reference))  # the panel's
+        cmds.undo()
+        self.assertEqual(self._scene(), self.BEFORE)
+        self.assertEqual(self._imports(), [])
+        self.assertTrue(self.session.analyze(self.reference, fuzzy_matching=False))
+        self.assertEqual(self.session.diff_result["missing"], ["HSF_ROOT|HSF_LOST"])
+
+    def test_a_pull_of_a_leaf_name_the_scene_has_elsewhere(self):
+        """Bug: the pull was checked by its leaf name, which Maya refuses when
+        two nodes have it: what had come in was reported as a failure, its
+        import left in the scene. Fixed: 2026-12-23"""
+        self._build("HSF_OTHER", "HSF_LOST")
+        for pull_children in (False, True):
+            with self.subTest(pull_children=pull_children):
+                self.assertTrue(
+                    self.session.analyze(self.reference, fuzzy_matching=False)
+                )
+                self.assertTrue(
+                    self.session.pull(
+                        ["|HSF_ROOT|HSF_LOST"],
+                        self.reference,
+                        dry_run=False,
+                        pull_children=pull_children,
+                    )
+                )
+                self.assertIsNone(self.session.diff_result)
+                self.assertEqual(self._imports(), [])
+                self.assertEqual(len(cmds.ls("HSF_LOST")), 2)
+                cmds.delete("|HSF_ROOT|HSF_LOST")
+
+    def test_a_persons_namespace_is_the_scenes_own(self):
+        """Bug: one with the import prefix inside its name was left out of the
+        tree. Fixed: 2026-12-23"""
+        names = ("my_temp_import_rig", "temp_import_left")
+        for namespace in names:
+            cmds.namespace(add=namespace)
+            cmds.group(empty=True, name=f"{namespace}:HSF_NODE_{namespace[:2]}")
+        mine = [f"|{namespace}:HSF_NODE_{namespace[:2]}" for namespace in names]
+        self.assertEqual(self._scene(), sorted([*self.BEFORE, *mine]))
+        self.assertTrue(self.session.analyze(self.reference, fuzzy_matching=False))
+        self.assertEqual(
+            sorted(self.session.diff_result["extra"]),
+            ["HSF_NODE_my", "HSF_NODE_te", "HSF_ROOT|HSF_EXTRA"],
+        )
+        self.assertTrue(self.session.pull(["HSF_LOST"], self.reference, dry_run=False))
+        self.assertTrue(set(mine) <= set(self._scene()))
+
+    def test_a_file_changed_after_the_diff_is_read_again_and_said_so(self):
+        """What a pull takes is matched in the file as it is then.
+        Added: 2026-12-24"""
+        from unittest import mock
+
+        self.assertTrue(self.session.analyze(self.reference, fuzzy_matching=False))
+        with open(self.reference) as file:
+            text = file.read()
+        with open(self.reference, "w") as file:
+            file.write(text.replace("HSF_LOST", "HSF_LATER"))
+        os.utime(self.reference, (1, 1))
+        with mock.patch.object(HierarchySyncSession.logger, "notice") as notice:
+            report = self.session.pull(
+                ["HSF_ROOT|HSF_LOST", "HSF_ROOT|HSF_LATER"], self.reference, dry_run=False
+            )
+        self.assertIn("changed on disk", str(notice.call_args_list))
+        self.assertEqual(report.pulled, ["HSF_ROOT|HSF_LATER"])
+        self.assertEqual(report.left, {"HSF_ROOT|HSF_LOST": "not in the reference"})
+
+    def test_a_pulled_camera_stays_and_no_error_is_told(self):
+        """The pull's copy goes with its cameras, less the one that came out
+        of it. Added: 2026-12-23"""
+        from unittest import mock
+
+        cmds.parent(cmds.rename(cmds.camera()[0], "HSF_CAM"), "HSF_ROOT")
+        cmds.file(rename=self.reference)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        cmds.delete("HSF_CAM")
+        with mock.patch.object(NamespaceSandbox.logger, "error") as error:
+            self.assertTrue(
+                self.session.pull(["HSF_CAM"], self.reference, dry_run=False)
+            )
+        error.assert_not_called()
+        self.assertTrue(cmds.listRelatives("|HSF_ROOT|HSF_CAM", type="camera"))
+
+    def test_a_reference_that_does_not_load_leaves_nothing_behind(self):
+        """Bug: Maya brings in what it read before an error, and it stayed; so
+        did the namespace of a file with no transform. Fixed: 2026-12-23"""
+        bare = os.path.join(os.path.dirname(self.reference), "bare.ma")
+        with open(bare, "w") as fh:
+            fh.write('//Maya ASCII 2025 scene\ncreateNode lambert -n "HSF_MAT";\n')
+        with open(self.reference) as file:
+            text = file.read()
+        at = text.index(";", text.index('-n "HSF_LOST"')) + 1
+        broken = os.path.join(os.path.dirname(self.reference), "broken.ma")
+        with open(broken, "w") as file:
+            file.write(f'{text[:at]}\n\tsetAttr ".noSuchAttr" 5;{text[at:]}')
+        cut = os.path.join(os.path.dirname(self.reference), "cut.ma")
+        with open(cut, "w") as file:
+            file.write(text[: text.index("HSF_LOST")])
+        for path in (broken, bare, cut):
+            with self.subTest(path=os.path.basename(path)):
+                # Its text can be read though Maya stumbles over a value.
+                read = self.session.load_reference(path)
+                self.assertEqual(bool(read), path == broken)
+                self.assertFalse(
+                    self.session.pull(["HSF_LOST"], path, dry_run=False)
+                )
+                self.assertEqual(self._imports(), [])
+                self.assertEqual(self._scene(), self.BEFORE)
+                self.assertFalse(cmds.ls("*:HSF_MAT"))
+        # What Maya stumbles over in one object is no matter to another's pull.
+        self.assertTrue(self.session.pull(["HSF_KEPT"], broken, dry_run=False))
+
+    def test_a_pull_takes_the_paths_the_tree_gives(self):
+        self.assertTrue(self.session.analyze(self.reference, fuzzy_matching=False))
+        targets = [
+            self.session.node_path(node)
+            for node in self.session.load_reference(self.reference)
+            if self.session.node_name(node) == "HSF_LOST"
+        ]
+        # Bug: a dry pull imported nothing, so it always failed. Fixed: 2026-12-23
+        self.assertTrue(self.session.pull(targets, self.reference, dry_run=True))
+        self.assertIsNotNone(self.session.diff_result)
+        self.assertFalse(cmds.objExists("HSF_LOST"))
+        self.assertTrue(self.session.pull(targets, self.reference, dry_run=False))
+        self.assertTrue(cmds.objExists("|HSF_ROOT|HSF_LOST"))
+
+
+class TestPullOfANameSeveralNodesHave(MayaTkTestCase):
+    """Bug: a pull took its targets by leaf name, so the box of one group
+    brought every other group's along, and a merge replaced another's.
+    Fixed: 2026-12-23
+    """
+
+    #: The reference's boxes, told apart by where they stand.
+    BOXES = {
+        "|DUP_A|DUP_BOX": 1.0,
+        "|DUP_B|DUP_BOX": 2.0,
+        "|DUP_G|DUP_X|DUP_BOX": 3.0,
+    }
+
+    def setUp(self):
+        super().setUp()
+        import tempfile
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name.replace("\\", "/")
+        self.reference = f"{self.folder}/master.ma"
+        self._build(self.BOXES)
+        cmds.file(rename=self.reference)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        cmds.file(new=True, force=True)
+        self.session = HierarchySyncSession()
+
+    @staticmethod
+    def _build(boxes):
+        for path, x in boxes.items():
+            parent = HierarchySync._ensure_parent_chain(path.strip("|"), tag_stubs=False)
+            box = cmds.createNode("transform", name="DUP_BOX", parent=parent)
+            cmds.setAttr(f"{box}.translateX", x)
+
+    @staticmethod
+    def _boxes():
+        """The scene's own boxes: ``{path: where it stands}``."""
+        return {
+            box: cmds.getAttr(f"{box}.translateX")
+            for box in cmds.ls("DUP_BOX*", long=True, type="transform")
+        }
+
+    def _pull(self, targets, **options):
+        return self.session.pull(targets, self.reference, dry_run=False, **options)
+
+    def _clear(self):
+        """The scene emptied."""
+        roots = cmds.ls("|DUP_*", long=True, type="transform")
+        if roots:
+            cmds.delete(roots)
+
+    def test_a_full_path_brings_that_node_alone(self):
+        place = "|DUP_A|DUP_BOX"
+        for target in (place, place[1:], "|ns:DUP_A|ns:DUP_BOX"):
+            for mode in ("Add to Scene", "Merge Hierarchies"):
+                for pull_children in (False, True):
+                    with self.subTest(target=target, mode=mode, children=pull_children):
+                        self._clear()
+                        self.assertTrue(
+                            self._pull(
+                                [target], pull_mode=mode, pull_children=pull_children
+                            )
+                        )
+                        self.assertEqual(self._boxes(), {place: 1.0})
+
+    def test_the_tree_names_each_node_by_its_full_path(self):
+        """An FBX's nodes were named by the shortest path Maya tells them by."""
+        import maya.mel as mel
+
+        cmds.loadPlugin("fbxmaya", quiet=True)
+        self._build(self.BOXES)
+        fbx = f"{self.folder}/master.fbx"
+        mel.eval("FBXResetExport")
+        mel.eval(f'FBXExport -f "{fbx}"')
+        self._clear()
+        for reference in (self.reference, fbx):
+            nodes = self.session.load_reference(reference)
+            targets = [
+                self.session.node_path(node)
+                for node in nodes
+                if self.session.node_name(node) == "DUP_BOX"
+            ]
+            self.assertEqual(
+                sorted(map(self.session.clean_path, targets)), sorted(self.BOXES)
+            )
+            for target in targets:
+                with self.subTest(file=reference[-4:], target=target):
+                    self._clear()
+                    place = self.session.clean_path(target)
+                    self.assertTrue(
+                        self.session.pull([target], reference, dry_run=False)
+                    )
+                    self.assertEqual(self._boxes(), {place: self.BOXES[place]})
+
+    def test_a_bare_name_brings_every_node_of_it(self):
+        self.assertTrue(self._pull(["DUP_BOX"]))
+        self.assertEqual(self._boxes(), self.BOXES)
+
+    def test_a_path_the_reference_lacks_is_no_match_and_is_told(self):
+        """No node of that name elsewhere, nor one named like it, stands in."""
+        lost = "|DUP_C|DUP_BOX"
+        for target in (lost, "DUP_X|DUP_BOX", "|DUP_BOX", "|DUP_A|DUP_BOXX"):
+            for dry_run in (True, False):
+                with self.subTest(target=target, dry_run=dry_run):
+                    report = self.session.pull(
+                        [target], self.reference, fuzzy_matching=True, dry_run=dry_run
+                    )
+                    self.assertFalse(report)
+                    self.assertEqual(
+                        report.left, {target.lstrip("|"): "not in the reference"}
+                    )
+                    self.assertEqual(self._boxes(), {})
+        report = self._pull([lost, "|DUP_B|DUP_BOX"])
+        self.assertEqual(report.pulled, ["DUP_B|DUP_BOX"])
+        self.assertEqual(list(report.left), ["DUP_C|DUP_BOX"])
+        self.assertEqual(self._boxes(), {"|DUP_B|DUP_BOX": 2.0})
+
+    def test_a_node_and_its_child_both_come(self):
+        """Bug: the child was held by a path that its parent's pull staled, and
+        went with the import."""
+        for targets in (
+            ["|DUP_A", "|DUP_A|DUP_BOX"],
+            ["|DUP_A|DUP_BOX", "|DUP_A"],
+        ):
+            with self.subTest(targets=targets):
+                self._clear()
+                self.assertTrue(self._pull(targets, pull_children=False))
+                self.assertEqual(self._boxes(), {"|DUP_A|DUP_BOX": 1.0})
+                self.assertEqual(cmds.ls("DUP_A*", long=True), ["|DUP_A"])
+
+    def test_a_merge_replaces_the_node_at_the_targets_path(self):
+        a, b = "|DUP_A|DUP_BOX", "|DUP_B|DUP_BOX"
+        stray = "|DUP_OLD|DUP_BOX"
+        for before, targets, after in (
+            ({b: 20.0}, [a], {a: 1.0, b: 20.0}),
+            ({a: 10.0, b: 20.0}, [a], {a: 1.0, b: 20.0}),
+            ({}, [a, b], {a: 1.0, b: 2.0}),
+            # One the reference has no place for is the same node, moved.
+            ({stray: 30.0}, [a], {a: 1.0}),
+            ({stray: 30.0, a: 10.0}, [a], {stray: 30.0, a: 1.0}),
+        ):
+            for pull_children in (False, True):
+                with self.subTest(before=before, targets=targets, children=pull_children):
+                    self._clear()
+                    self._build(before)
+                    self.assertTrue(
+                        self._pull(
+                            targets,
+                            pull_mode="Merge Hierarchies",
+                            pull_children=pull_children,
+                        )
+                    )
+                    self.assertEqual(self._boxes(), after)
+
+    def test_a_merged_subtree_keeps_its_names(self):
+        """A name taken elsewhere in the scene is no conflict."""
+        self._build({"|DUP_B|DUP_BOX": 20.0})
+        self.assertTrue(
+            self._pull(["|DUP_A"], pull_mode="Merge Hierarchies", pull_children=True)
+        )
+        self.assertEqual(
+            self._boxes(), {"|DUP_A|DUP_BOX": 1.0, "|DUP_B|DUP_BOX": 20.0}
+        )
+
+
+class _AReferenceFile(MayaTkTestCase):
+    """A scene and a reference file that have one of each thing, by their prefix."""
+
+    def setUp(self):
+        super().setUp()
+        import tempfile
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name.replace("\\", "/")
+        self.reference = f"{self.folder}/master.ma"
+        for kind in ("shapeEditorManager", "poseInterpolatorManager"):
+            if not cmds.ls(type=kind):  # as a GUI Maya has them from the start
+                cmds.createNode(kind, name=kind)
+        self._build("SVR")
+        self._save("master.ma")
+        cmds.file(new=True, force=True)
+        self._build("SVP")
+        self.clean = self._save("clean.ma")
+        cmds.undoInfo(state=True, infinity=True)
+        cmds.flushUndo()
+        self.session = HierarchySyncSession()
+
+    @staticmethod
+    def _build(prefix):
+        """``<prefix>_ROOT``: a box textured on one face and plain on the others,
+        in a layer and a set; a skinned one; one with a blend shape."""
+        root = cmds.group(empty=True, name=f"{prefix}_ROOT")
+        box, skinned, shaped, target = (
+            cmds.parent(cmds.polyCube(name=f"{prefix}_{name}")[0], root)[0]
+            for name in ("BOX", "SKIN", "SHAPE", "TARGET")
+        )
+        shader = cmds.shadingNode("lambert", asShader=True, name=f"{prefix}_MAT")
+        texture = cmds.shadingNode("file", asTexture=True, name=f"{prefix}_FILE")
+        tiling = cmds.shadingNode("place2dTexture", asUtility=True, name=f"{prefix}_UV")
+        cmds.setAttr(f"{tiling}.repeatU", 4)
+        cmds.setAttr(f"{texture}.fileTextureName", f"{prefix}.png", type="string")
+        cmds.connectAttr(f"{tiling}.outUV", f"{texture}.uvCoord")
+        cmds.connectAttr(f"{texture}.outColor", f"{shader}.color")
+        group = cmds.sets(
+            renderable=True, noSurfaceShader=True, empty=True, name=f"{prefix}_SG"
+        )
+        cmds.connectAttr(f"{shader}.outColor", f"{group}.surfaceShader")
+        cmds.sets(f"{box}.f[0]", edit=True, forceElement=group)
+        cmds.setKeyframe(box, attribute="translateX", time=1, value=0)
+        cmds.setKeyframe(box, attribute="translateX", time=10, value=5)
+        cmds.createDisplayLayer(box, name=f"{prefix}_LAYER", noRecurse=True)
+        cmds.sets(box, name=f"{prefix}_SET")
+        joint = cmds.createNode("joint", name=f"{prefix}_JOINT", parent=root)
+        cmds.skinCluster(joint, skinned, name=f"{prefix}_SKINNING")
+        cmds.setAttr(f"{target}.vtx[0].pntx", 1)
+        cmds.blendShape(target, shaped, name=f"{prefix}_BLEND")
+        cmds.select(clear=True)
+
+    @staticmethod
+    def _an_asset():
+        """What :meth:`_build` makes, a box and its material in nested assets, the
+        outer one locked."""
+        _AReferenceFile._build("SVR")
+        inner = cmds.container(name="SVR_INNER", addNode=["SVR_BOX", "SVR_BOXShape"])
+        cmds.container(inner, edit=True, publishName="slide")
+        cmds.container(inner, edit=True, bindAttr=["SVR_BOX.translateY", "slide"])
+        outer = cmds.container(
+            name="SVR_OUTER", addNode=[inner, "SVR_MAT", "SVR_SG", "SVR_FILE"]
+        )
+        cmds.lockNode(outer, lock=True)
+
+    @staticmethod
+    def _a_motion_path():
+        _AReferenceFile._build("SVR")
+        curve = cmds.curve(degree=1, point=[(0, 0, 0), (9, 0, 0)], name="SVR_CURVE")
+        curve = cmds.parent(curve, "SVR_ROOT")[0]
+        cmds.pathAnimation("SVR_SHAPE", curve, startTimeU=1, endTimeU=10)
+
+    @staticmethod
+    def _a_mash_network():
+        _AReferenceFile._build("SVR")
+        cmds.loadPlugin("MASH", quiet=True)
+        import MASH.api
+
+        cmds.select("SVR_TARGET")
+        MASH.api.Network().createNetwork(name="SVR_MASH")
+
+    def _save(self, name):
+        path = f"{self.folder}/{name}"
+        cmds.file(rename=path)
+        kind = "mayaBinary" if name.endswith(".mb") else "mayaAscii"
+        cmds.file(save=True, type=kind, force=True)
+        return path
+
+    def _reopen(self, path):
+        """Open *path* fresh; what Maya warned of or could not read in it, and
+        not in :attr:`clean` too (a GUI Maya warns of something in any file)."""
+        usual = self._open(self.clean)
+        return [message for message in self._open(path) if message not in usual]
+
+    @classmethod
+    def _open(cls, path):
+        """Open *path* fresh; what Maya :meth:`_told` of it."""
+        cmds.file(new=True, force=True)
+        return cls._told(lambda: cmds.file(path, open=True, force=True))
+
+    @staticmethod
+    def _told(do):
+        """*do* something; all that Maya warned of or could not read, less the file and
+        the line it was at."""
+        import re
+
+        import maya.OpenMaya as om
+
+        told = []
+
+        def listen(message, kind, _data):
+            if kind in (om.MCommandMessage.kWarning, om.MCommandMessage.kError):
+                told.append(re.sub(r"^(file: .+ )?line \d+: ", "", message.strip()))
+
+        ear = om.MCommandMessage.addCommandOutputCallback(listen, None)
+        try:
+            do()
+        finally:
+            om.MMessage.removeCallback(ear)
+        return told
+
+    @staticmethod
+    def _scene():
+        """All a scene holds: its nodes, its namespaces, who is in what."""
+        layers = cmds.ls(type="displayLayer")
+        return {
+            "nodes": sorted(cmds.ls()),
+            "namespaces": cmds.namespaceInfo(listOnlyNamespaces=True, recurse=True),
+            "sets": {
+                s: sorted(cmds.sets(s, query=True) or []) for s in cmds.ls(sets=True)
+            },
+            "layers": {
+                layer: cmds.editDisplayLayerMembers(layer, query=True)
+                for layer in layers
+            },
+        }
+
+    @staticmethod
+    def _look(box):
+        """The texture on *box*'s first face, its tiling, and the keys on it."""
+        shape = cmds.listRelatives(box, shapes=True, fullPath=True)[0]
+        groups = set(cmds.listConnections(shape, type="shadingEngine") or [])
+        textures = cmds.ls(
+            cmds.listHistory([f"{g}.surfaceShader" for g in groups]) or [], type="file"
+        )
+        return (
+            [cmds.getAttr(f"{t}.fileTextureName") for t in textures],
+            [
+                cmds.getAttr(f"{tiling}.repeatU")
+                for tiling in cmds.ls(cmds.listHistory(textures), type="place2dTexture")
+            ],
+            cmds.keyframe(box, attribute="translateX", query=True, valueChange=True),
+        )
+
+    @staticmethod
+    def _place(node):
+        """Where *node* stands in the world, at the first frame and the last."""
+        places = []
+        with CoreUtils.undo_disabled():
+            for frame in (1, 10):
+                cmds.currentTime(frame)
+                matrix = cmds.getAttr(f"{node}.worldMatrix[0]")
+                places.append([round(value, 4) + 0.0 for value in matrix])
+        return places
+
+    @staticmethod
+    def _links(node):
+        """What drives *node*, and what it drives."""
+        return cmds.listConnections(node, plugs=True, connections=True) or []
+
+    def _reference_of(self, make, name="master.ma"):
+        """Have the reference file hold what *make* builds in an empty scene; the
+        scene is *clean* again after it."""
+        cmds.file(new=True, force=True)
+        make()
+        path = self._save(name)
+        cmds.file(self.clean, open=True, force=True)
+        cmds.flushUndo()
+        return path
+
+    def _imports(self):
+        """What there is of an import: its namespaces and its nodes."""
+        spaces = cmds.namespaceInfo(listOnlyNamespaces=True, recurse=True) or []
+        return [s for s in spaces if "temp_import" in s] + cmds.ls(
+            "*temp_import*", "temp_import*:*"
+        )
+
+    @staticmethod
+    def _state():
+        """All of a scene that a person sees or saves, but for its undo history."""
+        ranges = ("minTime", "maxTime", "animationStartTime", "animationEndTime")
+        return {
+            **_AReferenceFile._scene(),
+            "links": sorted(
+                cmds.listConnections(cmds.ls(), plugs=True, destination=False) or []
+            ),
+            "selection": cmds.ls(selection=True, long=True),
+            "modified": cmds.file(query=True, modified=True),
+            "time": cmds.currentTime(query=True),
+            "ranges": [cmds.playbackOptions(query=True, **{r: True}) for r in ranges],
+            "units": [
+                cmds.currentUnit(query=True, **{kind: True})
+                for kind in ("linear", "angle", "time")
+            ],
+            "up": cmds.upAxis(query=True, axis=True),
+            "color": cmds.colorManagementPrefs(query=True, cmEnabled=True),
+            "info": cmds.fileInfo(query=True),
+        }
+
+    @contextlib.contextmanager
+    def _notices(self):
+        """What the log announces in the block, each with what was imported by then."""
+        from unittest import mock
+
+        said = []
+
+        def notice(text, *_args, **_kwargs):
+            said.append((str(text), self._imports()))
+
+        with mock.patch.object(SceneText.logger, "notice", notice):
+            with mock.patch.object(ObjectSwapper.logger, "notice", notice):
+                yield said
+
+
+class TestADiffLeavesTheSceneAsItIs(_AReferenceFile):
+    """What reading a reference does to the scene and to its undo history: nothing. A dry
+    merge, which must see what it would bring, clears that history and says so first.
+    Added: 2026-12-24
+    """
+
+    def _of_other_settings(self):
+        """A file whose every setting is another than the scene's."""
+        cmds.currentUnit(linear="m", angle="rad", time="ntsc")
+        cmds.upAxis(axis="z")
+        cmds.colorManagementPrefs(edit=True, cmEnabled=False)
+        cmds.playbackOptions(
+            animationStartTime=3, minTime=5, maxTime=77, animationEndTime=99
+        )
+        self._build("SVR")
+
+    def setUp(self):
+        super().setUp()
+        # Units, axis and color management are the session's, not the scene's.
+        self.addCleanup(cmds.currentUnit, linear="cm", angle="deg", time="film")
+        self.addCleanup(cmds.upAxis, axis=cmds.upAxis(query=True, axis=True))
+        self.addCleanup(cmds.colorManagementPrefs, edit=True, cmEnabled=True)
+
+    def _edited(self):
+        """An edit of the person's that an undo takes back, and what they selected."""
+        cmds.file(modified=False)
+        cmds.setAttr("SVP_ROOT.translateX", 5)
+        cmds.select("SVP_BOX.f[1]", "SVP_JOINT")
+        cmds.currentTime(7)
+        return self._state()
+
+    def _untouched(self, path, box="SVR_ROOT|SVR_BOX"):
+        """A diff, a dry repair and dry pulls of *path*: the scene is as it was, and the
+        person's last edits are there to undo. What the log announced."""
+        before = self._edited()
+        with self._notices() as said:
+            self.assertTrue(self.session.analyze(path, fuzzy_matching=False), path)
+            self.assertIn(box, self.session.diff_result["missing"])
+            self.assertTrue(self.session.repair(dry_run=True))
+            for children in (False, True):
+                answer = self.session.pull(
+                    ["SVR_ROOT"], path, dry_run=True, pull_children=children
+                )
+                self.assertEqual((answer.pulled, answer.left), (["SVR_ROOT"], {}))
+            self.session.clear_analysis()
+        self.assertEqual(self._state(), before)
+        while cmds.getAttr("SVP_ROOT.translateX"):  # the time and the selection first
+            self.assertFalse(cmds.undoInfo(query=True, undoQueueEmpty=True))
+            cmds.undo()
+        return [text for text, _imports in said]
+
+    def test_an_ascii_file_is_only_read(self):
+        self._reference_of(self._of_other_settings)
+        self.assertEqual(self._untouched(self.reference), [])
+
+    def _visited(self, path, look):
+        """*look* imports *path* and lets go of it: the log said so before it, and
+        the scene is the same but for its undo history."""
+        before = self._edited()
+        with self._notices() as said:
+            answer = look(path)
+        self.assertEqual(len(said), 1)
+        self.assertIn("clears the undo history", said[0][0])
+        self.assertEqual(said[0][1], [])  # before it began
+        self.assertEqual(self._state(), before)
+        self.assertEqual(self._imports(), [])
+        self.assertTrue(cmds.undoInfo(query=True, undoQueueEmpty=True))
+        return answer
+
+    def test_a_file_that_only_maya_reads(self):
+        """A Maya of the tool's own reads it, once for as long as it stays as it is; a pull
+        from it ends as one from a ``.ma``."""
+        import maya.mel as mel
+
+        cmds.loadPlugin("fbxmaya", quiet=True)
+
+        def fbx():
+            self._of_other_settings()
+            mel.eval("FBXResetExport")
+            mel.eval(f'FBXExport -f "{self.folder}/master.fbx"')
+
+        def with_a_reference():
+            self._of_other_settings()
+            cmds.file(f"{self.folder}/part.ma", reference=True, namespace="PART")
+            cmds.setAttr("PART:SVQ_ROOT|PART:SVQ_BOX.translateY", 7)
+
+        self._reference_of(lambda: self._build("SVQ"), "part.ma")
+        self._reference_of(fbx, "master.mb")
+        self._reference_of(with_a_reference, "outer.ma")
+
+        for name in ("master.mb", "master.fbx", "outer.ma"):
+            with self.subTest(name=name):
+                path = f"{self.folder}/{name}"
+                (said,) = self._untouched(path)
+                self.assertIn(f"Reading {name} in a Maya with no window", said)
+                self.assertEqual(self._untouched(path), [])
+                box = "SVR_ROOT|SVR_BOX"
+                self.assertTrue(self.session.pull([box], path, dry_run=False))
+                texture, tiling, keys = self._look(f"|{box}")
+                self.assertEqual([os.path.basename(t) for t in texture], ["SVR.png"])
+                self.assertEqual((tiling, len(keys)), ([4.0], 2))
+                cmds.delete("SVR_ROOT")
+        box = "SVQ_ROOT|SVQ_BOX"
+        self.assertTrue(self.session.pull([box], path, dry_run=False))
+        self.assertEqual(self._look(f"|{box}"), (["SVQ.png"], [4.0], [0.0, 5.0]))
+        self.assertEqual(cmds.getAttr(f"|{box}.translateY"), 700)  # 7 of that file's meters
+        self.assertEqual(self._imports(), [])
+
+    def test_the_files_own_views_and_default_nodes(self):
+        """Bug: the keys on the file's ``persp`` moved the person's."""
+
+        def make():
+            self._build("SVR")
+            for plug in (
+                "persp.translateX",
+                "perspShape.focalLength",
+                "defaultRenderGlobals.endFrame",
+            ):
+                cmds.setKeyframe(plug, time=1, value=77)
+                cmds.setKeyframe(plug, time=10, value=99)
+            cmds.expression(string="persp.translateY = frame;", name="SVR_RISES")
+            cmds.connectAttr("SVR_FILE.outColor", "lambert1.color")
+            cmds.connectAttr("SVR_FILE.outColor", "standardSurface1.baseColor")
+            cmds.imagePlane(camera="persp", name="SVR_PLATE")
+
+        def looks():
+            """The values of what each file has one of."""
+            return {
+                f"{node}.{channel}": cmds.getAttr(f"{node}.{channel}")
+                for node in (*cmds.ls(defaultNodes=True), "persp", "perspShape")
+                for channel in cmds.listAttr(node, scalar=True, keyable=True) or ()
+                if "." not in channel
+            }
+
+        self._reference_of(make)
+        cmds.setAttr("persp.translate", 28, 21, 28)
+        cmds.setAttr("lambert1.color", 0.1, 0.2, 0.3)
+        cmds.currentTime(7)
+        before = looks()
+        self._visited(self.reference, self._dry_merge)
+        self.assertEqual(looks(), before)
+
+    def _dry_merge(self, path):
+        answer = self.session.pull(
+            ["SVR_ROOT"], path, dry_run=True, pull_mode="Merge Hierarchies"
+        )
+        self.assertEqual((answer.pulled, answer.left), (["SVR_ROOT"], {}))
+
+    def test_a_dry_merge(self):
+        cmds.group(empty=True, name="SVR_ROOT")
+        self._visited(self.reference, self._dry_merge)
+
+    def test_a_dry_merge_that_fails_or_is_canceled(self):
+        from unittest import mock
+
+        for error in (RuntimeError("no luck"), KeyboardInterrupt()):
+            with self.subTest(error=error):
+                before = self._edited()
+                with mock.patch.object(ObjectSwapper, "_merge_plan", side_effect=error):
+                    if isinstance(error, KeyboardInterrupt):
+                        with self.assertRaises(KeyboardInterrupt):
+                            self._dry_merge(self.reference)
+                    else:
+                        answer = self.session.pull(
+                            ["SVR_ROOT"],
+                            self.reference,
+                            dry_run=True,
+                            pull_mode="Merge Hierarchies",
+                        )
+                        self.assertEqual(answer.left, {"SVR_ROOT": "no luck"})
+                self.assertEqual(self._state(), before)
+                self.assertEqual(self._imports(), [])
+
+    def test_an_import_that_cannot_be_removed_is_an_error(self):
+        """Bug: the log had it at the debug level only."""
+        from unittest import mock
+
+        with mock.patch.object(
+            NamespaceSandbox, "_delete_namespace", side_effect=RuntimeError("no luck")
+        ), mock.patch.object(NamespaceSandbox.logger, "error") as error:
+            self._dry_merge(self.reference)
+        self.assertIn("still in the scene", str(error.call_args_list))
+        self.assertTrue(self._imports())
+        NamespaceSandbox.cleanup_all_temp_namespaces_force()
+        self.assertEqual(self._imports(), [])
+
+    def test_the_files_scripts_do_not_run(self):
+        """Bug: an import ran what the file runs when it is opened. Nor does the Maya that
+        reads a file run them."""
         import time
 
-        tmp = tempfile.NamedTemporaryFile(
-            suffix=".ma", delete=False, dir=self._temp_dir()
+        ran = f"{self.folder}/ran.txt"
+
+        def make():
+            self._build("SVR")
+            script = f'print("ran", file=open("{ran}", "a"))'
+            for when in (1, 2):
+                cmds.scriptNode(
+                    scriptType=when, beforeScript=script, afterScript=script, sourceType="python", name="SVR_RUNS"
+                )
+
+        for name in ("master.ma", "scripts.mb"):
+            self._reference_of(make, name)
+        cmds.file(new=True, force=True)
+        time.sleep(0.1)
+        if os.path.exists(ran):  # as the files were made
+            os.remove(ran)
+        self.assertTrue(self.session.analyze(f"{self.folder}/scripts.mb"))
+        for path in (f"{self.folder}/scripts.mb", self.reference):
+            self.assertTrue(
+                self.session.pull(["SVR_ROOT|SVR_TARGET"], path, dry_run=False)
+            )
+        self.assertFalse(os.path.exists(ran))
+
+    def test_what_a_plugin_has_one_of(self):
+        """Bug: an import left Arnold's settings in the scene."""
+        try:
+            cmds.loadPlugin("mtoa", quiet=True)
+        except RuntimeError:
+            self.skipTest("Arnold is not installed")
+
+        def make():
+            self._build("SVR")
+            for kind in ("aiOptions", "aiAOVFilter", "aiAOVDriver"):
+                if not cmds.ls(type=kind):
+                    cmds.createNode(kind, name=f"defaultArnold{kind[2:]}", shared=True)
+
+        self._visited(self._reference_of(make), self._dry_merge)
+
+    @staticmethod
+    def _of_every_kind():
+        """Instances, namespaces, joints, lights, cameras, constraints, a space in
+        nothing but the scene's names, and a name in two groups."""
+        for space in ("a", "b", "a:c"):
+            cmds.namespace(add=space)
+        for space in ("a:", "b:", "a:c:"):
+            root = cmds.group(empty=True, name=f"{space}ROOT")
+            cmds.parent(cmds.polyCube(name=f"{space}BOX")[0], root)
+        cmds.group(empty=True, name="KID", parent="a:ROOT")
+        cmds.instance("a:ROOT", name="TWIN")
+        cmds.instance("TWIN", name="THIRD")
+        cmds.parent("THIRD", "b:ROOT")
+        cmds.select(clear=True)
+        cmds.joint(name="HIP")
+        cmds.joint(name="KNEE", position=(0, 2, 0))
+        cmds.joint(name="FOOT", position=(1, 4, 0))
+        cmds.ikHandle(startJoint="HIP", endEffector="FOOT", name="IK")
+        cmds.pointConstraint("b:ROOT", "a:c:ROOT")
+        cmds.directionalLight(name="SUN")
+        cmds.spotLight(name="SPOT")
+        camera = cmds.camera(name="CAM")[0]
+        cmds.imagePlane(camera=camera, name="PLATE")
+        cmds.spaceLocator(name="LOC")
+        cmds.circle(name="CURVE")
+        cmds.parent(
+            cmds.listRelatives(cmds.circle(name="TWO")[0], shapes=True),
+            "CURVE",
+            shape=True,
+            relative=True,
         )
-        tmp.write(b"//Maya ASCII 2025 scene\n")
-        tmp.close()
-        tmp_path = tmp.name
-        self.addCleanup(os.unlink, tmp_path)
-        original_mtime = os.path.getmtime(tmp_path)
-        node = cmds.group(empty=True, name="cached_node")
-        self.session._cached_reference_import = {
-            "path": str(Path(tmp_path).resolve()),
-            "mtime": original_mtime,
-            "sandbox": None,
-            "transforms": [node],
+        cmds.lattice(cmds.polySphere(name="BENT")[0], name="FFD")
+        cmds.createNode("transform", name="persp1")
+        cmds.group(empty=True, name="BARE")
+
+    def test_a_binary_file_has_the_tree_of_an_ascii_one(self):
+        ascii_file = self._reference_of(self._of_every_kind)
+        binary = self._reference_of(self._of_every_kind, "same.mb")
+
+        def tree(path):
+            nodes = HierarchySyncSession().load_reference(path)
+            return sorted(
+                (str(n), n.type, sorted(n.shapes), n.icon_type) for n in nodes
+            )
+
+        with self._notices() as said:
+            read = tree(ascii_file)
+            self.assertEqual(said, [])
+            self.assertEqual(read, tree(binary))
+            self.assertEqual(len(said), 1)
+        paths = [path for path, *_rest in read]
+        self.assertIn("|b:ROOT|THIRD|a:BOX", paths)
+        self.assertIn("|HIP|KNEE|FOOT", paths)
+        self.assertNotIn("|persp", paths)
+        self.assertFalse([path for path in paths if "PLATE" in path])
+
+    def test_a_scene_has_all_of_its_own_file(self):
+        path = self._reference_of(self._of_every_kind)
+        cmds.file(path, open=True, force=True)
+        self.assertTrue(self.session.analyze(path, fuzzy_matching=False))
+        found = {k: v for k, v in self.session.diff_result.items() if v}
+        self.assertFalse(
+            {"missing", "extra", "renamed", "reparented"} & set(found), found
+        )
+
+    def test_the_panels_tree_is_drawn_from_the_file(self):
+        """Its rows, their icons' types too, name nothing of the scene."""
+        nodes = self.session.load_reference(self.reference)
+        items, roots = self.session.hierarchy_structure(nodes)
+        self.assertEqual(roots, ["|SVR_ROOT"])
+        box = items["|SVR_ROOT|SVR_BOX"]
+        self.assertEqual(
+            (box["display_name"], box["type"], box["parent"]),
+            ("SVR_BOX", "transform", "|SVR_ROOT"),
+        )
+        self.assertEqual(box["object"].icon_type, "mesh")
+        self.assertEqual(items["|SVR_ROOT|SVR_JOINT"]["object"].icon_type, "joint")
+        self.assertFalse(any(map(self.session.node_alive, nodes)))
+        self.assertEqual(self.session.select_nodes(nodes), 0)
+
+
+#: An object on a motion path, with the markers Maya puts on the curve. Shortened, or
+#: made by commands, it is one that Maya survives.
+_ON_A_PATH = """\
+//Maya ASCII 2025 scene
+requires maya "2025";
+currentUnit -l centimeter -a degree -t film;
+createNode transform -n "nurbsCircle1";
+	setAttr ".s" -type "double3" 6.344287818126225 6.344287818126225 6.344287818126225 ;
+createNode nurbsCurve -n "nurbsCircleShape1" -p "nurbsCircle1";
+	setAttr -k off ".v";
+	setAttr ".tw" yes;
+	setAttr -s 11 ".cp[0:10]" -type "double3" -0.89858266450888458 0 0.74141611482292047
+		0.26991646576502637 0 -0.12641657257349315 -0.030749977112471183 0 -0.28358312225945759
+		0.47491631318150163 0 0.044416633606903004 -0.17083320618039621 0 0.3040831070011053
+		0.078583274842982387 0 0.058083290101335061 0.40316636658573568 0 -0.1947498550456519 0 0
+		0 0 0 0 0 0 0 0 0 0;
+createNode transform -n "positionMarker1" -p "nurbsCircleShape1";
+createNode positionMarker -n "positionMarkerShape1" -p "positionMarker1";
+	setAttr -k off ".v";
+	setAttr ".uwo" yes;
+	setAttr ".t" 1;
+createNode transform -n "positionMarker2" -p "nurbsCircleShape1";
+createNode positionMarker -n "positionMarkerShape2" -p "positionMarker2";
+	setAttr -k off ".v";
+	setAttr ".uwo" yes;
+	setAttr ".lp" -type "double3" 1 0 0 ;
+	setAttr ".t" 150;
+createNode transform -n "fluidEmitter1";
+	setAttr ".r" -type "double3" -89.999999999999986 0 0 ;
+createNode addDoubleLinear -n "addDoubleLinear1";
+	setAttr ".ihi" 2;
+createNode motionPath -n "motionPath1";
+	setAttr -l on ".ft";
+	setAttr -l on ".ut";
+	setAttr -l on ".st";
+	setAttr -s 2 ".pmt";
+	setAttr -s 2 ".pmt";
+	setAttr ".fm" yes;
+createNode animCurveTL -n "motionPath1_uValue";
+	setAttr ".tan" 2;
+	setAttr -s 2 ".ktv[0:1]" 1 0 150 1;
+	setAttr -s 2 ".kwl[0:1]" yes yes;
+createNode makeNurbCircle -n "makeNurbCircle1";
+	setAttr ".nr" -type "double3" 0 1 0 ;
+createNode addDoubleLinear -n "addDoubleLinear2";
+	setAttr ".ihi" 2;
+createNode addDoubleLinear -n "addDoubleLinear3";
+	setAttr ".ihi" 2;
+connectAttr "makeNurbCircle1.oc" "nurbsCircleShape1.cr";
+connectAttr "addDoubleLinear1.o" "fluidEmitter1.tx";
+connectAttr "addDoubleLinear2.o" "fluidEmitter1.ty";
+connectAttr "addDoubleLinear3.o" "fluidEmitter1.tz";
+connectAttr "motionPath1.msg" "fluidEmitter1.sml";
+connectAttr "fluidEmitter1.tmrx" "addDoubleLinear1.i1";
+connectAttr "motionPath1.xc" "addDoubleLinear1.i2";
+connectAttr "motionPath1_uValue.o" "motionPath1.u";
+connectAttr "nurbsCircleShape1.ws" "motionPath1.gp";
+connectAttr "positionMarkerShape1.t" "motionPath1.pmt[0]";
+connectAttr "positionMarkerShape2.t" "motionPath1.pmt[1]";
+connectAttr "fluidEmitter1.tmry" "addDoubleLinear2.i1";
+connectAttr "motionPath1.yc" "addDoubleLinear2.i2";
+connectAttr "fluidEmitter1.tmrz" "addDoubleLinear3.i1";
+connectAttr "motionPath1.zc" "addDoubleLinear3.i2";
+"""
+
+
+class TestWhatAPullBringsAndLeaves(_AReferenceFile):
+    """What comes of a pulled object's making, and that no save, export, undo or
+    cancel ever meets the rest of the file it came from. Added: 2026-12-24
+    """
+
+    BOX = "SVR_ROOT|SVR_BOX"
+
+    def _pull(self, *targets, **options):
+        answer = self.session.pull(
+            list(targets), self.reference, dry_run=False, **options
+        )
+        self.assertEqual(self._imports(), [])
+        return answer
+
+    def _saved(self, look, name="saved.ma"):
+        """*look* is the same in the file saved now, which opens without a warning."""
+        there = look()
+        self.assertEqual(self._reopen(self._save(name)), [])
+        self.assertEqual(self._imports(), [])
+        self.assertEqual(look(), there)
+        return there
+
+    # ------------------------------------------------------- what an object is made with
+    def test_a_pulled_object_is_saved_as_the_reference_has_it(self):
+        for pull_children in (False, True):
+            for pull_mode in ("Add to Scene", "Merge Hierarchies"):
+                with self.subTest(children=pull_children, mode=pull_mode):
+                    self.assertTrue(
+                        self._pull(
+                            self.BOX, pull_children=pull_children, pull_mode=pull_mode
+                        )
+                    )
+                    look = self._saved(lambda: self._look(f"|{self.BOX}"))
+                    self.assertEqual(look, (["SVR.png"], [4.0], [0.0, 5.0]))
+                    # What it was sorted by in its file stays there.
+                    self.assertFalse(cmds.ls("SVR_LAYER", "SVR_SET", "SVR_SKIN*"))
+                    cmds.delete("SVR_ROOT")
+
+    def test_what_is_in_an_asset(self):
+        """Bug: it went with the asset, and was said to be pulled."""
+        self._reference_of(self._an_asset)
+        for target, children in ((self.BOX, False), ("SVR_ROOT", True)):
+            for merge in ("Add to Scene", "Merge Hierarchies"):
+                with self.subTest(target=target, mode=merge):
+                    answer = self._pull(target, pull_children=children, pull_mode=merge)
+                    self.assertEqual((answer.pulled, answer.left), ([target], {}))
+                    look = self._saved(lambda: self._look(f"|{self.BOX}"))
+                    self.assertEqual(look, (["SVR.png"], [4.0], [0.0, 5.0]))
+                    self.assertFalse(cmds.ls("SVR_INNER*", "SVR_OUTER*"))
+                    cmds.delete("SVR_ROOT")
+
+    def test_a_part_that_went_with_the_import_is_named(self):
+        """Whichever part of a pulled object it is."""
+        from unittest import mock
+
+        real = NamespaceSandbox.cleanup_all_namespaces
+
+        def takes_the_box(sandbox, *args, **kwargs):
+            cmds.delete("SVR_BOX")
+            return real(sandbox, *args, **kwargs)
+
+        with mock.patch.object(
+            NamespaceSandbox, "cleanup_all_namespaces", takes_the_box
+        ):
+            answer = self._pull("SVR_ROOT", pull_children=True)
+        self.assertEqual(answer.pulled, ["SVR_ROOT"])
+        self.assertEqual(answer.left, {self.BOX: "not in the scene after the pull"})
+
+    def test_an_object_on_a_motion_path_and_one_of_a_mash_network(self):
+        """Bug: Maya crashed as the import went."""
+        self._reference_of(self._a_motion_path)
+        self.assertTrue(self._pull("SVR_ROOT|SVR_SHAPE", "SVR_ROOT|SVR_CURVE"))
+        ends = self._saved(lambda: [place[12] for place in self._place("SVR_SHAPE")])
+        self.assertAlmostEqual(ends[1] - ends[0], 9)
+        cmds.delete("SVR_ROOT")
+        self._reference_of(self._a_mash_network)
+        self.assertTrue(self._pull("SVR_ROOT|SVR_TARGET"))
+
+    def _pulled_and_undone(self, *targets, **options):
+        """Pull *targets*: undone it leaves nothing, redone it is all there, and Maya
+        goes on after it."""
+        states = [None]
+        for step in (
+            lambda: self.assertTrue(self._pull(*targets, **options)),
+            lambda: cmds.setAttr("SVP_ROOT.translateX", 7),
+        ):
+            states.append(self._own())
+            step()
+        self._undone_and_redone([*states, self._own()])
+        cmds.file(new=True, force=True)
+
+    def test_an_object_pulled_off_its_motion_path(self):
+        """Bug: Maya crashed at the next new scene, once the pull was undone. The
+        markers of the path that stays behind go too."""
+        with open(f"{self.folder}/master.ma", "w", encoding="utf-8") as file:
+            file.write(_ON_A_PATH)
+        self._pulled_and_undone("fluidEmitter1")
+        cmds.polySphere()
+        cmds.file(new=True, force=True)
+
+    def test_an_object_on_its_motion_path_undone(self):
+        self._reference_of(self._a_motion_path)
+        self._pulled_and_undone("SVR_ROOT", pull_children=True)
+
+    def test_a_mash_network_is_undone_and_not_redone(self):
+        """Bug: the import stayed in the scene, or came back with the redo: the nodes of
+        a network delete and rename one another. The redo does nothing, and says so; the
+        pull does beforehand."""
+        from unittest import mock
+
+        self._reference_of(self._a_mash_network)
+        cmds.setAttr("SVP_ROOT.translateX", 7)
+        before = self._own()
+        with mock.patch.object(ObjectSwapper.logger, "warning") as warned:
+            self.assertTrue(
+                self._pull("SVR_ROOT", "SVR_MASH_ReproMesh", pull_children=True)
+            )
+        self.assertIn("MASH", str(warned.mock_calls))
+        self.assertTrue(cmds.ls(type="MASH_Waiter"))
+        cmds.setAttr("SVR_ROOT.translateY", 3)
+        for _ in range(2):
+            while cmds.objExists("SVR_ROOT"):
+                cmds.undo()
+            self.assertEqual(self._own(), before)
+            while not cmds.undoInfo(query=True, redoQueueEmpty=True):
+                cmds.redo()
+                self.assertEqual(self._own(), before)
+            cmds.undo()
+        cmds.file(new=True, force=True)
+
+    def test_a_mash_solver_stays_and_is_named(self):
+        """Bug: the import stayed in the scene, in its own namespace: no command deletes
+        the solver of a network, and Maya says nothing."""
+
+        def make():
+            self._a_mash_network()
+            import MASH.api
+
+            MASH.api.Network("SVR_MASH").addNode("MASH_Dynamics")
+
+        self._reference_of(make)
+        self.assertTrue(self._pull("SVR_MASH_ReproMesh"))
+        self.assertEqual(self._imports(), [])
+        told = self._told(cmds.undo)
+        self.assertTrue([said for said in told if "SVR_MASH_BulletSolver" in said], told)
+        self.assertEqual(self._imports(), [])
+        left = [node for node in cmds.ls("SVR_*") if "BulletSolver" not in node]
+        self.assertEqual(left, [])
+
+    def test_what_is_done_after_a_pull_is_redone_too(self):
+        """Bug: it was gone after an undo and a redo, where the object, or one under it,
+        has a channel both locked and driven: the import went by a command, in the undo,
+        and Maya drops what else is to be redone when one runs."""
+
+        def make():
+            self._build("SVR")
+            for name in ("KEYED", "WIRED", "WHOLE", "FIRM"):
+                cmds.parent(cmds.polyCube(name=name)[0], "SVR_ROOT")
+            cmds.parent("KEYED", "SVR_BOX")
+            for plug, value in (("KEYED.translateX", 9), ("FIRM.translateX", 4)):
+                cmds.setKeyframe(plug, time=1, value=value)
+                cmds.setAttr(plug, lock=True)
+            cmds.connectAttr("SVR_BOX.translateY", "WIRED.translateY")
+            cmds.setAttr("WIRED.translateY", lock=True)
+            cmds.connectAttr("SVR_BOX.translate", "WHOLE.translate")
+            for plug in ("WHOLE.translate", "WHOLE.translateZ"):
+                cmds.setAttr(plug, lock=True)
+            cmds.connectAttr("SVR_BOX.rotateX", "WHOLE.rotateX")
+            cmds.setAttr("WHOLE.rotate", lock=True)
+            cmds.lockNode("FIRM", lock=True)
+
+        def locks():
+            nodes = ("SVR_BOX", "KEYED", "WIRED", "WHOLE", "FIRM")
+            plugs = [
+                f"{node}.{name}"
+                for node in nodes
+                for name in ("translate", "translateX", "translateY", "translateZ")
+                + ("rotate", "rotateX", "rotateY")
+            ]
+            return [plug for plug in plugs if cmds.getAttr(plug, lock=True)], [
+                node for node in nodes if cmds.lockNode(node, query=True, lock=True)[0]
+            ]
+
+        self._reference_of(make)
+        before = self._own()
+        self.assertTrue(self._pull("SVR_ROOT", pull_children=True))
+        locked = locks()
+        self.assertEqual(locked[1], ["FIRM"])
+        self.assertIn("WHOLE.rotateX", locked[0])
+        for value in (1, 2, 3):
+            cmds.setAttr("SVP_ROOT.translateX", value)
+        cmds.polySphere(name="LATER")
+        after = self._own()
+        for _ in range(2):
+            while not cmds.undoInfo(query=True, undoQueueEmpty=True):
+                cmds.undo()
+            self.assertEqual(self._own(), before)
+            while not cmds.undoInfo(query=True, redoQueueEmpty=True):
+                cmds.redo()
+            self.assertEqual(self._own(), after)
+            self.assertEqual(locks(), locked)
+        cmds.file(new=True, force=True)
+
+    def test_the_locks_on_what_drives_channels_of_ones_own(self):
+        """Bug: Maya crashed in a redo or the undo after it, or the channel came back
+        unlocked, unsaid: the locks were kept by plugs that a connection had answered,
+        stale once the undo has deleted their object."""
+        plugs = ("SVR_BOX.stretch", "SVR_BOX.bend[3]", "SVR_BOX.aims[0]", "SVR_BOX.pushX")
+
+        def make():
+            self._build("SVR")
+            cmds.addAttr("SVR_BOX", longName="stretch", attributeType="double")
+            cmds.addAttr("SVR_BOX", longName="bend", attributeType="double", multi=True)
+            cmds.addAttr("SVR_BOX", longName="aims", attributeType="message", multi=True)
+            cmds.addAttr("SVR_BOX", longName="push", attributeType="double3")
+            for axis in "XYZ":
+                cmds.addAttr(
+                    "SVR_BOX", longName=f"push{axis}", attributeType="double", parent="push"
+                )
+            for plug in plugs:
+                source = "message" if "aims" in plug else "translateX"
+                cmds.connectAttr(f"SVR_ROOT.{source}", plug)
+                cmds.setAttr(plug, lock=True)
+
+        self._reference_of(make)
+        for _ in range(3):  # the crash did not come each time
+            cmds.file(self.clean, open=True, force=True)
+            self.assertTrue(self._pull("SVR_ROOT", pull_children=True))
+            for _ in range(3):
+                cmds.undo()
+                self.assertFalse(cmds.objExists("SVR_BOX"))
+                cmds.redo()
+                locked = [plug for plug in plugs if cmds.getAttr(plug, lock=True)]
+                self.assertEqual(locked, list(plugs))
+        cmds.file(new=True, force=True)
+
+    def test_what_maya_forgets_is_there_after_the_redo(self):
+        """Bug: the object was lit by nothing then, and rendered black: Maya drops the
+        light links of what it deletes, and a mesh's say on its topology."""
+
+        def make():
+            self._build("SVR")
+            for name in ("SVR_KEY", "SVR_RIM"):
+                cmds.parent(cmds.listRelatives(cmds.directionalLight(name=name), parent=True)[0], "SVR_ROOT")
+            cmds.lightlink(b=True, light="SVR_RIM", object="SVR_BOX")
+            cmds.lightlink(b=True, light="SVR_KEY", object="SVR_SKIN", shadow=True)
+            cmds.setAttr("SVR_BOXShape.allowTopologyMod", False)
+
+        def look():
+            return [
+                sorted(cmds.lightlink(query=True, object=node, shadow=shadow) or [])
+                for node in ("SVR_BOX", "SVR_BOXShape", "SVR_SKIN", "SVR_SG", "SVP_SG")
+                for shadow in (False, True)
+            ] + [cmds.getAttr("SVR_BOXShape.allowTopologyMod")]
+
+        self._reference_of(make)
+        before = self._own()
+        self.assertTrue(self._pull("SVR_ROOT", pull_children=True))
+        there = look()
+        self.assertTrue(all(there[:6]), there)
+        self.assertNotIn("SVR_RIM", str(there[0]))
+        for _ in range(2):
+            while cmds.objExists("SVR_ROOT"):
+                cmds.undo()
+            self.assertEqual(self._own(), before)
+            cmds.redo()
+            self.assertEqual(look(), there)
+        self.assertEqual(self._saved(look), there)
+
+    def test_a_locked_object_comes_to_its_place(self):
+        """Bug: it did not, said so, and was left without a path when the group that it
+        hung under went with the import: a node nobody sees, saved with the scene."""
+
+        def make():
+            self._build("SVR")
+            cmds.parent(cmds.polyCube(name="BELOW")[0], "SVR_BOX")
+            cmds.setAttr("SVR_ROOT.translateX", 3)
+            cmds.lockNode("SVR_BOX", lock=True)
+
+        self._reference_of(make)
+        for children in (False, True):
+            for there in (False, True):  # whether the scene has its parent
+                with self.subTest(children=children, there=there):
+                    cmds.file(self.clean, open=True, force=True)
+                    if there:
+                        cmds.group(empty=True, name="SVR_ROOT")
+                        cmds.setAttr("SVR_ROOT.translateY", 2)
+                    cmds.flushUndo()
+                    before = self._own()
+                    answer = self._pull(self.BOX, pull_children=children)
+                    self.assertEqual((answer.pulled, answer.left), ([self.BOX], {}))
+                    self.assertEqual(cmds.ls("SVR_BOX", long=True), [f"|{self.BOX}"])
+                    self.assertEqual(cmds.lockNode(f"|{self.BOX}", query=True), [True])
+                    self.assertEqual(
+                        cmds.ls("BELOW", long=True),
+                        [f"|{self.BOX}|BELOW"] if children else [],
+                    )
+                    cmds.undo()
+                    self.assertEqual(self._own(), before)
+
+    def test_an_object_that_cannot_move_goes_whole(self):
+        """Bug: it stayed in the scene without a path, its group gone with the import."""
+        from unittest import mock
+
+        before = self._own()
+        with mock.patch.object(
+            ObjectSwapper, "_move_under", side_effect=RuntimeError("it stays")
+        ):
+            answer = self._pull(self.BOX, pull_children=True)
+        self.assertEqual(answer.pulled, [])
+        self.assertIn("it stays", answer.left[self.BOX])
+        self.assertEqual(cmds.ls("SVR_BOX*", "*:SVR_BOX*"), [])
+        cmds.undo()
+        self.assertEqual(self._own(), before)
+
+    def test_what_a_cancel_of_the_cleanup_leaves_goes_at_the_next_pull(self):
+        """Bug: it stayed in the scene for good, and was saved with it."""
+        from unittest import mock
+
+        from mayatk.env_utils import namespace_sandbox
+
+        def cancel(*where):
+            with mock.patch.object(*where, side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.session.pull(["SVR_SKIN"], self.reference, dry_run=False)
+
+        def spaces():
+            return [ns for ns in self._scene()["namespaces"] if "temp_import" in ns]
+
+        def pull():
+            self.assertTrue(self.session.pull([self.BOX], self.reference, dry_run=False))
+
+        mine = "temp_import_1700000000"  # a person's, though it is named as ours are
+        cmds.namespace(add=mine)
+        cmds.polyCube(name=f"{mine}:BLOCK")
+        begun, at_work = (namespace_sandbox, "BorrowedNodes"), (NamespaceSandbox, "_still_particles")
+        for where in (begun, at_work):
+            cancel(*where)
+            self.assertEqual(len(spaces()), 2)
+            pull()
+            self.assertEqual(spaces(), [mine])
+            self.assertTrue(cmds.objExists(f"{mine}:BLOCK"))
+        # One that the person has put something of theirs in is no longer ours to delete.
+        cancel(*at_work)
+        left = next(ns for ns in spaces() if ns != mine)
+        cmds.parent(cmds.polyCube(name="THEIRS")[0], cmds.ls(f"{left}:SVR_ROOT")[0])
+        pull()
+        self.assertTrue(cmds.objExists("THEIRS"))
+        self.assertIn(left, spaces())
+
+    def test_what_a_cancel_leaves_stays_while_the_scene_works_from_it(self):
+        """Bug: the next pull deleted a constraint of the person's with its target."""
+        from unittest import mock
+
+        with mock.patch.object(
+            NamespaceSandbox, "_still_particles", side_effect=KeyboardInterrupt
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.session.pull(["SVR_SKIN"], self.reference, dry_run=False)
+        left = cmds.ls("temp_import*:SVR_ROOT")
+        self.assertEqual(len(left), 1)
+        cmds.spaceLocator(name="THEIRS")
+        cmds.pointConstraint(left[0], "THEIRS", name="HOLDS")
+        self.assertTrue(self.session.pull([self.BOX], self.reference, dry_run=False))
+        self.assertTrue(cmds.objExists("HOLDS"))
+        self.assertEqual(cmds.ls("temp_import*:SVR_ROOT"), left)
+
+    def test_what_a_pull_placed_does_not_keep_what_its_cancel_left(self):
+        """Bug: a pulled object that a constraint, or a path, still tied to the import
+        when it was canceled passed for the person's, and the leftover never went."""
+        from unittest import mock
+
+        def held():
+            cmds.group(empty=True, name="SVR_ROOT")
+            cmds.spaceLocator(name="SVR_AIM")
+            cmds.polyCube(name="SVR_HELD")
+            cmds.parent("SVR_AIM", "SVR_HELD", "SVR_ROOT")
+            cmds.pointConstraint("SVR_AIM", "SVR_HELD")
+
+        def rides():
+            cmds.group(empty=True, name="SVR_ROOT")
+            cmds.curve(degree=1, point=[(0, 0, 0), (9, 0, 0)], name="SVR_AIM")
+            cmds.polyCube(name="SVR_HELD")
+            cmds.parent("SVR_AIM", "SVR_HELD", "SVR_ROOT")
+            cmds.pathAnimation("SVR_HELD", curve="SVR_AIM", startTimeU=1, endTimeU=9)
+
+        for make in (held, rides):
+            with self.subTest(tie=make.__name__):
+                self._reference_of(make)
+                cmds.file(self.clean, open=True, force=True)
+                with mock.patch.object(
+                    NamespaceSandbox, "_still_particles", side_effect=KeyboardInterrupt
+                ):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.session.pull(["SVR_ROOT|SVR_HELD"], self.reference, dry_run=False)
+                self.assertTrue(cmds.ls("temp_import*:SVR_AIM"))
+                self.session.pull(["SVR_ROOT"], self.reference, dry_run=False)
+                self.assertEqual(cmds.ls("temp_import*:*"), [])
+
+    def test_a_canceled_import_of_the_scene_before_says_nothing_of_this_one(self):
+        """Bug: two scenes canceled in within one second gave their imports one name, so
+        what was noted of the first stood for the second, and its leftover never went."""
+        from unittest import mock
+
+        def held():
+            cmds.group(empty=True, name="SVR_ROOT")
+            cmds.spaceLocator(name="SVR_AIM")
+            cmds.polyCube(name="SVR_HELD")
+            cmds.parent("SVR_AIM", "SVR_HELD", "SVR_ROOT")
+            cmds.pointConstraint("SVR_AIM", "SVR_HELD")
+
+        self._reference_of(held)
+        with mock.patch("time.time", return_value=1700000000.0):
+            for _scene in range(2):
+                cmds.file(self.clean, open=True, force=True)
+                with mock.patch.object(
+                    NamespaceSandbox, "_still_particles", side_effect=KeyboardInterrupt
+                ):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.session.pull(["SVR_ROOT|SVR_HELD"], self.reference, dry_run=False)
+                self.assertTrue(cmds.ls("temp_import*:SVR_AIM"))
+        self.session.pull(["SVR_ROOT"], self.reference, dry_run=False)
+        self.assertEqual(cmds.ls("temp_import*:*"), [])
+
+    def test_a_namespace_named_as_a_canceled_import_of_the_scene_before_stays(self):
+        """Bug: what was noted of the one scene's import was a name alone, and in the next
+        scene the person's objects of that name were deleted as its leftover."""
+        from unittest import mock
+
+        with mock.patch.object(
+            NamespaceSandbox, "_still_particles", side_effect=KeyboardInterrupt
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.session.pull(["SVR_SKIN"], self.reference, dry_run=False)
+        name = cmds.ls("temp_import*:SVR_ROOT")[0].rpartition(":")[0]
+        cmds.file(self.clean, open=True, force=True)
+        cmds.namespace(add=name)
+        cmds.polyCube(name=f"{name}:BLOCK")
+        self.assertTrue(self.session.pull([self.BOX], self.reference, dry_run=False))
+        self.assertTrue(cmds.objExists(f"{name}:BLOCK"))
+
+    def test_an_import_goes_where_maya_does_not_say_who_relies_on_it(self):
+        """The question asked before a cleanup must never stand in its way."""
+        from unittest import mock
+
+        with mock.patch.object(
+            NamespaceSandbox, "_relying_on", side_effect=RuntimeError("no answer")
+        ):
+            self.assertTrue(self.session.pull([self.BOX], self.reference, dry_run=False))
+        self.assertEqual(self._imports(), [])
+
+    def test_particles_and_the_field_they_are_in(self):
+        """Bug: Maya hung now and then in the second undo, and in the redo where the
+        particles only came for the fluid that moves them: their field went before them.
+        Particles pulled alone hung each redo: theirs moved while the field went."""
+        import maya.api.OpenMaya as om
+
+        def make():
+            root = cmds.group(empty=True, name="SVR_ROOT")
+            tank = cmds.createNode("transform", name="SVR_TANK", parent=root)
+            cmds.createNode("fluidShape", name="SVR_TANKShape", parent=tank)
+            cmds.particle(position=[(0, 0, 0), (1, 0, 0)], name="SVR_DUST")
+            cmds.gravity(name="SVR_PULL")
+            cmds.connectDynamic("SVR_DUST", fields=["SVR_TANK", "SVR_PULL"])
+            cmds.parent("SVR_DUST", "SVR_PULL", root)
+            for time in (1, 2, 3, 1):
+                cmds.currentTime(time)
+
+        def goes(*_):
+            moving.extend(cmds.getAttr(f"{at}.isDynamic") for at in cmds.ls("SVR_DUST"))
+
+        self._reference_of(make)
+        for pulled, below, fields in (
+            ("SVR_ROOT|SVR_TANK", False, 0),
+            ("SVR_ROOT|SVR_DUST", False, 2),  # the pull's and the redo's
+            ("SVR_ROOT", True, 0),
+        ):
+            with self.subTest(pulled=pulled):
+                cmds.file(self.clean, open=True, force=True)
+                moving = []
+                watch = om.MDGMessage.addNodeRemovedCallback(goes, "gravityField")
+                try:
+                    self._pulled_and_undone(pulled, pull_children=below)
+                finally:
+                    om.MMessage.removeCallback(watch)
+                self.assertEqual(moving, [False] * fields)
+
+    def test_an_ik_handle_works_as_in_its_file(self):
+        """Bug: no handle came. Its solver hangs on it by a message wire alone, went with
+        the import, and Maya deletes a handle with its solver."""
+        ends = [(6, 1, 0), (5, 2, 0)]
+
+        def make(solver):
+            root = cmds.group(empty=True, name="SVR_ROOT")
+            curve = cmds.curve(degree=1, point=[(0, 0, 0), *ends], name="SVR_WIRE")
+            cmds.parent(curve, root)
+            cmds.select(root)
+            joints = [cmds.joint(position=(at * 3, at % 2, 0)) for at in range(3)]
+            given = {"curve": curve} if solver == "ikSplineSolver" else {}
+            handle = cmds.ikHandle(
+                startJoint=joints[0],
+                endEffector=joints[-1],
+                solver=solver,
+                name="SVR_REACH",
+                **({"createCurve": False, **given} if given else {}),
+            )[0]
+            cmds.parent(handle, root)
+
+        for solver in ("ikRPsolver", "ikSCsolver", "ikSplineSolver"):
+            with self.subTest(solver=solver):
+                self._reference_of(lambda: make(solver))
+                before = self._own()
+                self.assertTrue(self._pull("SVR_ROOT", pull_children=True))
+                used = cmds.listConnections("SVR_REACH.ikSolver", destination=False)
+                self.assertEqual(cmds.nodeType(used[0]), solver)
+                tip = cmds.ls("SVR_ROOT", dag=True, type="joint", long=True)[-1]
+                for end in () if solver == "ikSplineSolver" else ends:
+                    cmds.move(*end, "SVR_REACH", worldSpace=True)
+                    at = cmds.xform(tip, query=True, worldSpace=True, translation=True)
+                    for found, wanted in zip(at, end):
+                        self.assertAlmostEqual(found, wanted, delta=1e-3)
+                while cmds.objExists("SVR_ROOT"):
+                    cmds.undo()
+                self.assertEqual(self._own(), before)
+                cmds.redo()
+                self.assertTrue(cmds.listConnections("SVR_REACH.ikSolver"))
+
+    def test_a_fluid_texture_has_its_grid(self):
+        """Bug: it came with Maya's own, 40 by 40, as the import was deleted and
+        brought back once to know its undo."""
+        grid = {"resolutionW": 320, "resolutionH": 240, "dimensionsW": 8, "dimensionsH": 6}
+
+        def make():
+            root = cmds.group(empty=True, name="SVR_ROOT")
+            cmds.createNode("transform", name="SVR_POOL", parent=root)
+            cmds.createNode("fluidTexture2D", name="SVR_POOLShape", parent="SVR_POOL")
+            for name, value in grid.items():
+                cmds.setAttr(f"SVR_POOLShape.{name}", value)
+
+        def look():
+            return {name: cmds.getAttr(f"SVR_POOLShape.{name}") for name in grid}
+
+        self._reference_of(make)
+        self.assertTrue(self._pull("SVR_ROOT|SVR_POOL"))
+        self.assertEqual(look(), grid)
+        for _ in range(2):
+            cmds.undo()
+            self.assertFalse(cmds.ls("SVR_*"))
+            cmds.redo()
+            self.assertEqual(look(), grid)
+
+    def test_the_pictures_beside_its_file(self):
+        """Bug: a texture that Maya finds beside the scene it reads was lost, or another
+        of its name was taken from the open scene's project."""
+        folder, project = self.folder, f"{self.folder}/OTHER"
+        said = {
+            "RELATIVE": "sourceimages/SVR_A.png",
+            "TWICE": "sourceimages/SVR_B.png",
+            "GONE": "Z:/nowhere/SVR_C.png",
+            "ABSENT": "sourceimages/SVR_D.png",
+        }
+        found = {
+            "RELATIVE": f"{folder}/sourceimages/SVR_A.png",
+            "TWICE": f"{folder}/sourceimages/SVR_B.png",
+            "GONE": f"{folder}/SVR_C.png",
+            "ABSENT": said["ABSENT"],
         }
 
-        time.sleep(0.05)
-        Path(tmp_path).write_bytes(b"//Maya ASCII 2025 scene\n// modified\n")
+        def make():
+            self._build("SVR")
+            for name, path in said.items():
+                node = cmds.shadingNode("file", asTexture=True, name=name)
+                cmds.addAttr("SVR_ROOT", longName=f"of{name}", attributeType="double")
+                cmds.connectAttr(f"{node}.outAlpha", f"SVR_ROOT.of{name}")
+                cmds.setAttr(f"{node}.fileTextureName", path, type="string")
+                cmds.setAttr(f"{node}.colorSpace", "Raw", type="string")
+                cmds.addAttr(node, longName="note", dataType="string")
+                cmds.setAttr(f"{node}.note", path, type="string")
 
-        # Not the cached transforms: a fresh import of the (not real) file,
-        # which fails.
-        self.assertIsNone(
-            self.session.load_reference(tmp_path),
-            "Stale cache should have been invalidated by mismatched mtime",
+        self._reference_of(make)
+        for path in (*list(found.values())[:3], f"{project}/sourceimages/SVR_B.png"):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "wb").close()
+        root = cmds.workspace(query=True, rootDirectory=True)
+        self.addCleanup(cmds.workspace, root, openWorkspace=True)
+        cmds.workspace(project, openWorkspace=True)
+        self.assertTrue(self._pull("SVR_ROOT", pull_children=True))
+        for name, path in found.items():
+            with self.subTest(name):
+                now = cmds.getAttr(f"{name}.fileTextureName")
+                self.assertEqual(os.path.normcase(now), os.path.normcase(path))
+                self.assertEqual(cmds.getAttr(f"{name}.note"), said[name])
+                self.assertEqual(cmds.getAttr(f"{name}.colorSpace"), "Raw")
+
+    def test_the_pictures_a_blend_packs_are_kept_with_the_scene(self):
+        """Bug: a pulled object showed them where the conversion had unpacked them, in a
+        temp folder that is swept."""
+        from unittest import mock
+
+        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
+
+        def make():
+            for name in ("SVR_A", "SVR_B"):
+                cmds.polyCube(name=name)
+                node = cmds.shadingNode("file", asTexture=True, name=f"{name}_MAP")
+                cmds.addAttr(name, longName="look", attributeType="double")
+                cmds.connectAttr(f"{node}.outAlpha", f"{name}.look")
+                cmds.setAttr(f"{node}.fileTextureName", f"UNPACKED/{name}.png", type="string")
+
+        made = self._reference_of(make)
+        self.reference = f"{self.folder}/crate.blend"
+        open(self.reference, "wb").close()
+
+        def convert(_importer, _source, out, **_options):
+            unpacked = f"{os.path.splitext(out)[0]}_media".replace("\\", "/")
+            os.makedirs(unpacked)
+            for name in ("SVR_A", "SVR_B"):
+                with open(f"{unpacked}/{name}.png", "wb") as file:
+                    file.write(name.encode())
+            with open(made) as file, open(out, "w") as copy:
+                copy.write(file.read().replace("UNPACKED", unpacked))
+            return out
+
+        kept = f"{self.folder}/sourceimages/crate"
+        with mock.patch.object(BlenderSceneImport, "convert_file", convert):
+            self.assertTrue(self.session.load_reference(self.reference))
+            self.session.pull(["SVR_A"], self.reference, dry_run=True, pull_mode="Merge Hierarchies")
+            self.assertFalse(os.path.exists(kept), "nothing is copied but by a pull")
+            before = self._own()
+            self.assertTrue(self._pull("SVR_A"))
+        self.assertEqual(os.listdir(kept), ["SVR_A.png"])
+        now = cmds.getAttr("SVR_A_MAP.fileTextureName")
+        self.assertTrue(os.path.samefile(now, f"{kept}/SVR_A.png"), now)
+        while cmds.objExists("SVR_A"):
+            cmds.undo()
+        self.assertEqual(self._own(), before)
+        cmds.redo()
+        self.assertEqual(cmds.getAttr("SVR_A_MAP.fileTextureName"), now)
+
+    def test_what_drives_a_locked_channel(self):
+        """Bug: it was left behind unsaid, and the lock with it: Maya wants the lock of
+        a connection as a bare word."""
+        plugs = {
+            "KEYED.translateX": 9,
+            "HELD.translateY": 2,
+            "WORKED.translateZ": 3,
+            "SVR_MAT.color": None,
+            "KEYED.visibility": 1,
+        }
+
+        def make():
+            self._build("SVR")
+            for name in ("LEAD", "KEYED", "HELD", "WORKED"):
+                cmds.parent(cmds.polyCube(name=name)[0], "SVR_ROOT")
+            cmds.setAttr("LEAD.translateY", 2)
+            cmds.setKeyframe("KEYED.translateX", time=1, value=9)
+            cmds.setKeyframe("KEYED.visibility", time=1, value=1)
+            cmds.pointConstraint("LEAD", "HELD", name="HOLDS")
+            cmds.expression(string="WORKED.translateZ = 3;", name="WORKS")
+            for plug in plugs:
+                cmds.setAttr(plug, lock=True)
+
+        def look():
+            return {
+                plug: (
+                    cmds.getAttr(plug, lock=True),
+                    cmds.connectionInfo(plug, sourceFromDestination=True),
+                    None if value is None else round(cmds.getAttr(plug), 4),
+                )
+                for plug, value in plugs.items()
+            }
+
+        self._reference_of(make)
+        self.assertTrue(self._pull("SVR_ROOT", pull_children=True))
+        there = self._saved(look)
+        for plug, value in plugs.items():
+            locked, source, now = there[plug]
+            self.assertTrue(locked and source, plug)
+            self.assertEqual(now, value, plug)
+
+    def test_the_metadata_of_a_mesh(self):
+        """Bug: it stayed in the file, unsaid."""
+
+        def make():
+            self._build("SVR")
+            cmds.parent(cmds.polyCube(name="SVR_WORN")[0], "SVR_ROOT")
+            cmds.dataStructure(format="raw", asString="name=SVR_GAUGE:float=weight")
+            cmds.addMetadata(
+                "SVR_WORNShape",
+                streamName="SVR_WEIGHTS",
+                channelName="vertex",
+                structure="SVR_GAUGE",
+            )
+            cmds.editMetadata(
+                "SVR_WORNShape.vtx[2]",
+                streamName="SVR_WEIGHTS",
+                memberName="weight",
+                value=2.5,
+            )
+
+        def look():
+            return cmds.getMetadata(
+                "SVR_WORN.vtx[2]", streamName="SVR_WEIGHTS", memberName="weight"
+            )
+
+        self._reference_of(make)
+        self.assertTrue(self._pull("SVR_ROOT|SVR_WORN"))
+        self.assertEqual(self._saved(look), [2.5])
+
+    def test_the_files_own_views_stay_there(self):
+        """Bug: a pull kept the keys on the file's ``persp``, now the person's."""
+
+        def make():
+            self._build("SVR")
+            cmds.setKeyframe("persp.translateX", time=1, value=77)
+            cmds.connectAttr("SVR_FILE.outColor", "lambert1.color")
+
+        self._reference_of(make)
+        look = [cmds.getAttr(p) for p in ("persp.translate", "lambert1.color")]
+        self.assertTrue(self._pull("SVR_ROOT|SVR_TARGET"))
+        self.assertEqual(
+            look, [cmds.getAttr(p) for p in ("persp.translate", "lambert1.color")]
+        )
+        self.assertFalse(
+            cmds.listConnections("persp", "lambert1.color", destination=False)
+        )
+        self.assertFalse(cmds.ls("persp_*", "SVR_FILE*"))
+
+    def test_a_skin_pulled_with_its_joint_is_bound_to_it(self):
+        self.assertTrue(self._pull("SVR_ROOT|SVR_SKIN", "SVR_ROOT|SVR_JOINT"))
+        self.assertEqual(self._reopen(self._save("bound.ma")), [])
+        cmds.setAttr("SVR_JOINT.translateX", 3)
+        corner = cmds.xform(
+            "SVR_SKIN.vtx[0]", query=True, translation=True, worldSpace=True
+        )
+        self.assertAlmostEqual(corner[0], 2.5)
+
+    def test_a_skinned_or_a_blend_shaped_mesh_pulled_alone(self):
+        """A skin goes with its joints, which the log says, and leaves the mesh as
+        it was bound; a blend shape works without its targets."""
+        from unittest import mock
+
+        from mayatk.env_utils._borrowed_nodes import BorrowedNodes
+
+        def make():
+            self._build("SVR")
+            cmds.setAttr("SVR_JOINT.translateX", 3)
+            cmds.setAttr("SVR_BLEND.SVR_TARGET", 1)
+            listed = "SVR_BLEND.midLayerParent", "shapeEditorManager.blendShapeParent[0]"
+            if not cmds.isConnected(*listed):  # a GUI Maya does so itself
+                cmds.connectAttr(*listed)
+
+        self._reference_of(make)
+        managers = cmds.ls(type="shapeEditorManager")
+        for name, corner, said in (
+            ("SVR_SKIN", -0.5, "SVR_SKINNING needs SVR_JOINT"),
+            ("SVR_SHAPE", 0.5, ""),
+        ):
+            with self.subTest(name=name):
+
+                def look(name=name):
+                    return [
+                        [
+                            round(v, 4)
+                            for v in cmds.pointPosition(f"{name}.vtx[{i}]", world=True)
+                        ]
+                        for i in range(cmds.polyEvaluate(name, vertex=True))
+                    ]
+
+                with mock.patch.object(BorrowedNodes.logger, "warning") as warning:
+                    self.assertTrue(self._pull(f"SVR_ROOT|{name}"))
+                self.assertIn(said, str(warning.call_args_list))
+                self.assertEqual(warning.called, bool(said))
+                self.assertAlmostEqual(self._saved(look)[0][0], corner)
+                self.assertFalse(cmds.ls("SVR_JOINT*", "SVR_TARGET*"))
+                if not said:
+                    cmds.setAttr("SVR_BLEND.weight[0]", 0.5)
+                    self.assertAlmostEqual(look()[0][0], 0)
+                    self.assertEqual(cmds.ls(type="shapeEditorManager"), managers)
+                cmds.delete("SVR_ROOT")
+
+    def test_a_material_that_an_object_places_or_drives(self):
+        """It comes whole, with where a texture is projected from; the log names it
+        when an object that drove it did not come."""
+        from unittest import mock
+
+        from mayatk.env_utils._borrowed_nodes import BorrowedNodes
+
+        def make():
+            self._build("SVR")
+            place = cmds.shadingNode("place3dTexture", asUtility=True, name="SVR_PLACE")
+            cmds.parent(place, "SVR_ROOT")
+            cmds.setAttr("SVR_ROOT.translateX", 3)
+            cmds.setAttr(f"{place}.translateY", 2)
+            cmds.shadingNode("projection", asTexture=True, name="SVR_PROJECTION")
+            cmds.connectAttr(
+                f"{place}.worldInverseMatrix[0]", "SVR_PROJECTION.placementMatrix"
+            )
+            cmds.connectAttr("SVR_FILE.outColor", "SVR_PROJECTION.image")
+            cmds.connectAttr("SVR_PROJECTION.outColor", "SVR_MAT.color", force=True)
+            cmds.connectAttr("SVR_TARGET.translateX", "SVR_MAT.diffuse")
+
+        self._reference_of(make)
+        with mock.patch.object(BorrowedNodes.logger, "warning") as warning:
+            self.assertTrue(self._pull(self.BOX))
+        self.assertIn("SVR_MAT needs SVR_TARGET", str(warning.call_args_list))
+
+        def look():
+            matrix = cmds.getAttr("SVR_PROJECTION.placementMatrix")
+            return (
+                self._look(f"|{self.BOX}")[0],
+                cmds.ls(type="place3dTexture", long=True),
+                [round(value, 4) for value in matrix[12:]],
+            )
+
+        self.assertEqual(
+            self._saved(look), (["SVR.png"], ["|SVR_PLACE"], [-3, -2, 0, 1])
         )
 
-    def test_fresh_mtime_reuses_cache(self):
-        """Cache is reused when the reference file has NOT been modified.
+    def test_what_drives_an_object(self):
+        """Driven keys, a constraint and an animation layer: with what drives it, they
+        come; without, it stands where it stood. A layer is no object: it comes with
+        the keys that the pulled ones have in it."""
+        drawn = []
 
-        Added: 2026-04-10
+        def make():
+            root = cmds.group(empty=True, name="SVR_ROOT")
+            for name in ("LEAD", "KEYED", "HELD", "LAYERED"):
+                cmds.parent(cmds.polyCube(name=name)[0], root)
+            cmds.setAttr("LEAD.translateX", 2)
+            for driver, value in ((0, 0), (4, 8)):
+                cmds.setDrivenKeyframe(
+                    "KEYED.translateY",
+                    currentDriver="LEAD.translateX",
+                    driverValue=driver,
+                    value=value,
+                )
+            cmds.pointConstraint("LEAD", "HELD", name="HOLDS")
+            cmds.setAttr("LAYERED.translateZ", 1)
+            cmds.animLayer("SVR_ANIM")
+            cmds.setKeyframe("LAYERED", attribute="translateZ", time=1, value=1)
+            cmds.select("LAYERED")
+            cmds.animLayer("SVR_ANIM", edit=True, addSelectedObjects=True)
+            for time, value in ((1, 6), (10, 20)):
+                cmds.setKeyframe(
+                    "LAYERED",
+                    attribute="translateZ",
+                    time=time,
+                    value=value,
+                    animLayer="SVR_ANIM",
+                )
+            cmds.select("LEAD")  # what is in the layer, and stays behind
+            cmds.animLayer("SVR_ANIM", edit=True, addSelectedObjects=True)
+            cmds.setKeyframe("LEAD", attribute="translateZ", animLayer="SVR_ANIM")
+            drawn.append([place[14] for place in self._place("LAYERED")])
+
+        self._reference_of(make)
+        self.assertNotEqual(*drawn[0])
+
+        def places():
+            return {
+                name: [
+                    round(v, 3)
+                    for v in cmds.xform(
+                        name, query=True, worldSpace=True, translation=True
+                    )
+                ]
+                for name in ("LEAD", "KEYED", "HELD", "LAYERED")
+                if cmds.objExists(name)
+            }
+
+        self.assertTrue(self._pull("SVR_ROOT", pull_children=True))
+        there = self._saved(places)
+        self.assertEqual((there["KEYED"][1], there["HELD"][0]), (4.0, 2.0))
+        cmds.setAttr("LEAD.translateX", 4)
+        self.assertEqual((places()["KEYED"][1], places()["HELD"][0]), (8.0, 4.0))
+        self.assertEqual([place[14] for place in self._place("LAYERED")], drawn[0])
+
+        cmds.delete("SVR_ROOT", cmds.ls(type="animLayer"))
+        cmds.currentTime(1)
+        self.assertTrue(
+            self._pull("SVR_ROOT|KEYED", "SVR_ROOT|HELD", "SVR_ROOT|LAYERED")
+        )
+        self.assertEqual(
+            self._saved(places),
+            {name: there[name] for name in ("KEYED", "HELD", "LAYERED")},
+        )
+        self.assertFalse(cmds.ls("LEAD*"))
+        self.assertEqual([place[14] for place in self._place("LAYERED")], drawn[0])
+        self.assertEqual(
+            sorted(cmds.ls(type="animLayer")), ["BaseAnimation", "SVR_ANIM"]
+        )
+        self.assertEqual(cmds.animLayer(query=True, root=True), "BaseAnimation")
+        cmds.animLayer("SVR_ANIM", edit=True, mute=True)
+        self.assertEqual([place[14] for place in self._place("LAYERED")], [1, 1])
+
+    def test_an_animation_layer_beside_the_persons(self):
+        """Bug: what was keyed in it was dropped, unsaid. It comes only with keys that
+        a pulled object has in it."""
+
+        def layered(name, space):
+            cmds.setKeyframe(name, attribute="translateZ", time=1, value=1)
+            cmds.animLayer(f"{space}_ANIM")
+            cmds.select(name)
+            cmds.animLayer(f"{space}_ANIM", edit=True, addSelectedObjects=True)
+            cmds.setKeyframe(
+                name, attribute="translateZ", time=1, value=6, animLayer=f"{space}_ANIM"
+            )
+            cmds.select(clear=True)
+
+        def make():
+            self._build("SVR")
+            layered("SVR_TARGET", "SVR")
+
+        self._reference_of(make)
+        layered("SVP_TARGET", "SVP")
+        cmds.flushUndo()
+        layers, mine = cmds.ls(type="animLayer"), self._place("SVP_TARGET")
+        self.assertTrue(self._pull(self.BOX))
+        self.assertEqual(cmds.ls(type="animLayer"), layers)
+        self.assertTrue(self._pull("SVR_ROOT|SVR_TARGET"))
+        self.assertEqual(self._place("SVR_TARGET")[0][14], 6)
+        self.assertIn("SVR_ANIM", cmds.ls(type="animLayer"))
+        self.assertEqual(self._place("SVP_TARGET"), mine)
+        cmds.undo()
+        self.assertEqual(cmds.ls(type="animLayer"), layers)
+        cmds.redo()
+        self.assertEqual(self._place("SVR_TARGET")[0][14], 6)
+
+    def test_a_surface_whose_curves_stay_there(self):
+        """Bug: it arrived empty, and was said to be pulled."""
+
+        def make():
+            root = cmds.group(empty=True, name="SVR_ROOT")
+            curves = []
+            for height in (0, 2):
+                curve = cmds.circle(normal=(0, 1, 0), center=(0, height, 0))[0]
+                curves += cmds.parent(curve, root)
+            cmds.parent(cmds.loft(*curves, name="SVR_LOFT")[0], root)
+            cmds.parent(cmds.duplicateCurve(curves[1], name="SVR_COPY")[0], root)
+
+        self._reference_of(make)
+        parts = "SVR_LOFT", "SVR_COPY"
+        self.assertTrue(self._pull(*(f"SVR_ROOT|{part}" for part in parts)))
+
+        def look():
+            return [
+                [round(v, 3) + 0.0 for v in cmds.exactWorldBoundingBox(part)]
+                for part in parts
+            ]
+
+        there = self._saved(look)
+        self.assertEqual([box[1::3] for box in there], [[0, 2], [2, 2]])
+        self.assertEqual(there[0][3], 1)
+
+    def test_a_pull_in_a_namespace_of_the_persons(self):
+        """Bug: what was pulled landed in the namespace that was current."""
+        cmds.namespace(add="MINE")
+        cmds.namespace(setNamespace="MINE")
+        self.addCleanup(cmds.namespace, setNamespace=":")
+        for children in (False, True):
+            self.assertTrue(self._pull(self.BOX, pull_children=children))
+            self.assertTrue(cmds.objExists(f"|{self.BOX}"))
+            self.assertEqual(cmds.namespaceInfo("MINE", listNamespace=True) or [], [])
+            self.assertEqual(cmds.namespaceInfo(currentNamespace=True), "MINE")
+            cmds.delete("|SVR_ROOT")
+
+    def test_the_selection_stays(self):
+        """Bug: whatever was given a parent last was selected."""
+        mine = ["|SVP_ROOT|SVP_BOX.f[1]", "|SVP_ROOT|SVP_JOINT"]
+        cmds.select(mine)
+        self.assertTrue(self._pull(self.BOX, "SVR_ROOT|SVR_SKIN"))
+        self.assertEqual(cmds.ls(selection=True, long=True), mine)
+        cmds.undo()
+        self.assertEqual(cmds.ls(selection=True, long=True), mine)
+        cmds.redo()
+        self.assertEqual(cmds.ls(selection=True, long=True), mine)
+
+    def test_a_cancel_while_the_import_goes(self):
+        """Bug: all of it stayed in the scene."""
+        from unittest import mock
+
+        from mayatk.env_utils._borrowed_nodes import BorrowedNodes
+
+        with mock.patch.object(BorrowedNodes, "_used", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self._pull(self.BOX)
+        self.assertEqual(self._imports(), [])
+
+    def test_an_object_of_a_hidden_layer_is_seen(self):
+        def make():
+            self._build("SVR")
+            cmds.setAttr("SVR_LAYER.visibility", 0)
+            cmds.setAttr("SVR_LAYER.displayType", 2)
+
+        self._reference_of(make)
+        self.assertTrue(self._pull(self.BOX))
+
+        def look():
+            box = f"|{self.BOX}"
+            return (
+                cmds.getAttr(f"{box}.overrideEnabled")
+                and not cmds.getAttr(f"{box}.overrideVisibility"),
+                cmds.getAttr(f"{box}.overrideDisplayType"),
+            )
+
+        self.assertEqual(self._saved(look), (False, 0))
+
+    def test_a_camera_and_its_image_plane(self):
+        def make():
+            camera = cmds.rename(cmds.camera()[0], "SVR_CAM")
+            plate = cmds.imagePlane(camera=camera)[0]
+            cmds.setAttr(f"{plate}.imageName", "plate.png", type="string")
+
+        self._reference_of(make)
+        self.assertTrue(self._pull("SVR_CAM", pull_children=True))
+
+        def look():
+            return [
+                (plate, cmds.getAttr(f"{plate}.imageName"))
+                for plate in cmds.ls(type="imagePlane")
+            ]
+
+        plate = ("SVR_CAMShape->imagePlaneShape1", "plate.png")
+        self.assertEqual(self._saved(look), [plate])
+
+    def test_one_of_two_instances(self):
+        def make():
+            self._build("SVR")
+            cmds.instance("SVR_BOX", name="AGAIN")
+
+        self._reference_of(make)
+        self.assertTrue(self._pull("SVR_ROOT|AGAIN"))
+
+        def look():
+            return cmds.polyEvaluate("AGAIN", vertex=True), self._look("AGAIN")[0]
+
+        self.assertEqual(self._saved(look), (8, ["SVR.png"]))
+        self.assertFalse(cmds.ls("SVR_BOX"))
+
+    # -------------------------------------------------------------- the file it comes from
+    def test_a_file_of_other_units_and_names_the_scene_has(self):
+        """The scene keeps its settings; what comes is as large, and as long, as
+        it is in its file."""
+
+        def make():
+            cmds.currentUnit(linear="m", time="ntsc")
+            cmds.playbackOptions(minTime=5, maxTime=77)
+            self._build("SVP")  # every name the scene has
+            cmds.setAttr("SVP_BOX.translateY", 1)
+            cmds.setKeyframe("SVP_BOX", attribute="translateX", time=30, value=1)
+
+        self.addCleanup(cmds.currentUnit, linear="cm", time="film")
+        self._reference_of(make)
+        settings = ("units", "ranges", "up", "color", "info")
+        before, nodes = self._state(), cmds.ls(long=True)
+        mine = self._look("SVP_BOX")
+        self.assertTrue(self._pull("SVP_ROOT", pull_children=True))
+        after = self._state()
+        self.assertEqual([after[k] for k in settings], [before[k] for k in settings])
+        self.assertLessEqual(set(nodes), set(cmds.ls(long=True)))
+        self.assertEqual(self._look("|SVP_ROOT|SVP_BOX"), mine)
+        new = next(
+            b
+            for b in cmds.ls("SVP_BOX*", type="transform", long=True)
+            if not b.startswith("|SVP_ROOT|")
+        )
+        self.assertEqual(cmds.getAttr(f"{new}.translateY"), 100)
+        self.assertEqual(cmds.keyframe(new, attribute="translateX", query=True)[-1], 24)
+
+    def test_a_file_with_namespaces_of_its_own(self):
+        """One of them the scene has too."""
+
+        def make():
+            for space, x in (("a", 1), ("b", 2)):
+                cmds.namespace(add=space)
+                root = cmds.group(empty=True, name=f"{space}:ROOT")
+                box = cmds.parent(cmds.polyCube(name=f"{space}:BOX")[0], root)[0]
+                cmds.setAttr(f"{box}.translateX", x)
+
+        self._reference_of(make)
+        cmds.namespace(add="a")
+        cmds.group(empty=True, name="a:MINE")
+        for space, x in (("b", 2), ("a", 1)):
+            for merge in ("Add to Scene", "Merge Hierarchies"):
+                with self.subTest(space=space, mode=merge):
+                    answer = self._pull(f"|{space}:ROOT|{space}:BOX", pull_mode=merge)
+                    self.assertEqual((answer.pulled, answer.left), (["ROOT|BOX"], {}))
+                    self.assertEqual(
+                        cmds.ls("ROOT", dag=True, type="transform"), ["ROOT", "BOX"]
+                    )
+                    self.assertEqual(cmds.getAttr("BOX.translateX"), x)
+                    self.assertTrue(cmds.objExists("|a:MINE"))
+                    cmds.delete("ROOT")
+
+    # ------------------------------------------------------------------ undo and the rest
+    def _pulls_and_edits(self):
+        """An edit, a pull, an edit; what the scene was before each, and after all."""
+        states = []
+        for step in (
+            lambda: cmds.setAttr("SVP_ROOT.translateX", 7),
+            lambda: self.assertTrue(self._pull(self.BOX)),
+            lambda: cmds.setAttr("SVR_BOX.translateZ", 9),
+        ):
+            states.append(self._own())
+            step()
+        states.append(self._own())
+        return states
+
+    def _own(self):
+        """What undo and redo are to give back, a line of each."""
+        state = self._state()
+        return {
+            f"{kind}: {entry}"
+            for kind in ("nodes", "namespaces", "sets", "layers", "links")
+            for entry in (
+                state[kind].items() if isinstance(state[kind], dict) else state[kind]
+            )
+        } | {
+            f"{node} {cmds.getAttr(f'{node}.translate')}"
+            for node in cmds.ls(type="transform", long=True)
+        }
+
+    def _undone_and_redone(self, states, between=lambda: None):
+        """An undo of the pull, and its redo, *between* after each.
+
+        A GUI Maya's own steps lie among a person's: undone until the scene is as
+        it was, and no further than that.
         """
-        import tempfile
 
-        tmp = tempfile.NamedTemporaryFile(
-            suffix=".ma", delete=False, dir=self._temp_dir()
+        def go(command, wanted):
+            done = f"{command.__name__}QueueEmpty"
+            while not cmds.undoInfo(query=True, **{done: True}):
+                command()
+                self.assertEqual(self._imports(), [])
+                if self._own() == wanted:
+                    return
+            self.assertEqual(self._own(), wanted)
+
+        go(cmds.undo, states[2])
+        go(cmds.undo, states[1])
+        between()
+        self.assertEqual(self._own(), states[1])
+        go(cmds.redo, states[2])
+        between()
+        go(cmds.redo, states[3])
+        go(cmds.undo, states[2])
+        go(cmds.undo, states[1])
+
+    def test_edits_around_a_pull_are_undone_in_their_order(self):
+        self._undone_and_redone(self._pulls_and_edits())
+
+    def _files(self):
+        """The scene, saved both ways and exported whole by Maya's own exporters."""
+        import maya.mel as mel
+
+        for plugin in ("fbxmaya", "objExport"):
+            cmds.loadPlugin(plugin, quiet=True)
+        paths = [self._save("file.ma"), self._save("file.mb")]
+        for name, kind in (("all.ma", "mayaAscii"), ("all.obj", "OBJexport")):
+            paths.append(f"{self.folder}/{name}")
+            cmds.file(paths[-1], exportAll=True, type=kind, force=True)
+        paths.append(f"{self.folder}/all.fbx")
+        with CoreUtils.undo_disabled():  # it empties the redo queue
+            mel.eval("FBXResetExport")
+            mel.eval("FBXExportInAscii -v true")
+            mel.eval(f'FBXExport -f "{paths[-1]}"')
+        return paths
+
+    def test_no_save_and_no_export_has_the_rest_of_the_file(self):
+        """Bug: what an undone pull brought back was the import again, saved and
+        exported with the scene; a redo after the save crashed Maya."""
+
+        def written():
+            pulled = cmds.objExists("SVR_BOX")
+            for path in self._files():
+                with self.subTest(path=os.path.basename(path), pulled=pulled):
+                    with open(path, "rb") as file:
+                        data = file.read()
+                    self.assertNotIn(b"temp_import", data)
+                    self.assertEqual(b"SVR_BOX" in data, pulled)
+                    for left in (b"SVR_SKIN", b"SVR_JOINT", b"SVR_TARGET", b"SVR_SET"):
+                        self.assertNotIn(left, data)
+
+        self._undone_and_redone(self._pulls_and_edits(), written)
+
+    def test_a_save_that_fails_then_an_edit_and_a_save(self):
+        self._pulls_and_edits()
+        locked = f"{self.folder}/locked.ma"
+        with open(locked, "w"):
+            pass
+        os.chmod(locked, stat.S_IREAD)
+        self.addCleanup(os.chmod, locked, stat.S_IWRITE)
+        with self.assertRaises(RuntimeError):
+            self._save("locked.ma")
+        cmds.setAttr("SVR_BOX.translateY", 3)
+        self.assertEqual(
+            self._saved(lambda: cmds.getAttr("SVR_BOX.translate")), [(0.0, 3.0, 9.0)]
         )
-        tmp.write(b"//Maya ASCII 2025 scene\n")
-        tmp.close()
-        tmp_path = tmp.name
-        self.addCleanup(os.unlink, tmp_path)
-        node = cmds.group(empty=True, name="valid_cached_node")
-        self.session._cached_reference_import = {
-            "path": str(Path(tmp_path).resolve()),
-            "mtime": os.path.getmtime(tmp_path),
-            "sandbox": None,
-            "transforms": [node],
-        }
 
-        result = self.session.load_reference(tmp_path)
-        self.assertEqual(result, [node])
+    def test_the_first_save_has_the_scenes_own_time_range(self):
+        cmds.file(new=True, force=True)
+        cmds.playbackOptions(
+            animationStartTime=2, minTime=11, maxTime=44, animationEndTime=55
+        )
+        self.assertTrue(self.session.analyze(self.reference, fuzzy_matching=False))
+        self.assertTrue(self._pull(self.BOX))
+        self.assertEqual(self._saved(lambda: self._state()["ranges"]), [11, 44, 2, 55])
 
-    def test_current_scene_nodes_leave_cameras_and_imports_out(self):
-        """The current-scene tree's nodes: no default camera, no temporary
-        import, nothing from the held reference's namespaces."""
-        cmds.group(empty=True, name="CSN_ROOT")
-        if not cmds.namespace(exists="temp_import_csn"):
-            cmds.namespace(add="temp_import_csn")
-        cmds.group(empty=True, name="temp_import_csn:CSN_IMPORTED")
-        if not cmds.namespace(exists="heldref"):
-            cmds.namespace(add="heldref")
-        cmds.group(empty=True, name="heldref:CSN_HELD")
-        self.session._reference_namespaces = ["heldref"]
+    def test_a_pull_that_fails_or_is_canceled_leaves_nothing(self):
+        from unittest import mock
 
-        names = [n.split("|")[-1] for n in self.session.current_scene_nodes()]
-        self.assertIn("CSN_ROOT", names)
-        for left_out in ("temp_import_csn:CSN_IMPORTED", "heldref:CSN_HELD", "persp"):
-            self.assertNotIn(left_out, names)
+        real = ObjectSwapper._integrate_object
+        for error in (RuntimeError("no luck"), KeyboardInterrupt()):
+            for merge in ("Add to Scene", "Merge Hierarchies"):
+                with self.subTest(error=error, mode=merge):
+                    cmds.file(self.clean, open=True, force=True)
+                    cmds.setAttr("SVP_ROOT.translateX", 7)
+                    before, count = self._own(), []
 
-    def _temp_dir(self):
-        """Return (and create) a temp directory for test artifacts."""
-        d = Path(__file__).parent / "temp_tests"
-        d.mkdir(exist_ok=True)
-        return str(d)
+                    def second_fails(swapper, *args, **kwargs):
+                        count.append(1)
+                        if len(count) > 1:
+                            raise error
+                        return real(swapper, *args, **kwargs)
 
-    def _temp_path(self, name):
-        return str(Path(self._temp_dir()) / name)
+                    parts = ["SVR_ROOT|SVR_BOX", "SVR_ROOT|SVR_SKIN"]
+                    with mock.patch.object(
+                        ObjectSwapper, "_integrate_object", second_fails
+                    ):
+                        if isinstance(error, KeyboardInterrupt):
+                            with self.assertRaises(KeyboardInterrupt):
+                                self._pull(*parts, pull_mode=merge)
+                        else:
+                            answer = self._pull(*parts, pull_mode=merge)
+                            self.assertEqual(list(answer.left), parts[1:])
+                    self.assertEqual(self._imports(), [])
+                    self.assertTrue(cmds.objExists("|SVR_ROOT|SVR_BOX"))
+                    cmds.undo()
+                    self.assertEqual(self._own(), before)
+
+
+class TestAPullPlacesWhatItSays(_AReferenceFile):
+    """What a pull answers, and what a merge does with what the person has.
+    Added: 2026-12-24
+    """
+
+    def _pull(self, targets, merge, children=False, dry_run=False):
+        return self.session.pull(
+            targets,
+            self.reference,
+            dry_run=dry_run,
+            pull_children=children,
+            pull_mode="Merge Hierarchies" if merge else "Add to Scene",
+        )
+
+    def _logged(self, call):
+        """*call*'s answer, and all that the loggers were given of it."""
+        from unittest import mock
+
+        said = []
+        with contextlib.ExitStack() as patches:
+            for logger in {ObjectSwapper.logger, HierarchySyncSession.HOST.logger}:
+                for level in ("info", "warning", "error", "result", "notice"):
+                    patches.enter_context(
+                        mock.patch.object(
+                            logger, level, lambda text, *_a, **_k: said.append(str(text))
+                        )
+                    )
+            return call(), "\n".join(said)
+
+    def test_a_group_alone(self):
+        """Bug: the cleanup deleted a group pulled without its children, and the
+        scene's own with it in a merge; the pull said it was done.
+        Fixed: 2026-12-24"""
+        for merge in (False, True):
+            for there in (False, True):
+                with self.subTest(merge=merge, there=there):
+                    cmds.file(new=True, force=True)
+                    if there:
+                        cmds.group(empty=True, name="SVR_ROOT")
+                    self.assertTrue(self.session.load_reference(self.reference))
+                    cmds.flushUndo()
+                    self.assertTrue(self._pull(["SVR_ROOT"], merge))
+                    wanted = ["SVR_ROOT"] + (["SVR_ROOT1"] if there and not merge else [])
+                    self.assertEqual(cmds.ls("SVR_*", dag=True), wanted)
+                    cmds.undo()
+                    self.assertEqual(cmds.ls("SVR_*"), wanted[: int(there)])
+                    cmds.redo()
+                    self.assertEqual(cmds.ls("SVR_*", dag=True), wanted)
+
+    def test_an_object_that_is_not_there_afterwards_is_no_success(self):
+        from unittest import mock
+
+        def lost(_swapper, obj, *_args, **_kwargs):
+            cmds.delete(obj)
+
+        with mock.patch.object(ObjectSwapper, "_integrate_object", lost):
+            answer = self._pull(["SVR_ROOT|SVR_BOX"], False)
+        self.assertFalse(answer)
+        self.assertEqual(list(answer.left), ["SVR_ROOT|SVR_BOX"])
+
+    def test_it_says_what_came_and_why_the_rest_did_not(self):
+        """Bug: a pull that brought one of four was a plain yes, and the panel
+        said "Pulled 4". Fixed: 2026-12-24"""
+        for children in (False, True):
+            for dry_run in (True, False):
+                with self.subTest(children=children, dry_run=dry_run):
+                    self._mine_under_the_group()
+                    cmds.setKeyframe("DEEP", attribute="translateX", time=1, value=1)
+                    answer = self._pull(
+                        ["|SVR_ROOT|SVR_BOX", "|SVR_ROOT|SVR_SKIN", "|SVR_ROOT|x:NOPE", "ZZ9"],
+                        True,
+                        children,
+                        dry_run,
+                    )
+                    self.assertTrue(answer)
+                    self.assertEqual(answer.pulled, ["SVR_ROOT|SVR_SKIN"])
+                    left = answer.left
+                    self.assertEqual(
+                        sorted(left), ["SVR_ROOT|NOPE", "SVR_ROOT|SVR_BOX", "ZZ9"]
+                    )
+                    self.assertIn("animated descendants", left["SVR_ROOT|SVR_BOX"])
+                    self.assertEqual(left["SVR_ROOT|NOPE"], "not in the reference")
+                    self.assertEqual(left["ZZ9"], "not in the reference")
+
+    def test_a_child_is_pulled_though_its_parent_is_refused(self):
+        """Bug: the parent's copy was deleted at once, and the child asked for in it.
+        Fixed: 2026-12-24"""
+        self._mine_under_the_group()
+        cmds.setKeyframe("DEEP", attribute="translateX", time=1, value=1)
+        for dry_run in (True, False):
+            answer = self._pull(["SVR_ROOT", "SVR_ROOT|SVR_SKIN"], True, dry_run=dry_run)
+            self.assertEqual(answer.pulled, ["SVR_ROOT|SVR_SKIN"])
+            self.assertEqual(list(answer.left), ["SVR_ROOT"])
+        self.assertTrue(cmds.objExists("|SVR_ROOT|SVR_SKIN"))
+        self.assertTrue(cmds.objExists("|SVR_ROOT|SVR_BOX|DEEP"))
+
+    def test_what_goes_with_its_parent_is_named_only_when_it_is_lost(self):
+        from unittest import mock
+
+        real = ObjectSwapper._integrate_object
+
+        def lose_the_box(swapper, obj, *args, **kwargs):
+            why = real(swapper, obj, *args, **kwargs)
+            cmds.delete("SVR_BOX")
+            return why
+
+        parts = ["SVR_ROOT|SVR_BOX", "SVR_ROOT"]
+        for dry_run in (True, False):
+            answer = self._pull(parts, False, True, dry_run)
+            self.assertEqual((answer.pulled, answer.left), (["SVR_ROOT"], {}))
+        cmds.delete("SVR_ROOT")
+        with mock.patch.object(ObjectSwapper, "_integrate_object", lose_the_box):
+            answer = self._pull(parts, False, True)
+        self.assertEqual(answer.pulled, ["SVR_ROOT"])
+        self.assertEqual(list(answer.left), ["SVR_ROOT|SVR_BOX"])
+
+    def test_an_error_on_the_way_is_why_it_was_left(self):
+        from unittest import mock
+
+        with mock.patch.object(
+            ObjectSwapper, "_integrate_object", side_effect=RuntimeError("no such luck")
+        ):
+            answer = self._pull(["SVR_ROOT|SVR_BOX"], False)
+        self.assertEqual(
+            (answer.pulled, answer.left), ([], {"SVR_ROOT|SVR_BOX": "no such luck"})
+        )
+
+    def _mine_under_the_group(self):
+        """The scene's version of the reference's group, moved, with a box of the
+        reference's and things of the person's in it."""
+        cmds.file(new=True, force=True)
+        cmds.group(empty=True, name="SVR_ROOT")
+        cmds.setAttr("SVR_ROOT.translateX", 3)
+        cmds.group(empty=True, name="SVR_BOX", parent="SVR_ROOT")
+        for name, parent in (("MINE", "SVR_ROOT"), ("DEEP", "SVR_BOX")):
+            cmds.polyCube(name=name)
+            cmds.parent(name, parent, relative=True)
+            cmds.setAttr(f"{name}.translateY", 2)
+        self.assertTrue(self.session.load_reference(self.reference))
+        cmds.flushUndo()
+
+    def test_a_merge_keeps_what_the_reference_has_not(self):
+        """Bug: a merge deleted all that hung under the object it replaced.
+        Fixed: 2026-12-24"""
+        for children in (False, True):
+            with self.subTest(children=children):
+                self._mine_under_the_group()
+                nodes = sorted(cmds.ls(long=True))
+                old = cmds.ls("SVR_ROOT", "SVR_BOX", uuid=True)
+                # The reference's box moves, and what is in it with it.
+                places = [self._place(name)[-1] for name in ("MINE", "DEEP")]
+                answer, said = self._logged(
+                    lambda: self._pull(["SVR_ROOT"], True, children, dry_run=True)
+                )
+                self.assertTrue(answer)
+                self.assertIn("MINE", said)
+                self.assertEqual("DEEP" in said, children)
+                self.assertEqual(sorted(cmds.ls(long=True)), nodes)
+
+                self.assertTrue(self._pull(["SVR_ROOT"], True, children))
+                paths = ["|SVR_ROOT|MINE", "|SVR_ROOT|SVR_BOX|DEEP"]
+                self.assertEqual(cmds.ls("MINE", "DEEP", long=True), paths)
+                self.assertEqual(
+                    [self._place(name)[-1] for name in ("MINE", "DEEP")], places
+                )
+                new = cmds.ls("SVR_ROOT", "SVR_BOX", uuid=True)
+                self.assertNotEqual(new[0], old[0])
+                self.assertEqual(new[1] != old[1], children)
+                self.assertEqual(len(cmds.ls("SVR_JOINT")), int(children))
+                cmds.undo()
+                self.assertEqual(sorted(cmds.ls(long=True)), nodes)
+                cmds.redo()
+                self.assertEqual(cmds.ls("MINE", "DEEP", long=True), paths)
+
+    def test_a_merge_keeps_the_persons_namespaces(self):
+        """Bug: the person's ``RIG:CTRL`` under the replaced object became ``CTRL``."""
+        self._mine_under_the_group()
+        cmds.namespace(add="RIG")
+        cmds.group(empty=True, name="RIG:CTRL", parent="SVR_ROOT")
+        cmds.group(empty=True, name="RIG:UNDER", parent="|SVR_ROOT|SVR_BOX|DEEP")
+        paths = ["|SVR_ROOT|RIG:CTRL", "|SVR_ROOT|SVR_BOX|DEEP|RIG:UNDER"]
+        for children in (False, True):
+            with self.subTest(children=children):
+                answer, said = self._logged(
+                    lambda: self._pull(["SVR_ROOT"], True, children)
+                )
+                self.assertTrue(answer)
+                self.assertEqual(cmds.ls("RIG:*", long=True, type="transform"), paths)
+                self.assertNotIn("namespace", said)
+
+    def test_a_merge_over_animation_is_refused_and_the_dry_run_says_so(self):
+        for children in (False, True):
+            with self.subTest(children=children):
+                self._mine_under_the_group()
+                cmds.setKeyframe("DEEP", attribute="translateX", time=1, value=1)
+                cmds.flushUndo()
+                nodes = cmds.ls(long=True)
+                for dry_run in (True, False):
+                    answer = self._pull(["SVR_ROOT"], True, children, dry_run)
+                    self.assertFalse(answer)
+                    self.assertIn("animated descendants", answer.left["SVR_ROOT"])
+                    self.assertEqual(cmds.ls(long=True), nodes)
+
+    def test_a_child_asked_for_with_a_parent_that_is_refused(self):
+        """Bug: it goes with its parent, so it was named neither as pulled nor as left.
+        Fixed: 2026-12-24"""
+        self._mine_under_the_group()
+        cmds.setKeyframe("DEEP", attribute="translateX", time=1, value=1)
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                answer = self._pull(
+                    ["SVR_ROOT", "SVR_ROOT|SVR_SKIN"], True, True, dry_run
+                )
+                self.assertEqual(answer.pulled, [])
+                self.assertEqual(sorted(answer.left), ["SVR_ROOT", "SVR_ROOT|SVR_SKIN"])
+                self.assertIn("animated descendants", answer.left["SVR_ROOT|SVR_SKIN"])
+
+    def test_a_target_given_twice_is_pulled_once(self):
+        for dry_run in (True, False):
+            answer = self._pull(["SVR_ROOT|SVR_BOX"] * 2, True, dry_run=dry_run)
+            self.assertEqual(
+                (answer.pulled, answer.left), (["SVR_ROOT|SVR_BOX"], {})
+            )
+
+    def test_an_error_while_it_is_put_in_place_is_no_success(self):
+        """Bug: an object that ended at the scene's root, the old one in its place,
+        was named as pulled. Fixed: 2026-12-24"""
+        from unittest import mock
+
+        for children in (False, True):
+            with self.subTest(children=children):
+                self._mine_under_the_group()
+                with mock.patch.object(
+                    ObjectSwapper, "_delete_replaced", side_effect=RuntimeError("no luck")
+                ):
+                    answer = self._pull(["SVR_ROOT|SVR_BOX"], True, children)
+                self.assertEqual(answer.pulled, [])
+                self.assertIn("no luck", answer.left["SVR_ROOT|SVR_BOX"])
+
+
+class TestAMergeLosesNothingUnsaid(_AReferenceFile):
+    """Bug: a merge deleted, and did not say so, what a person had on the object it
+    replaced and the reference has not on its own.
+    Added: 2026-12-24
+    """
+
+    _pull = TestAPullPlacesWhatItSays._pull
+
+    def _mine(self, make):
+        """The scene's own version of the reference's box, dressed by *make*."""
+        cmds.file(new=True, force=True)
+        cmds.group(empty=True, name="SVR_ROOT")
+        cmds.polyCube(name="SVR_BOX", width=3)
+        cmds.parent("SVR_BOX", "SVR_ROOT")
+        cmds.polyCube(name="MINE")
+        cmds.setAttr("MINE.translateX", 7)
+        make()
+        cmds.select(clear=True)
+        self.assertTrue(self.session.load_reference(self.reference))
+        cmds.flushUndo()
+
+    @staticmethod
+    def _own():
+        """The scene's nodes and what is connected to what."""
+        links = cmds.listConnections(cmds.ls(), source=True, destination=False, plugs=True, connections=True)
+        return (
+            sorted(cmds.ls(long=True)),
+            sorted(zip(links[::2], links[1::2])),
+        )
+
+    @staticmethod
+    def _a_material():
+        """A shading group of the person's."""
+        group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name="MYSG")
+        cmds.connectAttr(
+            f"{cmds.shadingNode('lambert', asShader=True)}.outColor",
+            f"{group}.surfaceShader",
+        )
+        return group
+
+    def test_the_lights_that_are_linked_to_it(self):
+        def make():
+            for name in ("MYKEY", "MYRIM", "MYFILL"):
+                cmds.directionalLight(name=name)
+            cmds.lightlink(b=True, light="MYKEY", object="SVR_BOX")
+            cmds.lightlink(b=True, light="MYRIM", object="SVR_BOXShape")
+            cmds.lightlink(b=True, light="MYFILL", object="SVR_BOX", shadow=True)
+            cmds.lightlink(make=True, light="MYFILL", object="SVR_BOX")
+
+        def look():
+            return [
+                sorted(cmds.lightlink(query=True, object=node, shadow=shadow) or [])
+                for node in ("|SVR_ROOT|SVR_BOX", "|SVR_ROOT|SVR_BOX|SVR_BOXShape")
+                for shadow in (False, True)
+            ]
+
+        self._kept(make, look)
+
+    #: The box alone, and the whole hierarchy it is in.
+    PULLS = (("SVR_ROOT|SVR_BOX", False), ("SVR_ROOT", True))
+
+    def _kept(self, make, look):
+        """What *make* gives the box is on the one that replaces it, as *look* sees it."""
+        for target, children in self.PULLS:
+            with self.subTest(target=target):
+                self._mine(make)
+                before, own = look(), self._own()
+                old = cmds.ls("|SVR_ROOT|SVR_BOX", uuid=True)
+                self.assertTrue(self._pull([target], True, children, dry_run=True))
+                self.assertEqual(self._own(), own)
+                answer = self._pull([target], True, children)
+                self.assertEqual((answer.pulled, answer.left), ([target], {}))
+                self.assertNotEqual(cmds.ls("|SVR_ROOT|SVR_BOX", uuid=True), old)
+                self.assertEqual(look(), before)
+                self.assertEqual(self._reopen(self._save("kept.ma")), [])
+                self.assertEqual(look(), before)
+
+    def _refused(self, make, named, pulls=PULLS):
+        """The merge leaves the scene as it is, for *named*; a dry one says the same."""
+        for target, children in pulls:
+            with self.subTest(target=target, named=named):
+                self._mine(make)
+                own = self._own()
+                for dry_run in (True, False):
+                    answer = self._pull([target], True, children, dry_run)
+                    self.assertEqual(answer.pulled, [])
+                    self.assertEqual(list(answer.left), [target])
+                    self.assertIn(named, answer.left[target])
+                    self.assertEqual(self._own(), own)
+
+    def test_the_sets_and_the_layer_it_is_in(self):
+        def make():
+            cmds.sets("SVR_BOX", name="MYSET")
+            cmds.sets("SVR_BOXShape", "MINE", name="MYSHAPES")
+            cmds.createDisplayLayer("SVR_BOX", name="MYLAYER", noRecurse=True)
+
+        def look():
+            return (
+                cmds.sets("MYSET", query=True),
+                sorted(cmds.ls(cmds.sets("MYSHAPES", query=True), long=True)),
+                cmds.editDisplayLayerMembers("MYLAYER", query=True),
+            )
+
+        self._kept(make, look)
+
+    def test_its_own_attributes(self):
+        plain = {"note": "mine", "size": 2.5, "choice": 1, "on": True, "tint": (0.5, 0.25, 1.0)}
+
+        def make():
+            box = "SVR_BOX"
+            cmds.addAttr(box, longName="note", dataType="string")
+            cmds.setAttr(f"{box}.note", "mine", type="string", lock=True)
+            cmds.addAttr(
+                box, longName="size", attributeType="double", keyable=True, min=1, max=9
+            )
+            cmds.setAttr(f"{box}.size", 2.5)
+            cmds.addAttr(box, longName="choice", attributeType="enum", enumName="a:b:c")
+            cmds.setAttr(f"{box}.choice", 1, channelBox=True)
+            cmds.addAttr(box, longName="on", attributeType="bool", defaultValue=True)
+            cmds.addAttr(box, longName="tint", attributeType="float3", usedAsColor=True)
+            for channel in "RGB":
+                cmds.addAttr(
+                    box, longName=f"tint{channel}", attributeType="float", parent="tint"
+                )
+            cmds.setAttr(f"{box}.tint", *plain["tint"], type="float3")
+            cmds.addAttr(box, longName="many", attributeType="double", multi=True)
+            cmds.setAttr(f"{box}.many[3]", 7)
+            cmds.addAttr(
+                box, longName="pair", attributeType="compound", numberOfChildren=2
+            )
+            cmds.addAttr(box, longName="first", attributeType="double", parent="pair")
+            cmds.addAttr(box, longName="second", dataType="string", parent="pair")
+            cmds.setAttr(f"{box}.second", "two", type="string")
+            cmds.addAttr(box, longName="link", attributeType="message")
+            cmds.connectAttr("MINE.message", f"{box}.link")
+            cmds.addAttr(box, longName="follows", attributeType="double", keyable=True)
+            cmds.connectAttr("MINE.translateX", f"{box}.follows")
+            cmds.addAttr("SVR_BOXShape", longName="tag", dataType="string")
+            cmds.setAttr("SVR_BOXShape.tag", "mine too", type="string")
+
+        def look():
+            box = "|SVR_ROOT|SVR_BOX"
+            about = {
+                name: [
+                    cmds.getAttr(f"{box}.{name}", **{flag: True})
+                    for flag in ("keyable", "channelBox", "lock")
+                ]
+                for name in ("note", "size", "choice", "on")
+            }
+            shape = cmds.listRelatives(box, shapes=True, fullPath=True)[0]
+            return (
+                {name: cmds.getAttr(f"{box}.{name}") for name in plain},
+                about,
+                cmds.attributeQuery("size", node=box, range=True),
+                cmds.attributeQuery("choice", node=box, listEnum=True),
+                cmds.attributeQuery("tint", node=box, usedAsColor=True),
+                cmds.getAttr(f"{box}.many", multiIndices=True),
+                cmds.getAttr(f"{box}.many[3]"),
+                cmds.getAttr(f"{box}.pair.second"),
+                cmds.listConnections(f"{box}.link", plugs=True),
+                cmds.listConnections(f"{box}.follows", plugs=True),
+                cmds.getAttr(f"{shape}.tag"),
+            )
+
+        self._kept(make, look)
+
+    def test_the_keys_on_an_attribute_of_its_own(self):
+        """Bug: a dry run said it would be pulled, and the pull then refused it."""
+
+        def make():
+            cmds.addAttr("SVR_BOX", longName="mine", attributeType="double", keyable=True)
+            for name in ("translateX", "mine"):
+                for frame in (1, 9):
+                    cmds.setKeyframe(
+                        "SVR_BOX", attribute=name, time=frame, value=frame
+                    )
+
+        def look():
+            return [
+                cmds.keyframe("SVR_BOX", attribute=name, query=True, valueChange=True)
+                for name in ("translateX", "mine")
+            ]
+
+        self.PULLS = self.PULLS[:1]  # under the root it is an animated descendant
+        self._kept(make, look)
+
+    def test_a_stub_gives_no_mark_of_its_own(self):
+        """What a repair marks its placeholders with is not the person's."""
+        cmds.file(new=True, force=True)
+        HierarchySync(dry_run=False).create_stubs(["SVR_ROOT", "SVR_ROOT|SVR_BOX"])
+        answer = self._pull(["SVR_ROOT"], True, True)
+        self.assertEqual((answer.pulled, answer.left), (["SVR_ROOT"], {}))
+        for node in ("|SVR_ROOT", "|SVR_ROOT|SVR_BOX"):
+            self.assertIsNone(cmds.listAttr(node, userDefined=True))
+
+    def test_another_shape_on_it(self):
+        def make():
+            shape = cmds.listRelatives(cmds.polySphere(name="BALL"), shapes=True)[0]
+            cmds.sets(shape, edit=True, forceElement=self._a_material())
+            cmds.parent(shape, "SVR_ROOT", shape=True, relative=True)
+            cmds.delete("BALL")
+            for name in ("CURVE", "ARROW"):
+                circle = cmds.circle(name=name, constructionHistory=name == "CURVE")[0]
+                cmds.parent(f"{name}Shape", "SVR_BOX", shape=True, relative=True)
+                cmds.delete(circle)
+            cmds.cluster("CURVEShape.cv[0]", name="BEND")
+            cmds.setAttr("BENDHandle.translateY", 4)
+
+        def look():
+            return [
+                (
+                    cmds.ls(name, long=True),
+                    [round(v, 4) for v in cmds.pointPosition(f"{name}.cv[0]", local=True)],
+                )
+                for name in ("CURVEShape", "ARROWShape")
+            ] + [
+                cmds.ls("BALLShape", long=True),
+                cmds.listConnections("BALLShape", type="shadingEngine"),
+            ]
+
+        self._kept(make, look)
+
+    def test_an_instance_of_it(self):
+        """The instance keeps the shape it shares, and is in no set of the new one's."""
+
+        def make():
+            cmds.instance("SVR_BOX", name="AGAIN")
+            cmds.parent("AGAIN", world=True)
+            cmds.sets("|SVR_ROOT|SVR_BOX", name="MYSET")
+            cmds.sets("AGAIN", name="ITSSET")
+
+        def look():
+            return (
+                cmds.polyEvaluate("AGAIN", vertex=True),
+                [cmds.ls(cmds.sets(s, query=True), long=True) for s in ("MYSET", "ITSSET")],
+            )
+
+        self._kept(make, look)
+
+    def test_an_object_that_is_at_another_place_too(self):
+        """Bug: the merge took it from both places."""
+
+        def again(node):
+            cmds.group(empty=True, name="OTHER")
+            cmds.parent(node, "OTHER", addObject=True)
+
+        self._refused(lambda: again("SVR_BOX"), "|OTHER|SVR_BOX")
+        self._refused(lambda: again("SVR_ROOT"), "|OTHER|SVR_ROOT")
+
+    def test_a_character_it_is_in(self):
+        """Bug: its keys went with it: to Maya a character is a kind of set."""
+
+        def make(*plugs):
+            cmds.character(plugs, name="MYCHAR")
+            cmds.setKeyframe("MYCHAR")
+
+        self._refused(lambda: make("SVR_BOX.translateX", "SVR_BOX.rotateY"), "MYCHAR")
+        self._refused(lambda: make("SVR_BOXShape.visibility"), "MYCHAR")
+
+    def test_what_drives_its_shape(self):
+        """Bug: only an object that did was named."""
+
+        def make():
+            cmds.createNode("condition", name="MYRULE")
+            cmds.connectAttr("MYRULE.outColorR", "SVR_BOXShape.visibility")
+
+        self._refused(make, "MYRULE")
+
+    def test_what_a_render_layer_changes_of_it(self):
+        def make():
+            cmds.createRenderLayer("SVR_BOX", name="MYLAYER", noRecurse=True)
+            cmds.editRenderLayerAdjustment("SVR_BOX.scaleX", layer="MYLAYER")
+
+        self._refused(make, "MYLAYER")
+
+    def test_a_cancel_while_what_stays_is_moved(self):
+        """Bug: what had been moved went with the import."""
+        from unittest import mock
+
+        def make():
+            for name in ("ONE", "TWO"):
+                cmds.parent(cmds.polyCube(name=name)[0], "SVR_BOX")
+
+        move = ObjectSwapper._move_under
+
+        @staticmethod
+        def cancel(node, parent=None):
+            move(node, parent)
+            if node.rsplit("|", 1)[-1] in ("ONE", "TWO"):
+                raise KeyboardInterrupt
+
+        for target, children in self.PULLS:
+            with self.subTest(target=target):
+                self._mine(make)
+                own = self._own()
+                with mock.patch.object(ObjectSwapper, "_move_under", cancel):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._pull([target], True, children)
+                self.assertEqual(cmds.ls("ONE", "TWO"), ["ONE", "TWO"])
+                self.assertEqual(self._imports(), [])
+                cmds.undo()
+                self.assertEqual(self._own(), own)
+
+    def test_a_cancel_at_any_step_keeps_the_keys(self):
+        """Bug: canceled between the keys' move and the new object's into the scene, they
+        went with the import, unsaid. Until the new one is complete, and the scene's own,
+        nothing of the person's is moved."""
+        import itertools
+        from unittest import mock
+
+        from mayatk.env_utils.hierarchy_sync import _hierarchy_sync, _replaced_objects
+
+        class Cancels:
+            """Maya's commands: the *at*th edit is canceled."""
+
+            EDITS = "addAttr connectAttr delete disconnectAttr lockNode parent rename setAttr sets"
+
+            def __init__(self, at):
+                self.left = at
+
+            def __getattr__(self, name):
+                command = getattr(cmds, name)
+                if name not in self.EDITS.split():
+                    return command
+
+                def run(*args, **options):
+                    self.left -= not options.get("query")
+                    if self.left == 0:
+                        raise KeyboardInterrupt
+                    return command(*args, **options)
+
+                return run
+
+        def make():
+            cmds.parent(cmds.polyCube(name="ONE")[0], "SVR_BOX")
+            for time, value in ((1, 3), (9, 8)):
+                cmds.setKeyframe("SVR_BOX.translateY", time=time, value=value)
+            cmds.setKeyframe("SVR_BOX.rotateY", time=1, value=5)
+
+        def keys(node):
+            return [
+                cmds.keyframe(f"{node}.{name}", query=True, valueChange=True)
+                for name in ("translateY", "rotateY")
+            ]
+
+        put = ObjectSwapper._put_in_place
+        for children in (False, True):
+            for at in itertools.count(1):
+                commands = Cancels(at)
+
+                def canceled(*args, **options):
+                    with mock.patch.object(_hierarchy_sync, "cmds", commands):
+                        with mock.patch.object(_replaced_objects, "cmds", commands):
+                            return put(*args, **options)
+
+                self._mine(make)
+                own = self._own()
+                with mock.patch.object(ObjectSwapper, "_put_in_place", canceled):
+                    try:
+                        answer = self._pull(["SVR_ROOT|SVR_BOX"], True, children)
+                    except KeyboardInterrupt:
+                        answer = None
+                with self.subTest(children=children, at=at):
+                    self.assertEqual(self._imports(), [])
+                    boxes = cmds.ls("SVR_BOX*", type="transform")
+                    found = [keys(box) for box in boxes]
+                    for one, wanted in enumerate(([3, 8], [5])):
+                        self.assertIn(wanted, [each[one] for each in found])
+                    self.assertTrue(cmds.ls("ONE"))
+                    if answer:
+                        self.assertEqual(answer.pulled, ["SVR_ROOT|SVR_BOX"])
+                        self.assertEqual(found, [[[3, 8], [5]]])
+                    cmds.undo()
+                    self.assertEqual(self._own(), own)
+                if answer:
+                    break
+            self.assertGreater(at, 5)
+
+    def test_an_unanswered_question_in_a_fix_leaves_that_object_alone(self):
+        """Bug: one object that Maya did not answer for ended the whole Fix: the rest of
+        the list stayed as it was, and nothing said which one it was."""
+        from unittest import mock
+
+        roots = [cmds.group(empty=True, name=name) for name in ("OLD_GRP", "NEW_GRP")]
+        names = ["FIX_A", "FIX_B", "FIX_C"]
+        for name in names:
+            cmds.group(empty=True, name=name, parent=roots[0])
+        manager = HierarchySync(fuzzy_matching=False, dry_run=False)
+        paths = [f"OLD_GRP|{name}" for name in names]
+        manager.current_scene_path_map = {path: f"|{path}" for path in paths}
+        manager.clean_to_raw_current = {path: path for path in paths}
+        real = manager._reparent_would_shift_animation
+
+        def shifts(node):
+            if "FIX_B" in str(node):
+                raise RuntimeError("no answer")
+            return real(node)
+
+        items = [
+            {"current_path": f"OLD_GRP|{name}", "reference_path": f"NEW_GRP|{name}"}
+            for name in names
+        ]
+        with mock.patch.object(manager, "_reparent_would_shift_animation", shifts):
+            with self.assertLogs(manager.logger, level="WARNING") as said:
+                fixed = manager.fix_reparented(items, skip_animated=True)
+        self.assertEqual(fixed, ["FIX_A", "FIX_C"])
+        self.assertTrue(cmds.objExists("|OLD_GRP|FIX_B"))
+        self.assertIn("FIX_B", said.output[0])
+
+    def test_an_unanswered_question_in_a_merge_keeps_the_object(self):
+        """Bug: where Maya did not answer what moves the object, or what follows it, the
+        merge went on as if nothing did: the keys went with the old object, unsaid."""
+        from unittest import mock
+
+        from mayatk.env_utils.hierarchy_sync import _hierarchy_sync
+
+        class Silent:
+            """Maya's commands: *asked* is not answered."""
+
+            def __init__(self, asked):
+                self.asked = asked
+
+            def __getattr__(self, name):
+                command = getattr(cmds, name)
+                if name != "listConnections":
+                    return command
+
+                def run(*args, **options):
+                    if self.asked(options):
+                        raise RuntimeError("no answer")
+                    return command(*args, **options)
+
+                return run
+
+        def make():
+            cmds.setKeyframe("SVR_BOX.translateY", time=1, value=3)
+
+        for asked in (
+            lambda options: options.get("type") == "animCurve" and options.get("plugs"),
+            lambda options: options.get("s") is False and options.get("d"),
+        ):
+            for children in (False, True):
+                self._mine(make)
+                own = self._own()
+                with mock.patch.object(_hierarchy_sync, "cmds", Silent(asked)):
+                    answer = self._pull(["SVR_ROOT|SVR_BOX"], True, children)
+                self.assertEqual(answer.pulled, [])
+                self.assertIn("no answer", str(answer.left))
+                self.assertEqual(self._own(), own)
+
+    def test_a_locked_replacement(self):
+        """Bug: it took neither the keys nor the name of the object it stood for."""
+
+        def reference():
+            cmds.setAttr("SVR_BOX.translate", lock=True)
+            cmds.lockNode("SVR_BOX", lock=True)
+
+        def make():
+            cmds.setKeyframe("SVR_BOX.translateY", time=1, value=3)
+
+        cmds.file(new=True, force=True)
+        self._build("SVR")
+        reference()
+        self._save("master.ma")
+        for children in (False, True):
+            self._mine(make)
+            answer = self._pull(["SVR_ROOT|SVR_BOX"], True, children)
+            self.assertEqual((answer.pulled, answer.left), (["SVR_ROOT|SVR_BOX"], {}))
+            self.assertEqual(cmds.ls("SVR_BOX*", type="transform"), ["SVR_BOX"])
+            self.assertEqual(cmds.lockNode("SVR_BOX", query=True), [True])
+            keys = cmds.keyframe("SVR_BOX.translateY", query=True, valueChange=True)
+            self.assertEqual(keys, [3])
+
+    def test_a_rig_with_its_own_handle(self):
+        """Bug: it could never be merged: its handle "follows" its solver."""
+
+        def rig():
+            cmds.file(new=True, force=True)
+            root = cmds.group(empty=True, name="SVR_ROOT")
+            cmds.select(root)
+            joints = [cmds.joint(position=(at * 3, at % 2, 0)) for at in range(3)]
+            handle = cmds.ikHandle(
+                startJoint=joints[0], endEffector=joints[-1], solver="ikRPsolver"
+            )[0]
+            cmds.parent(cmds.rename(handle, "SVR_REACH"), root)
+
+        rig()
+        self._save("master.ma")
+        rig()
+        self.assertTrue(self.session.load_reference(self.reference))
+        old = cmds.ls("SVR_REACH", uuid=True)
+        for dry_run in (True, False):
+            answer = self._pull(["SVR_ROOT"], True, True, dry_run)
+            self.assertEqual((answer.pulled, answer.left), (["SVR_ROOT"], {}))
+        self.assertNotEqual(cmds.ls("SVR_REACH", uuid=True), old)
+        self.assertEqual(len(cmds.ls(type="ikHandle")), 1)
+        cmds.move(5, 2, 0, "SVR_REACH", worldSpace=True)
+        tip = cmds.ls("SVR_ROOT", dag=True, type="joint", long=True)[-1]
+        at = cmds.xform(tip, query=True, worldSpace=True, translation=True)
+        self.assertAlmostEqual(at[0], 5, delta=1e-3)
+
+        def another():
+            """The person's handle has a solver, the reference's box has no handle."""
+            cmds.select(clear=True)
+            for name, x in (("MID", 2), ("TIP", 4)):
+                cmds.joint(name=name, position=(x, 0, 0))
+            cmds.ikHandle(startJoint="MID", endEffector="TIP", name="MIK")
+            cmds.connectAttr("MIK.poleVectorX", "SVR_BOX.translateY")
+
+        self._save("rig.ma")
+        cmds.file(new=True, force=True)
+        self._build("SVR")
+        self._save("master.ma")
+        self._refused(another, "MIK", (("SVR_ROOT|SVR_BOX", False),))
+
+    def test_a_skin_or_a_handle_that_uses_its_joint(self):
+        joint = (("SVR_ROOT|SVR_JOINT", False), ("SVR_ROOT", True))
+
+        def skin():
+            cmds.select(clear=True)
+            cmds.joint(name="SVR_JOINT")
+            cmds.parent("SVR_JOINT", "SVR_ROOT")
+            cmds.skinCluster("SVR_JOINT", "MINE", toSelectedBones=True, name="MSKIN")
+
+        def handle():
+            cmds.select(clear=True)
+            for name, x in (("SVR_JOINT", 0), ("MID", 2), ("TIP", 4)):
+                cmds.joint(name=name, position=(x, 0, 0))
+            cmds.ikHandle(startJoint="SVR_JOINT", endEffector="TIP", name="MIK")
+            cmds.parent("SVR_JOINT", "SVR_ROOT")
+
+        self._refused(skin, "MSKIN", joint)
+        self._refused(handle, "MIK", joint)
+
+    def test_what_deforms_it(self):
+        def skin():
+            cmds.select(clear=True)
+            cmds.joint(name="BONE")
+            cmds.skinCluster("BONE", "SVR_BOX", toSelectedBones=True, name="MSKIN")
+
+        self._refused(skin, "MSKIN")
+        self._refused(lambda: cmds.lattice("SVR_BOX", name="MFFD"), "MFFD")
+
+    def test_what_is_connected_to_it(self):
+        def note():
+            node = cmds.createNode("network", name="MYNOTE")
+            cmds.addAttr(node, longName="link", attributeType="message")
+            cmds.connectAttr("SVR_BOX.message", f"{node}.link")
+
+        for make, named in (
+            (lambda: cmds.connectAttr("SVR_BOX.translateX", "MINE.translateY"), "MINE"),
+            (lambda: cmds.connectAttr("SVR_BOX.translateX", "MINE.rotateY"), "MINE"),
+            (lambda: cmds.connectAttr("MINE.translateY", "SVR_BOX.translateX"), "MINE"),
+            (
+                lambda: cmds.connectAttr(
+                    "SVR_BOXShape.outMesh", "MINEShape.inMesh", force=True
+                ),
+                "MINE",
+            ),
+            (note, "MYNOTE"),
+            (lambda: cmds.sets("SVR_BOX.f[1:2]", name="MYFACES"), "MYFACES"),
+        ):
+            self._refused(make, named)
+
+    def test_a_lock(self):
+        """Bug: the object that cannot be deleted stayed, its replacement was put
+        beside it, and the pull said it was done."""
+        for node in ("SVR_BOX", "SVR_BOXShape"):
+            self._refused(lambda node=node: cmds.lockNode(node, lock=True), "SVR_BOX")
+        root = (("SVR_ROOT", False), ("SVR_ROOT", True))
+        self._refused(lambda: cmds.lockNode("SVR_ROOT", lock=True), "SVR_ROOT", root)
+
+    def test_an_earlier_version_of_it_is_replaced(self):
+        """What the replacement has of its own is no loss: its skin, its shape's
+        targets, its materials, however the scene's nodes are used in between."""
+        cmds.file(new=True, force=True)
+        self._build("SVR")
+        cmds.cutKey("SVR_BOX")
+        cmds.dagPose("SVR_JOINT", save=True, name="MYPOSE")
+        listed = "SVR_BLEND.midLayerParent", "shapeEditorManager.blendShapeParent[0]"
+        if not cmds.objExists("shapeEditorManager"):
+            cmds.createNode("shapeEditorManager", name="shapeEditorManager")
+        if not cmds.isConnected(*listed):  # a GUI Maya does so itself
+            cmds.connectAttr(*listed)
+        for dry_run in (True, False):
+            answer = self._pull(["SVR_ROOT"], True, True, dry_run)
+            self.assertEqual((answer.pulled, answer.left), (["SVR_ROOT"], {}))
+        self.assertEqual(cmds.ls(type="joint"), ["SVR_JOINT"])
+        self.assertEqual(len(cmds.ls(type="skinCluster")), 1)
+        self.assertEqual(len(cmds.ls(type="blendShape")), 1)
 
 
 class TestBatchPyMELOptimizations(MayaTkTestCase):
@@ -3571,7 +6492,8 @@ class TestMergeHierarchiesReplaceInPlace(MayaTkTestCase):
         self.assertEqual(len(matches), 1)
 
     def test_integrate_hierarchy_with_children_replaces_world_level(self):
-        """Merge mode replaces a world-level object that has children, preserving pulled children.
+        """Merge mode replaces a world-level object that has children, preserving
+        pulled children and the scene's own.
 
         Bug: The world-level existing object was not deleted, so the entire
         pulled hierarchy with children ended up at root with auto-renamed names.
@@ -3616,10 +6538,9 @@ class TestMergeHierarchiesReplaceInPlace(MayaTkTestCase):
             "TARGET_ROOT",
             f"Expected 'TARGET_ROOT', got '{imported_root.split('|')[-1].split(':')[-1]}'",
         )
-        # Old child should be gone.
-        self.assertFalse(
-            cmds.objExists("old_child"),
-            "Old child should have been deleted with the replaced root",
+        # The reference has no such child: the person's own stays.
+        self.assertEqual(
+            cmds.ls("old_child", long=True), ["|TARGET_ROOT|old_child"]
         )
         # Exactly one TARGET_ROOT should exist.
         matches = cmds.ls("TARGET_ROOT", type="transform")
@@ -3911,6 +6832,20 @@ class TestAnimationSafety(MayaTkTestCase):
     def test_has_animation_data_nonexistent_node(self):
         """Returns False gracefully for a node that does not exist."""
         self.assertFalse(HierarchySync._has_animation_data("DOES_NOT_EXIST_12345"))
+
+    def test_an_unanswered_question_about_animation_counts_as_animated(self):
+        """Every caller keeps what is animated: with "no" a merge deletes keys unsaid."""
+        from unittest import mock
+
+        node = cmds.group(em=True, name="unanswered", parent=cmds.group(em=True, name="above"))
+        fails = mock.patch.object(
+            HierarchySync, "_node_has_animation_connections", side_effect=RuntimeError("no answer")
+        )
+        with fails:
+            self.assertTrue(HierarchySync._has_animation_data(node))
+            self.assertTrue(HierarchySync._has_animated_ancestor(node))
+            for ask in (HierarchySync._has_animation_data, HierarchySync._has_animated_ancestor):
+                self.assertFalse(ask("DOES_NOT_EXIST_12345"))
 
     def test_has_animation_data_node_with_shapes_only(self):
         """Returns False for a mesh with shapes but no animation."""
@@ -4204,20 +7139,38 @@ class TestAnimationSafety(MayaTkTestCase):
         keys = cmds.keyframe(str(new), attribute="translateX", query=True, tc=True)
         self.assertIsNotNone(keys)
 
-    def test_transfer_old_node_disconnected(self):
-        """After rewire, old node no longer has animCurve connections."""
-        old = self._make_animated_cube("XFR_DISC_OLD")
-        new = cmds.polyCube(name="XFR_DISC_NEW")[0]
-        HierarchySync._transfer_anim_curves(old, new)
-        conns = cmds.listConnections(
-            str(old), type="animCurve", source=True, destination=False
-        )
-        self.assertFalse(
-            conns, "Old node should have no animCurve connections after transfer"
+    def test_transfer_leaves_the_old_node_its_keys(self):
+        """Whichever of the two is deleted then, the curves stay for the other: moved,
+        they went with a replacement that a cancel deleted."""
+        for gone, stays in (("XFR_OLD", "XFR_NEW"), ("XFR_NEW", "XFR_OLD")):
+            cmds.file(new=True, force=True)
+            self._make_animated_cube("XFR_OLD")
+            cmds.polyCube(name="XFR_NEW")
+            curves = cmds.listConnections("XFR_OLD", type="animCurve")
+            HierarchySync._transfer_anim_curves("XFR_OLD", "XFR_NEW")
+            cmds.delete(gone)
+            self.assertTrue(curves)
+            self.assertEqual(cmds.listConnections(stays, type="animCurve"), curves)
+
+    def test_transfer_past_the_locks_of_both(self):
+        """Bug: a lock on "translate" of the new one, or on the keyed channel of the old
+        one, kept every key from it. The channel stays locked, as it was."""
+        old = self._make_animated_cube("XFR_OLD")
+        new = cmds.polyCube(name="XFR_NEW")[0]
+        cmds.setAttr(f"{old}.translateX", lock=True)
+        for name in ("translate", "translateX"):
+            cmds.setAttr(f"{new}.{name}", lock=True)
+        result = HierarchySync._transfer_anim_curves(old, new)
+        self.assertEqual(result["skipped"], [])
+        for name in cmds.listConnections(f"{old}.translateX", plugs=True):
+            self.assertIn(f"{new}.translateX", cmds.listConnections(name, plugs=True))
+        self.assertEqual(
+            [cmds.getAttr(f"{new}.{name}", lock=True) for name in ("tx", "ty", "t")],
+            [True, False, False],
         )
 
     # ══════════════════════════════════════════════════════════════════
-    #  ObjectSwapper._safe_merge_delete — merge-mode protection
+    #  ObjectSwapper — what a merge must preserve
     # ══════════════════════════════════════════════════════════════════
 
     def test_safe_merge_delete_plain_node(self):
@@ -4225,7 +7178,7 @@ class TestAnimationSafety(MayaTkTestCase):
         existing = cmds.group(empty=True, name="SMD_PLAIN")
         replacement = cmds.group(empty=True, name="SMD_REPL")
         swapper = ObjectSwapper(dry_run=False)
-        self.assertTrue(swapper._safe_merge_delete(existing, replacement))
+        self.assertTrue(_replace(swapper, existing, replacement))
         self.assertFalse(cmds.objExists("SMD_PLAIN"))
 
     def test_safe_merge_delete_transfers_time_curves(self):
@@ -4238,7 +7191,7 @@ class TestAnimationSafety(MayaTkTestCase):
         new = cmds.polyCube(name="SMD_NEW")[0]
         swapper = ObjectSwapper(dry_run=False)
         self.assertTrue(
-            swapper._safe_merge_delete(old, new),
+            _replace(swapper, old, new),
             "Node with only time curves should be replaceable",
         )
         self.assertFalse(cmds.objExists("SMD_ANIM"))
@@ -4252,7 +7205,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="SMD_CREPL")
         swapper = ObjectSwapper(dry_run=False)
         self.assertFalse(
-            swapper._safe_merge_delete(node, replacement),
+            _replace(swapper, node, replacement),
             "Constrained node should be preserved",
         )
         self.assertTrue(cmds.objExists("SMD_CONSTR"))
@@ -4263,7 +7216,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="SMD_EXPR_REPL")
         swapper = ObjectSwapper(dry_run=False)
         self.assertFalse(
-            swapper._safe_merge_delete(node, replacement),
+            _replace(swapper, node, replacement),
             "Expression node should be preserved",
         )
         self.assertTrue(cmds.objExists("SMD_EXPR"))
@@ -4274,7 +7227,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="SMD_DK_REPL")
         swapper = ObjectSwapper(dry_run=False)
         self.assertFalse(
-            swapper._safe_merge_delete(driven, replacement),
+            _replace(swapper, driven, replacement),
             "Driven-key node should be preserved",
         )
         self.assertTrue(cmds.objExists("SMD_DRVN"))
@@ -4294,7 +7247,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="SMD_MIX_REPL")
         swapper = ObjectSwapper(dry_run=False)
         self.assertFalse(
-            swapper._safe_merge_delete(node, replacement),
+            _replace(swapper, node, replacement),
             "Mixed animation type should be preserved",
         )
         self.assertTrue(cmds.objExists("SMD_MIX"))
@@ -4306,7 +7259,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="SMD_PAREPL")
         swapper = ObjectSwapper(dry_run=False)
         self.assertFalse(
-            swapper._safe_merge_delete(parent, replacement),
+            _replace(swapper, parent, replacement),
             "Parent with animated child should be preserved",
         )
         self.assertTrue(cmds.objExists("SMD_PARENT"))
@@ -4323,7 +7276,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="SMD_DEEP_REPL")
         swapper = ObjectSwapper(dry_run=False)
         self.assertFalse(
-            swapper._safe_merge_delete(root, replacement),
+            _replace(swapper, root, replacement),
             "Deep animated descendant should prevent deletion",
         )
         self.assertTrue(cmds.objExists("SMD_DEEP_R"))
@@ -4335,7 +7288,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.polyCube(name="SMD_MESH_REPL")[0]
         swapper = ObjectSwapper(dry_run=False)
         self.assertTrue(
-            swapper._safe_merge_delete(existing, replacement),
+            _replace(swapper, existing, replacement),
             "Unanimated mesh should be deletable",
         )
         self.assertFalse(cmds.objExists("SMD_MESH"))
@@ -4767,7 +7720,7 @@ class TestAnimationSafety(MayaTkTestCase):
         """EC-10: Partial transfer failure → node is preserved.
 
         If _transfer_anim_curves reports skipped items (e.g. custom attr
-        missing on replacement), _safe_merge_delete treats the whole
+        missing on replacement), the merge treats the whole
         operation as unsafe and preserves the existing node.
         """
         existing = cmds.group(empty=True, name="ADV_SMD_PART")
@@ -4782,7 +7735,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.polyCube(name="ADV_SMD_PART_REPL")[0]  # no customBlend
         swapper = ObjectSwapper(dry_run=False)
         self.assertFalse(
-            swapper._safe_merge_delete(existing, replacement),
+            _replace(swapper, existing, replacement),
             "Partial transfer should preserve existing node",
         )
         self.assertTrue(cmds.objExists("ADV_SMD_PART"))
@@ -4798,7 +7751,7 @@ class TestAnimationSafety(MayaTkTestCase):
         """Clean root with driven-key child is preserved (descendant check).
 
         The root itself has zero animation but its child has a driven key.
-        _safe_merge_delete must detect the descendant animation and refuse
+        The merge must detect the descendant animation and refuse
         to delete the subtree.
         """
         root = cmds.group(empty=True, name="ADV_DKDESC_ROOT")
@@ -4820,7 +7773,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="ADV_DKDESC_REPL")
         swapper = ObjectSwapper(dry_run=False)
         self.assertFalse(
-            swapper._safe_merge_delete(root, replacement),
+            _replace(swapper, root, replacement),
             "Driven-key child should prevent root deletion",
         )
         self.assertTrue(cmds.objExists("ADV_DKDESC_ROOT"))
@@ -4883,7 +7836,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.polyCube(name="ADV_SMD_3ATTR_REPL")[0]
         swapper = ObjectSwapper(dry_run=False)
         self.assertTrue(
-            swapper._safe_merge_delete(existing, replacement),
+            _replace(swapper, existing, replacement),
             "All standard attrs should transfer successfully",
         )
         self.assertFalse(cmds.objExists("ADV_SMD_3ATTR"))
@@ -5203,7 +8156,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="CST_SMD_OC_REPL")
 
         swapper = ObjectSwapper(dry_run=False)
-        self.assertFalse(swapper._safe_merge_delete(existing, replacement))
+        self.assertFalse(_replace(swapper, existing, replacement))
         self.assertTrue(cmds.objExists("CST_SMD_OC"))
 
     def test_safe_merge_delete_preserves_point_constrained(self):
@@ -5214,7 +8167,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="CST_SMD_PC_REPL")
 
         swapper = ObjectSwapper(dry_run=False)
-        self.assertFalse(swapper._safe_merge_delete(existing, replacement))
+        self.assertFalse(_replace(swapper, existing, replacement))
         self.assertTrue(cmds.objExists("CST_SMD_PC"))
 
     def test_safe_merge_delete_preserves_scale_constrained(self):
@@ -5225,7 +8178,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="CST_SMD_SC_REPL")
 
         swapper = ObjectSwapper(dry_run=False)
-        self.assertFalse(swapper._safe_merge_delete(existing, replacement))
+        self.assertFalse(_replace(swapper, existing, replacement))
         self.assertTrue(cmds.objExists("CST_SMD_SC"))
 
     def test_safe_merge_delete_preserves_full_trs_constrained(self):
@@ -5244,7 +8197,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="CST_SMDT_REPL")
 
         swapper = ObjectSwapper(dry_run=False)
-        self.assertFalse(swapper._safe_merge_delete(existing, replacement))
+        self.assertFalse(_replace(swapper, existing, replacement))
         self.assertTrue(cmds.objExists("CST_SMDT_NODE"))
 
     # -- transfer reports constraints as non-transferable --
@@ -5314,7 +8267,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="CST_SMDD_REPL")
         swapper = ObjectSwapper(dry_run=False)
         self.assertFalse(
-            swapper._safe_merge_delete(parent, replacement),
+            _replace(swapper, parent, replacement),
             "Constrained child should block parent deletion",
         )
         self.assertTrue(cmds.objExists("CST_SMDD_P"))
@@ -5583,7 +8536,7 @@ class TestAnimationSafety(MayaTkTestCase):
 
         replacement = cmds.group(empty=True, name="PC_SMD_CC_REPL")
         swapper = ObjectSwapper(dry_run=False)
-        result = swapper._safe_merge_delete(existing, replacement)
+        result = _replace(swapper, existing, replacement)
 
         self.assertFalse(result, "Constrained child blocks parent deletion")
         self.assertTrue(cmds.objExists("PC_SMD_CC_P"))
@@ -5605,7 +8558,7 @@ class TestAnimationSafety(MayaTkTestCase):
 
         replacement = cmds.group(empty=True, name="PC_SMD_CK_REPL")
         swapper = ObjectSwapper(dry_run=False)
-        result = swapper._safe_merge_delete(existing, replacement)
+        result = _replace(swapper, existing, replacement)
 
         self.assertFalse(result, "Keyed child blocks parent deletion")
         self.assertTrue(cmds.objExists("PC_SMD_CK_P"))
@@ -5626,7 +8579,7 @@ class TestAnimationSafety(MayaTkTestCase):
 
         replacement = cmds.group(empty=True, name="PC_SMD_CE_REPL")
         swapper = ObjectSwapper(dry_run=False)
-        result = swapper._safe_merge_delete(existing, replacement)
+        result = _replace(swapper, existing, replacement)
 
         self.assertFalse(result, "Expression child blocks parent deletion")
         self.assertTrue(cmds.objExists("PC_SMD_CE_P"))
@@ -5653,7 +8606,7 @@ class TestAnimationSafety(MayaTkTestCase):
 
         replacement = cmds.group(empty=True, name="PC_SMD_CD_REPL")
         swapper = ObjectSwapper(dry_run=False)
-        result = swapper._safe_merge_delete(existing, replacement)
+        result = _replace(swapper, existing, replacement)
 
         self.assertFalse(result, "Driven-key child blocks parent deletion")
         self.assertTrue(cmds.objExists("PC_SMD_CD_P"))
@@ -5678,7 +8631,7 @@ class TestAnimationSafety(MayaTkTestCase):
 
         replacement = cmds.group(empty=True, name="PC_SMD_DEEP_REPL")
         swapper = ObjectSwapper(dry_run=False)
-        result = swapper._safe_merge_delete(existing, replacement)
+        result = _replace(swapper, existing, replacement)
 
         self.assertFalse(result, "Multi-level animated hierarchy is preserved")
         self.assertTrue(cmds.objExists("PC_SMD_DEEP_R"))
@@ -5936,12 +8889,11 @@ class TestAnimationSafety(MayaTkTestCase):
         self.assertGreater(len(keys), 0, "Blend shape keys should survive reparent")
 
     def test_safe_merge_delete_blendshape_only_deleted(self):
-        """Mesh with ONLY a keyed blend shape (no transform animation) IS deleted.
+        """Mesh with ONLY a keyed blend shape (no transform animation) is not
+        preserved for its animation.
 
-        Since _has_animation_data doesn't detect deformer-level animation,
-        _safe_merge_delete treats the node as unanimated.  The blend shape
-        data is lost — this is the expected tradeoff for transform-level
-        hierarchy management.
+        _has_animation_data doesn't detect deformer-level animation: a merge
+        leaves the mesh alone for the deformer itself (ReplacedObjects.why_not).
         """
         existing, bs = self._make_blendshape_cube("BS_SMD")
         cmds.setKeyframe(str(bs), attribute="weight[0]", time=1, value=0)
@@ -5949,7 +8901,7 @@ class TestAnimationSafety(MayaTkTestCase):
         replacement = cmds.polyCube(name="BS_SMD_REPL")[0]
 
         swapper = ObjectSwapper(dry_run=False)
-        result = swapper._safe_merge_delete(existing, replacement)
+        result = _replace(swapper, existing, replacement)
         self.assertTrue(
             result, "Node with only blend shape animation is treated as unanimated"
         )
@@ -5970,7 +8922,7 @@ class TestAnimationSafety(MayaTkTestCase):
 
         replacement = cmds.polyCube(name="BS_SMD_COMBO_REPL")[0]
         swapper = ObjectSwapper(dry_run=False)
-        result = swapper._safe_merge_delete(existing, replacement)
+        result = _replace(swapper, existing, replacement)
 
         self.assertTrue(result, "Transform curves transfer, node is replaced")
         self.assertFalse(cmds.objExists("BS_SMD_COMBO"))
@@ -5993,7 +8945,7 @@ class TestAnimationSafety(MayaTkTestCase):
 
         replacement = cmds.polyCube(name="BS_SMD_CST_REPL")[0]
         swapper = ObjectSwapper(dry_run=False)
-        result = swapper._safe_merge_delete(existing, replacement)
+        result = _replace(swapper, existing, replacement)
 
         self.assertFalse(result, "Constraint blocks deletion")
         self.assertTrue(cmds.objExists("BS_SMD_CST"))
@@ -6543,9 +9495,7 @@ class TestLocatorGroupAtomicity(MayaTkTestCase):
         pre_fix_chains = _find_locator_chains()
 
         sandbox = NamespaceSandbox(dry_run=False)
-        info = sandbox.import_with_namespace(
-            str(reference_fbx), force_complete_import=True
-        )
+        info = sandbox.import_with_namespace(str(reference_fbx))
         self.assertIsNotNone(info, "Failed to import FBX reference")
 
         ref_objs = [
@@ -6802,7 +9752,7 @@ class TestTransferAllOrNothing(MayaTkTestCase):
 
         replacement = cmds.polyCube(name="AON_MERGE_REPL")[0]  # no customBlend
         swapper = ObjectSwapper(dry_run=False)
-        self.assertFalse(swapper._safe_merge_delete(existing, replacement))
+        self.assertFalse(_replace(swapper, existing, replacement))
 
         # Simulate what _integrate_hierarchy does next: delete the replacement.
         cmds.delete(replacement)
@@ -6956,6 +9906,29 @@ class TestFixReparentedAnimationGuard(MayaTkTestCase):
             "Node should now be at world root",
         )
 
+    def test_skips_a_node_that_keys_and_a_constraint_move(self):
+        """Bug: it was moved as one that a constraint alone moves: its keys go through a
+        blend then, and where they show, the motion changed with the parent."""
+        target = cmds.group(empty=True, name="FRA_BOTH_TGT")
+        wrong_parent = cmds.group(empty=True, name="FRA_WP4")
+        cmds.setAttr(f"{wrong_parent}.translateX", 7)
+        node = cmds.group(empty=True, name="FRA_BOTH", parent=wrong_parent)
+        for time, value in ((1, 0), (24, 10)):
+            cmds.setKeyframe(node, attribute="translateX", time=time, value=value)
+        cmds.pointConstraint(target, node)
+        cmds.setAttr(f"{node}.blendPoint1", 0)  # the keys show
+
+        def ends():
+            cmds.currentTime(1)
+            cmds.currentTime(24)
+            return cmds.xform("FRA_BOTH", query=True, worldSpace=True, translation=True)
+
+        self.assertEqual(ends(), [17, 0, 0])
+        fixed = self._manager_for("FRA_WP4|FRA_BOTH", node).fix_reparented(
+            [{"current_path": "FRA_WP4|FRA_BOTH", "reference_path": "FRA_BOTH"}]
+        )
+        self.assertEqual((fixed, ends()), ([], [17, 0, 0]))
+
     def test_moves_constraint_only_node(self):
         """Constraints follow parentInverseMatrix — reparenting is safe and
         must still happen with the guard enabled."""
@@ -6979,7 +9952,7 @@ class TestFixReparentedAnimationGuard(MayaTkTestCase):
 
 
 class TestAnimationDetectionBlindSpots(MayaTkTestCase):
-    """_has_animation_data / _safe_merge_delete blind spots from the audit:
+    """_has_animation_data / _why_preserved blind spots from the audit:
     motion paths, shape-level animation, referenced nodes, and nodes that
     drive animation elsewhere."""
 
@@ -7023,7 +9996,7 @@ class TestAnimationDetectionBlindSpots(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="BS_MP_REPL")
 
         swapper = ObjectSwapper(dry_run=False)
-        self.assertFalse(swapper._safe_merge_delete(existing, replacement))
+        self.assertFalse(_replace(swapper, existing, replacement))
         self.assertTrue(cmds.objExists("BS_MP_EXISTING"))
 
     def test_safe_merge_delete_preserves_referenced_node(self):
@@ -7045,7 +10018,7 @@ class TestAnimationDetectionBlindSpots(MayaTkTestCase):
             replacement = cmds.group(empty=True, name="BS_REF_REPL")
             swapper = ObjectSwapper(dry_run=False)
             self.assertFalse(
-                swapper._safe_merge_delete(referenced, replacement),
+                _replace(swapper, referenced, replacement),
                 "Referenced existing node must be preserved, not error",
             )
             self.assertTrue(cmds.objExists(referenced))
@@ -7077,7 +10050,7 @@ class TestAnimationDetectionBlindSpots(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="BS_EXT_REPL")
 
         swapper = ObjectSwapper(dry_run=False)
-        self.assertFalse(swapper._safe_merge_delete(driver, replacement))
+        self.assertFalse(_replace(swapper, driver, replacement))
         self.assertTrue(cmds.objExists("BS_EXT_DRIVER"))
         self.assertTrue(
             cmds.listConnections(
@@ -7094,7 +10067,7 @@ class TestAnimationDetectionBlindSpots(MayaTkTestCase):
         replacement = cmds.group(empty=True, name="BS_CT_REPL")
 
         swapper = ObjectSwapper(dry_run=False)
-        self.assertFalse(swapper._safe_merge_delete(target, replacement))
+        self.assertFalse(_replace(swapper, target, replacement))
         self.assertTrue(cmds.objExists("BS_CT_TARGET"))
 
 
@@ -7383,7 +10356,7 @@ class TestSessionFileTypes(MayaTkTestCase):
     def test_the_reference_formats_are_the_importers(self):
         self.assertEqual(
             HierarchySyncSession.reference_formats(),
-            NamespaceSandbox.get_supported_formats(),
+            list(SceneText.FORMATS),
         )
         self.assertIn(".fbx", HierarchySyncSession.reference_formats())
 

@@ -46,6 +46,7 @@ from mayatk.mat_utils.marmoset_bridge._marmoset_bridge import (
 # Log helpers are bundled in the marmoset_bridge subpackage alongside the engine.
 from mayatk.mat_utils.marmoset_bridge.toolbag_log import ToolbagLog
 from mayatk.mat_utils.marmoset_bridge import parameters as _params
+from mayatk.mat_utils.marmoset_bridge.marmoset_bake import MarmosetBake
 
 
 _CMDS_IS_MOCKED = not _REAL_MAYA_AVAILABLE
@@ -373,114 +374,6 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
         self.assertIn('SAVE_PATH = r""', send_to)
         self.assertIn("x.tbscene", roundtrip)
 
-    def test_build_bake_pairs_manifest_classifies_meshes_under_suffix_group(self):
-        """Maya-side helper walks each selected object's mesh descendants
-        and classifies each via the parent chain. Toolbag will use the
-        resulting JSON sidecar to override its (broken-by-import-flatten)
-        chain walk."""
-        # Simulate: bake_high group with two mesh children; bake_low group
-        # with one mesh child; one mesh whose own name has _low.
-        relatives = {
-            # listRelatives(allDescendents=True, type='transform') -> list of descendants
-            "|bake_high": ["|bake_high|mesh_a", "|bake_high|mesh_b"],
-            "|bake_low": ["|bake_low|mesh_c"],
-            "|loose_low": [],
-            # listRelatives(shapes=True, type='mesh') for each transform
-            "|bake_high|mesh_a:shapes": ["|bake_high|mesh_a|shape_a"],
-            "|bake_high|mesh_b:shapes": ["|bake_high|mesh_b|shape_b"],
-            "|bake_low|mesh_c:shapes": ["|bake_low|mesh_c|shape_c"],
-            "|loose_low:shapes": ["|loose_low|loose_low_shape"],
-            "|bake_high:shapes": [],  # group has no shape
-            "|bake_low:shapes": [],
-            # parent walks: leaf -> ... -> root
-            "|bake_high|mesh_a:parent": ["|bake_high"],
-            "|bake_high|mesh_b:parent": ["|bake_high"],
-            "|bake_low|mesh_c:parent": ["|bake_low"],
-            "|bake_high:parent": [],
-            "|bake_low:parent": [],
-            "|loose_low:parent": [],
-        }
-
-        def _list_relatives(node, **kw):
-            if kw.get("allDescendents") and kw.get("type") == "transform":
-                return list(relatives.get(node, []))
-            if kw.get("shapes") and kw.get("type") == "mesh":
-                return list(relatives.get(f"{node}:shapes", []))
-            if kw.get("parent"):
-                return list(relatives.get(f"{node}:parent", []))
-            return []
-
-        with unittest.mock.patch.object(
-            mock_cmds, "listRelatives", side_effect=_list_relatives
-        ):
-            out = MarmosetBridge.build_bake_pairs_manifest(
-                ["|bake_high", "|bake_low", "|loose_low"], "_high", "_low"
-            )
-
-        # bake_high contributes mesh_a + mesh_b -> 'source' (parent chain).
-        # bake_low contributes mesh_c -> 'target' (parent chain).
-        # loose_low has _low in its OWN name -> 'target' (own-name match).
-        # The values are the sidecar's wire format, read verbatim by the
-        # Toolbag-side ``split_source_target`` -- an unrecognized word there
-        # is silently ignored, so they're asserted literally.
-        self.assertEqual(
-            out,
-            {
-                "mesh_a": "source",
-                "mesh_b": "source",
-                "mesh_c": "target",
-                "loose_low": "target",
-            },
-        )
-
-    def test_build_bake_pairs_manifest_include_children_off_skips_group_meshes(self):
-        """``include_children=False`` classifies by the mesh's OWN name only.
-
-        Same scene as above: with the ancestor walk off, only the mesh whose
-        own name carries a suffix is recorded; the group's children drop out
-        of the sidecar and fall through to the Toolbag-side rules.
-        """
-        relatives = {
-            "|bake_high": ["|bake_high|mesh_a"],
-            "|loose_low": [],
-            "|bake_high|mesh_a:shapes": ["|bake_high|mesh_a|shape_a"],
-            "|loose_low:shapes": ["|loose_low|loose_low_shape"],
-            "|bake_high:shapes": [],
-            "|bake_high|mesh_a:parent": ["|bake_high"],
-            "|bake_high:parent": [],
-            "|loose_low:parent": [],
-        }
-
-        def _list_relatives(node, **kw):
-            if kw.get("allDescendents") and kw.get("type") == "transform":
-                return list(relatives.get(node, []))
-            if kw.get("shapes") and kw.get("type") == "mesh":
-                return list(relatives.get(f"{node}:shapes", []))
-            if kw.get("parent"):
-                return list(relatives.get(f"{node}:parent", []))
-            return []
-
-        with unittest.mock.patch.object(
-            mock_cmds, "listRelatives", side_effect=_list_relatives
-        ):
-            out = MarmosetBridge.build_bake_pairs_manifest(
-                ["|bake_high", "|loose_low"], "_high", "_low", include_children=False
-            )
-
-        self.assertEqual(out, {"loose_low": "target"})
-
-    def test_build_bake_pairs_manifest_returns_empty_when_no_suffixes(self):
-        """If both suffixes are blank, no classification is possible.
-        The helper must return an empty dict without scanning the scene."""
-        # No listRelatives calls expected -- but we patch anyway to confirm
-        # the helper bails before any DAG work.
-        with unittest.mock.patch.object(
-            mock_cmds, "listRelatives", return_value=[]
-        ) as mock_lr:
-            out = MarmosetBridge.build_bake_pairs_manifest(["|anything"], "", "")
-            self.assertEqual(out, {})
-            mock_lr.assert_not_called()
-
     def test_snapshot_outputs_detects_psd_bake_files(self):
         """Regression: Toolbag's BakerObject writes per-map PSDs, so the
         roundtrip output-diff helper must include ``.psd`` in its
@@ -549,164 +442,6 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
                 {"bake_Normal.psd", "irrelevant_unchanged.psd"},
             )
 
-    # ------------------------------------------------------------------
-    # Post-bake rewire -- the paths that land in fileTextureName
-    # ------------------------------------------------------------------
-
-    def _rewire(self, outputs, output_dir="", assignments=None):
-        """Run _assign_baked_materials with create_network captured.
-
-        Returns ``(texture_lists_passed_to_create_network, warnings)``.
-        """
-        bridge = MarmosetBridge()
-        seen, warnings = [], []
-        bridge.logger = unittest.mock.MagicMock()
-        bridge.logger.warning.side_effect = warnings.append
-
-        from mayatk.mat_utils import game_shader
-
-        def _fake_create_network(self_, textures, **kwargs):
-            seen.append(list(textures))
-            return "baked_SG"
-
-        # patch.object, not a bare ``return_value =``: reset_mock() in setUp
-        # does not clear configured returns, so assigning them would leak into
-        # every test that sorts after these.
-        with (
-            unittest.mock.patch.object(
-                game_shader.GameShader, "create_network", _fake_create_network
-            ),
-            unittest.mock.patch.object(mock_cmds, "objExists", return_value=True),
-            unittest.mock.patch.object(
-                mock_cmds, "nodeType", return_value="StingrayPBS"
-            ),
-        ):
-            bridge._assign_baked_materials(
-                outputs,
-                assignments if assignments is not None else {"FLOOR_mat": ["|pCube1"]},
-                output_dir=output_dir,
-            )
-        return seen, warnings
-
-    def test_rewire_normalizes_windows_separators(self):
-        """Baked paths reach ``fileTextureName`` forward-slashed.
-
-        ``_relocate_outputs`` builds its results with ``os.path.join``, so on
-        Windows they come back backslashed while every other stored texture
-        path in this package is forward-slashed (manifest build, sourceimages
-        copy, remap keys). Mixing the two makes later path comparisons miss.
-        """
-        outputs = [
-            r"C:\proj\sourceimages\bake\FLOOR_mat_Base_Color.png",
-            r"C:\proj\sourceimages\bake\FLOOR_mat_Normal.png",
-        ]
-        seen, _ = self._rewire(outputs)
-        self.assertTrue(seen, "create_network was never called")
-        for path in seen[0]:
-            self.assertNotIn("\\", path, path)
-        self.assertIn("C:/proj/sourceimages/bake/FLOOR_mat_Base_Color.png", seen[0])
-
-    def test_rewire_warns_when_a_map_is_still_in_the_bake_scratch(self):
-        """An unverified copy keeps its scratch original -- say so before wiring.
-
-        ``_relocate_outputs`` falls back to the scratch path when a copy can't
-        be size-verified. That store is age-swept on a later bake, so a
-        material wired to it loses the texture with no further warning.
-        """
-        out = self._native("proj", "out")
-        scratch = self._native("Temp", "marmoset_bake_1234")
-        outputs = [
-            os.path.join(out, "FLOOR_mat_Base_Color.png"),
-            os.path.join(scratch, "FLOOR_mat_Normal.png"),  # scratch fallback
-        ]
-        seen, warnings = self._rewire(outputs, output_dir=out)
-        joined = "\n".join(warnings)
-        self.assertIn("FLOOR_mat_Normal.png", joined)
-        self.assertIn("scratch", joined.lower())
-        self.assertNotIn("FLOOR_mat_Base_Color.png", joined)  # that one DID land
-        # Still wired -- a map on disk beats no map; the warning is the point.
-        self.assertEqual(len(seen[0]), 2)
-
-    def test_rewire_is_quiet_when_every_map_landed_in_the_output_dir(self):
-        out = self._native("proj", "out")
-        outputs = [
-            os.path.join(out, "FLOOR_mat_Base_Color.png"),
-            os.path.join(out, "FLOOR_mat_Normal.png"),
-        ]
-        _, warnings = self._rewire(outputs, output_dir=out)
-        self.assertEqual([w for w in warnings if "scratch" in w.lower()], [])
-
-    @staticmethod
-    def _native(*parts):
-        """An absolute path in this OS's own spelling: the landed-in-output check
-        compares real paths, and a ``C:\\`` fixture is a relative name on POSIX."""
-        return os.path.abspath(os.path.join(os.sep, *parts))
-
-    # ------------------------------------------------------------------
-    # Map filenames never pick up a suffix the first bake didn't give them
-    # ------------------------------------------------------------------
-
-    def test_source_material_name_strips_every_baked_suffix(self):
-        """The identity the map files carry survives any number of re-bakes."""
-        self.assertEqual(MarmosetBridge.source_material_name("TURRETS"), "TURRETS")
-        self.assertEqual(
-            MarmosetBridge.source_material_name("TURRETS_BAKED"), "TURRETS"
-        )
-        self.assertEqual(
-            MarmosetBridge.source_material_name("TURRETS_BAKED_BAKED"), "TURRETS"
-        )
-        # baked_material_name is that, plus exactly one suffix back on.
-        for name in ("TURRETS", "TURRETS_BAKED", "TURRETS_BAKED_BAKED"):
-            self.assertEqual(MarmosetBridge.baked_material_name(name), "TURRETS_BAKED")
-
-    def test_texture_set_aliases_lists_only_the_renamed_materials(self):
-        aliases = MarmosetBridge.texture_set_aliases(["WIRES", "TURRETS_BAKED"])
-        self.assertEqual(aliases, {"TURRETS_BAKED": "TURRETS"})
-
-    def test_texture_set_aliases_refuse_to_collide_two_sets_on_one_filename(self):
-        """A partial re-bake puts ``M`` and ``M_BAKED`` on the targets at once.
-
-        Filing both under ``M`` would land two texture sets on one filename,
-        where the second silently overwrites the first -- losing a whole set of
-        maps. The colliding set keeps its suffix instead: the "unless
-        unavoidable" case.  Added: 2026-08-18
-        """
-        aliases = MarmosetBridge.texture_set_aliases(["METAL", "METAL_BAKED"])
-        self.assertEqual(aliases, {}, "METAL_BAKED must not file under METAL")
-
-        filed = [aliases.get(m, m) for m in ("METAL", "METAL_BAKED")]
-        self.assertEqual(len(set(filed)), 2, "two sets resolved to one filename")
-
-        # Chained suffixes collide the same way once the first alias claims 'X'.
-        chained = MarmosetBridge.texture_set_aliases(["X_BAKED", "X_BAKED_BAKED"])
-        self.assertEqual(chained, {"X_BAKED": "X"})
-        filed = [chained.get(m, m) for m in ("X_BAKED", "X_BAKED_BAKED")]
-        self.assertEqual(len(set(filed)), 2)
-
-    def test_warnings_route_to_the_callers_sink_not_the_module_logger(self):
-        """Both name-resolution warnings must land where the user is looking.
-
-        ``LoggingMixin`` gives each class a DETACHED logger (``propagate=False``,
-        ``parent=None``), so a module-level warning reaches nothing the bridge
-        panel is showing. A kept suffix and an unwired map are both things the
-        user has to be told about.  Added: 2026-08-18
-        """
-        seen = []
-
-        def sink(msg, *args):
-            seen.append(msg % args if args else msg)
-
-        MarmosetBridge.texture_set_aliases(["METAL", "METAL_BAKED"], log=sink)
-        self.assertTrue(seen, "the dropped alias was never reported")
-        self.assertIn("METAL_BAKED", seen[0])
-
-        seen.clear()
-        MarmosetBridge._group_baked_outputs(
-            ["/out/NOBODY_Base_Color.png"], ["ALPHA", "BETA"], log=sink
-        )
-        self.assertTrue(seen, "the unmatched map was never reported")
-        self.assertIn("NOBODY_Base_Color.png", seen[0])
-
     def test_relocation_files_a_rebake_under_the_source_material_name(self):
         """A re-bake's maps overwrite the first bake's instead of stacking.
 
@@ -731,7 +466,7 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
             src,
             dst,
             strip_stem="bake_",
-            set_aliases=MarmosetBridge.texture_set_aliases(["TURRETS_BAKED", "WIRES"]),
+            set_aliases=MarmosetBake.texture_set_aliases(["TURRETS_BAKED", "WIRES"]),
         )
 
         self.assertTrue(ok)
@@ -763,27 +498,6 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(
             [os.path.basename(p) for p in final], ["TURRETS_Base_Color.png"]
-        )
-
-    def test_group_baked_outputs_matches_the_filed_name_not_the_material(self):
-        """A re-bake's files are named for the SOURCE material; bucket anyway."""
-        outputs = [
-            "/out/TURRETS_Base_Color.png",
-            "/out/WIRES_Base_Color.png",
-        ]
-        buckets = MarmosetBridge._group_baked_outputs(
-            outputs,
-            ["TURRETS_BAKED", "WIRES_BAKED"],
-            aliases=MarmosetBridge.texture_set_aliases(
-                ["TURRETS_BAKED", "WIRES_BAKED"]
-            ),
-        )
-        self.assertEqual(
-            buckets,
-            {
-                "TURRETS_BAKED": ["/out/TURRETS_Base_Color.png"],
-                "WIRES_BAKED": ["/out/WIRES_Base_Color.png"],
-            },
         )
 
     # ------------------------------------------------------------------
@@ -934,24 +648,6 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
     # Re-bake: overwrite, don't accumulate
     # ------------------------------------------------------------------
 
-    def test_baked_material_name_is_idempotent(self):
-        """A re-bake reads its set names off the PREVIOUS bake's materials.
-
-        Appending unconditionally produced mat_BAKED_BAKED_BAKED -- a new
-        material AND a new set of map files per bake.
-        """
-        self.assertEqual(MarmosetBridge.baked_material_name("mat"), "mat_BAKED")
-        self.assertEqual(MarmosetBridge.baked_material_name("mat_BAKED"), "mat_BAKED")
-        self.assertEqual(
-            MarmosetBridge.baked_material_name("mat_BAKED_BAKED_BAKED"), "mat_BAKED"
-        )
-
-    def test_baked_material_name_sanitizes_but_keeps_case(self):
-        self.assertEqual(
-            MarmosetBridge.baked_material_name("standardSurface1"),
-            "standardSurface1_BAKED",
-        )
-
     def test_shader_type_follows_the_material_already_on_the_meshes(self):
         """A Stingray scene must come back Stingray, not retyped to a default."""
         with unittest.mock.patch.object(mock_cmds, "objExists", return_value=True):
@@ -965,12 +661,12 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
                     mock_cmds, "nodeType", return_value=node_type
                 ):
                     self.assertEqual(
-                        MarmosetBridge._shader_type_of("mat"), expected, node_type
+                        MarmosetBake.HOST._shader_type_of("mat"), expected, node_type
                     )
 
     def test_shader_type_falls_back_when_the_material_is_gone(self):
         with unittest.mock.patch.object(mock_cmds, "objExists", return_value=False):
-            self.assertEqual(MarmosetBridge._shader_type_of("mat"), "stingray")
+            self.assertEqual(MarmosetBake.HOST._shader_type_of("mat"), "stingray")
 
     @staticmethod
     def _retire_env(state):
@@ -989,7 +685,6 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
         return _conn
 
     def test_retiring_the_previous_bake_frees_its_name_for_the_rebuild(self):
-        bridge = MarmosetBridge()
         state = {"renamed": False}
 
         def _claim(shading_group, desired):
@@ -1010,8 +705,8 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
         ):
             m["listConnections"].side_effect = self._retire_env(state)
             m["objExists"].return_value = True
-            name = bridge._retire_previous_network(
-                "mat_BAKED", "rebuiltSG", "mat_BAKED"
+            name = MarmosetBake.HOST._retire_previous_network(
+                "mat_BAKED", "rebuiltSG", "mat_BAKED", unittest.mock.MagicMock()
             )
             m["delete"].assert_called_once_with(["mat_BAKED", "mat_BAKEDSG"])
             claim.assert_called_once_with("rebuiltSG", "mat_BAKED")
@@ -1019,7 +714,6 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
 
     def test_an_undeletable_previous_leaves_the_rebuild_under_its_own_name(self):
         """A locked/referenced material must not abort the remaining sets."""
-        bridge = MarmosetBridge()
         with (
             unittest.mock.patch.multiple(
                 mock_cmds,
@@ -1034,14 +728,13 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
             m["listConnections"].side_effect = self._retire_env({})
             m["objExists"].return_value = True
             m["delete"].side_effect = RuntimeError("locked")
-            name = bridge._retire_previous_network(
-                "mat_BAKED", "rebuiltSG", "mat_BAKED"
+            name = MarmosetBake.HOST._retire_previous_network(
+                "mat_BAKED", "rebuiltSG", "mat_BAKED", unittest.mock.MagicMock()
             )
             claim.assert_not_called()
             self.assertEqual(name, "mat_BAKED1")
 
     def test_a_previous_that_no_longer_exists_is_a_quiet_no_op(self):
-        bridge = MarmosetBridge()
         with unittest.mock.patch.multiple(
             mock_cmds,
             listConnections=unittest.mock.DEFAULT,
@@ -1050,8 +743,8 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
         ) as m:
             m["listConnections"].side_effect = self._retire_env({})
             m["objExists"].return_value = False
-            name = bridge._retire_previous_network(
-                "mat_BAKED", "rebuiltSG", "mat_BAKED"
+            name = MarmosetBake.HOST._retire_previous_network(
+                "mat_BAKED", "rebuiltSG", "mat_BAKED", unittest.mock.MagicMock()
             )
             m["delete"].assert_not_called()
             self.assertEqual(name, "mat_BAKED1")
@@ -1173,35 +866,6 @@ class TestMarmosetBridgeStandalone(unittest.TestCase):
             self.assertIn(f"__{managed}__", bake)
             self.assertNotIn(managed, _params.Parameters.PARAMS)
             self.assertNotIn(managed, used)
-
-
-class TestStageManifestTextures(unittest.TestCase):
-    """A packed slot is retargeted at the component its unpack wrote."""
-
-    def setUp(self):
-        self.dir = tempfile.mkdtemp(prefix="marmoset_stage_")
-        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
-
-    def test_a_set_named_for_a_lobe_finds_its_roughness(self):
-        """``Hero_Coat_ORM`` unpacks to ``Hero_Coat_Roughness``: read alone a
-        coat roughness, read beside its AO and metallic the set's own."""
-        from pythontk import ImgUtils
-
-        packed = os.path.join(self.dir, "Hero_Coat_ORM.png")
-        ImgUtils.save_image(ImgUtils.create_image("RGB", (8, 8), (255, 200, 0)), packed)
-        manifest = {"materials": {"MAT_Coat": {"roughness": packed}}}
-        staging = os.path.join(self.dir, "staged")
-        os.makedirs(staging)
-
-        packing = MarmosetBridge._stage_manifest_textures(
-            manifest, staging, unittest.mock.MagicMock()
-        )
-
-        self.assertEqual(packing, {"MAT_Coat": "ORM"})
-        self.assertEqual(
-            os.path.basename(manifest["materials"]["MAT_Coat"]["roughness"]),
-            "Hero_Coat_Roughness.png",
-        )
 
 
 class _FakeMesh:

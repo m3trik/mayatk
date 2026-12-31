@@ -48,8 +48,7 @@ class TestLightmapUvs(MayaTkTestCase):
         self.assertEqual(sets[1], "lightmap", f"lightmap at index 1; sets={sets}")
         self.assertTrue(cmds.attributeQuery("lightmapUVSet", node=shape, exists=True))
         self.assertEqual(cmds.getAttr(shape + ".lightmapUVSet"), "lightmap")
-        # Current set must be restored to the texture primary -- check BEFORE
-        # is_bakeable_lightmap, which sets the current set as a side effect.
+        # Current set must be restored to the texture primary.
         cur = (cmds.polyUVSet(shape, query=True, currentUVSet=True) or [None])[0]
         self.assertEqual(cur, "map1", "current set restored to texture primary")
         self.assertTrue(UvDiagnostics.is_bakeable_lightmap(shape, "lightmap"))
@@ -152,7 +151,7 @@ class TestLightmapUvs(MayaTkTestCase):
         shape = self._shape(cube)
         with (
             mock.patch.object(
-                UvDiagnostics, "is_bakeable_lightmap", return_value=False
+                UvDiagnostics, "_lightmap_faults", return_value=["6 faces overlap."]
             ),
             mock.patch.object(cmds, "warning") as warn,
         ):
@@ -3027,8 +3026,8 @@ class TestPackUvs(MayaTkTestCase):
         charts to the engine, which packed them apart without duplicating the
         shared UV, so this mesh used to be refused (a production lightmap
         layout too, shell 14). ``ptk.UvPack`` now packs such a shell by its
-        bounds: it moves as one piece, and the overlap guard holds -- no texel
-        two surface points meet in that they did not before."""
+        bounds: it moves as one piece, and the overlap guard holds -- no
+        shell on another."""
         pinched = cmds.polyPlatonicSolid(name="pk_plat", ch=False)[0]
         ordinary = cmds.polyCube(name="pk_ok", ch=False)[0]
         for o in (pinched, ordinary):
@@ -3039,7 +3038,7 @@ class TestPackUvs(MayaTkTestCase):
         self.assertEqual(result.failed, [], result.failed)
         self.assertEqual(len(result.succeeded), 2)
         self.assertEqual(
-            _UvPackInternal._island_overlaps([(pinched, None), (ordinary, None)], 1024),
+            _UvPackInternal._island_overlaps([(pinched, None), (ordinary, None)]),
             0,
         )
         (u0, u1), (v0, v1) = self._bbox(pinched)
@@ -3048,13 +3047,13 @@ class TestPackUvs(MayaTkTestCase):
 
     @staticmethod
     def _fold_face(mesh, face=0):
-        """Fold *face*'s quad over itself: its fan's last corner moved inside
-        its first triangle. Returns the corners' UV indices (a, b, c, d)."""
+        """Fold *face*'s quad over itself: the corner its first triangle leaves
+        out moved inside it. Returns the corners' UV indices (a, b, c, d)."""
         _uvs, tris, _shells, ids, _areas = _UvPackInternal._uv_arrays(
             mesh, [f"{mesh}.f[{face}]"]
         )
         a, b, c = (int(ids[i]) for i in tris[0])
-        d = int(ids[tris[1][2]])
+        d = int(ids[next(i for i in tris[1] if i not in tris[0])])
         corners = [cmds.polyEditUV(f"{mesh}.map[{i}]", query=True) for i in (a, b, c)]
         u, v = (sum(p[k] for p in corners) / 3.0 for k in (0, 1))
         cmds.polyEditUV(f"{mesh}.map[{d}]", uValue=u, vValue=v, relative=False)
@@ -3083,7 +3082,7 @@ class TestPackUvs(MayaTkTestCase):
 
         self.assertEqual(result.failed, [], result.failed)
         self.assertEqual(len(result.succeeded), 1)
-        self.assertEqual(_UvPackInternal._island_overlaps([(cube, None)], 1024), 0)
+        self.assertEqual(_UvPackInternal._island_overlaps([(cube, None)]), 0)
         kept = self._signed_area(cube, (a, c, d)) * self._signed_area(cube, (a, b, c))
         self.assertLess(kept, 0, "the fold moved with its shell")
 
@@ -3113,7 +3112,7 @@ class TestPackUvs(MayaTkTestCase):
             result = UvUtils.pack_uvs([cube], map_size=1024)
         self.assertEqual(result.failed, [], result.failed)
         self.assertLessEqual(edit.call_count, 6)
-        self.assertEqual(_UvPackInternal._island_overlaps([(cube, None)], 1024), 0)
+        self.assertEqual(_UvPackInternal._island_overlaps([(cube, None)]), 0)
 
     def test_islands_packed_on_each_other_are_refused_before_anything_is_written(self):
         """The layout is checked before the write: an engine result that puts
@@ -3384,8 +3383,8 @@ class TestPackUvsU3d(MayaTkTestCase):
 
         self.assertEqual(result.failed, [], result.failed)
         self.assertEqual([CoreUtils.short_name(m) for m in result.fallbacks], [cube])
-        self.assertRegex(result.fallback_reason, r"^u3dLayout put \d+ texel\(s\) of shells")
-        self.assertEqual(_UvPackInternal._island_overlaps([(cube, None)], 1024), 0)
+        self.assertRegex(result.fallback_reason, r"^u3dLayout put \d+ triangle\(s\) of shells")
+        self.assertEqual(_UvPackInternal._island_overlaps([(cube, None)]), 0)
 
     def test_objects_u3dlayout_packs_on_each_other_are_all_packed_by_xatlas(self):
         """The objects of one pack share its box, so one object's shell on
@@ -3421,7 +3420,7 @@ class TestPackUvsU3d(MayaTkTestCase):
             sorted(CoreUtils.short_name(m) for m in result.fallbacks), sorted([a, b])
         )
         self.assertEqual(
-            _UvPackInternal._island_overlaps([(a, None), (b, None)], 1024), 0
+            _UvPackInternal._island_overlaps([(a, None), (b, None)]), 0
         )
 
     def test_instances_of_one_shape_are_judged_as_one_layout(self):
@@ -3431,7 +3430,7 @@ class TestPackUvsU3d(MayaTkTestCase):
         a = cmds.polyCube(name="u3dInstA", ch=False)[0]
         cmds.polyMapCut(f"{a}.e[*]", ch=False)
         b = cmds.instance(a, name="u3dInstB")[0]
-        self.assertEqual(_UvPackInternal._island_overlaps([(a, None), (b, None)], 256), 0)
+        self.assertEqual(_UvPackInternal._island_overlaps([(a, None), (b, None)]), 0)
         result = UvUtils.pack_uvs([a, b], engine="u3d", map_size=1024)
         self.assertEqual((result.failed, result.fallbacks), ([], []))
         self.assertTrue(result.succeeded)

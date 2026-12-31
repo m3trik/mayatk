@@ -1,7 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
 import contextlib
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 try:
     import maya.cmds as cmds
@@ -147,152 +147,84 @@ class NodeUtils(ptk.HelpMixin):
         return ptk.format_return(result, objects)
 
     @staticmethod
+    def _test_nodes(objects, test: Callable[[str], Any], filter: bool = False):
+        """Whether each node passes *test*, or with *filter* the nodes that do.
+
+        A node *test* raises for (one that is gone) does not pass.
+
+        Returns:
+            (bool/list) One bool for one node; a list for a list or tuple, and for a
+            name that matches none or several.
+        """
+        nodes = CoreUtils.as_strings(objects)
+        if not isinstance(objects, list):
+            nodes = cmds.ls(nodes, flatten=True) or []
+        result = []
+        for node in nodes:
+            try:
+                result.append(bool(test(node)))
+            except Exception:
+                result.append(False)
+        if filter:
+            return [node for node, passed in zip(nodes, result) if passed]
+        single = len(result) == 1 and not isinstance(objects, (list, tuple))
+        return result[0] if single else result
+
+    @staticmethod
     def is_constraint(objects, filter: bool = False):
         """Determine if each object inherits from Maya's constraint base type."""
-        objs = (
-            cmds.ls(CoreUtils.as_strings(objects), flatten=True) or []
-            if not isinstance(objects, list)
-            else CoreUtils.as_strings(objects)
+        return NodeUtils._test_nodes(
+            objects, lambda n: "constraint" in NodeUtils.get_inherited_types(n), filter
         )
-        single = not isinstance(objects, (list, tuple))
-        result = []
-        for obj in objs:
-            try:
-                inherited = cmds.nodeType(obj, inherited=True) or []
-                is_const = "constraint" in [t.lower() for t in inherited]
-            except Exception:
-                is_const = False
-            result.append(is_const)
-        if filter:
-            return [obj for obj, is_c in zip(objs, result) if is_c]
-        return result[0] if single and len(result) == 1 else result
 
     @staticmethod
     def is_expression(objects, filter: bool = False):
         """Determine if each object is a Maya expression node."""
-        objs = (
-            cmds.ls(CoreUtils.as_strings(objects), flatten=True) or []
-            if not isinstance(objects, list)
-            else CoreUtils.as_strings(objects)
+        return NodeUtils._test_nodes(
+            objects, lambda n: cmds.nodeType(n) == "expression", filter
         )
-        single = not isinstance(objects, (list, tuple))
-        result = []
-        for obj in objs:
-            try:
-                is_expr = cmds.nodeType(obj) == "expression"
-            except Exception:
-                is_expr = False
-            result.append(is_expr)
-        if filter:
-            return [obj for obj, is_e in zip(objs, result) if is_e]
-        return result[0] if single and len(result) == 1 else result
 
     @staticmethod
     def is_ik_effector(objects, filter: bool = False):
         """Determine if each object is an IK effector node."""
-        objs = (
-            cmds.ls(CoreUtils.as_strings(objects), flatten=True) or []
-            if not isinstance(objects, list)
-            else CoreUtils.as_strings(objects)
+        return NodeUtils._test_nodes(
+            objects, lambda n: cmds.nodeType(n) == "ikEffector", filter
         )
-        single = not isinstance(objects, (list, tuple))
-        result = []
-        for obj in objs:
-            try:
-                is_ik = cmds.nodeType(obj) == "ikEffector"
-            except Exception:
-                is_ik = False
-            result.append(is_ik)
-        if filter:
-            return [obj for obj, is_i in zip(objs, result) if is_i]
-        return result[0] if single and len(result) == 1 else result
 
     @staticmethod
     def is_driven_key_curve(objects, filter: bool = False):
         """Determine if each animCurve is a driven key (has input connection)."""
-        objs = (
-            cmds.ls(CoreUtils.as_strings(objects), flatten=True) or []
-            if not isinstance(objects, list)
-            else CoreUtils.as_strings(objects)
+        return NodeUtils._test_nodes(
+            objects,
+            lambda n: cmds.listConnections(
+                f"{n}.input", source=True, destination=False
+            ),
+            filter,
         )
-        single = not isinstance(objects, (list, tuple))
-        result = []
-        for obj in objs:
-            try:
-                input_conn = cmds.listConnections(
-                    f"{obj}.input", source=True, destination=False
-                )
-                is_driven = bool(input_conn)
-            except Exception:
-                is_driven = False
-            result.append(is_driven)
-        if filter:
-            return [obj for obj, is_d in zip(objs, result) if is_d]
-        return result[0] if single and len(result) == 1 else result
 
     @staticmethod
     def is_muted(objects, filter: bool = False):
         """Determine if each node is muted/disabled via nodeState attribute."""
-        objs = (
-            cmds.ls(CoreUtils.as_strings(objects), flatten=True) or []
-            if not isinstance(objects, list)
-            else CoreUtils.as_strings(objects)
+        return NodeUtils._test_nodes(
+            objects,
+            lambda n: cmds.attributeQuery("nodeState", node=n, exists=True)
+            and cmds.getAttr(f"{n}.nodeState") != 0,
+            filter,
         )
-        single = not isinstance(objects, (list, tuple))
-        result = []
-        for obj in objs:
-            try:
-                if cmds.attributeQuery("nodeState", node=obj, exists=True):
-                    state = cmds.getAttr(f"{obj}.nodeState")
-                    is_muted = state != 0
-                else:
-                    is_muted = False
-            except Exception:
-                is_muted = False
-            result.append(is_muted)
-        if filter:
-            return [obj for obj, is_m in zip(objs, result) if is_m]
-        return result[0] if single and len(result) == 1 else result
 
     @staticmethod
     def is_motion_path(objects, filter: bool = False):
         """Determine if each object is a motionPath node."""
-        objs = (
-            cmds.ls(CoreUtils.as_strings(objects), flatten=True) or []
-            if not isinstance(objects, list)
-            else CoreUtils.as_strings(objects)
+        return NodeUtils._test_nodes(
+            objects, lambda n: cmds.nodeType(n) == "motionPath", filter
         )
-        single = not isinstance(objects, (list, tuple))
-        result = []
-        for obj in objs:
-            try:
-                is_mp = cmds.nodeType(obj) == "motionPath"
-            except Exception:
-                is_mp = False
-            result.append(is_mp)
-        if filter:
-            return [obj for obj, is_m in zip(objs, result) if is_m]
-        return result[0] if single and len(result) == 1 else result
 
     @staticmethod
     def is_ik_handle(objects, filter: bool = False):
         """Determine if each object is an ikHandle node."""
-        objs = (
-            cmds.ls(CoreUtils.as_strings(objects), flatten=True) or []
-            if not isinstance(objects, list)
-            else CoreUtils.as_strings(objects)
+        return NodeUtils._test_nodes(
+            objects, lambda n: cmds.nodeType(n) == "ikHandle", filter
         )
-        single = not isinstance(objects, (list, tuple))
-        result = []
-        for obj in objs:
-            try:
-                is_ikh = cmds.nodeType(obj) == "ikHandle"
-            except Exception:
-                is_ikh = False
-            result.append(is_ikh)
-        if filter:
-            return [obj for obj, is_i in zip(objs, result) if is_i]
-        return result[0] if single and len(result) == 1 else result
 
     @staticmethod
     def get_constraint_targets(constraint: str) -> list:
@@ -520,6 +452,21 @@ class NodeUtils(ptk.HelpMixin):
         return shapes[0] if shapes else None
 
     @staticmethod
+    def at_or_beneath(paths) -> Callable[[str], bool]:
+        """A test of a full DAG path: whether it is one of *paths* (full too), or
+        beneath one, as a group stands for all it holds."""
+        paths = set(paths)
+
+        def held(path: str) -> bool:
+            while path:
+                if path in paths:
+                    return True
+                path = path.rpartition("|")[0]
+            return False
+
+        return held
+
+    @staticmethod
     def is_intermediate(shape):
         """Return True if *shape* is an intermediate (orig) shape."""
         try:
@@ -531,6 +478,24 @@ class NodeUtils(ptk.HelpMixin):
     def node_is(node, type_name):
         """Return True if ``cmds.objectType(node)`` matches *type_name* exactly."""
         return cmds.objectType(str(node)) == type_name
+
+    @staticmethod
+    def resolve_transforms(objects) -> Dict[str, str]:
+        """The objects a pick stands for: ``{transform by long path: what was given for it}``.
+
+        A component or a shape stands for its transform, given once however many of them are picked;
+        a name that is gone stands for nothing.
+
+        Example:
+            NodeUtils.resolve_transforms(["box.f[0:3]", "box.f[7]"])   # {"|box": "box.f[0:3]"}
+        """
+        found: Dict[str, str] = {}
+        for given in CoreUtils.as_strings(objects):
+            for node in cmds.ls(given, objectsOnly=True, long=True) or []:
+                if cmds.objectType(node, isAType="shape"):
+                    node = node.rpartition("|")[0]
+                found.setdefault(node, given)
+        return found
 
     @staticmethod
     def list_transforms(objects=None, **ls_kwargs):
@@ -895,6 +860,7 @@ class NodeUtils(ptk.HelpMixin):
         return shapes[0] if shapes else None
 
     @classmethod
+    @CoreUtils.undoable
     def delete_history(cls, objects, preserve_deformers: bool = True) -> List[str]:
         """Delete construction history — keeping the deformer stack by default.
 
@@ -906,9 +872,18 @@ class NodeUtils(ptk.HelpMixin):
         clear their own construction nodes should call this instead.
 
         On a deformed object this runs ``bakePartialHistory
-        -prePostDeformers``, Maya's *Delete Non-Deformer History*; on an
-        undeformed one it is exactly the old ``delete -ch``, so nothing
-        changes for the ordinary case.
+        -prePostDeformers``, Maya's *Delete Non-Deformer History*, and mends
+        what that loses: each vertex a skin or a blend shape had keeps its
+        weights and its shapes to the digit, one made since has those of the
+        place it stands on, and one undo brings a mesh of several materials
+        back. A mesh that is still a blend shape's target is never changed;
+        it stays the target where the vertices have the numbers they had,
+        else a warning names it and the blend shape holds its shape. A mesh
+        that was combined or cut from ones a deformer moves is left, with a
+        warning: Maya's bake would drop those parts. An undeformed one gets
+        Maya's ``delete -ch``, and the materials that takes off a boolean's
+        faces back. What is under a node goes with it, as in Maya, each mesh by
+        what deforms it.
 
         Parameters:
             objects (str/obj/list): Nodes to clear. Missing nodes are skipped
@@ -921,22 +896,25 @@ class NodeUtils(ptk.HelpMixin):
         Returns:
             List[str]: The nodes actually processed.
         """
+        from mayatk.node_utils._history_bake import HistoryBake, HistoryDelete  # they build on this class
+
         done: List[str] = []
         for node in CoreUtils.as_strings(objects):
             node = str(node)
             if not node or not cmds.objExists(node):
                 continue
-            try:
-                if preserve_deformers and cls.get_deformers(node):
-                    # prePostDeformers bakes the history on BOTH sides of the
-                    # deformer chain, which is what leaves the stack standing.
-                    cmds.bakePartialHistory(node, prePostDeformers=True)
-                else:
-                    cmds.delete(node, constructionHistory=True)
-            except Exception as error:
-                cmds.warning(f"delete_history failed on '{node}': {error}")
-                continue
-            done.append(node)
+            failed = False
+            for part in HistoryBake.parts_of(node) if preserve_deformers else [node]:
+                try:
+                    if preserve_deformers and cls.get_deformers(part):
+                        HistoryBake.bake(part)
+                    else:
+                        HistoryDelete.delete(part)
+                except Exception as error:
+                    cmds.warning(f"delete_history failed on '{part}': {error}")
+                    failed = True
+            if not failed:
+                done.append(node)
         return done
 
     #: Connections that only FILE a node -- display-layer and set membership.
@@ -1148,11 +1126,8 @@ class NodeUtils(ptk.HelpMixin):
             # deformed mesh with no distinct input shape is a contradiction we
             # must not "resolve" by deleting history — that is precisely the
             # unbind this exists to prevent.
-            cmds.warning(
-                f"{label}: could not resolve an input shape for '{leaf}'; its "
-                "deformers were kept and the transferAttributes node was left "
-                "in place."
-            )
+            left = "the transferAttributes node was left in place" if transfer_nodes else "nothing was written"
+            cmds.warning(f"{label}: could not resolve an input shape for '{leaf}'; its deformers were kept and {left}.")
             return False
 
         payload = capture(str(live))
@@ -1816,9 +1791,9 @@ class NodeUtils(ptk.HelpMixin):
             # freeze-nothing request and returns before its centering /
             # history side-steps — perform them directly.
             if delete_history:
-                cmds.delete(objects, constructionHistory=True)
+                cls.delete_history(objects)
             if center_pivot:
-                cmds.xform(objects, centerPivots=True)
+                XformUtils._center_on_geometry(objects)
 
         # Geometric registration (same machinery as AutoInstancer): places the
         # shared shape exactly where the target's geometry sits, so a target
@@ -1830,7 +1805,7 @@ class NodeUtils(ptk.HelpMixin):
                 GeometryMatcher,
             )
 
-            matcher = GeometryMatcher()
+            matcher = GeometryMatcher(check_uvs=False)
         except Exception:
             matcher = None
 
@@ -1842,7 +1817,8 @@ class NodeUtils(ptk.HelpMixin):
             registered = False
             if matcher is not None:
                 try:
-                    registered, rel_mtx = matcher.are_meshes_identical(source, target)
+                    # The geometry alone: an instance wears and draws as its source does.
+                    registered, rel_mtx = matcher.lay_on(source, target)
                 except Exception:
                     registered, rel_mtx = False, None
             if registered:
@@ -1856,7 +1832,7 @@ class NodeUtils(ptk.HelpMixin):
                     world=True,
                 )
                 if center_pivot:
-                    cmds.xform(instance, centerPivots=True)
+                    XformUtils._center_on_geometry(instance)
                 else:
                     rp = cmds.xform(target, q=True, ws=True, rotatePivot=True)
                     sp = cmds.xform(target, q=True, ws=True, scalePivot=True)
@@ -2107,7 +2083,9 @@ class NodeUtils(ptk.HelpMixin):
         a unique copy and swaps it in — without ever deleting the
         transform itself.  Name, world matrix, parent, children and any
         non-instanced shapes are preserved.  Sibling instance transforms
-        retain the original shape.
+        retain the original shape.  The blendShape of an instanced mesh moves
+        the copy too, by the same weights; a skin stays with the siblings, and a
+        warning says so.
 
         ``delete_history`` (opt-in): bake away construction history first
         when the object shares an INTERMEDIATE (orig) shape.  Such a shape
@@ -2127,7 +2105,18 @@ class NodeUtils(ptk.HelpMixin):
             for shape in cls._forkable_instanced_shapes(
                 obj_long, delete_history=delete_history, quiet=quiet
             ):
-                cls._fork_instanced_shape(obj_long, shape)
+                history = cmds.listHistory(shape, pruneDagObjects=True)
+                skinned = cmds.ls(history or [], type="skinCluster")
+                shapes = None
+                if cmds.ls(history or [], type="blendShape"):
+                    from mayatk.node_utils._carried_shapes import CarriedShapes  # it builds on this class
+
+                    shapes = CarriedShapes([obj_long], posed=[obj_long] if skinned else (), shared=True)
+                forked = cls._fork_instanced_shape(obj_long, shape)
+                if forked and skinned:
+                    cmds.warning(f"{CoreUtils.leaf_name(obj_long)} lost the skin: it stays with the other instances")
+                if shapes:
+                    shapes.put_on([obj_long]) if forked else shapes.leave()
 
             results.append(obj_long)
 
@@ -2168,7 +2157,9 @@ class NodeUtils(ptk.HelpMixin):
             return inst_shapes
 
         if delete_history:
-            cmds.delete(obj, constructionHistory=True)
+            # Of its shapes: by the transform, Maya takes that of what is under it too.
+            own = cmds.listRelatives(obj, shapes=True, noIntermediate=True, fullPath=True)
+            cls.delete_history(own, preserve_deformers=False)
             return cls.get_instanced_shapes(obj)
 
         # Not a warning: the visible geometry IS detached, which is what

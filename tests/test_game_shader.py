@@ -2016,8 +2016,7 @@ class GameShaderTest(unittest.TestCase):
         base_color = os.path.join(self.temp_dir, "model_BaseColor.png")
         unknown = os.path.join(self.temp_dir, "model_Unknown_Type.png")
 
-        # Minimal valid 1x1 PNG data
-        png_data = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        png_data = ptk.ImgUtils.encode_png(bytes(4), 1, 1)
 
         # Create valid image files
         with open(base_color, "wb") as f:
@@ -2287,6 +2286,46 @@ class GameShaderTest(unittest.TestCase):
                 (source,) = cmds.listConnections(f"{node}.baseColor", source=True, destination=False)
                 self.assertEqual(cmds.nodeType(source), "multiplyDivide")
                 self.assertEqual(cmds.getAttr(f"{source}.input1")[0], (1.0, 1.0, 1.0))
+
+    def test_a_packed_map_drives_each_channel_it_carries_on_both_surfaces(self):
+        """An MRAO map was refused by both surfaces ("no matching slot") while the
+        conflict pass had already dropped the loose maps it supersedes, so the
+        material arrived with no metallic, roughness or occlusion."""
+
+        def read(plug):
+            (source,) = cmds.listConnections(plug, source=True, destination=False, plugs=True)
+            return source.split(".", 1)
+
+        for setup, connect, metallic in (
+            (self.shader.setup_standard_surface_node, self.shader.connect_standard_surface_nodes, "metalness"),
+            (self.shader.setup_open_pbr_node, self.shader.connect_open_pbr_nodes, "baseMetalness"),
+        ):
+            for packed, metal, rough, occlusion in (
+                ("ORM", "outColorB", "outColorG", "outColorR"),
+                ("MRAO", "outColorR", "outColorG", "outColorB"),
+                ("MSAO", "outColorR", "outAlpha", "outColorG"),
+                ("Metallic_Smoothness", "outColorR", "outAlpha", None),
+            ):
+                with self.subTest(setup=setup.__name__, packed=packed):
+                    node = setup(f"{packed}_{metallic}", opacity=False)
+                    connect("model_BaseColor.png", "Base_Color", node)
+                    self.assertTrue(connect(f"model_{packed}.png", packed, node))
+                    file_node, plug = read(f"{node}.{metallic}")
+                    self.assertEqual(plug, metal)
+                    self.assertEqual(cmds.getAttr(f"{file_node}.colorSpace"), "Raw")
+                    source, plug = read(f"{node}.specularRoughness")
+                    if rough == "outAlpha":  # smoothness: inverted on the way
+                        self.assertEqual(cmds.nodeType(source), "reverse")
+                        source, plug = read(f"{source}.inputX")
+                    self.assertEqual((source, plug), (file_node, rough))
+                    source, _ = read(f"{node}.baseColor")
+                    if occlusion:
+                        self.assertEqual(cmds.nodeType(source), "multiplyDivide")
+                        self.assertEqual(read(f"{source}.input2X"), [file_node, occlusion])
+                    else:
+                        self.assertEqual(cmds.nodeType(source), "file")
+                    # Held whole beside its channels, so an FBX writer keeps the image.
+                    self.assertEqual(read(f"{node}.{packed}_Map"), [file_node, "outColor"])
 
     def test_an_emissive_map_opens_an_open_pbr_luminance_once(self):
         """An OpenPBR surface's luminance defaults to 0 (no emission): a wired

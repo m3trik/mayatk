@@ -37,10 +37,11 @@ Constraints on ``perform_operation`` authors:
     place (a poly op on a historyless mesh that bakes its result when its
     auto-created orig-shape is deleted, or Curve to Tube resampling its source
     curve in place), set ``PRESERVE_GEOMETRY = True`` on the operation instance.
-    The contract then snapshots the operated objects and, on rollback, restores
-    any mesh or curve that survived but diverged from the snapshot -- geometry,
-    identity/UUID, and per-face (multi-material) shading, which the geometry pipe
-    alone doesn't carry.
+    The contract then snapshots the operated objects (a group with all it holds)
+    and, on rollback, restores any mesh or curve that survived but diverged from
+    the snapshot -- geometry, identity/UUID, and per-face (multi-material)
+    shading, which the geometry pipe alone doesn't carry. The faces an operation
+    makes keep the materials it gives them: nothing is reassigned after a pass.
   - Do not delete pre-existing nodes inside ``perform_operation`` (diff is
     one-way; deletions cannot be reversed).  This includes *replacing* one --
     un-instancing swaps a transform's shape, so the rollback deletes the new
@@ -144,14 +145,16 @@ class CleanupContract:
         # We capture UUIDs for the entire tree under each preserved root so
         # rollback can re-assign them via MFnDependencyNode.setUuid -- pipeline
         # tooling that tracks by UUID won't see the rollback as identity loss.
-        for obj in self._preserve_objects:
+        paths = {
+            obj: (cmds.ls(obj, long=True) or [None])[0] if cmds.objExists(obj) else None
+            for obj in self._preserve_objects
+        }
+        roots = tuple(f"{path}|" for path in paths.values() if path)
+        for obj, orig_long in paths.items():
+            # What is under another of them is in that one's copy; one of its own beside it would be too.
+            if orig_long is None or orig_long.startswith(roots):
+                continue
             try:
-                if not cmds.objExists(obj):
-                    continue
-                orig_long_list = cmds.ls(obj, long=True) or []
-                if not orig_long_list:
-                    continue
-                orig_long = orig_long_list[0]
                 uuid_list = cmds.ls(obj, uuid=True) or []
                 if not uuid_list:
                     continue
@@ -187,6 +190,7 @@ class CleanupContract:
                     {
                         "orig_short": short,
                         "orig_uuid": uuid_list[0],
+                        "orig_path": orig_long,
                         "dup": dup,
                         "orig_parent": orig_parent,
                         "uuid_map": uuid_map,
@@ -197,9 +201,20 @@ class CleanupContract:
                 # Op may still succeed; rollback for this object won't.
                 continue
 
-        self._before = (
+        self._before = self._scene_names()
+
+    @staticmethod
+    def _scene_names() -> Tuple[frozenset, frozenset]:
+        """Every node in the scene: the DAG's by long path, the others by name.
+
+        A DAG node is told by its path alone. Its short name is no more than what
+        sets it apart today: when a pass deletes an original, the duplicate kept
+        of it gets the plain name back, and was deleted as if new.
+        """
+        dag = cmds.ls(dagObjects=True, allPaths=True) or []
+        return (
             frozenset(cmds.ls(long=True, allPaths=True) or []),
-            frozenset(cmds.ls() or []),
+            frozenset(cmds.ls() or []).difference(dag),
         )
 
     def snapshot_created(self) -> Set[str]:
@@ -214,9 +229,18 @@ class CleanupContract:
         """
         if self._before is None:  # __enter__ raised before snapshotting
             return set()
-        dag_after = frozenset(cmds.ls(long=True, allPaths=True) or [])
-        dg_after = frozenset(cmds.ls() or [])
-        return (dag_after - self._before[0]) | (dg_after - self._before[1])
+        dag_after, dg_after = self._scene_names()
+        created = set((dag_after - self._before[0]) | (dg_after - self._before[1]))
+        # A name is no identity: what took a deleted original's place and name (a
+        # mirrored half, with Delete Original) is new, whatever it is called.
+        for p in self._preserved:
+            known = set(p["uuid_map"].values())
+            created.update(
+                node
+                for node in cmds.ls(p["orig_path"], dag=True, long=True) or []
+                if (cmds.ls(node, uuid=True) or [None])[0] not in known
+            )
+        return created
 
     def __exit__(self, *exc):
         try:
@@ -248,54 +272,31 @@ class CleanupContract:
                 pass
 
     # ------------------------------------------- in-place geometry restore
-    @classmethod
-    def _geo_signature(cls, transform: str):
-        """Cheap signature used to decide whether a surviving original still
-        matches its pristine duplicate.
+    #: Everything of a mesh ``polyCompare`` can hold to another's.
+    _MESH_PARTS = {
+        part: True
+        for part in (
+            "vertices edges faceDesc uvSets uvSetIndices colorSets colorSetIndices "
+            "userNormals"
+        ).split()
+    }
 
-        Handles polygon meshes (topology + world extent) and NURBS curves
-        (spans / degree / form + world extent). Returns ``None`` for shapes of
-        neither kind, which the divergence check treats as "not diverged" -- so
-        the in-place restore only ever runs on geometry it knows how to rebuild.
-        """
-        shape = NodeUtils.get_shape(transform, no_intermediate=True)
-        if not shape:
-            return None
+    @staticmethod
+    def _curve_signature(shape: str):
+        """A NURBS curve as data: degree, form and CV positions, not their count
+        or extent (a resample can keep both and move the CVs); None where it
+        cannot be read."""
         try:
-            bbox = tuple(round(v, 5) for v in cmds.exactWorldBoundingBox(transform))
+            cvs = cmds.xform(
+                f"{shape}.cv[*]", query=True, objectSpace=True, translation=True
+            )
+            return (
+                cmds.getAttr(f"{shape}.degree"),
+                cmds.getAttr(f"{shape}.form"),
+                tuple(round(c, 5) for c in cvs),
+            )
         except Exception:
-            bbox = None
-        stype = cmds.objectType(shape)
-        if stype == "mesh":
-            try:
-                sig = (
-                    cmds.polyEvaluate(shape, vertex=True),
-                    cmds.polyEvaluate(shape, edge=True),
-                    cmds.polyEvaluate(shape, face=True),
-                )
-            except Exception:
-                return None
-            # polyEvaluate returns a str/dict on non-mesh or error shapes.
-            if not all(isinstance(n, int) for n in sig):
-                return None
-            return ("mesh",) + sig + (bbox,)
-        if stype == "nurbsCurve":
-            try:
-                # CV positions (not just count/bbox): a resample can keep the
-                # span count and world extent while moving the control points,
-                # which spans+bbox alone would miss.
-                cvs = cmds.xform(
-                    f"{shape}.cv[*]", query=True, objectSpace=True, translation=True
-                )
-                sig = (
-                    cmds.getAttr(f"{shape}.degree"),
-                    cmds.getAttr(f"{shape}.form"),
-                    tuple(round(c, 5) for c in cvs),
-                )
-            except Exception:
-                return None
-            return ("curve",) + sig
-        return None
+            return None
 
     #: A tweak node a history op creates to hold the shape's unbaked
     #: component tweaks, and the shape plug those tweaks came from.
@@ -341,11 +342,28 @@ class CleanupContract:
 
     @classmethod
     def _geo_diverged(cls, transform: str, dup: str) -> bool:
-        a = cls._geo_signature(transform)
-        b = cls._geo_signature(dup)
-        if a is None or b is None:
+        """True where *transform*'s mesh or curve is no longer what its pristine
+        duplicate holds. False for a shape of neither kind: the in-place restore
+        runs only on geometry it knows how to rebuild.
+
+        A mesh is compared whole, by Maya (2 ms at 100k faces). Its counts and
+        extent say nothing of one that was symmetrized: the mirrored result has
+        both, and a canceled preview left it in the original's place.
+        """
+        a = NodeUtils.get_shape(transform, no_intermediate=True)
+        b = NodeUtils.get_shape(dup, no_intermediate=True)
+        if not a or not b:
             return False
-        return a != b
+        kinds = {cmds.objectType(a), cmds.objectType(b)}
+        if kinds == {"mesh"}:
+            try:
+                return bool(cmds.polyCompare(a, b, **cls._MESH_PARTS))
+            except Exception:
+                return False
+        if kinds == {"nurbsCurve"}:
+            a, b = cls._curve_signature(a), cls._curve_signature(b)
+            return None not in (a, b) and a != b
+        return False
 
     @classmethod
     def _restore_geo_in_place(cls, transform: str, dup: str) -> None:
@@ -369,6 +387,70 @@ class CleanupContract:
         else:
             return
         cmds.delete(orig_shape, constructionHistory=True)
+
+    @classmethod
+    def _restore_tree(cls, preserved: dict) -> None:
+        """Put a preserved original that survived the pass back as its duplicate
+        holds it: every object under it (a group's), not itself alone.
+
+        What the pass deleted there comes back from the duplicate, with its name
+        and UUIDs; an object that lost its shape (a broken instance link) gets
+        the duplicate's; geometry changed in place is restored in place.
+        """
+        dup = (cmds.ls(preserved["dup"], long=True) or [None])[0]
+        uuids = preserved["uuid_map"]
+        if not dup:
+            return
+
+        def alive(rel):
+            uuid = uuids.get(rel)
+            return (cmds.ls(uuid, long=True) or [None])[0] if uuid else None
+
+        nodes = [dup] + (
+            cmds.listRelatives(dup, ad=True, type="transform", fullPath=True) or []
+        )
+        nodes.sort(key=lambda n: n.count("|"))  # an owner before what it holds
+        pairs = []
+        for node in nodes:
+            if not cmds.objExists(node):
+                continue  # went back with its owner
+            rel = node[len(dup) :]
+            path = alive(rel)
+            if path:
+                pairs.append((path, node))
+                continue
+            owner_rel, _, name = rel.rpartition("|")
+            owner = alive(owner_rel)
+            if owner and name:
+                back = cmds.rename(cmds.parent(node, owner)[0], name)
+                back = cmds.ls(back, long=True)[0]
+                cls._reassign_uuids(back, rel, uuids)
+        # Geometry last: a bounding box takes in the objects below.
+        for path, node in pairs:
+            shape = NodeUtils.get_shape(node, no_intermediate=True)
+            if shape and not NodeUtils.get_shape(path, no_intermediate=True):
+                cmds.parent(shape, path, shape=True, relative=True)
+            elif cls._geo_diverged(path, node):
+                cls._restore_geo_in_place(path, node)
+
+    @staticmethod
+    def _reassign_uuids(root: str, rel: str, uuids: dict) -> None:
+        """Give the tree now at *root* the UUIDs its originals had (*uuids*, by
+        their path under the preserved object; *rel*: *root*'s), so pipeline
+        tooling (UUID-keyed asset trackers, animation refs, set membership) sees
+        identity continuity."""
+        for path, uuid in uuids.items():
+            if path != rel and not path.startswith(rel + "|"):
+                continue
+            target = root + path[len(rel) :]
+            if not cmds.objExists(target):
+                continue
+            try:
+                sel = om.MSelectionList()
+                sel.add(target)
+                om.MFnDependencyNode(sel.getDependNode(0)).setUuid(om.MUuid(uuid))
+            except Exception:
+                pass  # collision or invalid; leave dup uuid
 
     @staticmethod
     def _shares_surviving_instance(path: str, created: Set[str]) -> bool:
@@ -470,25 +552,9 @@ class CleanupContract:
                             cmds.setAttr(f"{restored}.visibility", 1)
                         except Exception:
                             pass
-                        # Re-assign UUIDs across the restored tree so pipeline
-                        # tooling (UUID-keyed asset trackers, animation refs,
-                        # set membership) sees identity continuity.
-                        restored_long_list = cmds.ls(restored, long=True) or []
-                        if restored_long_list and p.get("uuid_map"):
-                            restored_long = restored_long_list[0]
-                            for rel, target_uuid in p["uuid_map"].items():
-                                target_path = restored_long + rel
-                                if not cmds.objExists(target_path):
-                                    continue
-                                try:
-                                    sel = om.MSelectionList()
-                                    sel.add(target_path)
-                                    mobj = sel.getDependNode(0)
-                                    om.MFnDependencyNode(mobj).setUuid(
-                                        om.MUuid(target_uuid)
-                                    )
-                                except Exception:
-                                    pass  # collision or invalid; leave dup uuid
+                        restored = (cmds.ls(restored, long=True) or [None])[0]
+                        if restored:
+                            self._reassign_uuids(restored, "", p["uuid_map"])
                     elif cmds.objExists(p["dup"]):
                         # Original survived but may have been mutated in place:
                         # ops like polyCut on a HISTORYLESS mesh create an
@@ -502,11 +568,7 @@ class CleanupContract:
                         # reverted, e.g. geometry WITH upstream history), skip the
                         # restore so legitimate construction history is kept.
                         try:
-                            orig_path = (cmds.ls(p["orig_uuid"], long=True) or [None])[
-                                0
-                            ]
-                            if orig_path and self._geo_diverged(orig_path, p["dup"]):
-                                self._restore_geo_in_place(orig_path, p["dup"])
+                            self._restore_tree(p)
                         finally:
                             # Always remove the snapshot, even if restore raised.
                             if cmds.objExists(p["dup"]):
@@ -531,8 +593,9 @@ class MayaPreviewSession:
     suppressed, and a rollback reverses it from the contract's diff; a commit
     rolls the pass back (recorded nowhere) and replays the operation inside
     the commit's undo chunk. Per-face shading the in-place geometry rollback
-    drops is reasserted from an enable-time snapshot after every clean
-    operation; Isolate Select viewports get the result added.
+    drops is put back from an enable-time snapshot with every rollback, so an
+    operation always starts from the materials the user gave the mesh and hands
+    them to the faces it makes; Isolate Select viewports get the result added.
 
     Parameters:
         operation: The operation, ``perform_operation(objects, contract)``
@@ -546,13 +609,9 @@ class MayaPreviewSession:
         self.logger = logging.getLogger(f"{__name__}.{type(self).__name__}")
         self._contract: Optional[CleanupContract] = None
         self._captured_objects: List[str] = []
-        # {transform_uuid: shading-assignments} captured pristine at enable.
-        # Per-face (multi-material) shading is dropped by the hermetic preview's
-        # in-place geometry rollback and CANNOT be reliably restored in place
-        # (Maya leaves malformed shading groups that the next poly op collapses),
-        # so it is reasserted from this snapshot AFTER each clean op -- the
-        # forward preview op and the commit replay -- where assignment sticks.
-        # See _reassert_shading_snapshot.
+        # {transform_uuid: shading-assignments} captured pristine at enable, for
+        # the per-face (multi-material) shading an in-place geometry rollback
+        # drops. See _restore_shading.
         self._shading_snapshot: dict = {}
 
     @property
@@ -570,7 +629,18 @@ class MayaPreviewSession:
     def begin(self, objects) -> None:
         """Capture *objects* and their pristine per-face shading."""
         self._captured_objects = list(objects)
-        self._shading_snapshot = self._capture_shading_snapshot(objects)
+        self._shading_snapshot = self._capture_shading_snapshot(
+            objects, hierarchy=self._preserves
+        )
+
+    @property
+    def _preserves(self) -> bool:
+        """True where the operation declares that it changes or deletes what it
+        is given, so each pass keeps a copy to restore."""
+        return bool(
+            getattr(self.operation, "MUTATES_SELECTION", False)
+            or getattr(self.operation, "PRESERVE_GEOMETRY", False)
+        )
 
     def run(self) -> None:
         """One hermetic pass under a fresh contract.
@@ -585,9 +655,7 @@ class MayaPreviewSession:
         hierarchy).
         """
         preserve = None
-        if getattr(self.operation, "MUTATES_SELECTION", False) or getattr(
-            self.operation, "PRESERVE_GEOMETRY", False
-        ):
+        if self._preserves:
             # Resolve the captured selection to its owning transform(s).
             # Component selections (e.g. Bridge's edges) can't be
             # duplicated/UUID'd, and on a historyless mesh rollback's node-diff
@@ -607,37 +675,27 @@ class MayaPreviewSession:
         self._contract = CleanupContract(preserve=preserve)
         with self._contract:
             self.operation.perform_operation(self._captured_objects, self._contract)
-            # Reassert per-face shading on the freshly-built preview mesh so
-            # a multi-material object doesn't flash bright green. Must run
-            # here (after the op, clean groups) not in rollback (bare mesh
-            # rebuild leaves malformed groups the next op would collapse).
-            self._reassert_shading_snapshot()
             # Add the inputs AND everything the op just created to the
             # isolation set. Must stay inside the contract -- see
             # _update_isolation for why.
             self._update_isolation(self._contract.snapshot_created)
 
     def rollback(self) -> None:
-        """Reverse the last pass from its contract (recorded nowhere)."""
+        """Reverse the last pass from its contract, per-face shading included
+        (recorded nowhere: set edits recorded here are Ctrl+Z steps the user
+        spends before reaching their own work)."""
         contract, self._contract = self._contract, None
         if contract is not None:
             contract.rollback()
+            with CoreUtils.undo_disabled():
+                self._restore_shading()
 
     def discard(self, reselect: bool) -> None:
-        """After the discarding rollback: the per-face shading the geometry
-        rollback dropped, and with *reselect* the enable-time selection
-        (components included), recorded nowhere -- that selection already
-        sits at the top of the user's history."""
-        # No op follows a cancel, so the restored (in-place) shading is what
-        # the user is left looking at; it renders correctly even though a
-        # future op could collapse it -- acceptable for a canceled preview.
-        # Undo off: the reassert's set edits recorded >= 3 steps on a
-        # multi-material mesh, so Ctrl+Z after a discard spent them before it
-        # reached the user's own work (the failed-commit discard too).
-        with CoreUtils.undo_disabled():
-            self._reassert_shading_snapshot()
-            if reselect:
-                self._reselect_captured()
+        """After the discarding rollback: with *reselect* the enable-time
+        selection (components included), recorded nowhere -- that selection
+        already sits at the top of the user's history."""
+        if reselect:
+            self._reselect_captured()
 
     def commit(self) -> None:
         """Roll the hermetic pass back (recorded nowhere, even inside the open
@@ -685,32 +743,29 @@ class MayaPreviewSession:
             else None
         )
         self.operation.perform_operation(self._captured_objects, None)
-        # Reassert per-face material on the freshly-built (clean) mesh so the
-        # COMMITTED result keeps every material -- inside the chunk so it
-        # commits/undoes atomically with the operation.
-        self._reassert_shading_snapshot()
         if iso_before is not None:
             self._update_isolation(
                 lambda: (frozenset(cmds.ls(long=True, allPaths=True) or []) - iso_before)
             )
 
     @staticmethod
-    def _capture_shading_snapshot(objects) -> dict:
+    def _capture_shading_snapshot(objects, hierarchy: bool = False) -> dict:
         """Snapshot the operated meshes' per-face shading as data, keyed by the
-        owning transform's UUID. Captured pristine at enable and reasserted after
-        each clean op because the hermetic preview's in-place rollback drops
-        per-face (multi-material) shading. Only multi-material meshes are stored
-        -- object-level shading survives the preview on its own, so single-
-        material tools pay nothing. Lazy import: mat_utils -> core."""
+        owning transform's UUID; with *hierarchy*, that of the meshes under a
+        group too. Captured pristine at enable, for :meth:`_restore_shading`.
+        Only multi-material meshes are stored -- object-level shading survives
+        the preview on its own, so single-material tools pay nothing. Lazy
+        import: mat_utils -> core."""
         snap: dict = {}
         try:
             from mayatk.mat_utils._mat_utils import MatUtils
 
             resolved = NodeUtils.get_transform_node(objects, returned_type="str")
             tfs = resolved if isinstance(resolved, (list, tuple)) else [resolved]
+            tfs = [tf for tf in tfs if tf]
+            if hierarchy and tfs:
+                tfs = cmds.ls(tfs, dag=True, type="transform", long=True) or []
             for tf in tfs:
-                if not tf:
-                    continue
                 assigns = MatUtils.get_shading_assignments(tf)
                 if not any(faces is not None for faces in assigns.values()):
                     continue
@@ -721,13 +776,14 @@ class MayaPreviewSession:
             pass
         return snap
 
-    def _reassert_shading_snapshot(self) -> None:
-        """Reapply the pristine enable-time shading snapshot to its meshes (by
-        UUID). MUST run on a freshly-built mesh -- right after the forward
-        preview op or the commit replay, both of which leave clean shading
-        groups -- never on a bare in-place-rolled-back mesh, where the per-face
-        assignment doesn't stick (Maya collapses the malformed groups on the
-        next op)."""
+    def _restore_shading(self) -> None:
+        """Put the enable-time per-face shading back on its meshes (by UUID),
+        right after a rollback: their faces are the ones it was read from.
+
+        Never after the operation. It numbers its faces anew, and only it knows
+        which face each new one came from: the snapshot put there gave a mirrored
+        half, a bevel's faces and a cut's all to the wrong material.
+        """
         if not self._shading_snapshot:
             return
         try:
@@ -735,7 +791,7 @@ class MayaPreviewSession:
 
             for uuid, assigns in self._shading_snapshot.items():
                 tf = (cmds.ls(uuid, long=True) or [None])[0]
-                if tf:
+                if tf and MatUtils.get_shading_assignments(tf) != assigns:
                     MatUtils.apply_shading_assignments(tf, assigns)
         except Exception:
             pass

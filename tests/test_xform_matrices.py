@@ -11,6 +11,7 @@ import unittest
 import maya.cmds as cmds
 from maya.api.OpenMaya import MMatrix
 
+from mayatk.anim_utils._anim_utils import AnimUtils
 from mayatk.xform_utils.matrices import Matrices, MatricesError
 
 from base_test import MayaTkTestCase
@@ -468,22 +469,9 @@ class TestReparentPreservingWorld(MayaTkTestCase):
         cmds.select(clear=True)
         return grp, joints, ctl
 
-    def _worlds(self, nodes):
-        out = {}
-        for t in self.FRAMES:
-            cmds.currentTime(t)
-            for n in nodes:
-                out[(n, t)] = cmds.xform(n, query=True, worldSpace=True, matrix=True)
-        return out
-
-    def _assert_worlds_equal(self, a, b, tol=1e-5):
-        for key, m in a.items():
-            dev = max(abs(x - y) for x, y in zip(m, b[key]))
-            self.assertLess(dev, tol, f"{key} drifted by {dev}")
-
     def test_worlds_preserved_at_every_frame(self):
         grp, joints, _ = self._build_opm_chain()
-        before = self._worlds(joints)
+        before = AnimUtils.get_motion_check(joints, self.FRAMES)
 
         for j in joints[1:]:  # jnt_1 is already under the group
             Matrices.reparent_preserving_world(j, grp)
@@ -491,7 +479,7 @@ class TestReparentPreservingWorld(MayaTkTestCase):
         for j in joints:
             parent = cmds.listRelatives(j, parent=True)[0]
             self.assertEqual(parent, grp)
-        self._assert_worlds_equal(before, self._worlds(joints))
+        self.assertMoves(before, stray=1e-5)
 
     def test_flatten_clears_parent_relative_skew(self):
         from mayatk.core_utils.diagnostics.transform_diag import (
@@ -534,7 +522,7 @@ class TestReparentPreservingWorld(MayaTkTestCase):
 
     def test_restore_reverses_everything(self):
         grp, joints, _ = self._build_opm_chain()
-        before = self._worlds(joints)
+        before = AnimUtils.get_motion_check(joints, self.FRAMES)
         wiring = {
             j: (cmds.listConnections(f"{j}.offsetParentMatrix", source=True) or [])[0]
             for j in joints
@@ -552,7 +540,7 @@ class TestReparentPreservingWorld(MayaTkTestCase):
                 wiring[j],
                 f"{j} offsetParentMatrix wiring not restored",
             )
-        self._assert_worlds_equal(before, self._worlds(joints))
+        self.assertMoves(before, stray=1e-5)
         self.assertFalse(
             cmds.ls("*_flattenRewrap_MMX"),
             "restore left rewrap multMatrix nodes behind",

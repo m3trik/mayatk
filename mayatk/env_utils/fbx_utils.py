@@ -1,5 +1,6 @@
 # !/usr/bin/python
 # coding=utf-8
+import html
 import os
 import re
 import shutil
@@ -9,8 +10,10 @@ from typing import (
     Optional,
     Dict,
     Any,
+    FrozenSet,
     List,
     Iterable,
+    Iterator,
     Callable,
     NamedTuple,
     Tuple,
@@ -126,9 +129,10 @@ class FbxUtils(ptk.HelpMixin):
         "take_stash": TAKE_STASH,
         "deformation": ("mayatk.anim_utils.deformation", "Deformation", "over"),
         "dependency_dirs": ("mayatk.light_utils.lightmap_baker.lightmap_records", "LightmapRecords", "search_dirs"),
+        "shadow_planes": ("mayatk.rig_utils.shadow_rig._shadow_rig", "ShadowRig", "find_shadow_planes"),
         "mangled_names": ("mayatk.core_utils.diagnostics.scene_diag", "SceneDiagnostics", "repair_mangled_names"),
         "offset_fold": ("mayatk.anim_utils.smart_bake._smart_bake", "SmartBake", "fold_offsets"),
-        "withheld_records": ("mayatk.light_utils.lightmap_baker.lightmap_records", "LightmapRecords", "withheld"),
+        "stated_fades": ("mayatk.rig_utils.shadow_rig._shadow_rig", "ShadowRig", "stated_fades"),
     }
 
     @classmethod
@@ -142,8 +146,9 @@ class FbxUtils(ptk.HelpMixin):
 
     @staticmethod
     def load_plugin():
-        """Ensure the fbxmaya plugin is loaded."""
+        """Ensure the fbxmaya plugin is loaded, its writes under :meth:`install_asset_content`."""
         Plugins.load("fbxmaya")
+        FbxUtils.install_asset_content()
 
     @staticmethod
     def media_write_root() -> str:
@@ -185,6 +190,133 @@ class FbxUtils(ptk.HelpMixin):
             yield
         finally:
             os.chdir(original_cwd)
+
+    #: What asks and sets each export option, in the plug-in's order: filled once a
+    #: session (:meth:`_session_options`).
+    _option_commands: Tuple[str, ...] = ()
+
+    #: The plug-in's units property, and each of its choices as
+    #: ``FBXExportConvertUnitString`` takes it.
+    _UNITS_PROPERTY = '"Export|AdvOptGrp|UnitsGrp|UnitsSelector"'
+    _UNITS = {
+        **{"Millimeters": "mm", "Centimeters": "cm", "Decimeters": "dm", "Meters": "m", "Kilometers": "km"},
+        **{"Inches": "In", "Feet": "ft", "Yards": "yd", "Miles": "mi"},
+    }
+
+    @classmethod
+    @contextlib.contextmanager
+    def session_options_kept(cls):
+        """The plug-in's export options back after the block as it found them. They
+        outlive the call that sets them, so a write that sets its own inside a block
+        leaves none to the session's next: Export Scene without skins left every later
+        export without them.
+
+        Not the plug-in's own ``FBXPushSettings`` / ``FBXPopSettings``: those go through
+        one file every Maya of the account shares, so two that write at once take each
+        other's options.
+        """
+        cls.load_plugin()
+        was = cls._session_options()
+        try:
+            yield
+        finally:
+            cls._put_options_back(was)
+
+    @classmethod
+    def _session_options(cls) -> Dict[str, Any]:
+        """The value of each export option, by the command that asks and sets it: every
+        property the plug-in lists, and the two values that are none. Its list
+        (``FBXProperties``) is only printed, so it is taken from what Maya prints; asked
+        while the import take is -1 (:meth:`_default_import_take`), it can end Maya."""
+        if not cls._option_commands:
+            import maya.api.OpenMaya as om
+
+            printed: List[str] = []
+            quiet = {name: cmds.scriptEditorInfo(query=True, **{name: True}) for name in ("suppressInfo", "suppressResults")}
+            heard = om.MCommandMessage.addCommandOutputCallback(lambda text, *_: printed.append(text))
+            try:
+                cmds.scriptEditorInfo(**dict.fromkeys(quiet, True))
+                mel.eval("FBXImportSetTake -ti 0")
+                mel.eval("FBXProperties")
+            finally:
+                om.MMessage.removeCallback(heard)
+                cmds.scriptEditorInfo(**quiet)
+                cls._default_import_take()
+            paths = re.findall(r"PATH: (Export\|[^\t(]+?)\s*\( TYPE: (?!Alias)", "".join(printed))
+            cls._option_commands = (
+                *(f'FBXProperty "{path}"' for path in paths),
+                *("FBXExportFileVersion", "FBXExportScaleFactor"),
+            )
+        return {command: mel.eval(f"{command} -q") for command in cls._option_commands}
+
+    @classmethod
+    def _put_options_back(cls, was: Dict[str, Any]) -> None:
+        """Set each option that is not as in *was* (:meth:`_session_options`), then the
+        unit: files are written in one no option states, which only a preset load or
+        its command sets. One that will not go back is said, never raised."""
+        try:
+            for _ in range(2):  # one can reset another: the bake switch, its range
+                for command, value in was.items():
+                    if value != "" and mel.eval(f"{command} -q") != value:
+                        flag = "" if command == "FBXExportScaleFactor" else "-v "  # which it ignores, unsaid
+                        mel.eval(f'{command} {flag}"{value}"' if isinstance(value, str) else f"{command} {flag}{value}")
+            automatic = was.get(f"FBXProperty {cls._AUTOMATIC_UNITS_PROPERTY}", True)
+            unit = "cm" if automatic else cls._UNITS.get(was.get(f"FBXProperty {cls._UNITS_PROPERTY}"), "cm")
+            mel.eval(f"FBXExportConvertUnitString {unit}")
+        except Exception as error:  # noqa: BLE001 -- the write's own result comes first
+            logger.warning("The session's FBX export options were not all put back: %s", error)
+
+    #: Maya's "Referenced Asset Content".
+    ASSET_CONTENT = "FBXExportReferencedAssetsContent"
+
+    @classmethod
+    def install_asset_content(cls) -> None:
+        """Have every FBX the session writes ship the objects of a referenced asset:
+        :attr:`ASSET_CONTENT` is turned on before one, a person's own File > Export
+        included, and stays on: between that check and the write another tool's check may
+        run Maya's idle events or an export of its own, so no moment to put it back is safe.
+
+        A write with it off leaves those objects out, unsaid, and its harm outlives the
+        option: the next selection write of a referenced node crashes Maya inside the
+        plug-in (Maya 2025, FBX 2020.3.6). Only a new load of the plug-in takes that
+        back, and that crashes the next save of a scene which references an FBX. So no
+        such write is made. Turned on in the check before an export: in ``kBeforeExport``
+        that too crashes. The plug-in's own ``FBXExport`` command (the Game Exporter's
+        write) fires neither.
+
+        Installed where a session's UI starts (``MayaUiHandler``), for a person's own
+        write may come before any of ours, and at the plug-in's first use by ours
+        (:meth:`load_plugin`), for a session without one; never on import. Idempotent."""
+        state = cls._bracket_state()
+        if state.get("asset_content_ids"):
+            return
+        import maya.api.OpenMaya as om
+
+        message = om.MSceneMessage
+        state["asset_content_ids"] = [
+            message.addCheckFileCallback(message.kBeforeExportCheck, cls._asset_content_on),
+        ]
+
+    @classmethod
+    def _asset_content_on(cls, *_) -> bool:
+        """Before an export: :attr:`ASSET_CONTENT` on, and said, once a session. Whatever
+        the export writes, for its path does not say: Maya adds ``.fbx`` to one without
+        it only later. Never refuses one: Maya takes a check that raises for a refusal."""
+        try:
+            if not cmds.pluginInfo("fbxmaya", query=True, loaded=True) or cls.export_flag(cls.ASSET_CONTENT):
+                return True
+            state = cls._bracket_state()
+            cls.set_fbx_options({cls.ASSET_CONTENT: True})
+            if not state.get("asset_content_said"):
+                state["asset_content_said"] = True
+                logger.warning(
+                    "Referenced Asset Content was off in the FBX options and is turned on. "
+                    "Off, the objects of a referenced asset would be left out, and Maya can crash "
+                    "in a later export."
+                )
+        except Exception:  # noqa: BLE001 -- see above
+            logger.debug("Referenced Asset Content was not turned on.", exc_info=True)
+        return True
 
     @staticmethod
     def reset_import():
@@ -427,6 +559,8 @@ class FbxUtils(ptk.HelpMixin):
         selection_only: bool = True,
         plan: Optional["FbxUtils.WritePlan"] = None,
         reset: bool = False,
+        takes: bool = False,
+        records: Optional[Dict[str, str]] = None,
     ) -> str:
         """Export geometry to an FBX file.
 
@@ -436,7 +570,8 @@ class FbxUtils(ptk.HelpMixin):
         back once the file is written. The written file then takes the repair
         every Maya write takes (:meth:`finish_write`) and ships exactly its
         declared takes, a shotless one declaring what it holds
-        (:meth:`drop_undeclared_takes`).
+        (:meth:`drop_undeclared_takes`). The options it is given are this write's
+        alone: the session's are back after it (:meth:`session_options_kept`).
 
         Parameters:
             file_path: Destination ``.fbx`` path (directories are created automatically).
@@ -452,6 +587,11 @@ class FbxUtils(ptk.HelpMixin):
                 not pin is never the session's last export's. Off by default:
                 a caller's bake range or take split, set before this call, is
                 export state a reset would wipe.
+            takes: Split this write by the takes the scene's shots declare
+                (:meth:`apply_takes_from_node`), once the settings are in, and
+                clear the split after it: what the session hook does for a write
+                it sees, for one inside a bracket.
+            records: What the file states (:meth:`finish_write`).
 
         Returns:
             The absolute path of the exported file.
@@ -477,51 +617,84 @@ class FbxUtils(ptk.HelpMixin):
                 "Export requested for selection, but nothing is selected."
             )
 
-        if reset:
-            cls.reset_export()
-
-        if preset_file:
-            cls.load_preset(preset_file)
-
-        if options:
-            cls.set_fbx_options(options)
-
         from mayatk.core_utils._core_utils import CoreUtils
 
-        # Write from the workspace root when embedding media, so
-        # project-relative texture paths resolve exactly as Maya resolves
-        # them (see embed_media_write_cwd).
         shipped = None if selection_only else cmds.ls(assemblies=True, long=True) or []
         state = cls._bracket_state()
         state.pop("takes_shipped", None)
-        with cls.embed_media_write_cwd(), cls.offsets_folded(shipped, plan):
-            if selection_only:  # its history and channels stated: see SELECTION_CONTENT
-                CoreUtils.export_selected(file_path, "FBX export", options="v=0;")
-            else:
-                cmds.file(
-                    file_path, force=True, options="v=0;", type="FBX export", exportAll=True
-                )
-        cls.finish_write(file_path)
-        # The session hook's after-export step ships the takes of a write it
-        # saw (outside a bracket); this one does it for the rest, once.
-        if not cls._same_path(state.pop("takes_shipped", None), file_path):
-            cls.drop_undeclared_takes(file_path)
+        with cls.session_options_kept():
+            if reset:
+                cls.reset_export()
+            if preset_file:
+                cls.load_preset(preset_file)
+            if options:
+                cls.set_fbx_options(options)
+            try:
+                if takes:
+                    cls.apply_takes_from_node()
+                # Write from the workspace root when embedding media, so
+                # project-relative texture paths resolve exactly as Maya resolves
+                # them (see embed_media_write_cwd).
+                with ptk.FileUtils.previous_kept(file_path):
+                    with cls.write_seen(file_path), cls.embed_media_write_cwd(), cls.offsets_folded(shipped, plan):
+                        if selection_only:  # its history and channels stated: see SELECTION_CONTENT
+                            CoreUtils.export_selected(file_path, "FBX export", options="v=0;")
+                        else:
+                            cmds.file(
+                                file_path, force=True, options="v=0;", type="FBX export", exportAll=True
+                            )
+                    # While the write's own options are in: what it says of the file is by them.
+                    cls.finish_write(file_path, records=records)
+                    # The session hook's after-export step does the rest for a write it saw
+                    # (outside a bracket); this one does it for the others, once.
+                    took = state.pop("takes_shipped", None)
+                    if not (took and ptk.FileUtils.is_same_file(took, file_path)):
+                        cls.drop_undeclared_takes(file_path)
+                        ptk.FbxMedia.state_presence(file_path, logger=logger)
+            finally:
+                if takes:
+                    cls.reset_takes()
         logger.info(f"Exported FBX: {file_path}")
         return file_path
 
-    @staticmethod
-    def _same_path(a: Optional[str], b: Optional[str]) -> bool:
-        """Whether two spellings of a path name one file."""
-        if not a or not b:
-            return False
-        a, b = (os.path.normcase(os.path.normpath(os.path.abspath(p))) for p in (a, b))
-        return a == b
+    @classmethod
+    @contextlib.contextmanager
+    def write_seen(cls, file_path: str):
+        """The block writes *file_path* with ``cmds.file``, or this raises why it did not.
+        Maya returns from an export that a check refused, or whose file the session hook
+        could not finish, as from one it wrote: what follows then took the file from
+        before for the new one."""
+
+        def stamp():
+            try:
+                found = os.stat(file_path)
+            except OSError:
+                return None
+            return found.st_mtime_ns, found.st_size
+
+        state, was = cls._bracket_state(), stamp()
+        state.pop("export_error", None)
+        yield
+        error = state.pop("export_error", None)
+        if error is not None:
+            raise error
+        if stamp() == was:
+            raise RuntimeError(
+                "Nothing was written: another tool's check, which Maya runs before every export, refused it."
+            )
 
     @staticmethod
     def finish_write(
-        file_path: str, logger: Optional[logging.Logger] = None
+        file_path: str,
+        logger: Optional[logging.Logger] = None,
+        records: Optional[Dict[str, str]] = None,
     ) -> Dict[str, int]:
-        """The repair every Maya FBX write takes before anything reads the file.
+        """What every Maya FBX write takes before anything reads the file.
+
+        The file first states the scene's records (``ptk.FbxMedia.state_records``):
+        a publish composed them (``ptk.ExportSnapshot.compose``) and wrote nothing in
+        the scene, so what the scene's own nodes brought into the file is what a tool
+        last stored.
 
         Maya writes a ``(0, 0, 0)`` normal, binormal and tangent for each corner
         of a zero-area face (an extrude never moved), and a reader that checks --
@@ -529,19 +702,28 @@ class FbxUtils(ptk.HelpMixin):
         layer, every hard edge with it. :meth:`ptk.FbxMedia.repair_null_normals`
         fills them in the written file; the scene is never touched. A mesh that
         deforms by more than a skin or blend shapes then plays in it
-        (:meth:`state_deformation`). Run by :meth:`export`, the Scene Exporter's
+        (:meth:`state_deformation`). What is private to the scene leaves it first
+        (:meth:`ptk.FbxMedia.drop_private`). Run by :meth:`export`, the Scene Exporter's
         write and Blender's conversion of a Maya scene, before the GLB build or a
         bridge reads the file.
 
         Parameters:
             file_path: The FBX just written.
             logger: Where a repair is reported; this module's otherwise.
+            records: What the file states, each key with its text; empty for a file
+                that states none. ``None``: what the open bracket published, and
+                a file written outside one is left as it holds them.
 
         Returns:
             ``{mesh: vectors filled}``; ``{}`` when nothing needed it or the
             file is not a binary FBX.
         """
         log = logger or logging.getLogger(__name__)
+        if records is None and FbxUtils._export_depth:
+            records = FbxUtils._bracket_state().get("written")
+        if records is not None:
+            ptk.FbxMedia.state_records(file_path, records)
+        ptk.FbxMedia.drop_private(file_path)
         try:
             filled = ptk.FbxMedia.repair_null_normals(file_path)
         except ValueError:  # not a binary FBX (an ASCII write): nothing to read
@@ -598,6 +780,7 @@ class FbxUtils(ptk.HelpMixin):
         file_path: str,
         scope: Optional[Iterable[str]] = None,
         logger: Optional[logging.Logger] = None,
+        records: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Remove the apparatus of the rigs a written FBX or USD layer baked, in place.
 
@@ -609,7 +792,8 @@ class FbxUtils(ptk.HelpMixin):
         :meth:`RigCensus.machinery` names what this scene's rigs left inert, and ``ptk.FbxMedia.drop_apparatus`` (a USD layer:
         ``ptk.UsdDelivery.drop_apparatus``) removes what the file agrees on --
         refusing, by name, anything it can see is still load-bearing (a mesh
-        below, a live skin influence, a scene-record carrier). The Scene Exporter's Exclude Rig Helpers row and the WebXR
+        below, a live skin influence, a scene-record carrier, a node a record
+        names). The Scene Exporter's Exclude Rig Helpers row and the WebXR
         preview both run it between their write and the GLB conversion.
 
         The scene is never touched: the apparatus still drives the motion the
@@ -622,6 +806,8 @@ class FbxUtils(ptk.HelpMixin):
             scope: The export's DAG roots -- what was selected for the write;
                 ``None`` reads the whole scene.
             logger: Where the outcome is said; this module's otherwise.
+            records: What a USD delivery will state, ``{key: payload}``: its layer
+                holds none yet, and what they name stays.
 
         Returns:
             The pass's report (``"models"``, ``"kinds"``, ``"refused"``; an
@@ -635,10 +821,12 @@ class FbxUtils(ptk.HelpMixin):
         log = logger or logging.getLogger(__name__)
         usd = ptk.UsdFile.is_usd_file(file_path)
         try:
-            section, kept = RigCensus().machinery(None if scope is None else list(scope))
-            report = (ptk.UsdDelivery if usd else ptk.FbxMedia).drop_apparatus(
-                file_path, section=section
-            )
+            scope = None if scope is None else list(scope)
+            section, kept = RigCensus().machinery(scope)
+            if usd:  # its records join it after this
+                report = ptk.UsdDelivery.drop_apparatus(file_path, section=section, records=[records or {}])
+            else:
+                report = ptk.FbxMedia.drop_apparatus(file_path, section=section)
         except Exception as error:  # noqa: BLE001 -- a cleanup, never the export
             log.warning(f"Rig helpers: the file keeps them -- the pass failed: {error}")
             log.debug("Rig-helper pass failed.", exc_info=True)
@@ -666,69 +854,6 @@ class FbxUtils(ptk.HelpMixin):
                 + (" …" if len(spared) > 10 else "")
             )
         return report
-
-    @staticmethod
-    def embed_dependencies(
-        file_path: str,
-        search_dirs: Optional[Iterable[str]] = None,
-        files: Optional[Iterable[Any]] = None,
-        logger: Optional[logging.Logger] = None,
-        walk_root: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
-        """Embed every file a written FBX's scene records name, in place.
-
-        The records name their files by file name -- ``lightmaps`` its
-        maps and reflection probe, ``shadows`` its silhouette, atlas
-        and horizon maps, ``materials`` each material's maps -- and a
-        lighting-only bake binds its maps to no material (nor can an
-        openPBRSurface's slots carry its own), so the FBX carried none of
-        them and every consumer had them copied in beside it. ``ptk.FbxMedia.embed_dependencies`` puts each
-        inside the file under its name, the form Unity's importer extracts,
-        resolved where this scene keeps it: *search_dirs*, else
-        :meth:`LightmapRecords.search_dirs` -- the folders the GLB build joins
-        the same names against; what those miss is looked for anywhere
-        under *walk_root*, the folder the exporter's path check walks. The
-        audio the file's ``audio`` events play rides in too, each
-        track's file under its event's name (:meth:`AudioUtils.track_files`).
-        The last of the passes :meth:`finish_deliverable` runs.
-
-        Never raises -- a failure is a warning and the file stays as written.
-        A file that is not a binary FBX (an ASCII preset, which ships no
-        carrier) is left alone.
-
-        Parameters:
-            file_path: The FBX just written from this scene.
-            search_dirs: Folders to resolve the names against, in priority
-                order; ``None`` asks the scene.
-            walk_root: Where a name they miss is searched for, recursively;
-                ``None`` takes the scene's texture root, ``""`` none.
-            files: Further files to embed (paths or ``(name, path)`` pairs);
-                ``None`` takes the audio the file's events play.
-            logger: Where the outcome is said; this module's otherwise.
-
-        Returns:
-            ``ptk.FbxMedia.embed_dependencies``'s report (``"named"``,
-            ``"embedded"``, ``"present"``, ``"missing"``, ``"bytes"``), or
-            ``None`` when the file is not a binary FBX or the pass failed.
-        """
-        log = logger or logging.getLogger(__name__)
-        if not ptk.FbxFile.is_fbx(file_path):
-            return None
-        try:
-            search_dirs, walk_root, files = FbxUtils._dependency_inputs(
-                file_path, search_dirs, walk_root, files, log
-            )
-            return ptk.FbxMedia.embed_dependencies(
-                file_path,
-                search_dirs=search_dirs,
-                walk_root=walk_root,
-                files=files,
-                logger=log,
-            )
-        except Exception as error:  # noqa: BLE001 -- the deliverable already shipped
-            log.warning(f"FBX dependencies: not embedded -- the pass failed: {error}")
-            log.debug("Dependency pass failed.", exc_info=True)
-            return None
 
     @staticmethod
     def state_lights(
@@ -781,17 +906,8 @@ class FbxUtils(ptk.HelpMixin):
 
         log = logger or logging.getLogger(__name__)
         entries, refused = LightStatements._file_entries(objects)
-        report = ptk.MeshConvert.state_fbx_lights(file_path, entries, logger=log)
+        report = ptk.MeshConvert.state_fbx_lights(file_path, entries, logger=log, refused=refused)
         LightStatements._name_animated("FBX", report["stated"], log)
-        if refused and ptk.FbxFile.is_fbx(file_path):
-            held = {light["name"] for light in ptk.FbxFile.load(file_path, raw_payloads=False).lights()}
-            for name, said in refused.items():
-                if name in held:
-                    log.info(
-                        "FBX: %s left as written, in Maya's numbers (%s)",
-                        name,
-                        " ".join(said) or "no statement",
-                    )
         return report
 
     @staticmethod
@@ -812,8 +928,8 @@ class FbxUtils(ptk.HelpMixin):
         its siblings' gets a mesh of its own -- Unity moved the shared one by
         another instance's pivots -- StingrayPBS's environment maps leave the
         file, the reflection probe's highlight copies go in, every file
-        the records name is embedded (:meth:`embed_dependencies`'s folders
-        and audio), and the folders of the machine that wrote it leave the
+        the records name is embedded (``ptk.FbxMedia.embed_dependencies``, from
+        the scene's folders, with its audio), and the folders of the machine that wrote it leave the
         file (``ptk.FbxMedia.strip_machine_paths``: the staging path, the
         project folder, each embedded map's source).
         ``ptk.MeshConvert.finish_fbx_deliverable`` is the sequence.
@@ -847,6 +963,21 @@ class FbxUtils(ptk.HelpMixin):
         )
         return report or None
 
+    @classmethod
+    def dependency_dirs(cls, objects: Optional[Iterable[Any]] = None) -> List[str]:
+        """Where the files the records of *objects* (the whole scene's without
+        any) name are, a referenced shadow rig's in its own file's project
+        (``ptk.SceneRecords.dependency_dirs``)."""
+        from mayatk.env_utils._env_utils import EnvUtils
+        from mayatk.mat_utils._mat_utils import MatUtils
+
+        return ptk.SceneRecords.dependency_dirs(
+            cls.hook,
+            objects,
+            images_of=lambda plane: MatUtils.get_texture_paths(objects=[plane], exclude_bundled=True),
+            texture_dirs=EnvUtils.texture_search_dirs,
+        )
+
     @staticmethod
     def _dependency_inputs(
         file_path: str,
@@ -855,17 +986,11 @@ class FbxUtils(ptk.HelpMixin):
         files: Optional[Iterable[Any]],
         log: logging.Logger,
     ) -> Tuple[List[str], str, Iterable[Any]]:
-        """:meth:`embed_dependencies`'s inputs, each ``None`` asked of the scene."""
+        """Where :meth:`finish_deliverable`'s embedded files are looked for, each ``None`` asked of the scene."""
         from mayatk.env_utils._env_utils import EnvUtils
 
         if search_dirs is None:
-            dirs = FbxUtils.hook("dependency_dirs")
-            if dirs is None:
-                log.warning(
-                    "No dependency-folder hook resolved (the lightmap records'): "
-                    "files are searched for in the project's texture folders only."
-                )
-            search_dirs = dirs() if dirs else EnvUtils.texture_search_dirs()
+            search_dirs = FbxUtils.dependency_dirs()
         if walk_root is None:
             walk_root = EnvUtils.get_env_info("sourceimages") or ""
         if files is None:
@@ -1023,6 +1148,7 @@ class FbxUtils(ptk.HelpMixin):
             restore_ns = cmds.namespaceInfo(currentNamespace=True, absoluteName=True)
             cmds.namespace(setNamespace=namespace)
         from mayatk.core_utils._core_utils import CoreUtils
+        from mayatk.node_utils.data_nodes import DataNodes
 
         try:
             with CoreUtils.undo_disabled():
@@ -1035,6 +1161,7 @@ class FbxUtils(ptk.HelpMixin):
             if restore_ns is not None:
                 cmds.namespace(setNamespace=restore_ns)
 
+        DataNodes.note_nodes(brought=new_nodes)
         log.info(
             f"Imported FBX: {file_path.replace(os.sep, '/')}"
             + (f" into namespace '{namespace}'" if namespace else "")
@@ -1618,20 +1745,14 @@ class FbxUtils(ptk.HelpMixin):
     @staticmethod
     def _source_media_dir(source: str, project: Optional[str] = None) -> Optional[str]:
         """Where a project keeps the media of the scene file *source* that has
-        no home of its own: ``<sourceimages>/<source stem>`` (the stem in
-        ``[0-9A-Za-z_]``) in *project*, default the open scene's
-        (``DataNodes.scene_source_images_dir``) -- or None without a project.
-        The ONE folder convention for a source's media: an FBX's embedded
-        media an import cannot extract beside it, and the textures an import
-        or bake would read from temp (``BlenderSceneImport._media_home``)."""
-        stem = re.sub(
-            r"[^0-9A-Za-z_]", "_", os.path.splitext(os.path.basename(source))[0]
-        )
-        if project:
-            return os.path.join(ptk.Workspace.load(project).source_images_dir, stem)
+        no home of its own (``ptk.Workspace.media_dir``): *project*, default the
+        open scene's -- or None without a project. An FBX's embedded media an
+        import cannot extract beside it, and the textures an import or bake
+        would read from temp (``BlenderSceneImport._media_home``)."""
         from mayatk.node_utils.data_nodes import DataNodes
 
-        return DataNodes.scene_source_images_dir(stem) or None
+        home = ptk.Workspace.load(project) if project else DataNodes.scene_workspace()
+        return home.media_dir(source) if home is not None else None
 
     @staticmethod
     def _rehome_files(
@@ -2643,6 +2764,12 @@ class FbxUtils(ptk.HelpMixin):
             log.warning("The shotless take could not be fitted.", exc_info=True)
             return None
 
+    @staticmethod
+    def _held_nodes(fbx_path: str) -> FrozenSet[str]:
+        """The nodes the FBX at *fbx_path* holds, each by its path in it."""
+        fbx = ptk.FbxFile.load(fbx_path, raw_payloads=False)
+        return frozenset(filter(None, (fbx.object_path(node) for node in fbx.iter_objects() if node["name"] == "Model")))
+
     @classmethod
     def _effect_frames(cls, fbx_path: str) -> Optional[Tuple[float, float]]:
         """The timeline frames the render effects the FBX at *fbx_path* carries
@@ -2651,8 +2778,7 @@ class FbxUtils(ptk.HelpMixin):
             return None
         from mayatk.mat_utils.render_opacity.render_effects import RenderEffects
 
-        nodes = frozenset(ptk.FbxFile.load(fbx_path, raw_payloads=False).object_names("Model"))
-        stated = RenderEffects.effect_curves(ptk.ExportContext(nodes=nodes))
+        stated = RenderEffects.effect_curves(ptk.ExportContext(nodes=cls._held_nodes(fbx_path)))
         frames = [float(key[0]) for curve in stated.get("curves") or () for key in curve["keys"]]
         return (min(frames), max(frames)) if frames else None
 
@@ -2680,11 +2806,11 @@ class FbxUtils(ptk.HelpMixin):
             spec: ptk.FbxMedia.record(fbx_path, spec.key)
             for spec in (ptk.SceneRecords.AUDIO, ptk.SceneRecords.VISIBILITY)
         }
-        stored = {spec: payload for spec, payload in stored.items() if isinstance(payload, dict)}
+        # (Without the ids its entries point by, which set_record writes for its own.)
+        stored = {spec: spec.without_ids(payload) for spec, payload in stored.items() if isinstance(payload, dict)}
         if not stored:
             return
-        nodes = frozenset(ptk.FbxFile.load(fbx_path, raw_payloads=False).object_names("Model"))
-        ctx = ptk.ExportContext(animated=True, take_window=window, nodes=nodes)
+        ctx = ptk.ExportContext(animated=True, take_window=window, nodes=cls._held_nodes(fbx_path))
         for spec, stored_payload in stored.items():
             producer = next(iter(cls.producers([spec]).values()), None)
             if producer is None:
@@ -2697,7 +2823,7 @@ class FbxUtils(ptk.HelpMixin):
             payload = dict(record.payload)
             if "media" in stored_payload:
                 payload["media"] = stored_payload["media"]
-            if payload != stored_payload:
+            if spec.without_ids(payload) != stored_payload:
                 ptk.FbxMedia.set_record(fbx_path, spec.key, payload)
                 log.debug(
                     f"The {spec.key} record counts from the shotless take's "
@@ -2966,10 +3092,10 @@ class FbxUtils(ptk.HelpMixin):
     # exporter's decision (whether the write carries animation) is an input the
     # producer reads, never a patch applied after it that a second run would
     # overwrite.  A STAGER mutates the scene for the write (a preview
-    # standing down, an old scene's migration) and undoes it after; it
-    # produces no record.  The export bracket owns both lifecycles.  The session hook
-    # runs the subsystems that opted in for ANY FBX export (File > Export, the
-    # Game Exporter, a raw ``cmds.file``), so their records ride out fresh.
+    # standing down) and undoes it after; it produces no record.  The export
+    # bracket owns both lifecycles.  The session hook runs the subsystems
+    # that opted in for ANY FBX export (File > Export, the Game Exporter, a
+    # raw ``cmds.file``), so their records ride out fresh.
 
     #: The host a tool outside this library registers its producers, stagers
     #: and record owners under (``ptk.SceneRecords.registered_hooks``): an
@@ -3030,29 +3156,9 @@ class FbxUtils(ptk.HelpMixin):
     #: runs when a bracket opens (after which the producers see the staged
     #: scene), ``finish`` when it closes -- AFTER the FBX write and the GLB
     #: conversion that follows it, in reverse order, so the artist gets the
-    #: viewport back as it was.  A ``None`` finish is a one-way stage.
+    #: scene back as it was.  A ``None`` finish is a one-way stage: old data
+    #: moved to its new home once.
     STAGERS: Dict[str, Tuple[str, str, str, Optional[str]]] = {
-        # One-way, and before the render_effects record reads the keys: a
-        # shadow plane baked under shadows v2 keyed its fade (opacity,
-        # mirrored to visibility), which every v3 reader evaluates from the
-        # shadows record -- stripped, so an old scene ships it once. On the
-        # planes the write ships alone: a plane it leaves out is not touched.
-        "shadow_v2_fade": (
-            "mayatk.rig_utils.shadow_rig._shadow_rig",
-            "ShadowRig",
-            "stage_v2_fade",
-            None,
-        ),
-        # One-way too: a live shadow plane built before its material's fade
-        # node drove its own opacity with the preview, which every take a
-        # write makes baked -- moved onto the material, so no take keys it
-        # (on the planes the write ships alone, as the row above).
-        "shadow_preview_fade": (
-            "mayatk.rig_utils.shadow_rig._shadow_rig",
-            "ShadowRig",
-            "stage_preview_fade",
-            None,
-        ),
         # One-way: a marker baked before 2026-09-23 still carries its map's
         # folder, and markers ride every FBX -- lifted into the private record
         # before the write, so an old scene ships clean without a re-bake.
@@ -3062,15 +3168,29 @@ class FbxUtils(ptk.HelpMixin):
             "migrate_folder_hints",
             None,
         ),
+        # A live preview puts its own shader on the shadow plane it draws.
+        # Whether a plane wears one is read off the scene, so one saved with a
+        # preview on ships the plane's material from a session that turned none
+        # on.
+        "shadow_preview": (
+            "mayatk.rig_utils.shadow_rig.shadow_preview",
+            "ShadowPreview",
+            "hold_previews",
+            "release_previews",
+        ),
     }
+
+    #: The :attr:`STAGERS` of what only the viewport shows: they run wherever the
+    #: scene is read for a write -- in every bracket, around a publish, before a
+    #: File > Export -- whatever stagers a call names, as the session's do.
+    DISPLAY_STAGERS: Tuple[str, ...] = ("shadow_preview",)
 
     #: Record keys whose producer runs on the any-export session hook
     #: (``enable_export_producer``): authoring a shot, creating an audio
     #: track opts that subsystem in, so a File > Export carries its record.
     _session_producers: Set[str] = set()
     #: Session stagers: name -> (prepare, finish), either may be None.  Run
-    #: by every bracket AND by the session hook (a preview that must detach
-    #: before the write registers here).
+    #: by every bracket AND by the session hook.
     _session_stagers: Dict[str, Tuple[Optional[Callable], Optional[Callable]]] = {}
 
     @staticmethod
@@ -3122,11 +3242,8 @@ class FbxUtils(ptk.HelpMixin):
         (``animated``: :meth:`animation_export_enabled`, the FBX plug-in's
         Animation include group as the loaded preset left it; ``None`` for
         another writer, with the plug-in unloaded -- no FBX write is under
-        way, and none is loaded to ask -- or outside Maya). A write that ships
-        a record as stored (a hand-off) is told which stored copies it must
-        ship none of (``withheld``: the ``"withheld_records"`` hook, the
-        lightmaps record a moved lightmap set has made false). *omit* names
-        nodes under the scope the write leaves out (the Scene Exporter's Most
+        way, and none is loaded to ask -- or outside Maya). *omit* names
+        nodes under the scope the write leaves out, by path (the Scene Exporter's Most
         Detailed Only levels): none of them ships, so no record names them.
         *excluded* names the records the write ships none of, by key (the
         Scene Exporter's Exclude Audio, ``ExportRun.excluded_records``):
@@ -3155,10 +3272,7 @@ class FbxUtils(ptk.HelpMixin):
             # Not for an authoring publish, which writes nothing (and must not
             # load the FBX plug-in after every shot edit to say so).
             decisions["animated"] = cls._writer_animates(writer)
-        ctx = ptk.ExportContext(mode=mode, source=source, **decisions)
-        if "withheld" not in decisions and ctx.ships_stored():
-            ctx.withhold(cls.hook("withheld_records"))
-        return ctx
+        return ptk.ExportContext(mode=mode, source=source, **decisions)
 
     @classmethod
     def _writer_animates(cls, writer: str) -> Optional[bool]:
@@ -3191,13 +3305,12 @@ class FbxUtils(ptk.HelpMixin):
 
     @staticmethod
     def _shipped_nodes(roots: Iterable[str], parent_chain: bool = False) -> Optional[frozenset]:
-        """The name of every DAG node a write of *roots* ships, as the file
-        names it: each root and everything under it, shapes included, and with
-        *parent_chain* its ancestors too (the FBX writer keeps a selected
-        node's parents whole, ``ptk.SceneDataSidecarBase.with_ancestors``: a
-        LOD group above levels chosen alone ships), by its leaf (namespace kept
-        -- Maya writes ``NS:leaf`` as the FBX Model name); ``None`` outside
-        Maya, where no node can be named."""
+        """The path of every DAG node a write of *roots* ships
+        (``ptk.ExportContext.nodes``): each root and everything under it, shapes
+        included, and with *parent_chain* its ancestors too (the FBX writer keeps a
+        selected node's parents whole, ``ptk.SceneDataSidecarBase.with_ancestors``: a
+        LOD group above levels chosen alone ships); ``None`` outside Maya, where no
+        node can be named."""
         if cmds is None:
             return None
         roots = [str(root) for root in roots or ()]
@@ -3206,7 +3319,7 @@ class FbxUtils(ptk.HelpMixin):
         nodes = cmds.ls(roots, dag=True, long=True) or []
         if parent_chain:
             nodes = ptk.SceneDataSidecarBase.with_ancestors(nodes)
-        return frozenset(node.rsplit("|", 1)[-1] for node in nodes if node)
+        return frozenset(filter(None, nodes))
 
     @classmethod
     def publish(
@@ -3214,82 +3327,71 @@ class FbxUtils(ptk.HelpMixin):
         ctx: Optional[ptk.ExportContext] = None,
         only: Optional[Iterable[Any]] = None,
     ) -> ptk.ExportSnapshot:
-        """Assemble every producer's record and commit the carrier ONCE.
+        """Assemble every producer's record, ONCE for a write.
 
-        The one call an export pipeline makes to bring the carrier current.
+        The one call an export pipeline makes for what its file states: the records
+        are composed (``ptk.ExportSnapshot.compose``) and the scene is left as it is.
+        In a bracket they are what :meth:`finish_write` puts in the file. An AUTHORING
+        publish, a tool's own, stores them instead (``ptk.ExportSnapshot.commit``).
         *ctx* carries the exporter's decisions (a pipeline context for this
-        scene by default); *only* narrows the run to the named records.  A
-        hand-off context refreshes only the DERIVED records: a producer with
-        nothing to say clears its record, and a bridge that merely ships the
-        carrier is not the authority on a bake the scene's markers no longer
-        describe (measured: a preview push wiped a lightmap manifest and
-        previewed the asset unlit).  Each producer is isolated -- one failing
-        subsystem never blocks the others, and its record is left as stored.
+        scene by default); *only* narrows the run to the named records, the others
+        as the scene has them stored.  What
+        the scene has stored of an authored record stands where its producer
+        states nothing in its place: a delivery opened again holds its bakes'
+        records and none of the marks they are read from (measured: a preview
+        push wiped a lightmap manifest and previewed the asset unlit).  Each
+        producer is isolated -- one failing
+        subsystem never blocks the others, and its record is left out of the
+        write, or as stored by an authoring publish.
 
-        Producers always see the STAGED scene: outside a bracket, the session
-        stagers' ``prepare`` runs first (a shadow preview detaches before the
-        shadow record is read -- the preview must never reach the record); a
-        bracket that follows runs them again, which is why a stager's
-        ``prepare`` must be idempotent, and runs their ``finish`` after the
-        write.  An empty *only* still commits, so the handoff block is
-        restamped to describe exactly what the carrier holds.
+        Producers always see the STAGED scene: outside a bracket, the stagers
+        that always run are prepared for the publish (a shadow preview detaches
+        before the shadow record is read -- the preview must never reach the
+        record) and those it prepared are finished after it, for no write follows one
+        (an authoring publish stood the preview down until the next export).
+        A writer that publishes before its bracket opens
+        stages first (:meth:`stage`), and its stagers stay prepared through
+        its write.
 
-        The selection is preserved around the commit: the selection IS the
-        export set for a selected-only write, and creating the carrier must
-        not replace it (measured: a bracketed ``FBXExport -s`` shipped only
+        The selection is preserved, and outside an AUTHORING publish the undo queue
+        left alone: a stager may make a node, and the selection IS the export set of
+        a selected-only write (measured: a bracketed ``FBXExport -s`` shipped only
         ``data_export``).
 
-        Outside the undo queue unless *ctx* is AUTHORING (a tool's own
-        record, which undoes with the tool's edit): an export's records are
-        bookkeeping, and the restore after the write may delete the carrier
-        outside the queue (``DataNodes.discard_if_empty``) -- an undo of a
-        recorded commit then replayed onto the dead node and crashed Maya
-        (measured 2026-10-24). The Scene Exporter's run is undo-disabled
-        already; a hand-off's bracket is not.
-
         Returns:
-            ptk.ExportSnapshot: What was produced and written -- the sidecar,
+            ptk.ExportSnapshot: What was produced and is stated -- the sidecar,
             the export log and the verifier read this object, not the node.
         """
         from mayatk.core_utils._core_utils import CoreUtils
         from mayatk.node_utils.data_nodes import DataNodes
 
         ctx = ctx or cls.export_context()
-        if ctx.mode != ptk.ExportContext.AUTHORING:
-            cls._bracket_state()["write_context"] = ctx
-        with CoreUtils.preserved_selection():
-            if not cls._export_depth:
-                cls._run_stagers("prepare", dict(cls._session_stagers))
-            with (
-                contextlib.nullcontext()
-                if ctx.mode == ptk.ExportContext.AUTHORING
-                else CoreUtils.undo_disabled()
-            ):
-                snapshot = ptk.ExportSnapshot.assemble(cls.producers(only), ctx)
-                snapshot.commit(DataNodes)
-        if cls._export_depth and snapshot.scene_wide:
-            # Written for the bracket's write alone (a transient record, a
-            # narrowed one): the bracket puts the scene's own copy back.
-            cls._bracket_state().setdefault("snapshots", []).append(snapshot)
+        authoring = ctx.mode == ptk.ExportContext.AUTHORING
+        staged = (
+            contextlib.nullcontext()  # the bracket staged, and finishes
+            if cls._export_depth
+            else ptk.SceneRecords.staged(
+                cls.stagers(()), cls._bracket_state()["standing"], logger
+            )
+        )
+        recorded = contextlib.nullcontext() if authoring else CoreUtils.undo_disabled()
+        with recorded, CoreUtils.preserved_selection(), staged:
+            snapshot = ptk.ExportSnapshot.assemble(cls.producers(only), ctx)
+            (snapshot.commit if authoring else snapshot.compose)(DataNodes)
+        if cls._export_depth and not authoring:
+            cls._bracket_state()["written"] = snapshot.written
         return snapshot
 
     @classmethod
-    def write_context(cls) -> Optional[ptk.ExportContext]:
-        """The context of the write in progress: the one its bracket opened
-        with, else the one its publish ran under (a writer that stages
-        before it publishes, as the Scene Exporter does, stages again after);
-        ``None`` outside an export. A stager that touches only what the
-        write ships reads its scope here."""
-        return cls._bracket_state().get("write_context")
-
-    @classmethod
-    def publish_authored(cls, records: Dict[Any, Any]) -> ptk.ExportSnapshot:
+    def publish_authored(
+        cls, records: Dict[Any, Any], taken_back: Optional[Dict[Any, Any]] = None
+    ) -> ptk.ExportSnapshot:
         """Commit a tool's own records at AUTHORING time, with this scene's
         provenance.
 
         *records* maps a record spec (or key) to a ``ptk.Record``, a payload,
-        or a falsy value (the record is cleared) -- what
-        ``ptk.ExportSnapshot.publish`` takes; this adds the context
+        or a falsy value (the tool states nothing now), and *taken_back* what
+        the tool removed -- what ``ptk.ExportSnapshot.publish`` takes; this adds the context
         (:meth:`export_context` in ``AUTHORING`` mode), so the handoff block
         it restamps names the application and scene rather than ``null``.
         Runs no stager: an authoring publish is not a write.
@@ -3300,7 +3402,10 @@ class FbxUtils(ptk.HelpMixin):
         from mayatk.node_utils.data_nodes import DataNodes
 
         return ptk.ExportSnapshot.publish(
-            DataNodes, records, cls.export_context(mode=ptk.ExportContext.AUTHORING)
+            DataNodes,
+            records,
+            cls.export_context(mode=ptk.ExportContext.AUTHORING),
+            taken_back=taken_back,
         )
 
     # -- stagers ---------------------------------------------------------
@@ -3311,8 +3416,9 @@ class FbxUtils(ptk.HelpMixin):
     ) -> Dict[str, Tuple[Optional[Callable], Optional[Callable]]]:
         """The stager table for a bracket: the known stagers (*names* narrows
         them; ``None`` = all) resolved to callables, then every session stager
-        -- those always run, a preview that must detach before the write is
-        one."""
+        -- those and :attr:`DISPLAY_STAGERS` always run."""
+        if names is not None:
+            names = {*names, *cls.DISPLAY_STAGERS}
         table = ptk.SceneRecords.resolved_stagers(cls.STAGERS, cls.HOST, names, log=logger)
         table.update(cls._session_stagers)
         return table
@@ -3328,39 +3434,32 @@ class FbxUtils(ptk.HelpMixin):
         run after that task and the hierarchy baseline the write records see
         the same scene. The bracket that follows
         stages again -- ``prepare`` is idempotent -- and finishes after the
-        write. *names* narrows the known stagers; session stagers always run.
+        write. A cancel in a ``prepare`` finishes the whole table first.
+        *names* narrows the known stagers; session stagers always run.
         """
         table = cls.stagers(names)
-        cls._run_stagers("prepare", table)
+        try:
+            cls._run_stagers("prepare", table)
+        except BaseException:
+            cls._run_stagers("finish", table)
+            raise
         return table
 
     @staticmethod
     def _run_stagers(phase: str, table) -> None:
-        """Run one *phase* (``"prepare"`` / ``"finish"``) of every stager in
-        *table*, each isolated; ``finish`` runs in reverse order (LIFO).
+        """``ptk.SceneRecords.run_stagers`` of *table* for this write.
 
         The selection is preserved: it IS the export set of a selected-only
         write, and a stager that creates a node (a preview's shader) would
-        replace it -- before the write, or the user's own after it.
+        replace it -- before the write, or the user's own after it. Outside the
+        undo queue, the selection put back too: the finish puts back what the
+        prepare changed, so an undo has nothing of either to go through.
         """
         from mayatk.core_utils._core_utils import CoreUtils
 
-        items = list(table.items())
-        if phase == "finish":
-            items.reverse()
-        with CoreUtils.preserved_selection():
-            for name, (prepare, finish) in items:
-                fn = prepare if phase == "prepare" else finish
-                if fn is None:
-                    continue
-                try:
-                    fn()
-                except Exception:  # one subsystem's failure must not block others
-                    logger.warning(
-                        "Export stager %r failed to %s.", name, phase, exc_info=True
-                    )
-        if phase == "finish" and not FbxUtils._export_depth:
-            FbxUtils._bracket_state().pop("write_context", None)  # the write is over
+        standing = FbxUtils._bracket_state()["standing"]
+        with CoreUtils.undo_disabled(), CoreUtils.preserved_selection():
+            ptk.SceneRecords.run_stagers(phase, table, log=logger, standing=standing)
 
     # -- the bracket -------------------------------------------------------
 
@@ -3378,8 +3477,7 @@ class FbxUtils(ptk.HelpMixin):
         is the context-manager form.  While a bracket is open the session's
         before/after hooks stand down -- the bracket owns the lifecycle.  A
         pipeline that published from its own task opens the bracket with no
-        context: the stagers run, nothing is produced twice.  A hand-off
-        passes a HANDOFF context and gets its derived records refreshed.
+        context: the stagers run, nothing is produced twice.
         *stagers* names the known stagers to run (``None`` = all); session
         stagers always run.
 
@@ -3399,46 +3497,30 @@ class FbxUtils(ptk.HelpMixin):
             if only is not None:
                 only = list(only)
                 ctx = ctx or cls.export_context()
-            if ctx is not None:  # the stagers stage what this write ships
-                cls._bracket_state()["write_context"] = ctx
-            cls._bracket_state()["stager_table"] = cls.stage(stagers)
+            # Kept before it runs: a cancel in a ``prepare`` finishes it below.
+            table = cls.stagers(stagers)
+            cls._bracket_state()["stager_table"] = table
+            cls._run_stagers("prepare", table)
             return cls.publish(ctx, only) if ctx is not None else None
         except BaseException:
             # The caller's ``finally: end_export()`` is not reached when the
             # bracket fails to OPEN: finish what was staged and leave the
             # depth as it was found.
             cls._bracket_depth_add(-1)
-            table = cls._bracket_state().pop("stager_table", None)
-            if table is not None:
-                cls._run_stagers("finish", table)
+            cls._bracket_state().pop("written", None)
+            cls._run_stagers("finish", cls._bracket_state().pop("stager_table", None) or {})
             raise
 
     @classmethod
     def end_export(cls) -> None:
-        """Close an export bracket (outermost only): put back the scene's own
-        copy of what every publish inside it wrote for the write alone -- a
-        transient record cleared, a narrowed one whole
-        (``ptk.ExportSnapshot.restore_scene_wide``), newest first, outside the
-        undo queue as the publish was (:meth:`publish`) -- then run the
-        stagers' finish."""
+        """Close an export bracket (outermost only): forget what was published for
+        its write, and run the stagers' finish."""
         if cls._export_depth <= 0:
             return
         if cls._bracket_depth_add(-1) == 0:
-            snapshots = cls._bracket_state().pop("snapshots", None) or []
-            if snapshots:
-                from mayatk.core_utils._core_utils import CoreUtils
-                from mayatk.node_utils.data_nodes import DataNodes
-
-                for snapshot in reversed(snapshots):
-                    try:
-                        with CoreUtils.undo_disabled():
-                            snapshot.restore_scene_wide(DataNodes)
-                    except Exception:  # noqa: BLE001 - a restore never costs the finish
-                        logger.warning(
-                            "Scene records not restored after the write.",
-                            exc_info=True,
-                        )
-            table = cls._bracket_state().pop("stager_table", None)
+            state = cls._bracket_state()
+            state.pop("written", None)
+            table = state.pop("stager_table", None)
             cls._run_stagers("finish", table if table is not None else cls.stagers())
 
     @classmethod
@@ -3507,11 +3589,12 @@ class FbxUtils(ptk.HelpMixin):
         finish: Optional[Callable[[], Any]] = None,
     ) -> None:
         """Run *prepare* before and *finish* after every FBX export this
-        session, and in every bracket.  *prepare* must be idempotent: a
-        publish outside a bracket runs it so producers see the staged scene,
-        and the bracket that follows runs it again.  Registering *name* again
-        replaces the half given and keeps the other; see
-        :meth:`unregister_export_stager`."""
+        session, in every bracket, and around a publish with no write to
+        follow (:meth:`publish`).  *prepare* must be idempotent: a writer
+        that stages before its bracket opens runs it again there.
+        Registering *name* again replaces the half given and keeps the other;
+        see :meth:`unregister_export_stager`."""
+        cls._bracket_state()["standing"].discard(name)  # nothing of it is prepared
         old_prepare, old_finish = cls._session_stagers.get(name, (None, None))
         cls._session_stagers[name] = (prepare or old_prepare, finish or old_finish)
         cls._sync_auto_export_hook()
@@ -3544,8 +3627,21 @@ class FbxUtils(ptk.HelpMixin):
         FbxUtils._explicit_auto_takes = False
         FbxUtils._sync_auto_export_hook()
 
+    @classmethod
+    @contextlib.contextmanager
+    def export_hooked(cls) -> Iterator[None]:
+        """The export hook in place for the block, whether or not a tool in use holds
+        it: a write of ours that opens no bracket (Export Scene) states the scene's
+        records in every session, not only in one that has authored some."""
+        if not cls._auto_takes_are_current():
+            cls._install_auto_export_hook(quiet=True)
+        try:
+            yield
+        finally:
+            cls._sync_auto_export_hook(quiet=True)
+
     @staticmethod
-    def _sync_auto_export_hook() -> None:
+    def _sync_auto_export_hook(quiet: bool = False) -> None:
         """Install/remove the shared hook to match the registries + explicit flag."""
         want = (
             FbxUtils._explicit_auto_takes
@@ -3556,39 +3652,81 @@ class FbxUtils(ptk.HelpMixin):
             # Not just "is anything installed": a pair left by a previous copy
             # of this module is installed and useless, calling a handler whose
             # registries no longer exist.
-            FbxUtils._install_auto_export_hook()
+            FbxUtils._install_auto_export_hook(quiet)
         elif not want and FbxUtils._auto_takes_ids:
-            FbxUtils._remove_auto_export_hook()
+            FbxUtils._remove_auto_export_hook(quiet)
 
     @staticmethod
     def _on_before_export(*_):
-        """Publish the opted-in records (the session stagers stage first,
-        inside :meth:`publish`), then realize the declared takes.  Always
-        publishes, even with no producer opted in: the commit restamps the
-        handoff block, so an FBX written by File > Export (any ``cmds.file``
-        write) describes exactly the channels it carries.  The FBX plug-in's
-        own ``FBXExport`` command -- the Game Exporter's write -- fires no
-        scene event, so it never reaches this hook (measured 2026-10-31).
-        An Export Selection is
-        scoped to what it writes (:meth:`_raw_export_scope`), so the file
-        ships the records of the selection alone.  Stands down while a
-        bracket is open -- the bracket already did all of it.  A write in
-        ASCII is warned about (:meth:`_warn_ascii_carrier`)."""
-        # The file this write goes to, as the check before it named it
-        # (:meth:`_on_export_check`); taken even when a bracket stands the hook
-        # down, so no later write reads it.
-        path = FbxUtils._bracket_state().pop("hook_export_path", None)
+        """Realize the declared takes on the scene :meth:`_on_export_check`
+        staged for this write (:meth:`_on_after_export` finishes it). The FBX
+        plug-in's own ``FBXExport`` command -- the Game Exporter's write --
+        fires no scene event, so it never reaches this hook (measured
+        2026-10-31). Stands down while a bracket is open -- the bracket
+        already did all of it.  A write in ASCII is warned about
+        (:meth:`_warn_ascii_carrier`)."""
+        # The file this write goes to, as the check before it named it; taken
+        # even when a bracket stands the hook down, so no later write reads it.
+        state = FbxUtils._bracket_state()
+        path = state.pop("hook_export_path", None)
         if FbxUtils._export_depth:
             return
-        FbxUtils._bracket_state()["hook_snapshot"] = FbxUtils.publish(
-            FbxUtils.export_context(scope=FbxUtils._raw_export_scope()),
-            only=sorted(FbxUtils._session_producers),
-        )
+        if not state.pop("hook_staged", False):  # no check came before it
+            FbxUtils._stage_raw_export(path)
+            state.pop("hook_staged", None)
         FbxUtils._warn_ascii_carrier()
-        state = FbxUtils._bracket_state()
         if path and path.lower().endswith(".fbx"):
             state["hook_takes_path"] = path
+            state.pop("hook_kept", contextlib.ExitStack()).close()  # a write no after-export ended
+            state["hook_kept"] = kept = contextlib.ExitStack()
+            kept.enter_context(ptk.FileUtils.previous_kept(path))
         FbxUtils.apply_takes_from_node()
+
+    @staticmethod
+    def _stage_raw_export(path: Optional[str]) -> None:
+        """Stage the scene for a write outside any bracket, to *path*: the
+        session stagers, and for an FBX the known ones too, then publish: every
+        record, as File > Export (any ``cmds.file`` write) states what the Scene
+        Exporter does. A scene file or another format is written as the scene
+        stands, its records included.  An Export Selection is scoped to what it writes
+        (:meth:`_raw_export_scope`), so the file states the records of the
+        selection alone, and none where the selection leaves the data node out
+        (``ptk.ExportContext.ships_carrier``).  Undone by :meth:`_unstage_raw_export`."""
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        state = FbxUtils._bracket_state()
+        state["hook_staged"] = True
+        fbx = (path or ".fbx").lower().endswith(".fbx")
+        state["hook_stagers"] = FbxUtils.stage(None if fbx else ())
+        ctx = FbxUtils.export_context(scope=FbxUtils._raw_export_scope(), stored=True) if fbx else None
+        if ctx is not None and ctx.ships_carrier:
+            state["hook_snapshot"] = FbxUtils.publish(ctx)
+        elif ctx is not None and (lacks := DataNodes.unshipped(ctx)):
+            FbxUtils._tell_raw_export(lacks, logging.WARNING)
+
+    @staticmethod
+    def _unstage_raw_export() -> None:
+        """Undo :meth:`_stage_raw_export`: what its stagers changed."""
+        state = FbxUtils._bracket_state()
+        state.pop("hook_staged", None)
+        state.pop("hook_snapshot", None)
+        FbxUtils._run_stagers("finish", state.pop("hook_stagers", None) or FbxUtils.stagers(()))
+
+    @staticmethod
+    def _unstage_refused_export() -> None:
+        """Undo the staging of a write that never began: another check hook
+        refused it after ours staged it, so no after-export follows."""
+        if FbxUtils._bracket_state().get("hook_staged"):
+            FbxUtils._unstage_raw_export()
+
+    @staticmethod
+    def _tell_raw_export(text: str, level: int) -> None:
+        """Say *text* of a File > Export, which has no report of its own: in
+        the Script Editor at the logging *level*, and in view."""
+        logger.log(level, text)
+        if not cmds.about(batch=True):
+            shown = html.escape(text)
+            cmds.inViewMessage(assistMessage=shown, position="topCenter", fade=True, fadeStayTime=6000)
 
     @staticmethod
     def _raw_export_scope() -> Optional[Tuple[str, ...]]:
@@ -3606,53 +3744,96 @@ class FbxUtils(ptk.HelpMixin):
     @staticmethod
     def _on_export_check(file_object, *_) -> bool:
         """Before every export's own hooks: note the file it goes to
-        (``kBeforeExportCheck`` hands the ``MFileObject``), for
-        :meth:`_on_before_export`. Never refuses the write.
+        (``kBeforeExportCheck`` hands the ``MFileObject``), stage the scene for
+        it and publish (:meth:`_stage_raw_export`), and refuse the write when
+        that fails: a file is written with what the scene says now, or not at
+        all. Here, not in :meth:`_on_before_export`, because only a check can
+        stop Maya's export: the file on disk stays as it is, no other export
+        hook fires, and ``cmds.file`` returns without raising (measured on
+        Maya 2025), as it does for one that raises: a person's cancel here puts
+        the scene back and goes on up. A write that is no FBX publishes nothing (a
+        scene file holds its records as they stand): one the stagers fail goes on,
+        with a warning. A bracket stands it down.
 
-        Read here rather than off ``MFileIO.beforeExportFilename``, which
+        The file is read here rather than off ``MFileIO.beforeExportFilename``, which
         crashes Maya when no export is under way (measured on Maya 2025: a
         call after ``file -new`` ended the session) -- as a direct call of the
-        hook from a test, or a reload mid-session, makes it."""
+        hook from a test, or a reload mid-session, makes it -- and once another
+        callback has exported a file (``upstream_patches.EXPORT_NAME``)."""
         try:
             FbxUtils._bracket_state()["hook_export_path"] = file_object.resolvedFullName()
         except Exception:  # noqa: BLE001 - a note, never a refusal
             logger.debug("The export's file was not read.", exc_info=True)
+        if FbxUtils._export_depth:
+            return True
+        state = FbxUtils._bracket_state()
+        path = state.get("hook_export_path")
+        FbxUtils._unstage_refused_export()  # an earlier write's
+        try:
+            FbxUtils._stage_raw_export(path)
+        except BaseException as error:  # noqa: BLE001 - said, and the write stopped
+            FbxUtils._unstage_raw_export()
+            if not isinstance(error, Exception):  # a cancel: nothing to say
+                state.pop("hook_export_path", None)
+                raise
+            logger.debug("The scene was not prepared for the export.", exc_info=True)
+            if not path or path.lower().endswith(".fbx"):
+                state.pop("hook_export_path", None)
+                state["export_error"] = stopped = ptk.HandoffBridge.unpublished(error, "written")
+                stopped.__cause__ = error
+                FbxUtils._tell_raw_export(str(stopped), logging.ERROR)
+                return False
+            state["hook_staged"] = True  # done: the write is not staged again
+            FbxUtils._tell_raw_export(
+                "The scene could not be prepared for the export, so the file is written "
+                f"with it as it stands: {type(error).__name__}: {error}",
+                logging.WARNING,
+            )
+        if not cmds.about(batch=True):
+            # Every check hook runs whatever the others answer: one that
+            # refuses after this one leaves the write staged, and Maya's next
+            # idle finds it so.
+            cmds.evalDeferred(FbxUtils._unstage_refused_export, lowestPriority=True)
         return True
 
     @staticmethod
     def _warn_ascii_carrier() -> None:
-        """Warn when a write is about to go out in ASCII from a scene holding
-        the ``data_export`` carrier.
+        """Warn when a write that states records is about to go out in ASCII.
 
         Unity's ASCII FBX reader drops the scene, or truncates the string,
         once a carrier channel passes ~6 KB (measured in batch Unity 6000.3),
         and the handoff record alone is past that. The Scene Exporter pins
         binary over a preset (``SceneExporter._pin_carrier_requirements``); a
-        File > Export writes the format its dialog chose, and this hook cannot
-        tell whether the write ships the carrier at all (an Export Selection
-        without it does not), so it says so rather than overruling the
-        dialog.
+        File > Export writes the format its dialog chose, so this says it rather
+        than overruling the dialog.
         """
-        if not cmds.pluginInfo("fbxmaya", query=True, loaded=True):
-            return  # not an FBX write: the plug-in is loaded for every one
-        if not FbxUtils.export_flag("FBXExportInAscii"):
-            return
-        from mayatk.node_utils.data_nodes import DataNodes
+        if not FbxUtils._raw_records() or not cmds.pluginInfo("fbxmaya", query=True, loaded=True):
+            return  # the plug-in is loaded for every FBX write
+        if FbxUtils.export_flag("FBXExportInAscii"):
+            logger.warning(
+                f"FBX export is ASCII and the file holds '{ptk.SceneStoreBase.name(ptk.Scope.DELIVERABLE)}': "
+                "Unity's ASCII FBX reader loses its metadata (the shots, the handoff) past "
+                "~6 KB. Export binary for Unity."
+            )
 
-        if DataNodes.get_export_node(create=False) is None:
-            return
-        logger.warning(
-            f"FBX export is ASCII and the scene holds '{DataNodes.EXPORT}': if "
-            "this file ships it, Unity's ASCII FBX reader loses its metadata "
-            "(the shots, the handoff) past ~6 KB. Export binary for Unity."
-        )
+    @staticmethod
+    def _raw_records() -> Dict[str, str]:
+        """What the file of the write :meth:`_stage_raw_export` staged states: nothing
+        for one that leaves the data node out."""
+        snapshot = FbxUtils._bracket_state().get("hook_snapshot")
+        return snapshot.written if snapshot is not None else {}
 
     @staticmethod
     def _on_after_export(*_):
-        """Clear take state, leave the written FBX exactly its declared takes,
-        and undo the hook's staging: the records its publish wrote for the
-        write alone (a transient one cleared; outside the undo queue, as
-        :meth:`publish` wrote them), then the session stagers'.
+        """Clear take state, state the scene's records in the written FBX
+        (:meth:`_raw_records`, ``ptk.FbxMedia.state_records``), leave it exactly its
+        declared takes
+        and each object's ``Visibility`` what its record says
+        (``ptk.FbxMedia.state_presence``: Maya writes the scene's own keys, an
+        old shadow bake's too), and undo the hook's staging, whatever became
+        of the file. Maya fires this for a write that failed too (measured on Maya
+        2025, a path that is not there); one that fails here leaves the file that was
+        there before it, and is said.
 
         The takes are shipped by the step the Scene Exporter, :meth:`export`
         and the hand-offs take after theirs (:meth:`drop_undeclared_takes`):
@@ -3661,21 +3842,37 @@ class FbxUtils(ptk.HelpMixin):
         FbxUtils.reset_takes()
         if FbxUtils._export_depth:
             return
-        written = FbxUtils._bracket_state().pop("hook_takes_path", None)
-        if written:
-            FbxUtils.drop_undeclared_takes(written)
-            FbxUtils._bracket_state()["takes_shipped"] = written
-        snapshot = FbxUtils._bracket_state().pop("hook_snapshot", None)
-        if snapshot is not None:
-            from mayatk.core_utils._core_utils import CoreUtils
-            from mayatk.node_utils.data_nodes import DataNodes
-
-            try:
-                with CoreUtils.undo_disabled():
-                    snapshot.restore_scene_wide(DataNodes)
-            except Exception:  # noqa: BLE001 - never costs the export
-                logger.warning("Scene records not restored after the write.", exc_info=True)
-        FbxUtils._run_stagers("finish", dict(FbxUtils._session_stagers))
+        state = FbxUtils._bracket_state()
+        snapshot = state.get("hook_snapshot")
+        kept = state.pop("hook_kept", contextlib.ExitStack())
+        try:
+            written = state.pop("hook_takes_path", None)
+            if written:
+                with kept:
+                    there = os.path.isfile(written)  # a write that failed left none
+                    if there:
+                        ptk.FbxMedia.state_records(written, FbxUtils._raw_records())
+                        ptk.FbxMedia.drop_private(written)
+                    FbxUtils.drop_undeclared_takes(written)
+                    if there:
+                        ptk.FbxMedia.state_presence(written, logger=logger)
+                state["takes_shipped"] = written
+        except Exception as error:  # noqa: BLE001 - Maya only prints what a hook raises
+            logger.debug("The written FBX was not finished.", exc_info=True)
+            state["export_error"] = stopped = RuntimeError(
+                f"Not exported: the file could not be finished ({type(error).__name__}: {error}). "
+                "What was there before is as it was."
+            )
+            stopped.__cause__ = error
+            FbxUtils._tell_raw_export(str(stopped), logging.ERROR)
+        finally:
+            FbxUtils._unstage_raw_export()
+        if snapshot is not None and snapshot.lost:
+            FbxUtils._tell_raw_export(
+                f"Exported without {', '.join(snapshot.lost)}: the Script "
+                "Editor's earlier warnings say why.",
+                logging.WARNING,
+            )
 
     #: Depth of :meth:`export_prepared` / :meth:`scratch_export` brackets.
     #: While one is open it owns the stage/finish lifecycle, and the
@@ -3703,6 +3900,8 @@ class FbxUtils(ptk.HelpMixin):
         # setdefault, not a literal: a session that started on a build without
         # the ids already has a state dict, and replacing it would lose the depth.
         state.setdefault("auto_takes_ids", [])
+        # The stagers prepared and not finished (``ptk.SceneRecords.staged``).
+        state.setdefault("standing", set())
         return state
 
     @staticmethod
@@ -3741,9 +3940,13 @@ class FbxUtils(ptk.HelpMixin):
         return state["depth"]
 
     @staticmethod
-    def _install_auto_export_hook() -> None:
+    def _install_auto_export_hook(quiet: bool = False) -> None:
         import maya.api.OpenMaya as om
+        from mayatk.node_utils.data_nodes import DataNodes
 
+        # Its hooks too: put in by the first record a preparer reads, in the middle of the
+        # session's first export, they are not told what that one writes.
+        DataNodes.ensure_path_rebase()
         # Reload guard, and it has to work without a surviving object: whatever
         # a previous copy of this module left registered is removed by ID from
         # the process-wide store. Going through ScriptJobManager did not, because
@@ -3768,14 +3971,16 @@ class FbxUtils(ptk.HelpMixin):
             ],
             handler=FbxUtils._on_before_export,
         )
-        logger.info(
-            "Auto-export hook enabled (%d session producer(s)).",
-            len(FbxUtils._session_producers),
-        )
+        if not quiet:
+            logger.info(
+                "Auto-export hook enabled (%d session producer(s)).",
+                len(FbxUtils._session_producers),
+            )
 
     @staticmethod
     def _remove_auto_export_hook(quiet: bool = False) -> None:
-        """Remove the live pair by id. *quiet* suppresses the log for a reinstall."""
+        """Remove the live pair by id. *quiet* suppresses the log for a reinstall, and
+        for one write's hook (:meth:`export_hooked`)."""
         import maya.api.OpenMaya as om
 
         live = FbxUtils._bracket_state()["auto_takes_ids"]

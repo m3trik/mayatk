@@ -4,7 +4,8 @@
 
     python -m mayatk scene.blend scene.ma
 
-Runs Maya with no window (``BlenderSceneImport.convert_file``); no Blender is needed for a .blend.
+The file is the one Blender's side writes (``BlenderSceneImport.convert_file``); Maya runs, with no
+window, only for what it alone makes and is asked for: another shader, thinned keys.
 """
 
 import sys

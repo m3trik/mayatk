@@ -166,9 +166,11 @@ class _Recorder:
 
         return self.state(lambda: fn.cvPositions(space), put_cvs)
 
-    def normals(self, fn: Any) -> ContextManager[None]:
+    @contextlib.contextmanager
+    def normals(self, fn: Any) -> Iterator[None]:
         """:meth:`state` for the face-vertex normals of an API 2.0 ``MFnMesh``,
-        locks and hard edges included.
+        locks and hard edges included. What deforms the mesh works from them anew
+        (:meth:`_deform_anew`), recording or not.
 
         Put back in object space: every normal that was locked takes its vector
         again, and every other one is unlocked, following the geometry as it did.
@@ -207,8 +209,31 @@ class _Recorder:
                 fn.setFaceVertexNormals(vectors, held_faces, held_vertices, space)
             fn.setEdgeSmoothings(edges, smooth)
             fn.updateSurface()
+            self._deform_anew(fn)
 
-        return self.state(read, put)
+        try:
+            with self.state(read, put):
+                yield
+        finally:
+            self._deform_anew(fn)
+
+    @staticmethod
+    def _deform_anew(fn: Any) -> None:
+        """Have what deforms the mesh *fn* start over, as if just made.
+
+        A skinCluster can keep what it worked out from the normals it met first
+        (one read from an older file did); once they are shared out otherwise it
+        reads past the end of that, and Maya crashes at the next evaluation. The
+        write alone marks its input changed, and that is not enough; nor is any
+        other plug of it alone (measured).
+        """
+        import maya.api.OpenMaya as om2
+
+        shape = om2.MFnDagNode(fn.object()).fullPathName()
+        future = cmds.listHistory(shape, future=True) or []
+        deformers = cmds.ls(future, type="geometryFilter")
+        if deformers:
+            cmds.dgdirty(deformers)
 
     def take(self) -> List[Any]:
         """Hand over the records so far; the next curve edit opens a new change."""

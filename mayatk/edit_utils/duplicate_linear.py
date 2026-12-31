@@ -11,11 +11,15 @@ import pythontk as ptk
 # from this package:
 from mayatk.display_utils._display_utils import DisplayUtils
 from mayatk.core_utils._core_utils import CoreUtils
+from mayatk.core_utils.units import Units
+from mayatk.node_utils._node_utils import NodeUtils
 from mayatk.xform_utils._xform_utils import XformUtils
 
 
 class DuplicateLinear:
     @staticmethod
+    @CoreUtils.undoable
+    @Units.internally("translate", "pivot")
     def duplicate_linear(
         objects,
         num_copies,
@@ -30,11 +34,9 @@ class DuplicateLinear:
     ):
         originals_to_copies = {}
 
-        for orig in CoreUtils.as_strings(objects):
-            # Resolve to a full path for the scene ops below (instance/duplicate/
-            # xform) so an ambiguous short name can't operate on the wrong
-            # same-named object; the result stays keyed by the caller's ref.
-            node = (cmds.ls(orig, long=True) or [orig])[0]
+        # By full path, so an ambiguous short name can't operate on the wrong
+        # same-named object; the result stays keyed by the caller's ref.
+        for node, orig in NodeUtils.resolve_transforms(objects).items():
             copies = []
 
             # Get the pivot matrix (Orientation + Position) using the centralized utility
@@ -114,14 +116,14 @@ class DuplicateLinear:
 
                 m_final = m_rotated * mat_trans
 
-                cmds.xform(dup, matrix=list(m_final), worldSpace=True)
+                XformUtils.set_object_matrix(dup, m_final, world=True)
 
                 copies.append(dup)
 
             # One batched add per original rather than one per copy: the helper
             # resolves the isolated panels and opens an undo chunk per call.
             DisplayUtils.add_to_isolation_set(copies)
-            originals_to_copies[orig] = copies
+            originals_to_copies.setdefault(orig, []).extend(copies)
 
         return originals_to_copies
 

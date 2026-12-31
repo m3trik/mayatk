@@ -9,10 +9,10 @@ unified-audio plan:
   moved shot's own audio.
 * `move_shot_to_position` — previously did not shift audio at all.
 * `respace` — previously triggered one compositor sync per shot.
-* `_move_shot_content` — already correct; covered here as a sanity check.
+* `move_shot` — already correct; covered here as a sanity check.
 
-All rely on the ShotSequencer delegating to
-``audio_utils.shift_keys_in_range`` via the rewired ``_shift_audio``.
+All rely on the one plan writer (``ShotApply``) moving a clip with the shot
+it starts in, through ``audio_utils.shift_keys_in_range``.
 """
 
 import unittest
@@ -102,7 +102,7 @@ class TestSequencerAudioShift(MayaTkTestCase):
         self.assertAlmostEqual(_key_frame("narr_s3"), 15.0)
         self.assertAlmostEqual(_key_frame("narr_s1"), 45.0)
 
-    # --- move_shot (already correct via _move_shot_content) ---------------
+    # --- move_shot (already correct) ---------------------------------------
 
     def test_move_shot_shifts_audio(self):
         s1 = self._add_shot(10.0, 30.0)
@@ -167,6 +167,53 @@ class TestSequencerAudioShift(MayaTkTestCase):
         self.assertEqual(
             self.store.edit_ledger.authored(behavior="set_clip"), [(curve, 105.0)]
         )
+
+    def test_a_clip_goes_with_the_shot_it_starts_in(self):
+        """Bugs (2026-12-29): one on the first frame of a shot that touches the
+        one before it stayed behind, and one in the gap after a shot slid alone
+        landed in the next (blendertk's ``first_shot_checks``)."""
+        self._add_shot(0, 20)
+        b = self._add_shot(20, 40).shot_id
+        self._add_shot(60, 80)
+        self._author_audio("narr_seam", frame=20)
+        self._author_audio("narr_gap", frame=52)
+
+        self.sequencer.move_shot(b, 25)
+        self.assertEqual((_key_frame("narr_seam"), _key_frame("narr_gap")), (25, 57))
+        self.sequencer.slide_shot(b, 45, direction=None)  # the next is at 65
+        start = self.sequencer.shot_by_id(b).start
+        self.assertEqual((_key_frame("narr_seam"), _key_frame("narr_gap")), (start, start + 32))
+        self.assertLess(start + 32, 65)
+
+    def test_a_clip_ending_on_the_next_shots_start_stays_whole(self):
+        """Bug (2026-12-26): a gap closed by 4 frames took the end of a clip
+        in it along with the next shot: 67-71 was gone, 60-71 became 60-67.  One
+        that starts where that shot now does is a frame earlier (2026-12-29)."""
+        for on, off, by in ((67, 71, 1), (60, 71, 0), (67, 75, 1)):
+            audio_utils.write_key("trk", on, 1)
+            audio_utils.write_key("trk", off, 0)
+            self.store.shots.clear()
+            self.sequencer.define_shot("A", 36, 66)
+            self.sequencer.define_shot("B", 71, 101)
+            self.sequencer.respace(gap=1, start_frame=36)
+            self.assertEqual(self.sequencer.sorted_shots()[1].start, 67)
+            events = [(e.start, e.stop) for e in audio_utils.read_events("trk")]
+            self.assertEqual(events, [(on - by, off - by)])
+            audio_utils.clear_keys("trk")
+
+    def test_a_clip_in_a_gap_that_narrows_stays_in_it(self):
+        """Bug (2026-12-29): the next shot was laid over it, and played it.  Of two
+        on one track neither is lost where there is a frame for one."""
+        for to, starts in ((23, [21, 22]), (21, [20, 38])):
+            self.store.shots.clear()
+            for t in (30, 38):
+                audio_utils.write_key("trk", t, 1)
+            self.sequencer.define_shot("A", 0, 20)
+            b = self.sequencer.define_shot("B", 40, 60)
+            self.sequencer.slide_shot(b.shot_id, to, direction=None)
+            self.assertEqual(b.start, to)
+            self.assertEqual([e.start for e in audio_utils.read_events("trk")], starts)
+            audio_utils.clear_keys("trk")
 
 
 if __name__ == "__main__":

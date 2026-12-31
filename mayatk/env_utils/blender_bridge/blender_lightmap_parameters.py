@@ -32,7 +32,7 @@ PARAMS: "dict[str, AttributeSpec]" = {
     # renders the scene's own Arnold lights in place, while this one has to TRANSPORT
     # them into another renderer's units. Those rows belong to the crossing, not to
     # the baker. The scene's Exclude set is not a row either: it is scene data, and
-    # it crosses with the send (``ptk.HandoffManifest.LIGHTMAP``).
+    # it crosses as the bake's request (``ptk.LightmapReturn``).
     "LIGHTMAP_QUALITY": AttributeSpec(
         key="LIGHTMAP_QUALITY",
         label="Quality",

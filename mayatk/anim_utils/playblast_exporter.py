@@ -49,6 +49,7 @@ import pythontk as ptk
 #: pythontk, shared with every other host of the exporter.
 from pythontk import CaptureResult, ExportResult, ExportTarget  # noqa: F401
 
+from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.render_utils._render_utils import RenderUtils
 
 
@@ -172,6 +173,7 @@ class MayaPlayblastHost(ptk.PureSequenceHost):
     # ------------------------------------------------------------------
     # Capture
     # ------------------------------------------------------------------
+    @CoreUtils.preserved_unkeyed()
     def capture_frames(
         self,
         exporter: ptk.SequenceExporter,
@@ -211,6 +213,7 @@ class MayaPlayblastHost(ptk.PureSequenceHost):
                 **kwargs,
             )
 
+    @CoreUtils.preserved_unkeyed()
     def capture_still(
         self,
         exporter: ptk.SequenceExporter,
@@ -230,6 +233,7 @@ class MayaPlayblastHost(ptk.PureSequenceHost):
                 kwargs.setdefault("editorPanelName", panel)
             cmds.playblast(frame=[frame], completeFilename=filepath, **kwargs)
 
+    @CoreUtils.preserved_unkeyed()
     def capture_movie(
         self,
         exporter: ptk.SequenceExporter,

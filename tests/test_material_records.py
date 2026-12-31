@@ -16,33 +16,12 @@ GLB built from it state the same materials (``TestTheRecordIsLiteralGltf``).
 
 import logging
 import os
-import struct
 import unittest
-import zlib
 
 import maya.cmds as cmds
 import pythontk as ptk
 
 from base_test import MayaTkTestCase
-
-
-def _png(path, grey=128):
-    """A 4x4 grey PNG at *path*: a texture Maya's FBX exporter references."""
-
-    def chunk(tag, data):
-        body = tag + data
-        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
-
-    rows = b"".join(b"\x00" + bytes([grey]) * 4 for _ in range(4))
-    data = (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 0, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress(rows))
-        + chunk(b"IEND", b"")
-    )
-    with open(path, "wb") as fh:
-        fh.write(data)
-    return path
 
 
 class _Scene(MayaTkTestCase):
@@ -62,12 +41,11 @@ class _Scene(MayaTkTestCase):
         return cube
 
     def _file(self, name, grey=128):
+        path = os.path.join(self.dir, f"{name}.png")
+        with open(path, "wb") as fh:
+            fh.write(ptk.ImgUtils.encode_png(bytes([grey]) * 16, 4, 4, channels=1))
         node = cmds.shadingNode("file", asTexture=True, name=f"{name}_file")
-        cmds.setAttr(
-            f"{node}.fileTextureName",
-            _png(os.path.join(self.dir, f"{name}.png"), grey),
-            type="string",
-        )
+        cmds.setAttr(f"{node}.fileTextureName", path, type="string")
         return node
 
     def _stingray(self, name, **props):
@@ -310,45 +288,21 @@ class TestTheFileReadsAsTheSceneStatedIt(_Scene):
                     )
 
 
-class TestDiscardingAnEmptyCarrier(_Scene):
-    """``DataNodes.discard_if_empty``: only a carrier that holds nothing goes."""
-
-    def test_only_a_carrier_holding_nothing_goes(self):
-        from mayatk.node_utils.data_nodes import DataNodes
-
-        scope = ptk.Scope.DELIVERABLE
-        DataNodes.write(scope, "materials", "{}")
-        DataNodes.write(scope, "materials", "")
-        cmds.addAttr(DataNodes.EXPORT, longName="emissiveGroup_Neon", attributeType="float")
-        cmds.setAttr(f"{DataNodes.EXPORT}.emissiveGroup_Neon", 0.5)
-        self.assertFalse(DataNodes.discard_if_empty(scope), "a weight is content")
-        cmds.deleteAttr(f"{DataNodes.EXPORT}.emissiveGroup_Neon")
-        self.assertFalse(DataNodes.discard_if_empty(ptk.Scope.PRIVATE))
-        self.assertTrue(DataNodes.discard_if_empty(scope))
-        self.assertFalse(cmds.objExists(DataNodes.EXPORT))
-        self.assertFalse(DataNodes.discard_if_empty(scope), "nothing left to remove")
-
-
 class TestTheRecordRidesTheWriteAndLeavesTheScene(_Scene):
-    """Transient: the export's bracket publishes it for the write, the file
-    carries it, and the scene does not keep it once the bracket closes."""
+    """Transient: the export's bracket states it, the file carries it, and the
+    scene never holds it, nor a data node made for it."""
 
-    def test_a_bracketed_write_carries_it_and_the_scene_does_not_keep_it(self):
+    def test_a_bracketed_write_carries_it_and_the_scene_never_holds_it(self):
         from mayatk.env_utils.fbx_utils import FbxUtils
         from mayatk.node_utils.data_nodes import DataNodes
 
         lens, _ = self._phong_lens()
         path = os.path.join(self.dir, "carried.fbx")
-        ctx = FbxUtils.export_context(mode=ptk.ExportContext.HANDOFF)
+        ctx = FbxUtils.export_context()
         with FbxUtils.export_prepared(ctx, only=[ptk.SceneRecords.MATERIALS]):
-            self.assertIsNotNone(ptk.SceneRecords.MATERIALS.load(DataNodes))
-            FbxUtils.export(path, objects=[lens, DataNodes.EXPORT])
-        self.assertIsNone(
-            ptk.SceneRecords.MATERIALS.load(DataNodes), "the scene never holds it"
-        )
-        self.assertFalse(
-            cmds.objExists(DataNodes.EXPORT), "nor the carrier made for it alone"
-        )
+            self.assertFalse(cmds.objExists(DataNodes.EXPORT), "made in the scene")
+            FbxUtils.export(path, objects=[lens])
+        self.assertFalse(cmds.objExists(DataNodes.EXPORT), "left in the scene")
         carried = ptk.FbxMedia.record(path, "materials")
         self.assertEqual([e["name"] for e in carried["materials"]], ["LENS"])
         self.assertEqual(carried["materials"][0]["alphaMode"], "BLEND")
@@ -529,6 +483,25 @@ class TestTheRecordIsLiteralGltf(_Scene):
         self.assertEqual(by_name["SURF"]["emissiveFactor"], [1.0, 0.5, 0.0])
         self.assertEqual(by_name["FLAT"]["extensions"], {"KHR_materials_unlit": {}})
 
+    def test_an_indicator_that_starts_dark_keeps_its_glow_map(self):
+        """Bug, fixed 2026-12-25: a status light whose first state is off lost its lens's
+        image, and lit up plain white; a glow nothing lights later still states none."""
+        from mayatk.mat_utils.emissive_groups import EmissiveGroups
+
+        surf, mat = self._standard_surface("LENS")
+        plain, unlit = self._standard_surface("DARK")
+        for shader in (mat, unlit):
+            cmds.connectAttr(f"{self._file(shader + '_Emissive')}.outColor", f"{shader}.emissionColor", force=True)
+        cmds.setAttr(f"{unlit}.emission", 0.0)
+        EmissiveGroups.add_group("LENS_IND", [surf])
+        white = [1.0, 1.0, 1.0]
+        EmissiveGroups.set_states("LENS_IND", {"off": {"tint": white, "weight": 0.0}, "green": {"tint": white, "weight": 1.0}})
+        EmissiveGroups.set_state("LENS_IND", "off")
+        found = {bool(m.get("emissiveTexture")): m for m in self._export_record([surf, plain])["materials"]}
+        self.assertEqual(sorted(found), [False, True])
+        self.assertIn("LENS_IND", found[True]["name"])
+        self.assertEqual(found[True]["emissiveFactor"], [0.0, 0.0, 0.0])
+
     def test_a_place2d_repeat_and_offset_are_the_texture_transform(self):
         surf, mat = self._standard_surface("TILE")
         file_node = self._file("TILE_BaseColor")
@@ -544,21 +517,58 @@ class TestTheRecordIsLiteralGltf(_Scene):
             {"offset": [0.25, 1.0 - 3.0 - 0.5], "scale": [2.0, 3.0]},
         )
 
+    def test_a_place2d_frame_is_where_the_image_lies(self):
+        """Bug, fixed 2026-12-25: a frame was noted alone, and the image stated as though it
+        filled the UVs. It is read as the same scene's saved file is."""
+        from mayatk.env_utils.material_records import MaterialRecords
+
+        surf, mat = self._standard_surface("DECAL")
+        file_node = self._file("DECAL_BaseColor")
+        cmds.connectAttr(f"{file_node}.outColor", f"{mat}.baseColor", force=True)
+        place = cmds.shadingNode("place2dTexture", asUtility=True)
+        cmds.connectAttr(f"{place}.outUV", f"{file_node}.uvCoord", force=True)
+        rest = {"coverage": (1.0, 1.0), "translateFrame": (0.0, 0.0), "rotateFrame": 0.0, "repeatUV": (1.0, 1.0), "offset": (0.0, 0.0), "rotateUV": 0.0}
+        for frame, unsaid in (
+            ({"coverage": (0.5, 0.25), "translateFrame": (0.25, 0.5)}, ""),
+            ({"coverage": (0.5, 0.5), "translateFrame": (0.1, 0.3), "repeatUV": (-1.0, 1.0), "offset": (1.0, 0.0)}, ""),
+            ({"coverage": (2.0, 2.0)}, ""),
+            ({"coverage": (0.0, 1.0)}, ""),
+            ({"coverage": (0.5, 0.5), "translateFrame": (0.25, 0.25), "rotateFrame": 30.0}, "turn"),
+            ({"rotateUV": 45.0}, "turn"),
+            ({"coverage": (0.5, 0.25), "rotateFrame": 30.0}, "frame, which shears its image,"),
+        ):
+            with self.subTest(frame=frame):
+                for attr, value in {**rest, **frame}.items():
+                    cmds.setAttr(f"{place}.{attr}", *(value if isinstance(value, tuple) else (value,)))
+                notes = []
+                (entry,) = MaterialRecords.entries([surf], notes=notes)
+                said = [note for note in notes if "is not stated" in note]
+                self.assertEqual(said, [f"Material {mat}: its {place} {unsaid} is not stated (the record carries a UV offset and scale alone)."] if unsaid else [])
+                stated = entry.get("uvTransform") or {"offset": [0.0, 0.0], "scale": [1.0, 1.0]}
+                path = os.path.join(self.dir, "decal.ma")
+                cmds.file(rename=path)
+                cmds.file(save=True, type="mayaAscii", force=True)
+                text = ptk.MaText.load(path)
+                (shader,) = text.find(mat)
+                told = next(m for m in ptk.MaMaterials(ptk.MaTextScene(text), path).reading(shader)["maps"] if m["channel"] == "baseColor")
+                scale, offset, _turn = ptk.UvPlacement.of(told.get("uv")).centered()
+                for here, there in zip((*stated["scale"], *stated["offset"]), (*scale, *offset)):
+                    self.assertAlmostEqual(here, there, 4)
+
     def test_a_real_exports_glb_materials_are_its_fbx_record(self):
         """The FBX's record read back, and the GLB built from that FBX alone:
         each GLB material is the record's (names, factors, maps by file,
         extensions)."""
         from mayatk.env_utils.fbx_utils import FbxUtils
-        from mayatk.node_utils.data_nodes import DataNodes
 
         lamp, _ = self._stingray("LAMP", emissive=(1.0, 0.5, 0.0), emissive_intensity=3.0)
         surf, _ = self._standard_surface()
         mat = cmds.shadingNode("surfaceShader", asShader=True, name="FLAT")
         flat = self._assign(mat, "FLAT")
         path = os.path.join(self.dir, "real.fbx")
-        ctx = FbxUtils.export_context(mode=ptk.ExportContext.HANDOFF)
+        ctx = FbxUtils.export_context()
         with FbxUtils.export_prepared(ctx, only=[ptk.SceneRecords.MATERIALS]):
-            FbxUtils.export(path, objects=[lamp, surf, flat, DataNodes.EXPORT])
+            FbxUtils.export(path, objects=[lamp, surf, flat])
         ptk.FbxMedia.embed_dependencies(path, search_dirs=[self.dir])
         record = ptk.FbxMedia.record(path, "materials")
         self.assertEqual(ptk.SceneRecords.problems(ptk.SceneRecords.MATERIALS, record), [])

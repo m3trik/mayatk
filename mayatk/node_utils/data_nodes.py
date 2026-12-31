@@ -26,12 +26,16 @@ referenced module brings along when its reference is imported.
 
 import logging
 import os
+import re
 import sys
-from typing import Any, ClassVar, Dict, List, Mapping, Optional, Tuple
+from contextlib import suppress
+from functools import partial
+from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Tuple
 
 
 try:
     import maya.cmds as cmds
+    import maya.mel as mel
 except ImportError:
     cmds = None
 
@@ -42,6 +46,8 @@ from mayatk.display_utils._display_utils import DisplayUtils
 
 _Scope = ptk.Scope
 logger = logging.getLogger(__name__)
+#: Tells this copy of the module from one a reload left behind, whose hook still runs.
+_COPY = object()
 
 
 class DataNodes(ptk.SceneStoreBase):
@@ -56,7 +62,6 @@ class DataNodes(ptk.SceneStoreBase):
     INTERNAL = ptk.SceneStoreBase.NAMES[_Scope.PRIVATE]
     EXPORT = ptk.SceneStoreBase.NAMES[_Scope.DELIVERABLE]
 
-    _LOCATOR_ATTR = "data_export_locator"
     #: Message attr on ``data_internal`` fed by an undeletable default node.
     #: Maya deletes a ``network`` node when the source of its ONLY input
     #: connection is deleted -- measured 2026-09-18: a keyed audio-track enum
@@ -184,9 +189,6 @@ class DataNodes(ptk.SceneStoreBase):
             )
             for axis in "XYZ":
                 cmds.setAttr(f"{shape}.localScale{axis}", 0)
-            if not cmds.attributeQuery(cls._LOCATOR_ATTR, node=shape, exists=True):
-                cmds.addAttr(shape, ln=cls._LOCATOR_ATTR, at="bool", dv=True)
-                cmds.setAttr(f"{shape}.{cls._LOCATOR_ATTR}", True)
 
         for attr in ("translate", "rotate", "scale"):
             for axis in "XYZ":
@@ -230,41 +232,30 @@ class DataNodes(ptk.SceneStoreBase):
 
     @classmethod
     def get_export_nodes(cls) -> List[str]:
-        """Every ``data_export`` carrier in the scene, canonical first (long paths).
+        """Every ``data_export`` carrier in the scene, the scene's own first (long
+        paths): a referenced module's ``NS:data_export``, which ``cmds.ls`` of the bare
+        name does not match, and a copy an import left, by its name and what it holds
+        (:meth:`_shaped_as_export_carrier`).
 
-        The plural of :meth:`get_export_node`, and a different question.
-        Resolving *which carrier to write to* must collapse to exactly one (a
-        duplicate short name makes every plug query ambiguous), but deciding
-        *what to ship* must not: a referenced module publishes onto its own
-        namespaced carrier, and ``cmds.ls("data_export")`` does not match
-        ``NS:data_export`` at all -- so the single-carrier resolver reported
-        "one carrier, and it is the root's" for a scene whose entire lightmap
-        manifest lived on ``PROD_ROOM:data_export``, and a selection export
-        shipped a GLB with no manifest that previewed UNLIT.
-
-        Safe to ship several: the GLB reader resolves a channel by walking
-        nodes for the key, and the conversion strips every node's FBX handoff
-        block before writing its own.  Transforms only (never the locator
-        shape), deduped, the scene's OWN carrier first: shallowest path, then
-        un-namespaced before namespaced, then lexical -- the same order
-        :meth:`get_export_node` picks, so the two agree on the canonical one.
+        The plural of :meth:`get_export_node`, and a different question: a tool writes
+        to one carrier, and a file states what all of them hold
+        (``ptk.StoredEntries.composed``). The order is :meth:`get_export_node`'s:
+        shallowest path, un-namespaced before namespaced, then lexical.
         """
         if cmds is None:
             return []
-        matches = (
-            cmds.ls(
-                cls.EXPORT,
-                f"*:{cls.EXPORT}",
-                long=True,
-                recursive=True,
-                type="transform",
-            )
-            or []
-        )
+        name = cls.EXPORT
+        found = cmds.ls(f"{name}*", f"*:{name}*", long=True, recursive=True, type="transform")
         return sorted(
-            set(matches),
+            {
+                node
+                for node in found or []
+                if cls.is_carrier(node)
+                and (re.split(r"[|:]", node)[-1] == name or cls._shaped_as_export_carrier(node))
+            },
             key=lambda path: (
                 path.count("|"),
+                re.split(r"[|:]", path)[-1] != name,
                 ":" in path.rsplit("|", 1)[-1],
                 path,
             ),
@@ -273,6 +264,152 @@ class DataNodes(ptk.SceneStoreBase):
     # ------------------------------------------------------------------
     # The store contract (ptk.SceneStoreBase)
     # ------------------------------------------------------------------
+
+    @classmethod
+    def nodes_named(cls, names, carrier: Optional[str] = None) -> Optional[Dict[str, Dict[str, str]]]:
+        """The scene's transforms *carrier* means by each of *names*
+        (``ptk.SceneStoreBase.nodes_named``): a module's are those of its namespace.
+        Each by :meth:`_node_id`. Installs the scene hooks
+        (:meth:`ensure_path_rebase`), whose open and new learn the next scene's nodes."""
+        if cmds is None:
+            return None
+        cls.ensure_path_rebase()
+        space = cls._space(carrier)
+        # A name no node can have (another application's) is a syntax error to ``ls``.
+        names = [n for n in names if re.fullmatch(r"[A-Za-z_]\w*(:[A-Za-z_]\w*)*", n, re.ASCII)]
+        found: Dict[str, Dict[str, str]] = {}
+        if not names:  # which asks for every node
+            return found
+        for path in cmds.ls([space + n for n in names], long=True, allPaths=True, type="transform") or []:
+            name = path.rsplit("|", 1)[-1][len(space) :]
+            found.setdefault(name, {})[path[1:]] = cls._node_id(path)
+        return found
+
+    @staticmethod
+    def _space(carrier: Optional[str]) -> str:
+        """The namespace of *carrier*'s module, its colon with it."""
+        leaf = str(carrier or "").rsplit("|", 1)[-1]
+        return leaf[: leaf.rfind(":") + 1]
+
+    @classmethod
+    def nodes_carrying(cls, carrier: Optional[str] = None) -> Dict[str, Dict[str, str]]:
+        """The scene's transforms that carry an id of a delivery, but those in the
+        namespace of another module (``ptk.SceneStoreBase.nodes_carrying``)."""
+        key, found = ptk.SceneRecords.OBJECT_ID, {}
+        spaces = sorted(filter(None, map(cls._space, cls.get_export_nodes())), key=len, reverse=True)
+        nodes = cmds.ls(f"*.{key}", objectsOnly=True, recursive=True, long=True) if cmds is not None else []
+        for path in cmds.ls(nodes, long=True, allPaths=True, type="transform") or [] if nodes else []:
+            id = cmds.getAttr(f"{path}.{key}")
+            inside = next((space for space in spaces if path.rsplit("|", 1)[-1].startswith(space)), "")
+            if id and isinstance(id, str) and inside in ("", cls._space(carrier)):
+                found.setdefault(id, {})[path[1:]] = cls._node_id(path)
+        return found
+
+    @classmethod
+    def id_texts(cls, nodes, keys) -> list:
+        """Each text of *nodes* under *keys*, and what writes another in its place, no
+        undo step; none of a reference's (``ptk.SceneStoreBase.id_texts``)."""
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        def write(plug: str, text: str) -> None:
+            with CoreUtils.undo_disabled():
+                cmds.setAttr(plug, text, type="string")
+
+        came, out = set(cmds.ls(nodes, long=True, allPaths=True)), []
+        for key in keys:
+            having = partial(cmds.ls, f"*.{key}", objectsOnly=True, recursive=True, long=True)
+            theirs = set(having(referencedNodes=True) or [])
+            for node in having() or []:
+                text = cmds.getAttr(f"{node}.{key}") if node in came and node not in theirs else None
+                if text and isinstance(text, str):
+                    out.append((text, partial(write, f"{node}.{key}")))
+        return out
+
+    @classmethod
+    def nodes_with(cls, ids) -> Dict[str, List[str]]:
+        """Where the scene's transforms of *ids* are now (``ptk.SceneStoreBase.nodes_with``)."""
+        found: Dict[str, List[str]] = {}
+        uuids = sorted({uid.split(" ", 1)[0] for uid in ids}) if cmds is not None else []
+        for path in cmds.ls(uuids, long=True, allPaths=True, type="transform") or [] if uuids else []:
+            found.setdefault(cls._node_id(path), []).append(path[1:])
+        return {uid: paths for uid, paths in found.items() if uid in ids}
+
+    @classmethod
+    def places(cls, node) -> List[str]:
+        """*node*'s DAG paths, an instance's every one (``ptk.SceneStoreBase.places``), each
+        name as a file has it: the FBX plug-in decodes what it escaped of another
+        application's (``fanFBXASC046001``: ``fan.001``)."""
+        return [cls.place(path) for path in cmds.ls(node, long=True, allPaths=True) or []] if node else []
+
+    @staticmethod
+    def place(path: str) -> str:
+        """Where the node at *path*, a whole one, stands (:meth:`places`)."""
+        return ptk.RecordSpec.place(map(ptk.FbxFile.decoded, path[1:].split("|")))
+
+    @classmethod
+    def places_with(cls, ids) -> Dict[str, List[str]]:
+        """:meth:`places` of the scene's transforms of *ids* (``ptk.SceneStoreBase.places_with``)."""
+        return {uid: cls.places([f"|{path}" for path in paths]) for uid, paths in cls.nodes_with(ids).items()}
+
+    @staticmethod
+    def _node_id(path: str) -> str:
+        """The node's UUID, which it keeps through a rename, an undo and a save; its
+        reference node beside it, for two references of one file share their nodes'."""
+        import maya.api.OpenMaya as om
+
+        node = om.MFnDependencyNode(om.MSelectionList().add(path).getDependNode(0))
+        uuid = node.uuid().asString()
+        if not node.isFromReferencedFile:
+            return uuid
+        return f"{uuid} {cmds.referenceQuery(path, referenceNode=True)}"
+
+    @classmethod
+    def all_loaded(cls) -> bool:
+        """Whether every reference is loaded (``ptk.SceneStoreBase.all_loaded``); one
+        that cannot say is taken for one that is not."""
+        for node in cmds.ls(type="reference") or [] if cmds is not None else []:
+            if re.split(r"[|:]", node)[-1] in ("sharedReferenceNode", "_UNKNOWN_REF_NODE_"):
+                continue
+            try:
+                if not cmds.referenceQuery(node, isLoaded=True):
+                    return False
+            except RuntimeError:
+                return False
+        return True
+
+    @classmethod
+    def _module_carriers(cls) -> List[ptk.SceneStoreBase.Carrier]:
+        """Every carrier but the scene's own (:meth:`get_export_nodes`)."""
+        own = cls.get_export_node(create=False)
+        own = (cmds.ls(own, long=True) or [None])[0] if own else None
+        return [
+            cls.Carrier(
+                node,
+                cls._node_id(node),
+                cls._node_values(node),
+                not cmds.referenceQuery(node, isNodeReferenced=True),
+            )
+            for node in cls.get_export_nodes()
+            if node != own
+        ]
+
+    @classmethod
+    def write_module(cls, node: str, key: str, text: Optional[str]) -> None:
+        """Store *text* on *key* of a module's carrier, a reference edit where its file
+        is referenced (``ptk.SceneStoreBase.write_module``)."""
+        cmds.setAttr(f"{node}.{key}", text or "", type="string")
+
+    @classmethod
+    def _settle_before_save(cls) -> None:
+        """Say in the records about to be saved which nodes they still mean
+        (``ptk.SceneStoreBase.settle_nodes``), no undo step. Never raises."""
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        try:
+            with CoreUtils.undo_disabled():
+                cls.settle_nodes()
+        except Exception:  # noqa: BLE001 - a save never fails on this
+            logger.warning("The stored records were not settled for the save.", exc_info=True)
 
     @classmethod
     def _carrier(cls, scope: ptk.Scope, create: bool = False) -> Optional[str]:
@@ -405,8 +542,8 @@ class DataNodes(ptk.SceneStoreBase):
         """Every ``data_export`` carrier's channels, keyed by node (long path).
 
         The plural of :meth:`dump`'s deliverable slice, as :meth:`get_export_nodes`
-        is of :meth:`get_export_node`: an export ships every carrier, a referenced
-        module's ``NS:data_export`` included, and ``dump`` reads only the
+        is of :meth:`get_export_node`: a referenced module's ``NS:data_export``
+        included, where ``dump`` reads only the
         canonical one. Same value rules as ``dump``: cleared channels skipped,
         strings JSON-decoded when *decode*. Creates nothing.
         """
@@ -441,10 +578,30 @@ class DataNodes(ptk.SceneStoreBase):
             "mayatk.mat_utils.emissive_groups",
             "EmissiveGroups",
         ),
-        # Its own record, declared there (``RECORDS``).
+        # Their own records, declared there (``RECORDS``).
         "substance_sent_mesh": (
             "mayatk.mat_utils.substance_bridge._substance_engine",
             "SubstanceEngine",
+        ),
+        "texture_combine_sets": (
+            "mayatk.uv_utils.texture_combine.texture_combine",
+            "TextureCombine",
+        ),
+        "texture_combine_writers": (
+            "mayatk.uv_utils.texture_combine.texture_combine",
+            "TextureCombine",
+        ),
+        "texture_combine_hashes": (
+            "mayatk.uv_utils.texture_combine.texture_combine",
+            "TextureCombine",
+        ),
+        "shadow_hashes": (
+            "mayatk.rig_utils.shadow_rig._shadow_rig",
+            "ShadowRig",
+        ),
+        "shadow_writers": (
+            "mayatk.rig_utils.shadow_rig._shadow_rig",
+            "ShadowRig",
         ),
     }
 
@@ -494,106 +651,22 @@ class DataNodes(ptk.SceneStoreBase):
 
     @staticmethod
     def _shaped_as_export_carrier(node: str) -> bool:
-        """Whether *node* has the ``data_export`` carrier's shape, as
-        :meth:`ensure_export` makes it: a plain transform (a joint is not one)
-        whose shapes are all locators, at least one. A name alone is no
-        carrier: a user's mesh or joint may be called ``data_export1``."""
+        """Whether *node* is made as the ``data_export`` carrier is: a plain transform (a
+        joint is not one) with no shape but locators, that has one
+        (:meth:`ensure_export`) or holds a record (the carrier a write made in its file,
+        imported). A name alone is no carrier: a user's mesh or joint may be called
+        ``data_export1``."""
         if cmds.nodeType(node) != "transform":
             return False
         shapes = cmds.listRelatives(node, shapes=True, fullPath=True) or []
-        return bool(shapes) and all(cmds.nodeType(s) == "locator" for s in shapes)
-
-    @classmethod
-    def _leftover_carriers(cls) -> Dict[str, Tuple[ptk.Scope, str]]:
-        """Every carrier node beside the scene's own of its scope that no
-        reference owns, by long name: what a plain import left -- a numbered
-        ``data_export1``, a namespace it kept (``MOD:data_export``), a copy
-        under a group. A copy is told by its name AND its shape: a
-        ``data_export`` copy is a locator transform
-        (:meth:`_shaped_as_export_carrier`), so a user's mesh or joint named
-        like one is never offered. A referenced module's is its file's, and
-        stays; so does one parenting other nodes, which are not a migration's
-        to delete."""
-        found: Dict[str, Tuple[ptk.Scope, str]] = {}
-        if cmds is None:
-            return found
-        for scope, name in cls.NAMES.items():
-            scope = _Scope(scope)
-            kind = "network" if scope is _Scope.PRIVATE else "transform"
-            own = cls._resolve(name)
-            own = (cmds.ls(own, long=True) or [None])[0] if own else None
-            nodes = cmds.ls(
-                f"{name}*", f"*:{name}*", long=True, recursive=True, type=kind
-            )
-            for node in nodes or []:
-                if node == own or not cls.is_carrier(node, scope):
-                    continue
-                if scope is _Scope.DELIVERABLE and not cls._shaped_as_export_carrier(
-                    node
-                ):
-                    continue
-                if cmds.referenceQuery(node, isNodeReferenced=True):
-                    continue
-                if cmds.listRelatives(node, children=True, type="transform"):
-                    logger.warning(
-                        "%s: a carrier an import left parents other nodes; "
-                        "left as it is.",
-                        node,
-                    )
-                    continue
-                found[node] = (scope, node)
-        return found
+        if any(cmds.nodeType(s) != "locator" for s in shapes):
+            return False
+        keys = ptk.SceneRecords.carried_keys()
+        return bool(shapes) or any(cmds.attributeQuery(k, node=node, exists=True) for k in keys)
 
     @classmethod
     def _carrier_values(cls, carrier: str) -> Dict[str, object]:
         return cls._node_values(carrier)
-
-    @classmethod
-    def discard_if_empty(cls, scope: ptk.Scope) -> bool:
-        """Delete the ``data_export`` carrier when every attribute it adds is
-        an empty string, nothing drives one, and nothing hangs under it (a
-        staged proxy) -- what an export leaves that made it only for a record
-        it then cleared (the transient materials) -- so the scene is left as
-        the export found it. A referenced carrier is its file's, and stays.
-        Outside the undo queue, as :meth:`ensure_export` made it."""
-        if cmds is None or _Scope(scope) is not _Scope.DELIVERABLE:
-            return False
-        node = cls._carrier(scope)
-        if node is None or cmds.referenceQuery(node, isNodeReferenced=True):
-            return False
-        if cmds.listRelatives(node, children=True, type="transform"):
-            return False
-        for attr in cmds.listAttr(node, userDefined=True) or []:
-            plug = f"{node}.{attr}"
-            if cmds.listConnections(plug, source=True, destination=False):
-                return False
-            try:
-                value = cmds.getAttr(plug)
-            except (RuntimeError, ValueError):
-                return False
-            if not (isinstance(value, str) and not value):
-                return False
-        from mayatk.core_utils._core_utils import CoreUtils
-
-        with CoreUtils.undo_disabled():
-            cmds.lockNode(node, lock=False, lockName=False)
-            cmds.delete(node)
-        return True
-
-    @classmethod
-    def _rederive(cls, specs, ctx) -> None:
-        """Produce *specs* again from the merged scene (authoring context,
-        ``FbxUtils.publish``) -- the other copy spelled names as its own
-        scene did."""
-        from mayatk.env_utils.fbx_utils import FbxUtils
-
-        try:
-            FbxUtils.publish(
-                FbxUtils.export_context(mode=ptk.ExportContext.AUTHORING), only=specs
-            )
-        except Exception as error:  # noqa: BLE001 - the merge stands without them
-            logger.warning("Deliverable records not re-derived.", exc_info=True)
-            ctx.note(f"Deliverable records were not produced again ({error}).")
 
     @classmethod
     def _delete_carrier(cls, carrier: str) -> None:
@@ -718,93 +791,8 @@ class DataNodes(ptk.SceneStoreBase):
     # ------------------------------------------------------------------
     # The scene's project
     # ------------------------------------------------------------------
-    # Here, beside the scene path, so every part that writes a file for the
-    # scene resolves it without reaching up into env_utils -- and the one
-    # owner of these names: a stand-in's save leaves temp from here too.
-
-    #: Scene files opened in place of a source scene (the Reference Manager's
-    #: open-as-new scratch twins in temp): normcased path -> that source
-    #: (:meth:`set_scene_source`).
-    _scene_sources: Dict[str, str] = {}
-
-    @classmethod
-    def set_scene_source(
-        cls, scene: str, source: Optional[str] = None
-    ) -> Optional[str]:
-        """Record that the scene file *scene* stands in for the scene *source*;
-        ``None`` forgets it. Returns the recorded source (absolute), or ``None``.
-
-        A foreign scene the Reference Manager opens as new is a scratch copy in
-        temp (``ptk.ScratchTwins``), but the work in it belongs to its source's
-        project: :meth:`scene_project_root` resolves such a scene from its
-        source. Held for the session. Recording one also arms the save that
-        moves the copy out of temp: its FIRST save is a Save As into the source
-        project's scenes folder (:meth:`twin_save_target`), so work never lands
-        in temp. Twin of ``btk.DataNodes.set_scene_source``.
-        """
-        recorded = cls._record_scene_source(scene, source)
-        if recorded:
-            cls._arm_twin_save()
-        return recorded
-
-    @classmethod
-    def _record_scene_source(
-        cls, scene: str, source: Optional[str] = None
-    ) -> Optional[str]:
-        """The record alone (:meth:`set_scene_source` arms the save as well)."""
-        if not scene:
-            return None
-        key = os.path.normcase(os.path.abspath(scene))
-        if not source:
-            cls._scene_sources.pop(key, None)
-            return None
-        cls._scene_sources[key] = os.path.abspath(source)
-        return cls._scene_sources[key]
-
-    @classmethod
-    def scene_source(cls, scene: Optional[str] = None) -> Optional[str]:
-        """The scene the scene file *scene* (default: the open one) stands in
-        for (:meth:`set_scene_source`), or ``None``. Twin of
-        ``btk.DataNodes.scene_source``."""
-        if scene is None:
-            scene = cls.scene_path()
-        if not scene:
-            return None
-        return cls._scene_sources.get(os.path.normcase(os.path.abspath(scene)))
-
-    @classmethod
-    def twin_save_target(cls, scene: Optional[str] = None) -> Optional[str]:
-        """Where a save of the stand-in *scene* (default: the open one) lands
-        instead of temp, or ``None`` when it saves where it is.
-
-        A scene opened in place of a source (:meth:`set_scene_source`) that
-        lives in the temp root is a scratch twin: saved as it is, real work
-        would sit in a folder the age sweep reclaims. Its first save goes to
-        the source's project scenes folder under the twin's own name
-        (``<stem>_<ext>.ma``: what it was converted from), never over a file
-        already there. Twin of ``btk.DataNodes.twin_save_target``.
-
-        Parameters:
-            scene: The stand-in scene file.
-
-        Returns:
-            The path to save to, or ``None``.
-        """
-        if scene is None:
-            scene = cls.scene_path()
-        source = cls.scene_source(scene) if scene else None
-        if not source or not ptk.TempArtifacts.contains(scene):
-            return None
-        ws = ptk.Workspace.for_scene(source, session_root=cls._session_root())
-        if ws is None:
-            return None
-        folder = ws.scene_dir
-        stem, ext = os.path.splitext(os.path.basename(scene))
-        try:
-            taken = os.listdir(folder)
-        except OSError:
-            taken = []
-        return ptk.FileUtils.unique_path(folder, stem, ext, claims=taken)
+    # ``ptk.SceneStoreBase``'s (``scene_workspace``, ``set_scene_source``): here
+    # are what it asks of Maya, and how a stand-in's save leaves temp.
 
     #: The scratch twin a redirected save is writing (:meth:`_redirect_twin_save`),
     #: forgotten once that save is written (:meth:`_forget_saved_twin`).
@@ -814,7 +802,9 @@ class DataNodes(ptk.SceneStoreBase):
     def _redirect_twin_save(cls) -> Optional[str]:
         """The before-save hook: a save of a scratch twin is renamed to its
         :meth:`twin_save_target` first, so Maya writes THAT file (the twin
-        stays the untouched copy, discarded as such). Returns the new path.
+        stays the untouched copy, discarded as such). Returns the new path;
+        None, and nothing done, once the scene has it (:meth:`_rebase_before_save`
+        asks too).
 
         The twin's record is kept until the save is written
         (:meth:`_forget_saved_twin`, after the save): a save that fails leaves
@@ -840,7 +830,7 @@ class DataNodes(ptk.SceneStoreBase):
         that was written."""
         twin, cls._saving_twin = cls._saving_twin, None
         if twin:
-            cls._record_scene_source(twin, None)
+            cls.set_scene_source(twin, None)
 
     @staticmethod
     def _arm_twin_save() -> None:
@@ -882,59 +872,6 @@ class DataNodes(ptk.SceneStoreBase):
             return None
         return os.path.normpath(root) if root and os.path.isdir(root) else None
 
-    @classmethod
-    def scene_workspace(cls) -> Optional[ptk.Workspace]:
-        """The project the open scene's files belong to, as a ``ptk.Workspace``;
-        ``None`` without one.
-
-        ``ptk.Workspace.for_scene`` -- the one rule both DCCs share: the scene
-        FILE's nearest ``workspace.mel``, else the active project when it holds
-        the scene, else the scene's folder; while the scene is unsaved, the
-        active project. A scene opened in place of a source scene
-        (:meth:`scene_source`, the Reference Manager's open-as-new scratch in
-        temp) is resolved as its source. Where every permanent file a tool
-        writes for this scene resolves its folder (``.cache_dir(kind)``,
-        ``.source_images_dir``, ``.images_dir()``), and the boundary a tool
-        keeps when it writes, renames or retires files: a folder two projects
-        share is the other one's too. Twin of ``btk.DataNodes.scene_workspace``.
-        """
-        scene = cls.scene_path()
-        return ptk.Workspace.for_scene(
-            cls.scene_source(scene) or scene, session_root=cls._session_root()
-        )
-
-    @classmethod
-    def scene_project_root(cls) -> Optional[str]:
-        """The root of :meth:`scene_workspace`, or ``None`` without a project.
-        Twin of ``btk.DataNodes.scene_project_root``."""
-        ws = cls.scene_workspace()
-        return ws.root if ws is not None else None
-
-    @classmethod
-    def scene_source_images_dir(cls, subfolder: str = "", create: bool = False) -> str:
-        """Where a tool's generated maps for the open scene go by default.
-
-        The scene project's texture folder (its ``sourceImages`` rule,
-        ``ptk.Workspace.source_images_dir``) plus *subfolder* -- one per output
-        kind (``"baked"``, ``"uv_transfer"``) -- the same folder in both DCCs.
-        Twin of ``btk.DataNodes.scene_source_images_dir``.
-
-        Parameters:
-            subfolder: A folder under the texture folder; ``""`` for the
-                folder itself.
-            create: Create the folder.
-
-        Returns:
-            The folder (absolute), or ``""`` when the scene has no project.
-        """
-        ws = cls.scene_workspace()
-        if ws is None:
-            return ""
-        folder = os.path.normpath(os.path.join(ws.source_images_dir, subfolder))
-        if create:
-            os.makedirs(folder, exist_ok=True)
-        return folder
-
     #: The files a copy of the scene carries its private records in: Maya
     #: scenes. An FBX or an OBJ export writes no network node, so there is
     #: nothing to spell for it.
@@ -943,9 +880,9 @@ class DataNodes(ptk.SceneStoreBase):
     @staticmethod
     def _rebase_state() -> dict:
         """The re-base hook's ids, the project and file the scene had at its
-        last open, new or save (``base``, ``scene``), and the records a copy
-        being written must hand back (``pending``) -- kept where a reload
-        cannot reach (``__main__``, as ``FbxUtils`` keeps its bracket)."""
+        last open, new or save (``base``, ``scene``), and what each copy being
+        written must hand back (``copies``, :meth:`_respell_copy`) -- kept where
+        a reload cannot reach (``__main__``, as ``FbxUtils`` keeps its bracket)."""
         import __main__
 
         state = getattr(__main__, "_mayatk_record_path_rebase", None)
@@ -953,8 +890,10 @@ class DataNodes(ptk.SceneStoreBase):
             state = {"ids": [], "base": None}
             __main__._mayatk_record_path_rebase = state
         state.setdefault("scene", "")  # a state an older copy of this made
-        state.setdefault("pending", None)
-        state.setdefault("clean", False)
+        state.setdefault("copies", [])
+        state.setdefault("imports", [])  # the path of each import about to begin (_note_file)
+        state.setdefault("exports", [])  # and of each export
+        state.setdefault("standing", [])  # what _note_standing notes, for each import under way
         return state
 
     @classmethod
@@ -981,10 +920,11 @@ class DataNodes(ptk.SceneStoreBase):
           scene gets its own spelling back once it is written. A copy stamps
           nothing: an unsaved scene's export keeps ``""`` and owns nothing.
 
-        A plain save normalizes (an entry that arrived absolute is spelled
-        relative). Session-scoped, idempotent and reload-proof: a reinstall
-        first removes whatever a previous copy of this module registered, by
-        id. The UI handler installs it at its runtime init point
+        What an import brings is known by its nodes from then on, renamed or not
+        (``ptk.SceneStoreBase.note_nodes``). A plain save normalizes (an entry
+        that arrived absolute is spelled relative). Session-scoped, idempotent and
+        reload-proof: a reinstall first removes whatever a previous copy of this
+        module registered, by id. The UI handler installs it at its runtime init point
         (``MayaUiHandler``); any other session at its first touch of the
         private carrier (:meth:`ensure_path_rebase`); never on import.
         Returns False without Maya's API.
@@ -994,22 +934,30 @@ class DataNodes(ptk.SceneStoreBase):
         except ImportError:
             return False
         state = cls._rebase_state()
+        if not state["ids"]:  # else as the copy this one replaces remembered it
+            cls._remember_project()
         cls.remove_path_rebase()
-        cls._remember_project()
+        state["copy"] = _COPY
         message = om.MSceneMessage
         state["ids"] = [
             message.addCallback(message.kAfterOpen, cls._after_open),
             message.addCallback(message.kAfterNew, cls._after_new),
             message.addCallback(message.kBeforeSave, cls._rebase_before_save),
             message.addCallback(message.kAfterSave, cls._after_save),
+            message.addCheckFileCallback(message.kBeforeExportCheck, cls._note_file, "exports"),
             message.addCallback(message.kBeforeExport, cls._rebase_before_export),
             message.addCallback(message.kAfterExport, cls._restore_after_copy),
+            message.addCheckFileCallback(message.kBeforeImportCheck, cls._note_file, "imports"),
+            message.addCallback(message.kBeforeImport, cls._before_import),
+            message.addCallback(message.kBeforeImportReference, cls._note_standing),
+            message.addCallback(message.kAfterImport, cls._after_import),
+            message.addCallback(message.kAfterImportReference, cls._after_import),
         ]
         return True
 
     @classmethod
     def ensure_path_rebase(cls) -> bool:
-        """:meth:`install_path_rebase` unless a copy of it already is.
+        """:meth:`install_path_rebase` unless this copy of the module did.
 
         What the private carrier's first touch calls (:meth:`_carrier`), so
         every session that reads or writes a record keeps the path records
@@ -1019,7 +967,8 @@ class DataNodes(ptk.SceneStoreBase):
         """
         if cmds is None:
             return False
-        if cls._rebase_state()["ids"]:
+        state = cls._rebase_state()
+        if state["ids"] and state.get("copy") is _COPY:
             return True
         return cls.install_path_rebase()
 
@@ -1035,6 +984,13 @@ class DataNodes(ptk.SceneStoreBase):
             except (RuntimeError, ValueError):
                 pass  # already gone with its session
         state["ids"] = []
+        cls._none_under_way()
+
+    @classmethod
+    def _none_under_way(cls) -> None:
+        """No import and no export is about to begin or under way: what one that was refused,
+        or an older copy of this module, left behind is not the next one's."""
+        cls._rebase_state().update(imports=[], exports=[], standing=[])
 
     @classmethod
     def _remember_project(cls, *_args) -> None:
@@ -1046,8 +1002,7 @@ class DataNodes(ptk.SceneStoreBase):
         scene = cls.scene_path()
         state["base"] = cls.project_root()
         state["scene"] = scene if scene and os.path.isfile(scene) else ""
-        state["pending"] = None
-        state["clean"] = False
+        state["copies"] = []
 
     @classmethod
     def _spelled_from(cls) -> Optional[str]:
@@ -1058,8 +1013,10 @@ class DataNodes(ptk.SceneStoreBase):
         is its own (:meth:`project_root`), what every writer spells from: none
         until it is named, its name's project once it is -- never the none
         remembered at its new, which left a named scene's entries unresolved
-        at its first save."""
+        at its first save. While a copy is written, the copy's."""
         state = cls._rebase_state()
+        if state["copies"]:
+            return state["copies"][-1]["base"]
         return state["base"] if state["scene"] else cls.project_root()
 
     @staticmethod
@@ -1107,18 +1064,167 @@ class DataNodes(ptk.SceneStoreBase):
         the whole ``file -open``, this callback included (measured
         2026-10-24, mayapy and GUI Maya 2025)."""
         cls._remember_project()
+        cls._none_under_way()
         cls._discard_pending()
+        cls._come_back(stood=True)
         try:
             cls.migrate()
         except Exception:  # noqa: BLE001 -- see above
             logger.debug("Scene records not migrated on open.", exc_info=True)
+        cls.note_nodes(opened=True)
 
     @classmethod
     def _after_new(cls, *_args) -> None:
         """A new scene: remember its project, and drop the files the scene
-        closed unsaved was reading from the session (:meth:`_discard_pending`)."""
+        closed unsaved was reading from the session (:meth:`_discard_pending`),
+        and the nodes its records named (``ptk.SceneStoreBase.note_nodes``)."""
         cls._remember_project()
+        cls._none_under_way()
         cls._discard_pending()
+        cls.note_nodes(opened=True)
+
+    @classmethod
+    def _note_file(cls, file, kind: str) -> bool:
+        """Which file an import or an export (*kind*: ``"imports"``, ``"exports"``) is about
+        to read or write, for the callback after this one, which is not told
+        (:meth:`_noted_file`) and never comes where the file is not there. Never refuses
+        one: Maya takes a check that raises for a refusal."""
+        with suppress(Exception):
+            path = file.resolvedFullName()
+            if path:
+                cls._rebase_state()[kind].append(path)
+        return True
+
+    @classmethod
+    def _noted_file(cls, kind: str) -> str:
+        """The file of *kind* :meth:`_note_file` noted last; ``""`` with none: another's
+        where a tool's own export, refused, came between. Asked for it instead
+        (``MFileIO.beforeImportFilename``, ``beforeExportFilename``), Maya can crash once
+        another tool's callback has exported a file (``upstream_patches.EXPORT_NAME``)."""
+        files = cls._rebase_state()[kind]
+        return files.pop() if files else ""
+
+    @classmethod
+    def _before_import(cls, *_args) -> None:
+        """A file is about to be imported."""
+        cls._note_standing(stood=cls._stand_aside(cls._noted_file("imports")))
+
+    #: What a data node of the scene's bears after its name while an FBX is merged
+    #: (:meth:`_stand_aside`): the name it goes back to is read off the node, so none is
+    #: remembered or told by an identity, which two nodes of a scene may share. And what
+    #: one that came under such a name bears until all are back.
+    ASIDE, CAME = "__aside", "__came"
+
+    @classmethod
+    def _marked(cls, mark: str) -> List[str]:
+        """The scene's data nodes whose name ends in *mark*, the deepest first: a rename
+        changes the path of what is under a node."""
+        nodes = cmds.ls(f"{cls.EXPORT}*{mark}*", long=True, recursive=True, type="transform") or []
+        ends = re.compile(rf"[|:]{cls.EXPORT}\d*{mark}\d*$")
+        own = [node for node in nodes if ends.search(node) and not cmds.referenceQuery(node, isNodeReferenced=True)]
+        return sorted(own, key=lambda node: -node.count("|"))
+
+    @classmethod
+    def _stand_aside(cls, path: str) -> bool:
+        """Keep the scene's data nodes from a file that the FBX importer merges: in its default
+        mode it writes a node of the file over the scene's of that name, records and keys. No
+        other importer does, and ours have this one add. (``FBXImport``, the plug-in's own
+        command, tells no one that it begins.) Never raises: an import never fails on this.
+
+        Returns:
+            Whether any did, for the file at *path*.
+        """
+        stood = False
+        try:
+            if not path.lower().endswith(".fbx") or mel.eval("FBXImportMode -q") == "add":
+                return False
+            for node in reversed(cls.get_export_nodes()):  # the deepest first, as _marked
+                if not cmds.referenceQuery(node, isNodeReferenced=True):
+                    stood = True
+                    cls._rename(node, f"{re.split('[|:]', node)[-1]}{cls.ASIDE}")
+        except Exception:  # noqa: BLE001 -- see above
+            logger.warning("A data node could not stand aside: the file's records may take its place.", exc_info=True)
+        return stood
+
+    @classmethod
+    def _come_back(cls, stood: bool) -> None:
+        """Give each data node that stood aside its name back. Never raises.
+
+        Parameters:
+            stood: They stood aside here, for what came in or in a session that ended in
+                the middle, so what bears such a name now is numbered. Else one was
+                brought in by a file such a session saved: it is numbered where its name
+                is taken.
+        """
+        try:
+            for node in cls._marked(cls.ASIDE):
+                name = re.split("[|:]", node)[-1].split(cls.ASIDE)[0]
+                there = f"{node.rpartition('|')[0]}|{cls._space(node)}{name}"
+                if stood and cmds.objExists(there):
+                    cls._rename(there, f"{name}{cls.CAME}")
+                cls._rename(node, name)
+            for node in cls._marked(cls.CAME):  # once every name is given back
+                cls._rename(node, f"{cls.EXPORT}1")
+        except Exception:  # noqa: BLE001 -- see above
+            logger.warning("A data node did not get its name back.", exc_info=True)
+
+    @classmethod
+    def _rename(cls, node: str, name: str) -> str:
+        """*node* under *name*, a number after it where that is taken, in the namespace it is
+        in (``cmds.rename`` alone takes it into the current one), locked as it was, no undo
+        step; its new path."""
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        with CoreUtils.undo_disabled():
+            locks = {kind: cmds.lockNode(node, query=True, **{kind: True})[0] for kind in ("lock", "lockName")}
+            cmds.lockNode(node, lock=False, lockName=False)
+            node = cmds.ls(cmds.rename(node, f":{cls._space(node)}{name}"), long=True)[0]
+            cmds.lockNode(node, **locks)
+        return node
+
+    @classmethod
+    def _note_standing(cls, *_args, stood: bool = False) -> None:
+        """A file is about to come in, or a reference to be made local: what bears the name an
+        import gives a data node already is a person's, and stays. And whether the scene's
+        own *stood* aside for it."""
+        named = {"recursive": True, "uuid": True}
+        standing = set(cmds.ls(f"*_{cls.EXPORT}*", **named) or [])
+        referenced = cmds.ls(f"*_{cls.EXPORT}*", referencedNodes=True, **named) or []
+        cls._rebase_state()["standing"].append((standing.difference(referenced), stood))
+
+    @classmethod
+    def _after_import(cls, *_args) -> None:
+        """A file was imported, or a reference made local: its data node bears a name it is
+        known by, and its records mean the nodes they name now."""
+        under_way = cls._rebase_state()["standing"]
+        standing, stood = under_way.pop() if under_way else ((), False)
+        if stood or not any(aside for _, aside in under_way):  # else they do for the import this one was made in
+            cls._come_back(stood)
+        cls._name_carriers(standing)
+        cls.note_nodes()
+
+    @classmethod
+    def _name_carriers(cls, standing: Iterable[str]) -> None:
+        """Number each ``data_export`` this import named after its file, beside the scene's own
+        (``<file>_data_export``), as Maya numbers any other copy: under that name no reader
+        knows it for one (:meth:`is_carrier`); those of the UUIDs *standing* were there before.
+        Never raises: an import never fails on this."""
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        keys = ptk.SceneRecords.carried_keys()
+        with CoreUtils.undo_disabled():
+            for node in cmds.ls(f"*_{cls.EXPORT}*", long=True, recursive=True, type="transform") or []:
+                try:
+                    if (
+                        re.search(rf"_{cls.EXPORT}\d*$", node)
+                        and cls._shaped_as_export_carrier(node)
+                        and any(cmds.attributeQuery(key, node=node, exists=True) for key in keys)
+                        and not cmds.referenceQuery(node, isNodeReferenced=True)
+                        and cmds.ls(node, uuid=True)[0] not in standing
+                    ):
+                        cmds.rename(node, f":{cls._space(node)}{cls.EXPORT}1")
+                except Exception:  # noqa: BLE001 -- see above
+                    logger.warning(f"An imported data node was not given its name: {node}", exc_info=True)
 
     @staticmethod
     def _discard_pending() -> None:
@@ -1143,7 +1249,11 @@ class DataNodes(ptk.SceneStoreBase):
         raises: a record left spelled from the old project must not cost the
         save."""
         try:
-            cls._restore_after_copy()  # a copy whose after-callback never came
+            cls._restore_after_copies()  # one whose after-callback never came
+            # Maya calls two callbacks of one message in an order that differs
+            # from session to session (measured, mayapy 2025), and a twin's save
+            # must have its name in the project before anything is spelled for it.
+            cls._redirect_twin_save()
             # The file being written: Maya's own answer during the callback --
             # API 1.0's MFileIO; API 2.0 has no MFileIO at all (measured,
             # mayapy 2025) -- else the scene name (a Save As renamed it first).
@@ -1164,6 +1274,7 @@ class DataNodes(ptk.SceneStoreBase):
                 return
             from mayatk.core_utils._core_utils import CoreUtils
 
+            cls._settle_before_save()
             state = cls._rebase_state()
             saved_from = state["scene"]
             if cls.project_root_of(target) is not None:
@@ -1194,20 +1305,21 @@ class DataNodes(ptk.SceneStoreBase):
         """After any save: a copy written through ``kBeforeSave`` hands the
         open scene its own spelling back, then the scene's project and file
         are remembered."""
-        cls._restore_after_copy()
+        cls._restore_after_copies()
         cls._remember_project()
 
     @classmethod
     def _rebase_before_export(cls, *_args) -> None:
         """An export into a Maya scene is a copy (:meth:`_respell_copy`) --
-        an autosave included, which Maya writes as an export (measured: the
-        autosave path is ``beforeExportFilename``). Never raises: an export
-        must not fail on this."""
+        an autosave included, which Maya writes as an export (measured: its
+        path comes to :meth:`_note_file`). Any export may name the files
+        written for the scene, so they are the project's from then on
+        (``ptk.PendingFiles.settle``). Never raises: an export must not fail on
+        this."""
+        target = cls._noted_file("exports")
+        ptk.PendingFiles.session().settle()
         try:
-            cls._restore_after_copy()
-            import maya.OpenMaya as om1
-
-            cls._respell_copy(om1.MFileIO.beforeExportFilename(), cls._spelled_from())
+            cls._respell_copy(target, cls._spelled_from())
         except Exception:  # noqa: BLE001 - an export never fails on this
             logger.warning(
                 "Scene-record paths were not re-spelled for the export.",
@@ -1221,10 +1333,12 @@ class DataNodes(ptk.SceneStoreBase):
         *spelled_from* (:meth:`_spelled_from`), and hold what they were until
         it is (:meth:`_restore_after_copy`). A copy into the project they are
         spelled from needs nothing, and a copy stamps nothing: it is not the
-        scene's first save."""
+        scene's first save. Each is held on the one before it, whatever it needs:
+        another tool's callback may write a file while one is written."""
+        copies = cls._rebase_state()["copies"]
+        copies.append({"records": None, "clean": False, "base": spelled_from})
         if os.path.splitext(target or "")[1].lower() not in cls._SCENE_EXTENSIONS:
             return
-        state = cls._rebase_state()
         new_base = cls.project_root_of(target)
         if new_base is None or (
             spelled_from and cls._same_path(spelled_from, new_base)
@@ -1233,26 +1347,32 @@ class DataNodes(ptk.SceneStoreBase):
         from mayatk.core_utils._core_utils import CoreUtils
 
         with CoreUtils.undo_disabled():
-            state["clean"] = not cmds.file(query=True, modified=True)
-            state["pending"] = cls.respell_for_write(target, spelled_from)
+            clean = not cmds.file(query=True, modified=True)
+            records = cls.respell_for_write(target, spelled_from)
+        copies[-1] = {"records": records, "clean": clean, "base": new_base}
+
+    @classmethod
+    def _restore_after_copies(cls) -> None:
+        """:meth:`_restore_after_copy` for every copy held: a save is written in none."""
+        while cls._rebase_state()["copies"]:
+            cls._restore_after_copy()
 
     @classmethod
     def _restore_after_copy(cls, *_args) -> None:
-        """Once a copy is written, the open scene's own spelling back, exactly
+        """Once a copy is written, the spelling the records had before it back, exactly
         (:meth:`restore_path_records`); nothing after any other write. A scene
         that had no unsaved change before the copy has none after: the
         re-spelling and this hand-back are not edits. Never raises."""
-        state = cls._rebase_state()
-        pending, state["pending"] = state.get("pending"), None
-        clean, state["clean"] = state.get("clean"), False
-        if not pending:
+        copies = cls._rebase_state()["copies"]
+        copy = copies.pop() if copies else {}
+        if not copy.get("records"):
             return
         try:
             from mayatk.core_utils._core_utils import CoreUtils
 
             with CoreUtils.undo_disabled():
-                cls.restore_path_records(pending)
-            if clean:
+                cls.restore_path_records(copy["records"])
+            if copy["clean"]:
                 cmds.file(modified=False)
         except Exception:  # noqa: BLE001 - the write already happened
             logger.warning(

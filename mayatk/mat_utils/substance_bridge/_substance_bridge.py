@@ -93,7 +93,6 @@ _DEFAULT_FBX_OPTIONS: Dict[str, Any] = {
     "FBXExportInputConnections": False,
     "FBXExportInstances": False,
     "FBXExportQuaternion": "euler",
-    "FBXExportReferencedAssetsContent": False,
     "FBXExportShapes": False,
     # True ships the base cage of a Smooth Mesh Preview object, as the USD
     # carrier and the Scene Exporter do; False shipped its subdivided mesh.
@@ -371,23 +370,20 @@ class SubstanceBridge(SubstanceEngine):
         options["FBXExportEmbeddedTextures"] = False
 
         high_path = self.source_model_path_for(fbx_path)
-        self.logger.info(f"Exporting bake source ({len(members)} object(s)) ...")
         # ``FbxUtils.export`` selects what it exports, so this leg would
         # otherwise leave the bake-source set selected instead of whatever the
         # main export left behind -- the one bit of state it does disturb.
         restore = cmds.ls(selection=True, long=True) or []
         try:
-            self._export_model(high_path, members, request, options)
-        except Exception as e:  # noqa: BLE001 -- optional leg, never fatal
-            self.logger.error(f"Bake-source export failed: {e}")
-            return None
+            written = self._write_model(
+                "bake source",
+                high_path,
+                lambda: self._export_model(high_path, members, request, options),
+                f"{len(members)} object(s)",
+            )
         finally:
             cmds.select(restore, replace=True) if restore else cmds.select(clear=True)
-        self.logger.info(
-            f"Bake source written: "
-            f'<a href="action://open?path={high_path}">{high_path}</a>'
-        )
-        return high_path
+        return high_path if written else None
 
     @staticmethod
     def _scene_path() -> str:

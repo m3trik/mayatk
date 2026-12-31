@@ -589,6 +589,15 @@ class PlacingHelpersTest(MayaTkTestCase):
         kept = ShotStore.from_dict(self.store.to_dict()).placed_helpers
         self.assertEqual(sorted(kept), ["CAM_A01", "POINT_LATCH", "VIEW_A01"], "kept with the scene")
 
+    def test_a_helper_placed_again_is_redone_beneath_a_turned_part(self):
+        """Maya redoes ``xform -worldSpace -matrix`` as if nothing stood above
+        the node. Fixed: 2026-12-24"""
+        cmds.xform(self.latch, rotation=(20, 30, 0), scale=(1, 2, 1.5))
+        mani, steps = ShotManifest(self.store), self._steps()
+        mani.place_helpers(steps)
+        cmds.xform("CAM_A01", worldSpace=True, translation=(60, 120, 90))
+        self.assertRedone(lambda: mani.place_again(steps, ["CAM_A01"]))
+
 
 class SetStatesTest(MayaTkTestCase):
     """A build makes sure what a ``set`` row is about has the state it names:

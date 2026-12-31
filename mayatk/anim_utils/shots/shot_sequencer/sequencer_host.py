@@ -13,15 +13,16 @@ Everything degrades without Maya (``cmds`` is ``None``): ``None``, an empty
 result or a no-op.
 
 The engine is :class:`~mayatk.anim_utils.shots.shot_sequencer._shot_sequencer.ShotSequencer`;
-the graph view's half is :class:`~mayatk.anim_utils.shots.shot_sequencer.graph_sync.GraphSync`
-(:meth:`SequencerHost.graph_sync_cls`) and the segment reader
+the segment reader is
 :class:`~mayatk.anim_utils.shots.shot_sequencer.segment_collector.SegmentCollector`
 (:meth:`SequencerHost.segment_collector`).
 """
 
 import contextlib
+import itertools
 import logging
 import math
+from collections import Counter
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:
@@ -29,11 +30,13 @@ try:
     import maya.mel as mel
     import maya.api.OpenMaya as om2
     import maya.api.OpenMayaAnim as oma
+    import maya.api.OpenMayaUI as omui
 except ImportError:
     cmds = None
     mel = None
     om2 = None
     oma = None
+    omui = None
 
 import pythontk as ptk
 from mayatk.audio_utils._audio_utils import AudioUtils as audio_utils
@@ -190,6 +193,64 @@ class _SceneWatch:
         self._time_changed(time_msg.value)
 
 
+class _CurveWatch:
+    """What the graph view hears from Maya (:meth:`SequencerHost.watch_curves`):
+    which anim curves changed, whoever changed them, and when the scene
+    selection does.  Both hooks are the ``ScriptJobManager``'s and outlive a
+    scene change."""
+
+    #: Past this many edited curves the burst is a bake: read them all again.
+    CAP = 2000
+
+    def __init__(self, on_selection: Callable[[], None]):
+        #: The curves Maya named since :meth:`edited` was last asked; ``None``:
+        #: more than it can name.
+        self._edited: Optional[set] = set()
+        if oma is None:
+            return
+        from mayatk.core_utils.script_job_manager import ScriptJobManager
+
+        mgr = ScriptJobManager.instance()
+        mgr.subscribe("SelectionChanged", on_selection, owner=self)
+        mgr.add_om_callback(
+            oma.MAnimMessage.addAnimCurveEditedCallback,
+            self._on_curves_edited,
+            owner=self,
+        )
+
+    def _on_curves_edited(self, curves, _client_data=None) -> None:
+        """Bank the edited curves' names (no Qt work inside a Maya callback)."""
+        if self._edited is None:
+            return
+        try:
+            self._edited.update(om2.MFnDependencyNode(crv).name() for crv in curves)
+        except Exception:  # an unreadable payload
+            self._edited = None
+            return
+        if len(self._edited) > self.CAP:
+            self._edited = None
+
+    def note(self, curve_id: str, curve) -> None:
+        """*curve* was read: nothing to keep, Maya names what it edits."""
+
+    def edited(self) -> Optional[set]:
+        """The ids of the curves changed since last asked; ``None``: any may
+        have."""
+        edited, self._edited = self._edited, set()
+        return edited
+
+    def refresh(self) -> None:
+        """Another scene, whose curves reuse the last one's names."""
+        self._edited = None
+
+    def remove(self) -> None:
+        """Detach both hooks (idempotent)."""
+        if oma is not None:
+            from mayatk.core_utils.script_job_manager import ScriptJobManager
+
+            ScriptJobManager.instance().unsubscribe_all(self)
+
+
 class _MayaPlayController:
     """``PlayController`` adapter driving Maya's timeline via ``cmds.play``.
 
@@ -228,6 +289,29 @@ class _MayaPlayController:
                 cmds.play(state=False)
         except Exception:
             pass
+
+
+class _LayerChannel(str):
+    """An attribute's name that also says which of its curves is meant, where
+    animation layers give it several.  It equals the plain name, which means
+    them all (:meth:`SequencerHost.curves_for_attr`)."""
+
+    def __new__(cls, attr: str, curve: str):
+        from mayatk.anim_utils._anim_utils import AnimUtils
+
+        name = super().__new__(cls, attr)
+        name.curve = curve
+        name.label = f"{attr} · {AnimUtils._layer_of_curve(curve)}"
+        return name
+
+    def __eq__(self, other):
+        same = isinstance(other, str) and str.__eq__(self, other)
+        return same and getattr(other, "curve", self.curve) == self.curve
+
+    def __ne__(self, other):
+        return not self == other
+
+    __hash__ = str.__hash__
 
 
 def _target_objects(targets: list) -> list:
@@ -342,6 +426,21 @@ class SequencerHost:
             it is attached.
         """
         return _SceneWatch(busy, on_keys_edited, on_time_changed, on_scene_changed, cap)
+
+    @staticmethod
+    def watch_curves(on_selection: Callable[[], None]) -> _CurveWatch:
+        """What the graph view follows the scene by; returns the watcher.
+
+        Parameters:
+            on_selection: Called when the scene selection changed.
+
+        Returns:
+            The watcher: ``note(key, curve)`` says a curve was read,
+            ``edited()`` answers the ledger keys of those changed since it was
+            last asked (``None``: read them all again), ``refresh()`` follows a
+            scene change and ``remove()`` detaches.
+        """
+        return _CurveWatch(on_selection)
 
     @staticmethod
     def transient_edit():
@@ -650,9 +749,6 @@ class SequencerHost:
 
     # ---- objects, names, icons, segments and audio rows (the widget's rebuild) ----
 
-    #: ``NodeIcons`` once resolved (``None`` without Maya); ``...`` until then.
-    _node_icons_cls = ...
-
     @staticmethod
     def segment_collector() -> type:
         """The library's ``SegmentCollector``: the shots' motion segments, a
@@ -703,18 +799,15 @@ class SequencerHost:
 
         return CoreUtils.leaf_name(name)
 
-    @classmethod
-    def node_icon(cls, name: str):
+    @staticmethod
+    def node_icon(name: str):
         """The node's type icon (a ``QIcon``), or ``None`` without Maya or for
-        a missing node.  ``NodeIcons`` is resolved once per process."""
-        if cls._node_icons_cls is ...:
-            try:
-                from mayatk.ui_utils.node_icons import NodeIcons
-            except ImportError:
-                NodeIcons = None
-            cls._node_icons_cls = NodeIcons
-        node_icons = cls._node_icons_cls
-        return node_icons.get_icon(name) if node_icons else None
+        a missing node."""
+        try:
+            from mayatk.ui_utils.node_icons import NodeIcons
+        except ImportError:
+            return None
+        return NodeIcons.get_icon(name)
 
     @staticmethod
     def select_objects(names: Iterable[str], add: bool = False) -> List[str]:
@@ -808,41 +901,46 @@ class SequencerHost:
         return segments
 
     @staticmethod
-    def attribute_curves(name: str) -> Tuple[Optional[str], Dict[str, Any]]:
-        """*name*'s long DAG path and its animated attributes.
-
-        Every animCurve driving the node, mapped by the attribute it drives
-        (its plug's last segment); the first curve wins.
+    def attribute_curves(name: str) -> Tuple[Optional[str], List[tuple]]:
+        """*name*'s long DAG path and the curves that key its attributes, whatever
+        stands between the two (:meth:`AnimUtils.channel_curves`).
 
         Parameters:
             name: The node, short or long.
 
         Returns:
-            ``(long_name, {attribute: curve})``; ``(None, {})`` when the node
-            (or Maya) is missing.
+            ``(long_name, [(attribute, curve, id), ...])`` -- a Maya curve is
+            a node, so its name is its id (:meth:`curves_by_id`); ``(None,
+            [])`` when the node (or Maya) is missing.  An attribute with a curve
+            on several animation layers names its own on each row, and has a
+            ``label`` with the layer's name (:class:`_LayerChannel`).
         """
-        if cmds is None:
-            return None, {}
-        long_names = cmds.ls(name, long=True)
+        long_names = cmds.ls(name, long=True) if cmds is not None else None
         if not long_names:
-            return None, {}
-        node = long_names[0]
-        curves = cmds.listConnections(node, type="animCurve", s=True, d=False) or []
-        attr_to_curve: Dict[str, Any] = {}
-        for curve in curves:
-            try:
-                conns = (
-                    cmds.listConnections(
-                        str(curve), plugs=True, destination=True, source=False
-                    )
-                    or []
-                )
-                for conn in conns:
-                    if "." in conn:
-                        attr_to_curve.setdefault(conn.rsplit(".", 1)[-1], curve)
-            except Exception:
-                continue
-        return node, attr_to_curve
+            return None, []
+        from mayatk.anim_utils._anim_utils import AnimUtils
+
+        rows = [
+            (plug.split(".", 1)[-1], crv)
+            for plug, crv in AnimUtils.channel_curves(long_names[0])
+        ]
+        several = Counter(attr for attr, _crv in rows)
+        return long_names[0], [
+            (_LayerChannel(attr, crv) if several[attr] > 1 else attr, crv, crv)
+            for attr, crv in rows
+        ]
+
+    @staticmethod
+    def curves_by_id(ids: Iterable[str]) -> Dict[str, tuple]:
+        """The curves :meth:`attribute_curves` gave *ids* to, as they are now.
+
+        Returns:
+            ``{id: (curve, ledger key)}`` of those the scene still has; the
+            node's name is all three.
+        """
+        return {
+            crv: (crv, crv) for crv in ids if cmds is not None and cmds.objExists(crv)
+        }
 
     @staticmethod
     def audio_segments(start: float, end: float) -> list:
@@ -902,26 +1000,31 @@ class SequencerHost:
         if not cmds.objExists(full):
             _LOG.debug("delete_span_keys: '%s' does not exist.", full)
             return 0
-        plugs = [f"{full}.{attr}" for attr in attrs] if attrs else [full]
+        from mayatk.anim_utils.shots.shot_sequencer._shot_sequencer import (
+            ShotSequencer,
+        )
+
         deleted = 0
-        for plug in plugs:
+        curves = cls.curves_for_attrs(full, attrs) if attrs else cls.object_curves(full)
+        for crv in ShotSequencer._open_curves(curves):
             try:
                 # Read first: a curve that loses every key goes with them.
-                doomed = [
-                    (crv, cmds.keyframe(crv, q=True, tc=True, time=(start, end)))
-                    for crv in cmds.keyframe(plug, q=True, name=True) or []
-                ]
-                cmds.cutKey(plug, time=(start, end), clear=True)
+                times = cmds.keyframe(crv, q=True, tc=True, time=(start, end))
+                cmds.cutKey(crv, time=(start, end), clear=True)
             except Exception:
                 _LOG.debug(
-                    "delete_span_keys: cutKey failed for '%s'.", plug, exc_info=True
+                    "delete_span_keys: cutKey failed for '%s'.", crv, exc_info=True
                 )
                 continue
-            for crv, times in doomed:
-                if times:
-                    deleted += len(times)
-                    if release is not None:
-                        release(crv, times)
+            # Maya keeps the keys of a locked curve, and does not say so.
+            left = cmds.objExists(crv) and cmds.keyframe(
+                crv, q=True, tc=True, time=(start, end)
+            )
+            times = [t for t in times or () if t not in (left or ())]
+            if times:
+                deleted += len(times)
+                if release is not None:
+                    release(crv, times)
         return deleted
 
     @classmethod
@@ -951,7 +1054,14 @@ class SequencerHost:
             full = cls.full_name(obj)
             if not cmds.objExists(full):
                 continue
-            scopes.append((full, list(attrs) or None, start, end))
+            whole = [a for a in attrs if not isinstance(a, _LayerChannel)]
+            if whole or not attrs:
+                scopes.append((full, whole or None, start, end))
+            scopes += [
+                (a.curve, None, start, end)
+                for a in attrs
+                if isinstance(a, _LayerChannel) and cmds.objExists(a.curve)
+            ]
         if not scopes:
             return None
         return KeyStash.active().stash(targets=scopes, source_shot_id=source_shot_id)
@@ -960,17 +1070,18 @@ class SequencerHost:
 
     @staticmethod
     def curves_for_attr(obj_name: str, attr_name: str) -> list:
-        """The anim curves (node names) connected to ``obj_name.attr_name``;
-        ``[]`` when the plug or Maya is missing."""
+        """The anim curves (node names) that key ``obj_name.attr_name``
+        (:meth:`AnimUtils.channel_curves`), or the one *attr_name* itself names
+        (:class:`_LayerChannel`); ``[]`` when the plug or Maya is missing."""
         if cmds is None:
             return []
-        try:
-            plug = f"{obj_name}.{attr_name}"
-            if not cmds.objExists(plug):
-                return []
-            return cmds.listConnections(plug, type="animCurve", s=True, d=False) or []
-        except Exception:
-            return []
+        if isinstance(attr_name, _LayerChannel):
+            return [attr_name.curve] if cmds.objExists(attr_name.curve) else []
+        from mayatk.anim_utils._anim_utils import AnimUtils
+
+        return [
+            crv for _plug, crv in AnimUtils.channel_curves(f"{obj_name}.{attr_name}")
+        ]
 
     @classmethod
     def curves_for_attrs(cls, obj_name: str, attr_names: Iterable[str]) -> list:
@@ -995,10 +1106,11 @@ class SequencerHost:
         """Every anim curve keying *obj_name*."""
         if cmds is None:
             return []
-        try:
-            return cmds.keyframe(obj_name, q=True, name=True) or []
-        except Exception:
-            return []
+        from mayatk.anim_utils._anim_utils import AnimUtils
+
+        return list(
+            dict.fromkeys(crv for _plug, crv in AnimUtils.channel_curves(obj_name))
+        )
 
     @staticmethod
     def first_key(curves) -> Optional[float]:
@@ -1074,10 +1186,8 @@ class SequencerHost:
             ShotSequencer,
         )
 
-        curves = [str(crv) for crv in cls.curves_for_attr(obj_name, attr_name)]
-        if not curves:
-            return False
-        if abs(old_end - old_start) < 1e-6:
+        curves = ShotSequencer._open_curves(cls.curves_for_attr(obj_name, attr_name))
+        if not curves or abs(old_end - old_start) < 1e-6:
             return False
         ratio = (new_end - new_start) / (old_end - old_start)
         window = (old_start, old_end)
@@ -1097,40 +1207,26 @@ class SequencerHost:
         return bool(curves)
 
     @staticmethod
-    def commit_curve_moves(curve_moves: Dict, ledger=None, eps: float = 1e-3) -> None:
+    def commit_curve_moves(
+        curve_moves: Dict, ledger=None, eps: float = 1e-3, sequencer=None
+    ) -> None:
         """Land merged key moves, one primitive call per curve.
 
-        *curve_moves* is ``{curve_id: {"curve": curve, "plug": "obj.attr",
+        *curve_moves* is ``{curve_id: {"curve": curve,
         "pairs": [(old, new, shot_id), ...]}}`` (the panel's gesture plan and
-        ``GraphSync`` build it).  A single shared delta travels as a real move
-        (tangents intact); mixed deltas take the snapshot-and-recreate
-        two-pass.  Both primitives handle intra-call collisions -- which is
-        exactly why the gesture is merged per curve first.  *ledger* rides
+        its graph view build it), merged per curve because one call lands keys
+        that cross (``ShotSequencer._commit_key_pairs``).  *ledger* rides
         along so a gap hold or boundary sample the drag picks up moves with
-        its key.
+        its key.  With *sequencer*, a key in the way is pushed no further than
+        the shot's bound.
         """
         from mayatk.anim_utils.shots.shot_sequencer._shot_sequencer import (
             ShotSequencer,
         )
 
+        how = {"eps": eps, "ledger": ledger, "sequencer": sequencer}
         for entry in curve_moves.values():
-            crv = str(entry["curve"])
-            plug = entry.get("plug")
-            pairs = [(old, new) for old, new, _sid in entry["pairs"]]
-            deltas = {round(new - old, 6) for old, new in pairs}
-            if len(deltas) == 1:
-                ShotSequencer.move_curve_keys(
-                    crv,
-                    [old for old, _ in pairs],
-                    deltas.pop(),
-                    plug=plug,
-                    eps=eps,
-                    ledger=ledger,
-                )
-            else:
-                ShotSequencer.recreate_curve_keys(
-                    crv, pairs, plug=plug, eps=eps, ledger=ledger
-                )
+            ShotSequencer._commit_key_pairs(str(entry["curve"]), entry["pairs"], **how)
 
     @staticmethod
     def delete_keys_at(
@@ -1150,20 +1246,81 @@ class SequencerHost:
         """
         if cmds is None:
             return 0
+        from mayatk.anim_utils.shots.shot_sequencer._shot_sequencer import (
+            ShotSequencer,
+        )
+
         cut = 0
+        curves = ShotSequencer._open_curves(map(str, curves))
         for t in times:
-            cut_any = False
-            for crv in curves:
-                crv = str(crv)
-                if not cmds.keyframe(crv, q=True, time=(t, t), keyframeCount=True):
-                    continue
-                cmds.cutKey(crv, time=(t, t), clear=True)
-                cut_any = True
-                if release is not None:
-                    release(crv, [t])
-            if cut_any:
-                cut += 1
+            gone = [c for c in curves if ShotSequencer._cut_keys(c, t, t)]
+            for crv in gone if release is not None else ():
+                release(crv, [t])
+            cut += bool(gone)
         return cut
+
+    @staticmethod
+    def insert_key(curve, time: float) -> None:
+        """Key *curve* at *time* without changing its shape."""
+        cmds.setKeyframe(curve, time=time, insert=True)
+
+    @staticmethod
+    def set_curve_settings(
+        curve,
+        pre: Optional[str] = None,
+        post: Optional[str] = None,
+        weighted: Optional[bool] = None,
+    ) -> str:
+        """Set what *curve* does as a whole; what is ``None`` stays as it is.
+
+        Parameters:
+            curve: The animCurve's name.
+            pre: Its infinity before the first key, a ``ptk.KeyCurve`` mode.
+            post: The one after the last.
+            weighted: Whether its tangents carry weights (their length counts).
+
+        Returns:
+            ``""``: a Maya curve takes each.  (Blender's says why one did not.)
+        """
+        from mayatk.anim_utils._anim_utils import AnimUtils
+
+        for attr, wanted in (("preInfinity", pre), ("postInfinity", post)):
+            for value, mode in AnimUtils._KEY_CURVE_INFINITY.items():
+                if mode == wanted:
+                    cmds.setAttr(f"{curve}.{attr}", value)
+        if weighted is not None:
+            cmds.keyTangent(curve, edit=True, weightedTangents=weighted)
+        return ""
+
+    @staticmethod
+    def _fed_plugs(curve: str) -> List[str]:
+        """The inputs *curve*'s output goes into."""
+        out = f"{curve}.output"
+        return cmds.listConnections(out, plugs=True, d=True, s=False) or []
+
+    @classmethod
+    def preview_values(cls, rows) -> None:
+        """Show each ``(obj, curve, value)`` of *rows* as if *curve* played
+        *value* now: no key changes and nothing is recorded, and
+        :meth:`end_preview` has the curves play again."""
+        with CoreUtils.undo_disabled():
+            for _obj, curve, value in rows:
+                for plug in cls._fed_plugs(curve):
+                    try:
+                        cmds.setAttr(plug, value)
+                    except RuntimeError:
+                        continue  # locked, or no plain value to set
+
+    @classmethod
+    def end_preview(cls, rows) -> None:
+        """The ``(obj, curve)`` *rows* :meth:`preview_values` showed other
+        values of play their curves again.  No other channel is read again: a
+        pose set by hand and not keyed yet stays."""
+        with CoreUtils.undo_disabled():
+            for _obj, curve in rows:
+                for plug in cls._fed_plugs(curve):
+                    cmds.dgdirty(plug)
+        omui.M3dView.scheduleRefreshAllViews()
 
     @staticmethod
     @contextlib.contextmanager
@@ -1211,12 +1368,16 @@ class SequencerHost:
         ("Linear", "linear"),
         ("Flat", "flat"),
         ("Step", "step"),
+        ("Step Next", "stepnext"),
         ("Plateau", "plateau"),
     )
 
     #: Interpolation modes apart from the tangent types: none in Maya (step
     #: and linear are tangent types), so the key menu shows no such submenu.
     INTERPOLATIONS = ()
+
+    #: Whether a curve's tangents can be weighted or not (the graph's switch).
+    WEIGHTED_TANGENTS = True
 
     @staticmethod
     def tangent_from_handle(side: str, dt: float, dv: float) -> Tuple[float, float]:
@@ -1236,9 +1397,10 @@ class SequencerHost:
     @staticmethod
     def tangent_type_edit(tangent: str, sides=("in", "out")) -> dict:
         """The edit that sets *tangent* (a :attr:`TANGENT_TYPES` type) on the
-        given sides: ``keyTangent`` flags."""
+        given sides: ``keyTangent`` flags.  Maya has no ``step`` IN tangent
+        (told to set one, it makes that side ``auto``): the in side stays."""
         flags = {}
-        if "in" in sides:
+        if "in" in sides and tangent != "step":
             flags["inTangentType"] = tangent
         if "out" in sides:
             flags["outTangentType"] = tangent
@@ -1317,37 +1479,83 @@ class SequencerHost:
         if cmds is None:
             return 0
         from mayatk.core_utils._core_utils import CoreUtils
+        from mayatk.anim_utils.shots.shot_sequencer._shot_sequencer import (
+            ShotSequencer,
+        )
 
         resolve = edit if callable(edit) else (lambda *_a: edit)
         n = 0
         with CoreUtils.undo_chunk("Key Tangents"):
             for obj, attr, times, _sid in targets:
-                for crv in cls.curves_for_attr(obj, attr):
-                    curve = str(crv)
+                for curve in ShotSequencer._open_curves(cls.curves_for_attr(obj, attr)):
                     batched: dict = {}
                     for t in times:
                         flags = resolve(obj, attr, curve, t)
                         if flags:
                             batched.setdefault(tuple(flags.items()), []).append(t)
                     for flags, batch in batched.items():
-                        tt = tuple((t, t) for t in batch)
                         try:
-                            cmds.keyTangent(curve, edit=True, time=tt, **dict(flags))
+                            cls._write_tangents(curve, batch, dict(flags))
                         except RuntimeError:
                             continue  # e.g. a weight on an unweighted curve
                         n += len(batch)
         return n
 
+    @staticmethod
+    def _write_tangents(curve: str, times: list, flags: Dict) -> None:
+        """Write *flags* on *curve*'s keys at *times*, so that Maya's own undo
+        and redo bring back what was there.  Three things its commands lose
+        (measured): undoing the unlock of a broken key makes it whole; undoing
+        a handle's drag on a whole ``fixed`` key leaves the side that swung
+        with it where the drag put it; and redoing an in angle drops it where
+        the curve goes on straight (``ShotSequencer._hold_half``)."""
+
+        def key(t, **kw):
+            return cmds.keyTangent(curve, time=(t - 1e-3, t + 1e-3), **kw)
+
+        flags = dict(flags)
+        if flags.get("lock") is False:
+            del flags["lock"]
+            for t in times:
+                if key(t, q=True, lock=True) == [True]:
+                    key(t, e=True, lock=False)
+        side = next((s for s in ("in", "out") if f"{s}Angle" in flags), None)
+        if side is None:
+            if flags:
+                frames = tuple((t, t) for t in times)
+                cmds.keyTangent(curve, edit=True, time=frames, **flags)
+            return
+        other = {"in": "out", "out": "in"}[side]
+        for t in times:
+            kinds = key(t, q=True, inTangentType=True, outTangentType=True)
+            swings = kinds[other == "out"] == "fixed" and key(t, q=True, lock=True) == [True]
+            straight = side == "in" and kinds[1:] == ["linear"]
+            if swings:  # each side written for itself, and whole again
+                key(t, e=True, lock=False)
+            if straight:
+                key(t, e=True, outTangentType="fixed")
+            key(t, e=True, **flags)
+            if swings:
+                swung = {f"{other}{f[len(side):]}": v for f, v in flags.items()}
+                key(t, e=True, **swung)
+                key(t, e=True, lock=True)
+            if straight:
+                key(t, e=True, outTangentType="linear")
+
     @classmethod
     def target_curves(cls, targets: list) -> list:
-        """The anim curves behind *targets*' (object, attribute) pairs, each
-        once: the attribute-level scope -- an edit handed these reaches only
-        the highlighted channels, where one handed the objects reaches every
-        curve they carry."""
+        """The anim curves behind *targets*' (object, attribute) pairs that take
+        an edit (``ShotSequencer._open_curves``), each once: the attribute-level
+        scope -- an edit handed these reaches only the highlighted channels,
+        where one handed the objects reaches every curve they carry."""
+        from mayatk.anim_utils.shots.shot_sequencer._shot_sequencer import (
+            ShotSequencer,
+        )
+
         curves: list = []
         for obj, attr, _times, _sid in targets:
             curves.extend(str(c) for c in cls.curves_for_attr(obj, attr))
-        return list(dict.fromkeys(curves))
+        return ShotSequencer._open_curves(dict.fromkeys(curves))
 
     @classmethod
     def simplify_keys(
@@ -1355,7 +1563,7 @@ class SequencerHost:
     ) -> Tuple[int, int]:
         """Drop the selected keys that carry neither a value nor a shape.
 
-        Both of ``optimize_keys``' middle passes, in its order, over the
+        Both of ``optimize_keys``' middle passes over the
         selected attributes' curves and, within them, the selected keys:
 
         1. the FLAT pass (``get_redundant_flat_keys``) -- the interior keys
@@ -1365,7 +1573,8 @@ class SequencerHost:
            Measured on a production assembly, the reducer alone left every
            redundant hold key standing on 8 of 9 channels.
         2. the SHAPE pass (``simplify_curve`` / ``filterCurve keyReducer``)
-           -- keys whose absence moves the curve less than the tolerance.
+           -- keys whose absence moves the curve less than the tolerance,
+           the last key of a stepped hold among them.
 
         Each leaves the curve outside the selection byte-identical, tangents
         included.  ``optimize_keys`` itself is deliberately NOT the call even
@@ -1384,39 +1593,26 @@ class SequencerHost:
         from mayatk.anim_utils._anim_utils import AnimUtils
 
         curves = cls.target_curves(targets)
-        flat = AnimUtils.get_redundant_flat_keys(
-            curves, remove=True, selected_only=True, time_range=span
-        )
-        if on_delete is not None:
-            for crv, times in flat:
-                on_delete(crv, times)
-        shaped = AnimUtils.simplify_curve(
-            curves, selected_only=True, time_range=span, on_delete=on_delete
-        )
+        scope = {"selected_only": True, "time_range": span, "on_delete": on_delete}
+        flat = AnimUtils.get_redundant_flat_keys(curves, remove=True, **scope)
+        shaped = AnimUtils.simplify_curve(curves, **scope)
         return sum(len(times) for _c, times in flat), len(shaped)
 
     @classmethod
     def thin_keys(cls, targets: list, span: Tuple[float, float], on_delete=None) -> int:
-        """Keep only the first and last key of each selected attribute.
+        """Keep only the first and last key of each selected curve.
 
-        The attributes are passed outright rather than left to the Channel
-        Box highlight the panel mirrors into: the strip must narrow to the
-        sub-rows the user selected even if the highlight never landed.
+        The curves are passed outright rather than left to the Channel Box
+        highlight the panel mirrors into: the strip must narrow to the sub-rows
+        the user selected even if the highlight never landed.
 
         Returns:
             How many keys were removed.
         """
         from mayatk.anim_utils._anim_utils import AnimUtils
 
-        attrs = list(dict.fromkeys(attr for _o, attr, _t, _s in targets))
-        return (
-            AnimUtils.remove_intermediate_keys(
-                _target_objects(targets),
-                time_range=span,
-                attributes=attrs,
-                on_delete=on_delete,
-            )
-            or 0
+        return AnimUtils.remove_intermediate_keys(
+            cls.target_curves(targets), time_range=span, on_delete=on_delete
         )
 
     @classmethod
@@ -1464,6 +1660,8 @@ class SequencerHost:
         """
         from mayatk.anim_utils._anim_utils import AnimUtils
 
+        if not cls.target_curves(targets):
+            return 0  # none selected (:meth:`select_keys`), and it would take all
         AnimUtils.invert_keys(
             _target_objects(targets), on_replace=on_replace, on_move=on_move
         )
@@ -1511,17 +1709,18 @@ class SequencerHost:
         rows = []
         for obj, attr, times, _sid in targets:
             curves = [str(c) for c in cls.curves_for_attr(obj, attr)]
-            if not curves:
-                continue
-            crv = curves[0]
+            layered = curves if len(curves) > 1 else ()
+            layers = {crv: AnimUtils._layer_of_curve(crv) for crv in layered}
             keys = []
-            for t in times:
+            for t, crv in itertools.product(times, curves):
                 tt = (t, t)
                 value = cmds.keyframe(crv, q=True, time=tt, valueChange=True)
                 info = AnimUtils.get_tangent_info(crv, t)
                 if not value or not info:
                     continue
                 kd = {"time": float(t), "value": float(value[0]), **info}
+                if crv in layers:
+                    kd["layer"] = layers[crv]
                 claim = ledger.claimed_step(crv, t)
                 # A key written over the held one since (a Graph Editor paste,
                 # the held value with another in slope included) is the
@@ -1551,8 +1750,51 @@ class SequencerHost:
             "start": min(kd["time"] for _o, _a, keys in rows for kd in keys),
         }
 
+    @classmethod
+    def _keys_by_curve(cls, obj: str, attr: str, keys: list) -> list:
+        """``[(curve, its share of the copied *keys*), ...]``: *attr*'s own
+        (:class:`_LayerChannel`), or of a channel copied off several layers
+        each one's.  ``None`` for the curve: Maya's to choose or make."""
+        from mayatk.anim_utils._anim_utils import AnimUtils
+
+        def of(layer):
+            mine = (kd for kd in keys if kd.get("layer", layer) == layer)
+            return [{k: v for k, v in kd.items() if k != "layer"} for kd in mine]
+
+        one = isinstance(attr, _LayerChannel)
+        curves = cls.curves_for_attr(obj, attr) if one or "layer" in keys[0] else ()
+        if curves or one:
+            return [(crv, of(AnimUtils._layer_of_curve(crv))) for crv in curves]
+        return [(None, of(keys[0].get("layer")))]
+
     @staticmethod
-    def paste_keys(clipboard: dict, pairs: list, now: float, on_replace=None) -> list:
+    def _paste_onto_curve(curve: str, keys: list, offset: float, on_replace) -> bool:
+        """Key *keys* on one layer's *curve*, as its own values: keyed through the
+        channel, Maya takes a value for the pose of all layers and picks the
+        layer itself."""
+        from mayatk.anim_utils._anim_utils import AnimUtils
+        from mayatk.anim_utils.shots.shot_sequencer._shot_sequencer import (
+            ShotSequencer,
+        )
+
+        if not keys or not ShotSequencer._open_curves([curve]):
+            return False
+        landing = [(kd["time"] + offset, kd["value"]) for kd in keys]
+        _crv, replaced = AnimUtils._keyed_over(curve, landing)
+        for (t, value), kd in zip(landing, keys):
+            cmds.setKeyframe(curve, time=t, value=value)
+            info = {k: v for k, v in kd.items() if k not in ("time", "value")}
+            if info.get("inTangentType") == "step":
+                info["inTangentType"] = "stepnext"
+            AnimUtils.set_tangent_info(curve, t, info)
+        if replaced and on_replace is not None:
+            on_replace(curve, replaced)
+        return True
+
+    @classmethod
+    def paste_keys(
+        cls, clipboard: dict, pairs: list, now: float, on_replace=None
+    ) -> list:
         """Paste :meth:`copy_keys` rows at the playhead.
 
         Parameters:
@@ -1575,28 +1817,29 @@ class SequencerHost:
         start = clipboard["start"]
         landed = []
         for obj, attr, keys in pairs:
-            if AnimUtils.paste_keys(
-                [obj],
-                {obj: {attr: keys}},
-                target_time=now + (keys[0]["time"] - start),
-                match_source=False,
-                refresh_channel_box=False,
-                on_replace=on_replace,
-            ):
-                landed.append((obj, attr, [now + kd["time"] - start for kd in keys]))
+            frames = set()
+            for curve, mine in cls._keys_by_curve(obj, attr, keys):
+                if (
+                    cls._paste_onto_curve(curve, mine, now - start, on_replace)
+                    if curve
+                    else AnimUtils.paste_keys(
+                        [obj],
+                        {obj: {attr: mine}},
+                        target_time=now + (mine[0]["time"] - start),
+                        match_source=False,
+                        refresh_channel_box=False,
+                        on_replace=on_replace,
+                    )
+                ):
+                    frames.update(now + kd["time"] - start for kd in mine)
+            if frames:
+                landed.append((obj, attr, sorted(frames)))
         return landed
 
-    # ---- selection mirrors, names and the graph view's handle writer -------------
+    # ---- selection mirrors, names and the handle writer --------------------------
 
     #: Maya has an Attribute Spread Sheet: the track menu offers it.
     ATTRIBUTE_SPREADSHEET = True
-
-    @staticmethod
-    def graph_sync_cls() -> type:
-        """The library's ``GraphSync`` (the graph view's host half)."""
-        from mayatk.anim_utils.shots.shot_sequencer.graph_sync import GraphSync
-
-        return GraphSync
 
     @staticmethod
     def object_exists(name: str) -> bool:
@@ -1714,22 +1957,34 @@ class SequencerHost:
 
         Parameters:
             rows: ``[(object, attribute, [times]), ...]``; a row without an
-                attribute contributes the clear and nothing more.
+                attribute contributes the clear and nothing more, a curve that
+                takes no edit (``ShotSequencer._open_curves``) no key: the
+                edits below read this selection.
         """
         if cmds is None:
             return 0
         from mayatk.anim_utils._anim_utils import AnimUtils
+        from mayatk.anim_utils.shots.shot_sequencer._shot_sequencer import (
+            ShotSequencer,
+        )
 
         n = 0
         with CoreUtils.undo_disabled():
             # Not the bare selectKey -clear: with nothing selected it raised,
             # and the panel's key selection never reached Maya at all.
             AnimUtils.clear_key_selection()
-            for obj_name, attr_name, times in rows:
-                tt = tuple((t, t) for t in times)
-                if not tt or not attr_name:
-                    continue
-                for crv in cls.curves_for_attr(obj_name, attr_name):
+            picked = [
+                (tuple((t, t) for t in times), cls.curves_for_attr(obj_name, attr_name))
+                for obj_name, attr_name, times in rows
+                if attr_name and len(times)
+            ]
+            takes = set(
+                ShotSequencer._open_curves(
+                    dict.fromkeys(str(c) for _tt, curves in picked for c in curves)
+                )
+            )
+            for tt, curves in picked:
+                for crv in (c for c in curves if str(c) in takes):
                     # One call per curve carrying every time: the per-time loop
                     # was O(curves x times) commands on every selection change.
                     cmds.selectKey(str(crv), add=True, time=tt)
@@ -1752,10 +2007,10 @@ class SequencerHost:
     def set_dragged_handles(cls, curve, items) -> int:
         """Write dragged tangent handles on *curve*; return how many.
 
-        The graph view's handle writer (``GraphSync.on_tangents_edited``),
-        one curve at a time; the track view's handle drag batches through
-        :meth:`handle_drag_edit` and places each handle by the same rule.  Each handle is a VECTOR
-        from its key in curve units (frames along, value up); a weighted
+        The graph view's handle writer, one curve at a time; the track view's
+        handle drag batches through :meth:`handle_drag_edit` and places each
+        handle by the same rule.  Each handle is a VECTOR from its key in curve
+        units (frames along, value up); a weighted
         curve takes the vector's length as the tangent weight, a non-weighted
         one only its angle.
 
@@ -1771,13 +2026,10 @@ class SequencerHost:
         n = 0
         for t, side, dt, dv, broken in items:
             angle, weight = cls.tangent_from_handle(side, dt, dv)
-            flags = {f"{side}Angle": angle}
+            flags = {"lock": False} if broken else {}
+            flags[f"{side}Angle"] = angle
             if weighted:
                 flags[f"{side}Weight"] = weight
-            tt = (t - 1e-3, t + 1e-3)
-            if broken:
-                # Unlocked BEFORE the angle, or the other side swings too.
-                cmds.keyTangent(curve, edit=True, time=tt, lock=False)
-            cmds.keyTangent(curve, edit=True, time=tt, **flags)
+            cls._write_tangents(curve, [t], flags)
             n += 1
         return n

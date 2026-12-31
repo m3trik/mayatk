@@ -1,9 +1,10 @@
 # !/usr/bin/python
 # coding=utf-8
+import contextlib
 import logging
+import os
 import traceback
-from pathlib import Path
-from typing import Dict, List, Optional, Any, Union, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 try:
     import maya.cmds as cmds
@@ -20,10 +21,15 @@ import pythontk as ptk
 
 
 # From mayatk package
+from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.env_utils.namespace_sandbox import NamespaceSandbox
+from mayatk.env_utils._reference_file import ReferenceFile, ReferenceNode
+from mayatk.env_utils.scene_import import SceneImport
+from mayatk.env_utils.hierarchy_sync._replaced_objects import ReplacedObjects
 from mayatk.cam_utils._cam_utils import CamUtils
 from mayatk.display_utils.color_id import ColorUtils
 from mayatk.node_utils._node_utils import NodeUtils
+from mayatk.node_utils.data_nodes import DataNodes
 
 
 # ---------------------------------------------------------------------------
@@ -101,10 +107,9 @@ class HierarchyMapBuilder:
                         stack.append((child_path, current_key))
 
         if root == "SCENE_WIDE_MODE":
-            assemblies = cmds.ls(assemblies=True, long=True) or []
-            for asm in assemblies:
-                if cmds.nodeType(asm) == "transform":
-                    _traverse(asm)
+            assemblies = cmds.ls(assemblies=True, long=True)
+            for asm in cmds.ls(assemblies, type="transform", long=True):
+                _traverse(asm)
         else:
             _traverse(_HierarchySyncInternal._full_path(root))
 
@@ -125,43 +130,19 @@ class HierarchyMapBuilder:
     def build_path_map_from_nodes(
         nodes: List[Any], strip_namespaces: bool = False
     ) -> Dict[str, Any]:
-        """Build a path map from an arbitrary list of transform node names.
+        """Build a path map from an arbitrary list of transforms: names, or a
+        reference file's :class:`ReferenceNode`.
 
         Root nodes are inferred as those whose parent is not in the set.
-        Uses cmds for traversal; values are node name strings.
+        Values are the nodes' full paths.
         """
-        path_map: Dict[str, Any] = {}
-        # Map long paths → node strings for fast lookup
-        node_paths = {
-            _HierarchySyncInternal._full_path(n): _HierarchySyncInternal._full_path(n)
-            for n in nodes
-        }
-        long_path_set = set(node_paths)
-
-        def _is_root(long_path: str) -> bool:
-            parent = cmds.listRelatives(long_path, parent=True, fullPath=True)
-            return (not parent) or (parent[0] not in long_path_set)
-
-        def _traverse(start_path: str, start_key: str = ""):
-            stack = [(start_path, start_key)]
-            while stack:
-                long_path, path = stack.pop()
-                short_name = long_path.rsplit("|", 1)[-1]
-                comp = HierarchySync.format_component(short_name, strip_namespaces)
-                current_path = f"{path}|{comp}" if path else comp
-                path_map[current_path] = node_paths[long_path]
-                children = cmds.listRelatives(
-                    long_path, children=True, fullPath=True, type="transform"
-                )
-                if children:
-                    for child_path in children:
-                        if child_path in long_path_set:
-                            stack.append((child_path, current_path))
-
-        for lp in long_path_set:
-            if _is_root(lp):
-                _traverse(lp)
-        return path_map
+        keys: Dict[str, str] = {}
+        paths = map(_HierarchySyncInternal._full_path, nodes)
+        for path in sorted(paths, key=lambda path: path.count("|")):
+            above, _, name = path.rpartition("|")
+            comp = HierarchySync.format_component(name, strip_namespaces)
+            keys[path] = f"{keys[above]}|{comp}" if above in keys else comp
+        return {key: path for path, key in keys.items()}
 
 
 class MayaObjectMatcher(ptk.LoggingMixin):
@@ -171,6 +152,8 @@ class MayaObjectMatcher(ptk.LoggingMixin):
         super().__init__()
         self.import_manager = import_manager
         self.fuzzy_matching = fuzzy_matching
+        #: The targets the last :meth:`find_matches` found nothing for.
+        self.unmatched: List[str] = []
 
     def find_matches(
         self,
@@ -178,40 +161,72 @@ class MayaObjectMatcher(ptk.LoggingMixin):
         imported_transforms: List,
         dry_run: bool = False,
     ) -> Tuple[List, Dict]:
-        """Find matching objects using exact and fuzzy matching.
+        """Find the nodes *target_objects* name.
 
-        Returns a tuple of (found_objects, fuzzy_match_map).
+        Parameters:
+            target_objects: What to find. A path (it has a ``|``; the leading
+                one may be left out) is a full one: the node there, else the one
+                there with namespaces ignored, or no match. A bare name is every
+                node that has it, namespaces ignored, else, with
+                :attr:`fuzzy_matching`, the one named most like it.
+            imported_transforms: The nodes to find them in: a reference file's
+                (:class:`ReferenceNode`), or the scene's.
+            dry_run: Say so in the log.
+
+        Returns:
+            ``(found_objects, fuzzy_match_map)``: each node once, and the name
+            asked for by the node a fuzzy match gave. What had no match is in
+            :attr:`unmatched`.
         """
+        self.unmatched = []
         found_objects: List[Any] = []
         fuzzy_match_map: Dict[Any, str] = {}
+        log_prefix = "[DRY-RUN] " if dry_run else ""
 
-        # Pre-build name → node index for O(1) exact lookups.
+        # Pre-built indices for O(1) exact lookups.
         name_to_nodes: Dict[str, List[Any]] = {}
+        place_to_nodes: Dict[str, List[Any]] = {}
+        path_to_nodes: Dict[str, List[Any]] = {}
+        by_place = any("|" in target for target in target_objects)
         for node in imported_transforms:
             clean = HierarchySync.get_clean_node_name(node)
             name_to_nodes.setdefault(clean, []).append(node)
+            if by_place:
+                path = _HierarchySyncInternal._full_path(node)
+                place = HierarchySync.clean_hierarchy_path(path)
+                place_to_nodes.setdefault(place, []).append(node)
+                path_to_nodes.setdefault(path, []).append(node)
 
-        for target_name in target_objects:
-            exact_matches = name_to_nodes.get(target_name, [])
+        for target in target_objects:
+            if "|" in target:
+                path = "|" + target.lstrip("|")
+                place = HierarchySync.clean_hierarchy_path(path)
+                exact_matches = path_to_nodes.get(path) or place_to_nodes.get(place)
+                if not exact_matches:
+                    self.unmatched.append(target)
+                    continue
+            else:
+                target_name = HierarchySync.get_clean_node_name_from_string(target)
+                exact_matches = name_to_nodes.get(target_name, [])
             if exact_matches:
                 found_objects.extend(exact_matches)
-                log_prefix = "[DRY-RUN] " if dry_run else ""
-                self.logger.notice(f"{log_prefix}Exact match found: {target_name}")
+                self.logger.notice(f"{log_prefix}Exact match found: {target}")
                 continue
 
             # Log debug info about why exact match failed
             self._log_debug_info(target_name, name_to_nodes, dry_run)
 
-            if self.fuzzy_matching:
-                match_result = self._find_fuzzy_match(
-                    target_name, name_to_nodes, dry_run
-                )
-                if match_result:
-                    matching_node, fuzzy_target_name = match_result
-                    found_objects.append(matching_node)
-                    fuzzy_match_map[matching_node] = fuzzy_target_name
+            match_result = self.fuzzy_matching and self._find_fuzzy_match(
+                target_name, name_to_nodes, dry_run
+            )
+            if not match_result:
+                self.unmatched.append(target)
+                continue
+            matching_node, fuzzy_target_name = match_result
+            found_objects.append(matching_node)
+            fuzzy_match_map[matching_node] = fuzzy_target_name
 
-        return found_objects, fuzzy_match_map
+        return list(dict.fromkeys(found_objects)), fuzzy_match_map
 
     def _find_fuzzy_match(
         self,
@@ -270,9 +285,21 @@ class _HierarchySyncInternal(object):
         """Longest DAG path for *node* (falls back to ``str(node)`` if gone)."""
         if node is None:
             return ""
+        if isinstance(node, ReferenceNode):
+            return node
         s = str(node)
         long_paths = cmds.ls(s, long=True) or [s]
         return long_paths[0]
+
+    @staticmethod
+    def _shape_types(node) -> List[str]:
+        """The node types of the shapes on *node*, of the scene or of a reference
+        file, each once, sorted."""
+        if isinstance(node, ReferenceNode):
+            return sorted(node.shapes)
+        path = _HierarchySyncInternal._full_path(node)
+        shapes = cmds.listRelatives(path, shapes=True, fullPath=True) or []
+        return sorted({cmds.nodeType(shape) for shape in shapes})
 
     @staticmethod
     def _node_name(node) -> str:
@@ -326,9 +353,13 @@ class _HierarchySyncInternal(object):
                     if logger:
                         logger.debug(f"Maya auto-rename failed for {current_name}: {e}")
             else:
-                if not cmds.objExists(clean_name) or _HierarchySyncInternal._full_path(
-                    clean_name
-                ) == _HierarchySyncInternal._full_path(node):
+                # A DAG node's name need only differ from its siblings'.
+                path = _HierarchySyncInternal._full_path(node)
+                place = path[: path.rfind("|") + 1] + clean_name
+                if (
+                    not cmds.objExists(place)
+                    or _HierarchySyncInternal._full_path(place) == path
+                ):
                     _HierarchySyncInternal._rename(node, clean_name)
                 else:
                     counter = 1
@@ -390,7 +421,11 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
         inc_types: Optional[List[str]] = None,
         exc_types: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Analyze differences between current and reference hierarchies."""
+        """Analyze differences between current and reference hierarchies.
+
+        *reference_objects* are a reference file's (:class:`ReferenceNode`), or
+        objects in the scene: then nothing in their namespaces is the current
+        hierarchy's."""
         try:
             ref_namespaces: List[str] = []
             if reference_objects:
@@ -400,6 +435,7 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
                         str(n).split("|")[-1].split(":")[0]
                         for n in reference_objects
                         if ":" in str(n).split("|")[-1]
+                        and not isinstance(n, ReferenceNode)
                     }
                 )
                 if ref_namespaces:
@@ -418,7 +454,7 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
                 f"Built current scene path map: {len(self.current_scene_path_map)} paths"
             )
 
-            # Build reference map strictly from imported reference objects (keeps namespaces)
+            # Build reference map strictly from the reference's objects (keeps namespaces)
             if reference_objects:
                 self.reference_scene_path_map = (
                     HierarchyMapBuilder.build_path_map_from_nodes(
@@ -518,27 +554,11 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
                             for raw_path, node in path_map.items():
                                 cleaned = HierarchySync.clean_hierarchy_path(raw_path)
                                 try:
-                                    shapes = (
-                                        cmds.listRelatives(
-                                            _HierarchySyncInternal._full_path(node),
-                                            shapes=True,
-                                            fullPath=True,
-                                        )
-                                        or []
-                                    )
-                                    if shapes:
-                                        stypes = sorted(
-                                            {cmds.nodeType(s) for s in shapes}
-                                        )
-                                    else:
-                                        stypes = ["transform"]
+                                    stypes = self._shape_types(node) or ["transform"]
                                 except Exception:
                                     stypes = ["unknown"]
-                                if cleaned in result:
-                                    # merge (handles namespace-collapsed duplicates)
-                                    result[cleaned].update(stypes)
-                                else:
-                                    result[cleaned] = set(stypes)
+                                # merge (handles namespace-collapsed duplicates)
+                                result.setdefault(cleaned, set()).update(stypes)
                             return {k: sorted(v) for k, v in result.items()}
 
                         current_type_map = build_type_map(self.current_scene_path_map)
@@ -621,47 +641,23 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
                 else:
                     self.clean_to_raw_reference[cleaned] = raw_path
 
-            # ── Detect reparented items ──
-            remaining_missing = list(self.missing_objects)
-            remaining_extra = list(self.extra_objects)
-
-            reparented, remaining_missing, remaining_extra = self._detect_reparented(
-                remaining_missing, remaining_extra
+            # ── Pair off what moved or was renamed ──
+            # What is left is truly missing or truly extra.
+            self.differences = ptk.HierarchyAnalyzer.pair_differences(
+                self.missing_objects,
+                self.extra_objects,
+                fuzzy=self.fuzzy_matching,
+                compatible=self._reparent_pair_compatible,
             )
-
-            # ── Detect renamed (fuzzy) items ──
-            fuzzy_matches, remaining_missing, remaining_extra = (
-                self._detect_fuzzy_renames(remaining_missing, remaining_extra)
-            )
-
-            # ── Detect FBX name-flattening (suffix matching) ──
-            suffix_matches, remaining_missing, remaining_extra = (
-                self._detect_suffix_flattening(remaining_missing, remaining_extra)
-            )
-            fuzzy_matches.extend(suffix_matches)
-
-            # Update missing/extra to only contain truly-missing/truly-extra items
-            self.missing_objects = remaining_missing
-            self.extra_objects = remaining_extra
-
-            # Build detailed differences
-            self.differences = {
-                "missing": self.missing_objects,
-                "extra": self.extra_objects,
-                "reparented": reparented,
-                "fuzzy_matches": fuzzy_matches,
-                "total_missing": len(self.missing_objects),
-                "total_extra": len(self.extra_objects),
-                "total_reparented": len(reparented),
-                "total_fuzzy": len(fuzzy_matches),
-            }
+            self.missing_objects = self.differences["missing"]
+            self.extra_objects = self.differences["extra"]
 
             self.log_table(
                 data=[
                     ["Truly missing", str(len(self.missing_objects))],
                     ["Truly extra", str(len(self.extra_objects))],
-                    ["Reparented", str(len(reparented))],
-                    ["Fuzzy renamed", str(len(fuzzy_matches))],
+                    ["Reparented", str(self.differences["total_reparented"])],
+                    ["Fuzzy renamed", str(self.differences["total_fuzzy"])],
                 ],
                 headers=["Category", "Count"],
                 title="DIFF CATEGORIES",
@@ -682,54 +678,11 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
             self._ambiguous_clean_reference = set()
             return {}
 
-    # ------------------------------------------------------------------ #
-    # Detection passes (called by analyze_hierarchies)
-    # ------------------------------------------------------------------ #
-
-    def _detect_reparented(
-        self, remaining_missing: List[str], remaining_extra: List[str]
-    ) -> Tuple[List[Dict], List[str], List[str]]:
-        """Detect items that exist in both pools under different parents.
-
-        The pass is ``ptk.HierarchyAnalyzer.detect_reparented``, shared with
-        blendertk; Maya vetoes a pairing whose nodes carry different shape
-        types (:meth:`_reparent_pair_compatible`) -- leaf-name identity alone
-        can pair a genuinely-missing mesh with a new empty group that happens
-        to share the name.
-
-        Returns ``(reparented, remaining_missing, remaining_extra)`` with
-        matched items removed from the remaining pools.
-        """
-
-        def compatible(reference_path: str, current_path: str) -> bool:
-            if self._reparent_pair_compatible(reference_path, current_path):
-                return True
-            self.logger.debug(
-                f"Reparent pairing rejected for "
-                f"'{reference_path.rsplit('|', 1)[-1]}' (shape types differ)"
-            )
-            return False
-
-        reparented: List[Dict] = []
-        try:
-            reparented, remaining_missing, remaining_extra = (
-                ptk.HierarchyAnalyzer.detect_reparented(
-                    remaining_missing, remaining_extra, compatible=compatible
-                )
-            )
-            if reparented:
-                self.logger.debug(
-                    f"Detected {len(reparented)} reparented items "
-                    f"(e.g. {reparented[0]['leaf']}: "
-                    f"{reparented[0]['reference_path']} → {reparented[0]['current_path']})"
-                )
-        except Exception as e:
-            self.logger.debug(f"Reparented detection failed: {e}")
-
-        return reparented, remaining_missing, remaining_extra
-
     def _reparent_pair_compatible(self, reference_path: str, current_path: str) -> bool:
-        """Check that two leaf-name-matched nodes carry the same shape types.
+        """Whether two leaf-name-matched nodes carry the same shape types: Maya's
+        veto for a move (``ptk.HierarchyAnalyzer.pair_differences``). Leaf-name
+        identity alone can pair a genuinely-missing mesh with a new empty group
+        that happens to share the name.
 
         Returns True when the pairing looks legitimate (same sorted set of
         shape node types, or either side cannot be resolved — benefit of
@@ -740,80 +693,15 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
             cur_node = self._resolve_node(current_path, source="current")
             if not ref_node or not cur_node:
                 return True
-
-            def _shape_types(node) -> List[str]:
-                shapes = (
-                    cmds.listRelatives(
-                        _HierarchySyncInternal._full_path(node),
-                        shapes=True,
-                        fullPath=True,
-                    )
-                    or []
-                )
-                return sorted({cmds.nodeType(s) for s in shapes})
-
-            return _shape_types(ref_node) == _shape_types(cur_node)
+            if self._shape_types(ref_node) == self._shape_types(cur_node):
+                return True
+            self.logger.debug(
+                f"Reparent pairing rejected for "
+                f"'{reference_path.rsplit('|', 1)[-1]}' (shape types differ)"
+            )
+            return False
         except Exception:
             return True
-
-    def _detect_fuzzy_renames(
-        self, remaining_missing: List[str], remaining_extra: List[str]
-    ) -> Tuple[List[Dict], List[str], List[str]]:
-        """Detect items that were renamed (fuzzy leaf-name matching).
-
-        The pass is ``ptk.HierarchyAnalyzer.detect_fuzzy_renames``, shared
-        with the other DCC; off while :attr:`fuzzy_matching` is.
-
-        Returns ``(fuzzy_matches, remaining_missing, remaining_extra)``.
-        """
-        fuzzy_matches: List[Dict] = []
-        try:
-            if not self.fuzzy_matching:
-                return fuzzy_matches, remaining_missing, remaining_extra
-            fuzzy_matches, remaining_missing, remaining_extra = (
-                ptk.HierarchyAnalyzer.detect_fuzzy_renames(
-                    remaining_missing, remaining_extra
-                )
-            )
-            if fuzzy_matches:
-                self.logger.debug(
-                    f"Detected {len(fuzzy_matches)} fuzzy renamed matches "
-                    f"(e.g. {fuzzy_matches[0]['target_name']} ↔ "
-                    f"{fuzzy_matches[0]['current_name']} "
-                    f"score={fuzzy_matches[0]['score']:.2f})"
-                )
-        except Exception as e:
-            self.logger.debug(f"Fuzzy renamed detection failed: {e}")
-
-        return fuzzy_matches, remaining_missing, remaining_extra
-
-    def _detect_suffix_flattening(
-        self, remaining_missing: List[str], remaining_extra: List[str]
-    ) -> Tuple[List[Dict], List[str], List[str]]:
-        """Detect FBX name-flattening where parent names are prepended to children.
-
-        e.g. ``BOOSTER_OFF_6_SWITCH`` → ``OVERHEAD_CONSOLE_BOOSTERS_BOOSTER_OFF_6_SWITCH``;
-        the pass is ``ptk.HierarchyAnalyzer.detect_suffix_flattening``, shared
-        with the other DCC.
-
-        Returns ``(suffix_matches, remaining_missing, remaining_extra)``.
-        """
-        suffix_matches: List[Dict] = []
-        try:
-            suffix_matches, remaining_missing, remaining_extra = (
-                ptk.HierarchyAnalyzer.detect_suffix_flattening(
-                    remaining_missing, remaining_extra
-                )
-            )
-            if suffix_matches:
-                self.logger.debug(
-                    f"Detected {len(suffix_matches)} FBX name-flattening matches "
-                    "(suffix matching)"
-                )
-        except Exception as e:
-            self.logger.debug(f"Suffix matching failed: {e}")
-
-        return suffix_matches, remaining_missing, remaining_extra
 
     # ------------------------------------------------------------------ #
     # Hierarchy repair methods (operate on results from analyze_hierarchies)
@@ -849,9 +737,9 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
 
         if raw and raw in path_map:
             node = path_map[raw]
-            # path_map values are name strings; validate they still resolve.
+            # The scene's are name strings; validate they still resolve.
             try:
-                if cmds.objExists(str(node)):
+                if isinstance(node, ReferenceNode) or cmds.objExists(str(node)):
                     return node
             except Exception:
                 pass
@@ -1069,6 +957,9 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
         "Locked to prevent accidental deletion by scene-cleanup operations."
     )
 
+    #: What marks a stub, the first alone enough to tell one.
+    _STUB_MARKS = {STUB_ATTR: True, "notes": STUB_NOTE}
+
     @staticmethod
     def _finalize_stub_node(node) -> None:
         """Tag, color, and lock a newly created stub transform.
@@ -1174,6 +1065,9 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
         When *check_descendants* is True the check also sweeps all
         descendants (transforms AND shapes) — useful before deleting a
         parent (the subtree would be destroyed too).
+
+        A node that Maya cannot answer for counts as animated: every caller
+        keeps what is, and a "no" would let a merge drop its keys unsaid.
         """
         try:
             name = _HierarchySyncInternal._full_path(node)
@@ -1194,7 +1088,7 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
                     if HierarchySync._node_has_animation_connections(desc):
                         return True
         except Exception:
-            pass
+            return True
         return False
 
     @staticmethod
@@ -1203,18 +1097,19 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
 
         Used by ``quarantine_extras``: an extra parented under an animated
         object is likely intentionally attached — moving it would detach it
-        from that motion.
+        from that motion. An ancestor that Maya cannot answer for counts too.
         """
         try:
-            parent = cmds.listRelatives(
-                _HierarchySyncInternal._full_path(node), parent=True, fullPath=True
-            )
+            name = _HierarchySyncInternal._full_path(node)
+            if not cmds.objExists(name):
+                return False
+            parent = cmds.listRelatives(name, parent=True, fullPath=True)
             while parent:
                 if HierarchySync._has_animation_data(parent[0]):
                     return True
                 parent = cmds.listRelatives(parent[0], parent=True, fullPath=True)
         except Exception:
-            pass
+            return True
         return False
 
     @staticmethod
@@ -1226,30 +1121,27 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
         without silently breaking another node's animation.
         """
         result: set = set()
-        try:
-            root_long = cmds.ls(name, long=True)[0]
-            subtree = set(
-                cmds.listRelatives(root_long, allDescendents=True, fullPath=True) or []
-            )
-            subtree.add(root_long)
-            subtree_leaves = {p.rsplit("|", 1)[-1] for p in subtree}
+        root_long = cmds.ls(name, long=True)[0]
+        subtree = set(
+            cmds.listRelatives(root_long, allDescendents=True, fullPath=True) or []
+        )
+        subtree.add(root_long)
+        subtree_leaves = {p.rsplit("|", 1)[-1] for p in subtree}
 
-            for node_path in subtree:
-                outgoing = cmds.listConnections(node_path, s=False, d=True) or []
-                anim_deps = (
-                    cmds.ls(
-                        list(dict.fromkeys(outgoing)),
-                        type=["constraint", "animCurve", "expression", "motionPath"],
-                    )
-                    or []
+        for node_path in subtree:
+            outgoing = cmds.listConnections(node_path, s=False, d=True) or []
+            anim_deps = (
+                cmds.ls(
+                    list(dict.fromkeys(outgoing)),
+                    type=["constraint", "animCurve", "expression", "motionPath"],
                 )
-                for dep in anim_deps:
-                    dep_long = (cmds.ls(dep, long=True) or [dep])[0]
-                    if dep_long in subtree or dep in subtree_leaves:
-                        continue  # e.g. the node's own child constraint
-                    result.add(dep)
-        except Exception:
-            return set()
+                or []
+            )
+            for dep in anim_deps:
+                dep_long = (cmds.ls(dep, long=True) or [dep])[0]
+                if dep_long in subtree or dep in subtree_leaves:
+                    continue  # e.g. the node's own child constraint
+                result.add(dep)
         return result
 
     @staticmethod
@@ -1395,6 +1287,7 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
             ``constraints``   – list of constraint node names
             ``expressions``   – list of expression node names
             ``motion_paths``  – list of motionPath node names
+            ``pair_blends``   – list of pairBlend node names: keys met a constraint
             ``is_referenced`` – True if the node comes from a Maya file reference
             ``has_anim_layers`` – True if anim-layer blend nodes are connected
         """
@@ -1405,72 +1298,64 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
             "constraints": [],
             "expressions": [],
             "motion_paths": [],
+            "pair_blends": [],
             "is_referenced": False,
             "has_anim_layers": False,
         }
-        try:
-            pairs = (
-                cmds.listConnections(
-                    name,
-                    type="animCurve",
-                    s=True,
-                    d=False,
-                    connections=True,
-                    plugs=True,
-                )
-                or []
+        pairs = (
+            cmds.listConnections(
+                name,
+                type="animCurve",
+                s=True,
+                d=False,
+                connections=True,
+                plugs=True,
             )
-            for i in range(0, len(pairs), 2):
-                dest_plug = pairs[i]
-                src_plug = pairs[i + 1]
-                curve = src_plug.split(".")[0]
-                input_conns = (
-                    cmds.listConnections(curve + ".input", s=True, d=False) or []
-                )
-                if input_conns and input_conns[0] != "time1":
-                    result["driven_keys"].append((src_plug, dest_plug))
-                else:
-                    result["curves"].append((src_plug, dest_plug))
+            or []
+        )
+        for i in range(0, len(pairs), 2):
+            dest_plug = pairs[i]
+            src_plug = pairs[i + 1]
+            curve = src_plug.split(".")[0]
+            input_conns = cmds.listConnections(curve + ".input", s=True, d=False) or []
+            if input_conns and input_conns[0] != "time1":
+                result["driven_keys"].append((src_plug, dest_plug))
+            else:
+                result["curves"].append((src_plug, dest_plug))
 
-            constraints = set(cmds.listRelatives(name, type="constraint") or [])
-            constraints.update(
-                cmds.listConnections(name, type="constraint", s=True, d=False) or []
-            )
-            result["constraints"] = sorted(constraints)
-            result["expressions"] = list(
-                set(cmds.listConnections(name, type="expression") or [])
-            )
-            result["motion_paths"] = list(
-                set(
-                    cmds.listConnections(name, type="motionPath", s=True, d=False) or []
-                )
-            )
-            try:
-                result["is_referenced"] = cmds.referenceQuery(
-                    name, isNodeReferenced=True
-                )
-            except Exception:
-                result["is_referenced"] = False
-            result["has_anim_layers"] = bool(
-                cmds.listConnections(name, type="animBlendNodeBase")
-            )
+        constraints = set(cmds.listRelatives(name, type="constraint") or [])
+        constraints.update(
+            cmds.listConnections(name, type="constraint", s=True, d=False) or []
+        )
+        result["constraints"] = sorted(constraints)
+        result["expressions"] = list(
+            set(cmds.listConnections(name, type="expression") or [])
+        )
+        result["motion_paths"] = list(
+            set(cmds.listConnections(name, type="motionPath", s=True, d=False) or [])
+        )
+        try:
+            result["is_referenced"] = cmds.referenceQuery(name, isNodeReferenced=True)
         except Exception:
-            pass
+            result["is_referenced"] = False
+        result["pair_blends"] = list(
+            set(cmds.listConnections(name, type="pairBlend", s=True, d=False) or [])
+        )
+        result["has_anim_layers"] = bool(
+            cmds.listConnections(name, type="animBlendNodeBase")
+        )
         return result
 
     @staticmethod
     def _transfer_anim_curves(old_node, new_node, logger=None) -> dict:
-        """Transfer time-based anim curves from *old_node* to *new_node*.
+        """Give *new_node* the time-based anim curves of *old_node*, which keeps them
+        too: whichever of the two is deleted, now or by a cancel, no key goes with it.
 
-        **All-or-nothing**: destination attributes are validated up front and
-        any mid-transfer failure is rolled back.  A partial transfer must
-        never happen — callers that decide to "preserve the existing node"
-        on skips would otherwise leave the moved curves on a replacement
-        that is about to be deleted, destroying them (audit 2026-07-17).
+        **All-or-nothing**: destination attributes are validated up front, and
+        *new_node* has none of them after a failure.
 
-        Uses a lossless disconnect/reconnect approach for normal nodes,
-        falling back to ``copyKey``/``pasteKey`` for referenced nodes
-        whose connections cannot be disconnected.
+        The curves themselves are shared, or for a referenced node copied
+        (``copyKey``/``pasteKey``).
 
         Returns a dict::
 
@@ -1550,15 +1435,17 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
             except Exception:
                 pass
 
-        completed: List[Tuple[str, str, str]] = []  # (src, old_dest, new_dest)
+        completed: List[Tuple[str, str]] = []  # (src, new_dest)
         try:
             for src_plug, dest_plug in classification["curves"]:
                 attr_name = dest_plug.split(".")[-1]
                 new_dest = f"{new_name}.{attr_name}"
 
-                # Unlock destination if needed
-                if cmds.getAttr(new_dest, lock=True):
-                    cmds.setAttr(new_dest, lock=False)
+                # Unlock destination if needed: a lock on "translate" is on "translateX".
+                above = cmds.attributeQuery(attr_name, node=new_name, listParent=True)
+                for name in (*(above or ()), attr_name):
+                    if cmds.getAttr(f"{new_name}.{name}", lock=True):
+                        cmds.setAttr(f"{new_name}.{name}", lock=False)
 
                 # Detach any existing curve on the replacement attr.  Only
                 # delete the curve node when nothing else uses it — a curve
@@ -1581,20 +1468,16 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
                         new_name, attribute=attr_name, option="replaceCompletely"
                     )
                 else:
-                    cmds.disconnectAttr(src_plug, dest_plug)
                     cmds.connectAttr(src_plug, new_dest, force=True)
-
-                completed.append((src_plug, dest_plug, new_dest))
+                    completed.append((src_plug, new_dest))
+                if cmds.getAttr(dest_plug, lock=True):
+                    cmds.setAttr(new_dest, lock=True)
                 result["transferred"] += 1
         except Exception as exc:
-            # Roll back — the old node must keep all of its animation.
-            if not use_copy:
-                for src_plug, old_dest, new_dest in reversed(completed):
-                    try:
-                        cmds.disconnectAttr(src_plug, new_dest)
-                        cmds.connectAttr(src_plug, old_dest, force=True)
-                    except Exception:
-                        pass
+            for src_plug, new_dest in completed:
+                with contextlib.suppress(RuntimeError):
+                    cmds.setAttr(new_dest, lock=False)
+                    cmds.disconnectAttr(src_plug, new_dest)
             result["transferred"] = 0
             result["skipped"] = [
                 {
@@ -1884,6 +1767,7 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
             or cls["driven_keys"]
             or cls["expressions"]
             or cls["motion_paths"]
+            or cls["pair_blends"]
             or cls["has_anim_layers"]
         )
 
@@ -1925,7 +1809,14 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
 
             node = self._resolve_node(current_path, source="current")
 
-            if skip_animated and node and self._reparent_would_shift_animation(node):
+            try:
+                shifts = skip_animated and node and self._reparent_would_shift_animation(node)
+            except Exception as e:
+                self.logger.warning(
+                    f"Left {current_path} where it is: what moves it is not known: {e}"
+                )
+                continue
+            if shifts:
                 skipped_animated.append(current_path)
                 continue
 
@@ -2069,18 +1960,10 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
         """Check if *node* represents a Maya default camera."""
         try:
             base_name = path.split("|")[-1].split(":")[-1]
-            if base_name not in MAYA_DEFAULT_CAMERAS:
-                return False
-            shapes = (
-                cmds.listRelatives(
-                    _HierarchySyncInternal._full_path(node), shapes=True, fullPath=True
-                )
-                or []
+            return (
+                base_name in MAYA_DEFAULT_CAMERAS
+                and "camera" in _HierarchySyncInternal._shape_types(node)
             )
-            for shape in shapes:
-                if cmds.nodeType(shape) == "camera":
-                    return True
-            return False
         except (RuntimeError, AttributeError):
             return False
 
@@ -2097,19 +1980,10 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
         a type is a member of its own inherited chain.
         """
         try:
-            shapes = (
-                cmds.listRelatives(
-                    _HierarchySyncInternal._full_path(node), shapes=True, fullPath=True
-                )
-                or []
-            )
+            shapes = _HierarchySyncInternal._shape_types(node)
             if not shapes:
                 return True  # Keep transform-only nodes
-            shape_types = set()
-            for s in shapes:
-                shape_types.update(
-                    cmds.nodeType(s, inherited=True) or [cmds.nodeType(s)]
-                )
+            shape_types = set().union(*map(ReferenceFile.kinds, shapes))
             has_filtered_type = any(t in shape_types for t in node_types)
             return not has_filtered_type if exclude else has_filtered_type
         except (RuntimeError, AttributeError):
@@ -2157,6 +2031,21 @@ class HierarchySync(ptk.LoggingMixin, _HierarchySyncInternal):
         return len(valid)
 
 
+class _Merge(NamedTuple):
+    """What a merge of one object does to the scene."""
+
+    #: The scene's object that it replaces, if any.
+    existing: Optional[str] = None
+    #: It and what is replaced under it, parents first.
+    replaced: Optional[ReplacedObjects] = None
+    #: What stays, each with the place of its new parent: the objects under those
+    #: that the source has not, and the shapes on them that it has none for.
+    kept: List[Tuple[str, str]] = []
+    shapes: List[Tuple[str, str]] = []
+    #: Why the merge must preserve it all, empty when it need not.
+    why: str = ""
+
+
 class ObjectSwapper(ptk.LoggingMixin):
     """Handles cross-scene object operations like push/pull."""
 
@@ -2173,164 +2062,198 @@ class ObjectSwapper(ptk.LoggingMixin):
         self.fuzzy_matching = fuzzy_matching
         self.pull_mode = pull_mode
         self.pull_children = pull_children
-        self.import_manager = import_manager or NamespaceSandbox(dry_run=dry_run)
+        self.import_manager = import_manager or NamespaceSandbox(dry_run=False)
 
         self.matcher = MayaObjectMatcher(self.import_manager, fuzzy_matching)
+        #: The full paths the source scene has, namespaces dropped.
+        self._source_places: frozenset = frozenset()
+        #: The namespace of the import that the object being placed is of.
+        self._space = ""
+        #: What the last pull placed (dry: would): by the source path of each one
+        #: pulled, the UUIDs of it and of what came with it, by theirs.
+        self.pulled: Dict[str, Dict[str, str]] = {}
+        #: Why each other one was left out, by its source path.
+        self.left: Dict[str, str] = {}
+        #: What was asked for with a parent that brings it, by that one's source path.
+        self._riders: Dict[str, List[str]] = {}
 
     def pull_objects_from_scene(
         self,
         target_objects: List[str],
-        source_file: Union[str, Path],
-        backup: bool = True,
+        source_file: Union[str, "os.PathLike[str]", ReferenceFile],
     ) -> bool:
-        """Pull objects from source scene into current scene."""
-        source_file = Path(source_file)
+        """Pull *target_objects* from the source scene into the current one: matched, by
+        path or by name (:meth:`MayaObjectMatcher.find_matches`), in the source's file, then
+        imported with what they are worked out from and nothing else of it. What of that
+        was not taken goes. A dry pull imports nothing, but a merge's: what it would replace
+        is weighed against that.
 
+        Parameters:
+            target_objects: What to pull.
+            source_file: The source's file, or one read already.
+
+        Returns:
+            Whether anything was pulled (:attr:`pulled`, :attr:`left`), or dry, would be.
+        """
+        self.pulled, self.left = {}, {}
         if not target_objects:
             self.logger.error("No target objects specified for pull")
             return False
-        if not source_file.exists():
-            self.logger.error(f"Source file not found: {source_file}")
-            return False
-
+        merge = self.pull_mode == "Merge Hierarchies"
         try:
-            # Import the source scene - use complete import for user pulls to ensure objects are available
-            import_result = self.import_manager.import_with_namespace(
-                str(source_file), force_complete_import=True
-            )
-
-            if not import_result or not import_result.get("transforms"):
-                self.logger.error("No transforms imported from source scene")
+            source = source_file if isinstance(source_file, ReferenceFile) else ReferenceFile(os.fspath(source_file))
+            found, _fuzzy = self.matcher.find_matches(target_objects, source.nodes, self.dry_run)
+            self.left = dict.fromkeys(self.matcher.unmatched, "not in the reference")
+            found = self._to_pull(found, source.nodes)
+            if self.dry_run and not merge:
+                self.pulled = {self._place_of(path): {} for path in found}
+                return bool(found)
+            if not found:
                 return False
-
-            imported_transforms = import_result["transforms"]
-
-            # Clean namespace from target object names to match against cleaned imported names
-            cleaned_target_objects = [
-                HierarchySync.get_clean_node_name_from_string(obj)
-                for obj in target_objects
-            ]
-
-            # Find matching objects
-            found_objects, fuzzy_match_map = self.matcher.find_matches(
-                cleaned_target_objects, imported_transforms, self.dry_run
-            )
-
-            if not found_objects:
-                self.logger.warning("No matching objects found in source scene")
-                return False
-
-            # Process found objects
-            if not self.dry_run:
-                self._process_found_objects(found_objects, fuzzy_match_map)
-            else:
-                self.logger.info(
-                    f"[DRY-RUN] Would process {len(found_objects)} objects"
+            if self.dry_run:
+                self.logger.notice(
+                    "To weigh a merge, what was asked for is imported and removed again. That "
+                    "clears the undo history"
                 )
-
-            return True
-
+            with CoreUtils.preserved_selection(), NamespaceSandbox._root_namespace():
+                self._bring(source, found)
         except Exception as e:
             self.logger.error(f"Failed to pull objects: {e}")
-            return False
+            self.left = dict.fromkeys(target_objects, str(e))
+        return bool(self.pulled)
 
-    def _process_found_objects(self, found_objects: List, fuzzy_match_map: Dict):
-        """Process and integrate found objects into current scene based on pull mode."""
-        merge = self.pull_mode == "Merge Hierarchies"
+    def _bring(self, source: ReferenceFile, found: List[str]) -> None:
+        """Import *found*, and put each in its place or, dry, say what a merge would do.
+        What is left of the import goes, after a cancel too."""
+        textures: List[str] = []
+        try:
+            landed = self.import_manager.import_with_namespace(source, found, self.pull_children)
+            if not landed:
+                self.left.update(dict.fromkeys(map(self._place_of, found), "it did not import"))
+                return
+            if not (landed["redoes"] or self.dry_run):
+                self.logger.warning(
+                    "The pull brings a MASH network. Once it is undone, Maya cannot redo "
+                    "it, nor what is done after it"
+                )
+            textures = cmds.ls(landed["all_nodes"], type="file", uuid=True)
+            found = [path.replace("|", f"|{landed['namespace']}:") for path in found]
+            if self.dry_run:
+                self._forecast(found)
+            else:
+                self._process_found_objects(found)
+        finally:
+            self.import_manager.cleanup_all_namespaces()
+        if source.converted and not self.dry_run and textures:
+            self._keep_pictures(source, cmds.ls(textures, type="file"))
 
-        self.logger.debug(
-            f"_process_found_objects: pull_children={self.pull_children}, merge={merge}"
+    def _keep_pictures(self, source: ReferenceFile, textures: List[str]) -> None:
+        """Have the project of the scene keep the pictures that *source* packs and
+        *textures*, the pulled ones, show."""
+        home = DataNodes.scene_workspace()
+        if not (home and textures):
+            return
+        try:
+            SceneImport.rehome_temp_media(textures, home.media_dir(source.path))
+        except OSError as e:
+            self.logger.warning(
+                f"The pictures that {source.name} packs are in a temp folder, and could not be copied: {e}"
+            )
+
+    def _to_pull(self, found_objects: List[str], source_nodes: List[str]) -> List[str]:
+        """The objects to pull one by one, parents first: of *found_objects*, only the
+        roots when their children go with them. *source_nodes* is all that the source
+        scene has."""
+        self._source_places = frozenset(map(self._place_of, source_nodes))
+        self._riders = {}
+        if self.pull_children:
+            roots = self._filter_to_root_objects(found_objects)
+            for place in set(map(self._place_of, found_objects)):
+                for root in map(self._place_of, roots):
+                    if place.startswith(f"{root}|"):
+                        self._riders.setdefault(root, []).append(place)
+            found_objects = roots
+        return sorted(found_objects, key=lambda path: path.count("|"))
+
+    def _leave(self, place: str, why: str) -> None:
+        """Note *why* the object at *place* in the source is left out, and with it
+        what was asked for that it was to bring."""
+        self.left.update(dict.fromkeys([place, *self._riders.get(place, ())], why))
+
+    @staticmethod
+    def _place_of(obj) -> str:
+        """The full path of *obj*, namespaces dropped."""
+        return HierarchySync.clean_hierarchy_path(
+            _HierarchySyncInternal._full_path(obj)
         )
 
-        # When pull_children is enabled, filter to only root objects to avoid
-        # processing hierarchies multiple times.
-        if self.pull_children:
-            objects_to_process = self._filter_to_root_objects(found_objects)
-            self.logger.debug(
-                f"Filtered {len(found_objects)} objects to {len(objects_to_process)} roots"
-            )
-        else:
-            objects_to_process = found_objects
+    @staticmethod
+    def _parts_of(obj, whole: bool) -> Dict[str, str]:
+        """The UUID of *obj* by its place, and with *whole* of all under it."""
+        paths = [_HierarchySyncInternal._full_path(obj)]
+        if whole:
+            paths = cmds.ls(paths, dag=True, type="transform", long=True)
+        places = map(HierarchySync.clean_hierarchy_path, paths)
+        return dict(zip(places, cmds.ls(paths, uuid=True)))
 
-        for i, obj in enumerate(objects_to_process):
+    def _forecast(self, found_objects: List[str]) -> None:
+        """Log what a merge of *found_objects*, imported, would do, and change nothing."""
+        for path in found_objects:
+            place = self._place_of(path)
+            parts = self._parts_of(path, self.pull_children)
+            plan = self._merge_plan(path, parts)
+            if plan.why:
+                self._leave(place, self._stays(plan))
+                continue
+            self.pulled[place] = parts
+            if plan.existing:
+                self.logger.info(f"[DRY-RUN] Would replace '{plan.existing}'")
+                self._log_kept(plan, "[DRY-RUN] Would keep")
+
+    def _process_found_objects(self, found_objects: List[str]) -> None:
+        """Put each of *found_objects*, imported, parents first, in its place in the
+        scene."""
+        merge = self.pull_mode == "Merge Hierarchies"
+        # By UUID: pulling a parent stales its children's paths.
+        pending = [(path, _HierarchySyncInternal._uuid_of(path)) for path in found_objects]
+        for path, uuid in pending:
+            obj = _HierarchySyncInternal._node_from_uuid(uuid)
+            place = HierarchySync.clean_hierarchy_path(path)
             try:
-                if not cmds.objExists(str(obj)):
-                    self.logger.warning(f"Object {obj} no longer exists, skipping")
+                if not obj:
+                    self._leave(place, "gone from the import")
                     continue
-
                 clean_name = HierarchySync.get_clean_node_name(obj)
-                self.logger.debug(
-                    f"Processing [{i}]: {clean_name} (merge={merge}, children={self.pull_children})"
-                )
-                self._integrate_object(obj, clean_name, merge=merge)
+                now, parts = self._place_of(obj), self._parts_of(obj, self.pull_children)
+                why = self._integrate_object(obj, clean_name, merge=merge)
+                if why:
+                    self._leave(place, why)
+                    continue
+                # By where they were: a pulled parent may have been given another name.
+                self.pulled[place] = {
+                    place + part[len(now) :]: one for part, one in parts.items()
+                }
                 self.logger.debug(f"Successfully processed: {clean_name}")
 
             except Exception as e:
-                self.logger.error(f"Failed to process object {obj}: {e}")
+                self._leave(place, str(e))
                 self.logger.debug(f"Full traceback: {traceback.format_exc()}")
 
-    def _filter_to_root_objects(self, objects: List) -> List:
-        """Filter objects to only include roots (objects that are not children of other selected objects)."""
-        root_objects = []
-        object_paths = set()
+    @staticmethod
+    def _filter_to_root_objects(objects: List) -> List:
+        """Those of *objects* that hang under none of the others."""
+        paths = [_HierarchySyncInternal._full_path(obj) for obj in objects]
+        given = set(paths)
 
-        # Build set of all object paths for quick lookup
-        for obj in objects:
-            try:
-                object_paths.add(cmds.ls(str(obj), l=True)[0])
-            except Exception:
-                continue
+        def hangs(path: str) -> bool:
+            above = path.rpartition("|")[0]
+            while above and above not in given:
+                above = above.rpartition("|")[0]
+            return bool(above)
 
-        # Check each object to see if it's a root (no parent in the selected set)
-        for obj in objects:
-            try:
-                is_root = True
+        return [obj for obj, path in zip(objects, paths) if not hangs(path)]
 
-                # Check if any parent of this object is also in the selected set
-                current = NodeUtils.get_parent(obj, type=None, full_path=True)
-                while current and is_root:
-                    parent_path = cmds.ls(str(current), l=True)[0]
-                    if parent_path in object_paths:
-                        is_root = (
-                            False  # This object is a child of another selected object
-                        )
-                        break
-                    current = NodeUtils.get_parent(current, type=None, full_path=True)
-
-                if is_root:
-                    root_objects.append(obj)
-
-            except Exception as e:
-                self.logger.debug(f"Error checking if {obj} is root object: {e}")
-                # If we can't determine, include it as a root to be safe
-                root_objects.append(obj)
-
-        return root_objects
-
-    def _collect_object_and_children(self, obj, result_list: List, processed_set: set):
-        """Recursively collect an object and all its transform children."""
-        try:
-            # Check if object still exists before processing
-            if not cmds.objExists(str(obj)):
-                self.logger.debug(f"Object {obj} no longer exists, skipping")
-                return
-
-            obj_name = cmds.ls(str(obj), l=True)[0]
-            if obj_name in processed_set:
-                return
-
-            processed_set.add(obj_name)
-            result_list.append(obj)
-
-            # Get all transform children
-            children = NodeUtils.get_children(obj, type="transform")
-            for child in children:
-                self._collect_object_and_children(child, result_list, processed_set)
-
-        except Exception as e:
-            self.logger.debug(f"Error collecting children for {obj}: {e}")
-
-    def _integrate_object(self, obj, clean_name: str, *, merge: bool):
+    def _integrate_object(self, obj, clean_name: str, *, merge: bool) -> str:
         """Integrate a single imported object into the current scene.
 
         This is the unified entry point that replaces the former matrix of
@@ -2339,49 +2262,248 @@ class ObjectSwapper(ptk.LoggingMixin):
         Args:
             obj: Transform node name from the imported namespace.
             clean_name: Namespace-stripped leaf name for the object.
-            merge: When True (Merge Hierarchies mode), existing objects with
-                the same name are replaced.  When False (Add to Scene mode),
-                Maya auto-renames to avoid conflicts.
+            merge: When True (Merge Hierarchies mode), the object it stands
+                for is replaced (:meth:`_merge_target`).  When False (Add to
+                Scene mode), Maya auto-renames to avoid conflicts.
+
+        Returns:
+            Why *obj* is not in its place, empty when it is: the merge preserved
+            the object it stands for, or putting it there failed.
         """
         allow_auto_rename = not merge
 
         if self.pull_children:
             # Whole-hierarchy pull: parent root to world, keeping children intact.
-            self._integrate_hierarchy(
+            return self._integrate_hierarchy(
                 obj, clean_name, merge=merge, allow_auto_rename=allow_auto_rename
             )
-        else:
-            # Single-object pull: rebuild parent chain, then place the object.
-            self._integrate_single(
-                obj, clean_name, merge=merge, allow_auto_rename=allow_auto_rename
-            )
+        # Single-object pull: rebuild parent chain, then place the object.
+        return self._integrate_single(
+            obj, clean_name, merge=merge, allow_auto_rename=allow_auto_rename
+        )
 
     # -- animation-safe merge helpers ------------------------------------
 
-    def _safe_merge_delete(self, existing, replacement) -> bool:
-        """Attempt to safely delete *existing*, transferring animation first.
+    def _merge_target(self, obj, clean_name: str) -> Optional[str]:
+        """The scene's object that *obj* replaces in a merge, or ``None``.
 
-        Returns True if *existing* was deleted (caller proceeds normally).
-        Returns False if *existing* was preserved — because it is referenced,
-        ambiguous, drives animation elsewhere, or has non-transferable
-        animation.  The caller should then clean up *replacement*.
+        The one at its path; else the one of its name elsewhere, taken for the
+        same object moved, unless the source scene has an object there too.
+        Several moved ones are given as the bare name, which
+        :meth:`_why_preserved` calls ambiguous.
         """
+        place = self._place_of(obj)
+        if cmds.objExists(place):
+            return place
+        moved = [
+            node
+            for node in cmds.ls(clean_name, long=True, type="transform") or []
+            if node not in self._source_places
+        ]
+        return moved[0] if len(moved) == 1 else clean_name if moved else None
+
+    def _merge_plan(self, obj, parts: Dict[str, str]) -> _Merge:
+        """What a merge of *obj* does to the scene, which it leaves unchanged.
+
+        Parameters:
+            obj: The object to merge, in its import.
+            parts: What is pulled with it (:meth:`_parts_of`).
+        """
+        name = HierarchySync.get_clean_node_name(obj)
+        existing = self._merge_target(obj, name)
+        if not existing:
+            return _Merge()
+        try:
+            why = self._why_preserved(existing)
+        except Exception as e:
+            why = f"what moves it, or follows it, is not known: {e}"
+        if why:
+            return _Merge(existing, why=why)
+        kept = []
+        pairs = {}
+        pending = [(existing, next(iter(parts)))]
+        while pending:
+            parent, place = pending.pop()
+            pairs[parent] = place
+            for child in (
+                cmds.listRelatives(
+                    parent, children=True, type="transform", fullPath=True
+                )
+                or []
+            ):
+                below = f"{place}|{child.rsplit('|', 1)[-1]}"
+                if below in parts:
+                    pending.append((child, below))
+                    continue
+                kept.append((child, place))
+                new_parent = _HierarchySyncInternal._node_from_uuid(parts[place])
+                if (
+                    cmds.listConnections(
+                        self._channels(child), source=True, destination=False
+                    )
+                    or len(cmds.ls(child, allPaths=True)) > 1  # moved, it moves in all
+                ) and not self._same_place(parent, new_parent):
+                    why = f"'{child}' is driven, or an instance, and could not stay where it is"
+        replaced = ReplacedObjects(
+            [
+                (old, _HierarchySyncInternal._node_from_uuid(parts[place]))
+                for old, place in sorted(
+                    pairs.items(), key=lambda pair: pair[0].count("|")
+                )
+            ],
+            HierarchySync._STUB_MARKS,
+        )
+        shapes = [(shape, pairs[old]) for shape, old in replaced.staying]
+        return _Merge(existing, replaced, kept, shapes, why or replaced.why_not())
+
+    @staticmethod
+    def _channels(node: str) -> List[str]:
+        """The plugs that place *node* under its parent."""
+        return [
+            f"{node}.{channel}{axis}"
+            for channel, axes in (
+                ("translate", "XYZ"),
+                ("rotate", "XYZ"),
+                ("scale", "XYZ"),
+                ("shear", ("XY", "XZ", "YZ")),
+            )
+            for axis in ("", *axes)
+        ]
+
+    @staticmethod
+    def _same_place(one: str, other: str) -> bool:
+        """Whether what hangs under *one* stands as it would under *other*; either may be
+        empty, for the scene's root."""
+        root = [float(not i % 5) for i in range(16)]
+        one, other = (
+            cmds.getAttr(f"{n}.worldMatrix[0]") if n else root for n in (one, other)
+        )
+        return all(abs(a - b) < 1e-9 for a, b in zip(one, other))
+
+    def _log_kept(self, plan: _Merge, said: str) -> None:
+        """Log what a merge keeps, by the object it stays under."""
+        under: Dict[str, List[str]] = {}
+        for child, place in plan.kept + plan.shapes:
+            under.setdefault(place, []).append(child.rsplit("|", 1)[-1])
+        for place, names in under.items():
+            self.logger.info(f"{said} under '{place}': {', '.join(names)}")
+
+    @staticmethod
+    def _stays(plan: _Merge) -> str:
+        """What to say of an object left out for the scene's own, preserved."""
+        return f"'{plan.existing}' stays as it is ({plan.why})"
+
+    def _put_in_place(self, obj, merge: bool, whole: bool) -> str:
+        """Put *obj* at its place in the scene, still in its import namespace;
+        in a merge, instead of the object it stands for (:meth:`_merge_target`),
+        whose keys it takes, and what else that one has and the source has not.
+
+        Returns:
+            Why that object is preserved, and *obj* not placed; empty when it is.
+        """
+        self._space = _HierarchySyncInternal._node_name(obj).partition(":")[0]
+        parts = self._parts_of(obj, whole)
+        plan = self._merge_plan(obj, parts) if merge else _Merge()
+        existing, why = plan.existing, plan.why
+        if existing and not why:
+            try:
+                plan.replaced.hand_over()
+                why = self._hand_over_keys(existing, obj)
+            except RuntimeError as e:  # the old one still has it all
+                why = str(e).strip()
+        if why:
+            # Another target may hang under it: then it goes with the import.
+            if whole or not cmds.listRelatives(str(obj), children=True, type="transform"):
+                try:
+                    cmds.delete(str(obj))
+                except RuntimeError:
+                    pass  # locked: the import's cleanup takes it
+            return self._stays(plan._replace(why=why))
+
+        self._build_parent_chain_and_reparent(obj)
+        if existing:
+            self.logger.debug(f"Replacing existing object: {existing}")
+            # First: with the import goes, on a cancel, all that hangs in it.
+            uuid = next(iter(parts.values()))
+            if whole:
+                self._ensure_subtree_out_of_namespace(uuid, allow_auto_rename=True)
+            else:
+                node = _HierarchySyncInternal._node_from_uuid(uuid)
+                self._force_rename_out_of_namespace(node, allow_auto_rename=True)
+            for child, place in plan.kept:
+                self._move_under(
+                    child, _HierarchySyncInternal._node_from_uuid(parts[place])
+                )
+            for shape, place in plan.shapes:
+                parent = _HierarchySyncInternal._node_from_uuid(parts[place])
+                cmds.parent(shape, parent, shape=True, relative=True)
+            self._log_kept(plan, "Kept")
+            self._delete_replaced(existing, [old for old, _new in plan.replaced.pairs])
+        return ""
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _unlocked(node: str):
+        """Have *node* unlocked for a while, in which its path may change."""
+        uuid = cmds.ls(node, uuid=True)
+        locked = (cmds.lockNode(node, query=True, lock=True) or [False])[0]
+        if locked:
+            cmds.lockNode(node, lock=False)
+        try:
+            yield
+        finally:
+            node = cmds.ls(uuid, long=True) if locked else ()
+            if node:
+                cmds.lockNode(node[0], lock=True)
+
+    @classmethod
+    def _move_under(cls, node: str, parent: Optional[str] = None) -> None:
+        """Put *node* under *parent*, or at the scene's root, where it stands in the
+        world, locked or not."""
+        above = (cmds.listRelatives(node, parent=True, fullPath=True) or [None])[0]
+        if above == (cmds.ls(parent, long=True)[0] if parent else None):
+            return
+        # Its channels do not change then: they may be driven.
+        relative = cls._same_place(above, parent) or not cmds.getAttr(
+            f"{node}.inheritsTransform"
+        )
+        with cls._unlocked(node):
+            locks = [
+                plug.rsplit(".", 1)[-1]
+                for plug in (() if relative else cls._channels(node))
+                if cmds.getAttr(plug, lock=True)
+            ]
+            for channel in locks:
+                cmds.setAttr(f"{node}.{channel}", lock=False)
+            to = [parent] if parent else []
+            root = {} if parent else {"world": True}
+            node = cmds.parent(node, *to, relative=relative, **root)[0]
+            for channel in locks:
+                cmds.setAttr(f"{node}.{channel}", lock=True)
+
+    @staticmethod
+    def _delete_replaced(existing, under: Sequence[str] = ()) -> None:
+        """Delete *existing*, a locked stub too, and those *under* it."""
+        for node in (existing, *under):
+            HierarchySync._unlock_if_stub(node)
+        cmds.delete(str(existing))
+
+    @staticmethod
+    def _why_preserved(existing) -> str:
+        """Why *existing* cannot be replaced, empty when it can: it is referenced,
+        ambiguous, drives animation elsewhere, or it or what is under it has
+        animation that a replacement cannot take."""
         name = str(existing)
 
         # Ambiguous short name — operating on it could hit the wrong node.
         matches = cmds.ls(name) or []
         if len(matches) > 1:
-            self.logger.warning(
-                f"Preserved '{name}' (name is ambiguous — {len(matches)} matches)"
-            )
-            return False
+            return f"name is ambiguous — {len(matches)} matches"
 
-        # Referenced nodes cannot be deleted — preserve cleanly instead of
-        # erroring into the caller's fallback path.
+        # Referenced nodes cannot be deleted.
         try:
             if cmds.referenceQuery(name, isNodeReferenced=True):
-                self.logger.info(f"Preserved '{name}' (node is referenced)")
-                return False
+                return "node is referenced"
         except Exception:
             pass
 
@@ -2390,17 +2512,10 @@ class ObjectSwapper(ptk.LoggingMixin):
         # path source.  Deleting it would silently break those nodes.
         external = HierarchySync._external_animation_dependents(name)
         if external:
-            sample = ", ".join(sorted(external)[:5])
-            self.logger.info(
-                f"Preserved '{name}' (drives animation elsewhere: {sample})"
-            )
-            return False
+            return f"drives animation elsewhere: {', '.join(sorted(external)[:5])}"
 
         if not HierarchySync._has_animation_data(existing, check_descendants=True):
-            # No animation at all — safe to delete unconditionally
-            HierarchySync._unlock_if_stub(existing)
-            cmds.delete(str(existing))
-            return True
+            return ""
 
         classification = HierarchySync._classify_animation(existing)
         has_non_transferable = (
@@ -2446,33 +2561,32 @@ class ObjectSwapper(ptk.LoggingMixin):
                 reasons.append("animated descendants")
             if shape_animated:
                 reasons.append("shape animation")
-            self.logger.info(f"Preserved '{name}' (has {', '.join(reasons)})")
-            return False
+            return f"has {', '.join(reasons)}"
+        return ""
 
-        # Only transferable (time-based) curves on the root node
-        transfer_result = HierarchySync._transfer_anim_curves(
-            existing, replacement, logger=self.logger
-        )
-        if transfer_result["skipped"]:
-            skipped_reasons = [s["reason"] for s in transfer_result["skipped"]]
-            self.logger.info(
-                f"Preserved '{name}' (could not transfer: {', '.join(skipped_reasons)})"
+    def _hand_over_keys(self, existing, replacement) -> str:
+        """Give the keys on *existing*, which nothing else animates, to
+        *replacement*: why that could not be, empty when it is done."""
+        if not HierarchySync._has_animation_data(existing):
+            return ""
+        with self._unlocked(str(replacement)):
+            result = HierarchySync._transfer_anim_curves(
+                existing, replacement, logger=self.logger
             )
-            return False
-
+        if result["skipped"]:
+            reasons = ", ".join(skip["reason"] for skip in result["skipped"])
+            return f"could not transfer: {reasons}"
         self.logger.debug(
-            f"Transferred {transfer_result['transferred']} anim curve(s) "
-            f"from '{name}' to replacement ({transfer_result['method']})"
+            f"Transferred {result['transferred']} anim curve(s) "
+            f"from '{existing}' to replacement ({result['method']})"
         )
-        HierarchySync._unlock_if_stub(existing)
-        cmds.delete(str(existing))
-        return True
+        return ""
 
     # -- hierarchy (pull_children=True) --------------------------------
 
     def _integrate_hierarchy(
         self, obj, clean_name: str, *, merge: bool, allow_auto_rename: bool
-    ):
+    ) -> str:
         """Pull an entire hierarchy rooted at *obj* into the scene.
 
         The node is tracked by UUID — every rename/reparent below
@@ -2480,166 +2594,98 @@ class ObjectSwapper(ptk.LoggingMixin):
         """
         uuid = _HierarchySyncInternal._uuid_of(obj)
         try:
-            # In merge mode, delete any pre-existing object with the same
-            # name so the pulled version can take its place.
-            if merge and cmds.objExists(clean_name):
-                self.logger.debug(f"Replacing existing object: {clean_name}")
-                if not self._safe_merge_delete(clean_name, obj):
-                    try:
-                        cmds.delete(str(obj))
-                    except Exception:
-                        pass
-                    return
+            why = self._put_in_place(obj, merge, whole=True)
+            if why:
+                return why
 
-            # Build the parent chain above the root, then parent the object.
-            self._build_parent_chain_and_reparent(obj)
-
-            # Strip temp namespace from the whole subtree + connected materials.
-            node = _HierarchySyncInternal._node_from_uuid(uuid) or str(obj)
-            self._cleanup_namespaces(node, allow_auto_rename=allow_auto_rename)
-
-            # Guard: no pulled node may stay in the import namespace — the
-            # post-pull namespace cleanup deletes whatever is left in it.
+            # The cleanup deletes whatever is left in the import's namespace.
             self._ensure_subtree_out_of_namespace(
                 uuid, allow_auto_rename=allow_auto_rename
             )
 
-            # Final rename of the root if needed (merge mode only — add-to-
-            # scene keeps Maya's auto-suffix on conflicts).
-            node = _HierarchySyncInternal._node_from_uuid(uuid)
-            if (
-                node
-                and not allow_auto_rename
-                and _HierarchySyncInternal._node_name(node) != clean_name
-                and ":" not in _HierarchySyncInternal._node_name(node)
-            ):
-                try:
-                    cmds.rename(node, clean_name)
-                except RuntimeError:
-                    pass  # name still taken — keep the conflict-resolved name
-
+            if merge:
+                self._take_name(uuid, clean_name)
         except Exception as e:
-            self.logger.warning(f"Hierarchy integration failed for {clean_name}: {e}")
-            self.logger.debug(f"Full traceback: {traceback.format_exc()}")
-            # Fallback: treat as single-object at scene root.
-            self._place_at_root(
-                _HierarchySyncInternal._node_from_uuid(uuid) or obj, clean_name
-            )
+            return self._place_at_root(uuid, clean_name, e)
+        return ""
 
     # -- single object (pull_children=False) ---------------------------
 
     def _integrate_single(
         self, obj, clean_name: str, *, merge: bool, allow_auto_rename: bool
-    ):
+    ) -> str:
         """Pull a single object (no children) into the scene."""
         uuid = _HierarchySyncInternal._uuid_of(obj)
         try:
-            if merge and cmds.objExists(clean_name):
-                self.logger.debug(f"Replacing existing object: {clean_name}")
-                if not self._safe_merge_delete(clean_name, obj):
-                    try:
-                        cmds.delete(str(obj))
-                    except Exception:
-                        pass
-                    return
-
-            self._build_parent_chain_and_reparent(obj)
+            why = self._put_in_place(obj, merge, whole=False)
+            if why:
+                return why
 
             # Single objects don't carry a subtree, but may still have a
             # namespace prefix that needs stripping.
             node = _HierarchySyncInternal._node_from_uuid(uuid) or str(obj)
-            if ":" in _HierarchySyncInternal._node_name(node):
-                self._force_rename_out_of_namespace(
-                    node, allow_auto_rename=allow_auto_rename
-                )
-
-            node = _HierarchySyncInternal._node_from_uuid(uuid)
-            if (
-                node
-                and not allow_auto_rename
-                and _HierarchySyncInternal._node_name(node) != clean_name
-            ):
-                try:
-                    actual = cmds.rename(node, clean_name)
-                    if _HierarchySyncInternal._node_name(actual) != clean_name:
-                        self.logger.debug(
-                            f"Maya auto-renamed to: {_HierarchySyncInternal._node_name(actual)}"
-                        )
-                except RuntimeError:
-                    pass
-
+            self._force_rename_out_of_namespace(
+                node, allow_auto_rename=allow_auto_rename
+            )
+            if merge:
+                self._take_name(uuid, clean_name)
         except Exception as e:
-            self.logger.warning(
-                f"Single-object integration failed for {clean_name}: {e}"
-            )
-            self._place_at_root(
-                _HierarchySyncInternal._node_from_uuid(uuid) or obj, clean_name
-            )
+            return self._place_at_root(uuid, clean_name, e)
+        return ""
 
     # -- namespace guards ----------------------------------------------
 
+    def _is_imported(self, path: str) -> bool:
+        """Whether the node at *path* is the import's by its name: one the scene had
+        keeps its own namespace, under a pulled object too."""
+        return path.rsplit("|", 1)[-1].startswith(f"{self._space}:")
+
     def _force_rename_out_of_namespace(
-        self, node_path: str, allow_auto_rename: bool = False
-    ) -> Optional[str]:
-        """Rename *node_path* out of its import namespace, unlocking if needed.
-
-        Returns the node's post-rename long path, or None if it no longer
-        exists.  Emits a *visible* warning if the node could not leave the
-        namespace — the post-pull namespace cleanup would delete it.
-        """
-        if not cmds.objExists(node_path):
-            return None
-        uuid = _HierarchySyncInternal._uuid_of(node_path)
-        if ":" not in _HierarchySyncInternal._node_name(node_path):
-            return _HierarchySyncInternal._node_from_uuid(uuid) or node_path
-
-        locked = (cmds.lockNode(node_path, query=True, lock=True) or [False])[0]
-        if locked:
-            cmds.lockNode(node_path, lock=False)
-        try:
+        self, path: str, allow_auto_rename: bool = False
+    ) -> None:
+        """Rename the node at *path* out of the import's namespace, locked or not. A
+        warning says that it could not leave it: it goes with the import then."""
+        if not cmds.objExists(path) or not self._is_imported(path):
+            return
+        uuid = _HierarchySyncInternal._uuid_of(path)
+        with self._unlocked(path):
             _HierarchySyncInternal._rename_node_removing_namespace(
-                node_path, allow_maya_auto_rename=allow_auto_rename, logger=self.logger
+                path, allow_maya_auto_rename=allow_auto_rename, logger=self.logger
             )
-        finally:
-            node = _HierarchySyncInternal._node_from_uuid(uuid)
-            if locked and node:
-                cmds.lockNode(node, lock=True)
-
         node = _HierarchySyncInternal._node_from_uuid(uuid)
-        if node and ":" in _HierarchySyncInternal._node_name(node):
+        if node and self._is_imported(node):
             self.logger.warning(
                 f"Pulled node is still in an import namespace — namespace "
                 f"cleanup may delete it: {node}"
             )
-        return node
 
     def _ensure_subtree_out_of_namespace(
         self, uuid: Optional[str], allow_auto_rename: bool = False
-    ) -> Optional[str]:
-        """Force the node with *uuid* AND its descendants out of any import
-        namespace (deepest-first so parent paths stay valid)."""
+    ) -> None:
+        """Rename the node with *uuid*, and what is the import's under it, out of the
+        import's namespace (deepest first, so that the paths above stay valid)."""
         node = _HierarchySyncInternal._node_from_uuid(uuid)
         if not node:
-            return None
-        stuck = [
-            d
-            for d in (
-                cmds.listRelatives(node, allDescendents=True, fullPath=True) or []
-            )
-            if ":" in d.rsplit("|", 1)[-1]
-        ]
-        for path in sorted(stuck, key=lambda p: p.count("|"), reverse=True):
+            return
+        below = cmds.listRelatives(node, allDescendents=True, fullPath=True) or []
+        for path in sorted([node, *below], key=lambda p: p.count("|"), reverse=True):
             self._force_rename_out_of_namespace(
                 path, allow_auto_rename=allow_auto_rename
             )
-        node = _HierarchySyncInternal._node_from_uuid(uuid)
-        if not node:
-            return None
-        return self._force_rename_out_of_namespace(
-            node, allow_auto_rename=allow_auto_rename
-        )
 
     # -- shared helpers ------------------------------------------------
+
+    def _take_name(self, uuid: Optional[str], clean_name: str) -> None:
+        """Name the node with *uuid*, out of its import, *clean_name*, which the object it
+        replaced had until now. Maya numbers it where another has that name."""
+        node = _HierarchySyncInternal._node_from_uuid(uuid)
+        if (
+            node
+            and not self._is_imported(node)
+            and _HierarchySyncInternal._node_name(node) != clean_name
+        ):
+            with self._unlocked(node), contextlib.suppress(RuntimeError):
+                cmds.rename(node, clean_name)
 
     def _build_parent_chain_and_reparent(self, obj):
         """Build the parent hierarchy for *obj* in the current scene, then reparent it.
@@ -2654,310 +2700,35 @@ class ObjectSwapper(ptk.LoggingMixin):
         original_path = cmds.ls(str(obj), l=True)[0]
         cleaned = HierarchySync.clean_hierarchy_path(original_path.lstrip("|"))
 
-        if "|" not in cleaned:
-            # Root-level object — just parent to world.
-            try:
-                cmds.parent(str(obj), world=True)
-            except RuntimeError:
-                # Already parented to world.
-                pass
-            return
-
-        target_parent = HierarchySync._ensure_parent_chain(cleaned, tag_stubs=False)
+        target_parent = "|" in cleaned and HierarchySync._ensure_parent_chain(
+            cleaned, tag_stubs=False
+        )
         if target_parent:
             HierarchySync._unlock_if_stub(target_parent)
-            cmds.parent(str(obj), str(target_parent))
+            self._move_under(str(obj), str(target_parent))
             HierarchySync._relock_if_stub(target_parent)
         else:
-            cmds.parent(str(obj), world=True)
+            self._move_under(str(obj))
 
-    def _cleanup_namespaces(self, obj, *, allow_auto_rename: bool):
-        """Strip temp-import namespaces from *obj*'s hierarchy and materials."""
-        if ":" not in str(obj).split("|")[-1]:
-            return
-        self.logger.debug(
-            f"Removing namespace from hierarchy under {str(obj).split('|')[-1]}"
-        )
-        self._remove_namespace_from_hierarchy(
-            obj, allow_maya_auto_rename=allow_auto_rename
-        )
-        self._remove_namespace_from_materials(
-            obj, allow_maya_auto_rename=allow_auto_rename
-        )
-
-    @staticmethod
-    def _place_at_root(obj, clean_name: str):
-        """Last-resort fallback: parent *obj* to world and rename."""
-        if not str(obj) or not cmds.objExists(str(obj)):
-            return
+    def _place_at_root(self, uuid: str, clean_name: str, error: Exception) -> str:
+        """Put the node with *uuid*, which *error* kept from its place, at the
+        scene's root, where the cleanup leaves it: what to say of it. Where it cannot be
+        put there either, it goes with the import."""
+        self.logger.debug(f"Full traceback: {traceback.format_exc()}")
+        why = str(error).strip()
+        node = _HierarchySyncInternal._node_from_uuid(uuid)
+        if not node:
+            return why
         try:
-            cmds.parent(str(obj), world=True)
+            self._move_under(node)
         except RuntimeError:
-            # Already at world.
-            pass
-        if str(obj).split("|")[-1] != clean_name:
-            _HierarchySyncInternal._rename(obj, clean_name)
-
-    def _remove_namespace_from_hierarchy(self, root_obj, allow_maya_auto_rename=False):
-        """Remove namespace from an entire hierarchy of objects.
-
-        Args:
-            root_obj: The root object of the hierarchy
-            allow_maya_auto_rename: If True, let Maya handle naming conflicts automatically.
-                                   If False, use manual _1, _2, etc. suffixes.
-        """
-        try:
-            # Get all descendants of this object
-            all_objects = []
-            self._collect_object_and_children(root_obj, all_objects, set())
-
-            self.logger.debug(
-                f" Removing namespace from {len(all_objects)} objects in hierarchy (maya_auto_rename={allow_maya_auto_rename})"
-            )
-
-            # Process from bottom up (children first) to avoid parenting issues
-            all_objects.reverse()
-
-            for obj in all_objects:
-                try:
-                    current_name = str(obj).split("|")[-1]
-                    if ":" in current_name:
-                        # Remove namespace prefix
-                        clean_name = current_name.split(":")[-1]
-
-                        if allow_maya_auto_rename:
-                            # For "Add to Scene" mode: Let Maya handle naming automatically
-                            # Maya will automatically add suffixes like INTERACTIVE1, INTERACTIVE2, etc.
-                            try:
-                                final_path = _HierarchySyncInternal._rename(
-                                    obj, clean_name
-                                )
-                                final_name = str(final_path).split("|")[-1]
-                                if final_name != clean_name:
-                                    self.logger.debug(
-                                        f"Maya auto-renamed {current_name} to {final_name}"
-                                    )
-                                else:
-                                    self.logger.debug(
-                                        f"Renamed {current_name} to {clean_name}"
-                                    )
-                            except Exception as maya_rename_error:
-                                self.logger.debug(
-                                    f"Maya auto-rename failed for {current_name}: {maya_rename_error}"
-                                )
-                        else:
-                            # For "Merge Hierarchies" mode: Use manual conflict resolution
-                            # Only rename if the clean name doesn't already exist
-                            if not cmds.objExists(
-                                clean_name
-                            ) or _HierarchySyncInternal._full_path(
-                                clean_name
-                            ) == _HierarchySyncInternal._full_path(obj):
-                                _HierarchySyncInternal._rename(obj, clean_name)
-                                self.logger.debug(
-                                    f"Renamed {current_name} to {clean_name}"
-                                )
-                            else:
-                                # Find a unique name with _1, _2, etc.
-                                counter = 1
-                                unique_name = f"{clean_name}_{counter}"
-                                while cmds.objExists(unique_name):
-                                    counter += 1
-                                    unique_name = f"{clean_name}_{counter}"
-                                _HierarchySyncInternal._rename(obj, unique_name)
-                                self.logger.debug(
-                                    f"Renamed {current_name} to {unique_name} (conflict resolved)"
-                                )
-                except Exception as rename_error:
-                    self.logger.debug(f"Could not rename {obj}: {rename_error}")
-
-        except Exception as e:
-            self.logger.warning(f"Failed to remove namespace from hierarchy: {e}")
-
-    def _remove_namespace_from_materials(self, root_obj, allow_maya_auto_rename=False):
-        """Remove namespace from materials and shading engines connected to a hierarchy.
-
-        Args:
-            root_obj: The root object of the hierarchy
-            allow_maya_auto_rename: If True, let Maya handle naming conflicts automatically.
-        """
-        try:
-            # Get all descendants of this object
-            all_objects = []
-            self._collect_object_and_children(root_obj, all_objects, set())
-
-            # Collect all materials and shading engines from this hierarchy
-            materials_to_process = set()
-            shading_engines_to_process = set()
-
-            for obj in all_objects:
-                try:
-                    obj_name = str(obj)
-                    # Get all shapes under this object (transforms only -> shapes)
-                    shapes = (
-                        cmds.listRelatives(
-                            obj_name,
-                            shapes=True,
-                            allDescendents=True,
-                            fullPath=True,
-                        )
-                        or []
-                    )
-
-                    for shape in shapes:
-                        try:
-                            # Get shading engines connected to this shape
-                            shading_groups = (
-                                cmds.listConnections(shape, type="shadingEngine") or []
-                            )
-                            for sg in shading_groups:
-                                sg_name = str(sg).split("|")[-1]
-                                if ":" in sg_name and sg_name not in [
-                                    "initialShadingGroup",
-                                    "initialParticleSE",
-                                ]:
-                                    shading_engines_to_process.add(sg)
-
-                                    # Get materials connected to this shading engine
-                                    materials = []
-                                    for sg_attr in (
-                                        "surfaceShader",
-                                        "displacementShader",
-                                        "volumeShader",
-                                    ):
-                                        materials.extend(
-                                            cmds.listConnections(
-                                                f"{sg}.{sg_attr}",
-                                                source=True,
-                                                destination=False,
-                                            )
-                                            or []
-                                        )
-
-                                    for mat in materials:
-                                        if not mat:
-                                            continue
-                                        mat_name = str(mat).split("|")[-1]
-                                        if ":" in mat_name and mat_name not in [
-                                            "lambert1",
-                                            "particleCloud1",
-                                            "shaderGlow1",
-                                        ]:
-                                            materials_to_process.add(mat)
-
-                                            # Also get textures and utility nodes
-                                            try:
-                                                connected_nodes = (
-                                                    cmds.listConnections(
-                                                        mat,
-                                                        source=True,
-                                                        destination=False,
-                                                    )
-                                                    or []
-                                                )
-                                                for node in connected_nodes:
-                                                    if not node:
-                                                        continue
-                                                    node_name = str(node).split("|")[-1]
-                                                    if ":" in node_name:
-                                                        materials_to_process.add(node)
-                                            except Exception:
-                                                pass
-
-                        except Exception as e:
-                            self.logger.debug(
-                                f"Could not process materials for shape {shape}: {e}"
-                            )
-
-                except Exception as e:
-                    self.logger.debug(
-                        f"Could not process object {obj} for materials: {e}"
-                    )
-
-            self.logger.debug(
-                f"Found {len(materials_to_process)} materials and {len(shading_engines_to_process)} shading engines with namespaces"
-            )
-
-            # Process materials first
-            for material in materials_to_process:
-                try:
-                    mat_str = str(material)
-                    current_name = mat_str.split("|")[-1]
-                    if ":" in current_name:
-                        clean_name = current_name.split(":")[-1]
-
-                        if allow_maya_auto_rename:
-                            try:
-                                final = cmds.rename(mat_str, clean_name)
-                                self.logger.debug(
-                                    f"Renamed material {current_name} to {final}"
-                                )
-                            except Exception as e:
-                                self.logger.debug(
-                                    f"Could not rename material {current_name}: {e}"
-                                )
-                        else:
-                            # Manual conflict resolution for materials
-                            if not cmds.objExists(clean_name):
-                                cmds.rename(mat_str, clean_name)
-                                self.logger.debug(
-                                    f"Renamed material {current_name} to {clean_name}"
-                                )
-                            else:
-                                counter = 1
-                                unique_name = f"{clean_name}_{counter}"
-                                while cmds.objExists(unique_name):
-                                    counter += 1
-                                    unique_name = f"{clean_name}_{counter}"
-                                cmds.rename(mat_str, unique_name)
-                                self.logger.debug(
-                                    f"Renamed material {current_name} to {unique_name}"
-                                )
-
-                except Exception as e:
-                    self.logger.debug(f"Could not rename material {material}: {e}")
-
-            # Process shading engines
-            for sg in shading_engines_to_process:
-                try:
-                    sg_str = str(sg)
-                    current_name = sg_str.split("|")[-1]
-                    if ":" in current_name:
-                        clean_name = current_name.split(":")[-1]
-
-                        if allow_maya_auto_rename:
-                            try:
-                                final = cmds.rename(sg_str, clean_name)
-                                self.logger.debug(
-                                    f"Renamed shading engine {current_name} to {final}"
-                                )
-                            except Exception as e:
-                                self.logger.debug(
-                                    f"Could not rename shading engine {current_name}: {e}"
-                                )
-                        else:
-                            # Manual conflict resolution for shading engines
-                            if not cmds.objExists(clean_name):
-                                cmds.rename(sg_str, clean_name)
-                                self.logger.debug(
-                                    f"Renamed shading engine {current_name} to {clean_name}"
-                                )
-                            else:
-                                counter = 1
-                                unique_name = f"{clean_name}_{counter}"
-                                while cmds.objExists(unique_name):
-                                    counter += 1
-                                    unique_name = f"{clean_name}_{counter}"
-                                cmds.rename(sg_str, unique_name)
-                                self.logger.debug(
-                                    f"Renamed shading engine {current_name} to {unique_name}"
-                                )
-
-                except Exception as e:
-                    self.logger.debug(f"Could not rename shading engine {sg}: {e}")
-
-        except Exception as e:
-            self.logger.warning(f"Failed to remove namespace from materials: {e}")
+            return why
+        if self.pull_children:
+            self._ensure_subtree_out_of_namespace(uuid, allow_auto_rename=True)
+        node = _HierarchySyncInternal._node_from_uuid(uuid)
+        with self._unlocked(node):
+            name = _HierarchySyncInternal._rename(node, clean_name)
+        return f"it is at the scene's root, as '{name}': {why}"
 
 
 # Export the main classes and key functions

@@ -9,13 +9,18 @@ Run with mayapy:
 import math
 import os
 import shutil
+from functools import partial
+from unittest import mock
 
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
+import numpy as np
+import pythontk as ptk
 
 from base_test import MayaTkTestCase
 from rig_metrics import BindPoseMetrics
 
+from mayatk.node_utils._skin_record import SkinRecord
 from mayatk.rig_utils.skinning import CurveWeights, SkinUtils
 from mayatk.nurbs_utils._nurbs_utils import NurbsUtils
 
@@ -178,14 +183,15 @@ class TestBindKeepsOtherSkinsPose(MayaTkTestCase):
     def _points(mesh):
         return [om.MPoint(p) for p in SkinUtils._world_points(mesh)]
 
-    def _assert_both_poses_true(self, how, bind):
+    def _assert_both_poses_true(self, how, bind, shared=False):
         module, joints, first, sc, second = self._rig()
         record = BindPoseMetrics.record("first_skin_pose")
         self._move(module, joints, how)
         sc2 = bind(second, joints)
         self.assertEqual(BindPoseMetrics.pose(sc), "first_skin_pose")
         self.assertEqual(BindPoseMetrics.record("first_skin_pose"), record)
-        self.assertNotIn(BindPoseMetrics.pose(sc2), (None, "first_skin_pose"))
+        self.assertIsNotNone(BindPoseMetrics.pose(sc2))
+        self.assertEqual(BindPoseMetrics.pose(sc2) == "first_skin_pose", shared)
         self.assertLess(BindPoseMetrics.error(sc), 1e-6)
         self.assertLess(BindPoseMetrics.error(sc2), 1e-6)
         return sc2
@@ -202,9 +208,10 @@ class TestBindKeepsOtherSkinsPose(MayaTkTestCase):
         )
         self.assertEqual(BindPoseMetrics.pose(sc2), "second_pose")
 
-    def test_copy_weights_bind_keeps_the_source_pose(self):
+    def test_a_copy_of_the_weights_shares_the_source_pose_and_leaves_it_as_it_was(self):
+        """It is bound as the source is, wherever the rig stands, so the source's pose is true of it too."""
         self._assert_both_poses_true(
-            "module", lambda mesh, joints: SkinUtils.copy_weights("firstMesh", mesh)
+            "module", lambda mesh, joints: SkinUtils.copy_weights("firstMesh", mesh), shared=True
         )
 
     def test_go_to_bind_pose_restores_each_mesh_where_it_was_bound(self):
@@ -435,11 +442,216 @@ class TestWeightTransfer(MayaTkTestCase):
         target = cmds.duplicate(source, name="copyDst")[0]
         target_sc = SkinUtils.copy_weights(source, target)
         self.assertTrue(cmds.objExists(target_sc))
-        src_w, _ = SkinUtils.get_weights(SkinUtils.get_skin_cluster(source))
-        dst_w, _ = SkinUtils.get_weights(target_sc)
-        self.assertEqual(len(src_w), len(dst_w))
-        for a, b in zip(src_w, dst_w):
-            self.assertAlmostEqual(a, b, places=3)
+        report = SkinUtils.compare_deform(target, source, ptk.DeformLimits(stray=0.01))
+        self.assertTrue(report.ok, report)
+
+    @staticmethod
+    def _sheet(name, height, turned=False, divisions=8):
+        """A square sheet lying at *height*, looking up, or down when *turned*."""
+        plane = cmds.polyPlane(name=name, w=8, h=8, sx=divisions, sy=divisions, ch=False)[0]
+        if turned:
+            cmds.polyNormal(plane, normalMode=0, constructionHistory=False)
+        cmds.xform(plane, translation=(0, height, 0))
+        cmds.makeIdentity(plane, apply=True)
+        return plane
+
+    @staticmethod
+    def _weights(skin_cluster):
+        flat, influences = SkinUtils.get_weights(skin_cluster)
+        return np.array(flat).reshape(-1, len(influences))
+
+    def _face(self, name="face", reach=0.0, divisions=8):
+        """Two lips 0.2 apart, looking at each other, as one mesh; *reach* lifts a few of the lower one's
+        vertices by that share of the gap. The lower lip's vertices come first."""
+        low, high = self._sheet("low", 0, divisions=divisions), self._sheet("high", 0.2, True, divisions)
+        middle = (divisions + 1) ** 2 // 2
+        cmds.move(0, 0.2 * reach, 0, [f"{low}.vtx[{middle + step}]" for step in (0, 1)], relative=True)
+        face = cmds.polyUnite(low, high, ch=False, name=name)[0]
+        return face, (divisions + 1) ** 2
+
+    def test_a_lip_nearer_the_other_one_keeps_its_own_weights(self):
+        """What a reduction leaves: the nearest place alone gave it the other lip's, and it went with that jaw."""
+        source, count = self._face()
+        skin = SkinUtils.bind(source, _make_loose_joints([(0, -5, 0), (0, 5, 0)]))
+        lower = np.arange(2 * count) < count
+        SkinUtils.set_weights(skin, np.stack([lower, ~lower], axis=1).astype(float).ravel(), normalize=False)
+        for bound in (False, True):
+            target, few = self._face(f"reduced{bound}", reach=0.8, divisions=4)
+            if bound:
+                SkinUtils.bind(target, SkinUtils.get_influences(skin))
+            copied = self._weights(SkinUtils.copy_weights(source, target))
+            self.assertEqual(np.flatnonzero(copied[:, 0] > 0.5).tolist(), list(range(few)))
+            np.testing.assert_allclose(copied.sum(axis=1), 1)
+
+    def _posed_source(self, method="dqs"):
+        source = _make_cylinder("copySrc")
+        joints = _make_chain([(-5, 0, 0), (0, 0, 0), (5, 0, 0)])
+        skin = SkinUtils.bind(source, joints, skinning_method=method)
+        self._bend(joints, 50)
+        return source, joints, skin
+
+    @staticmethod
+    def _bend(joints, angle):
+        cmds.setAttr(f"{joints[1]}.rotateZ", angle)
+        cmds.setAttr(f"{joints[0]}.translateY", angle / 10)
+
+    def assertGoAlike(self, source, target, joints):
+        poses = {str(angle): partial(self._bend, joints, angle) for angle in (-30, 0, 50)}
+        report = SkinUtils.compare_deform(target, source, ptk.DeformLimits(stray=0.01), poses)
+        self.assertTrue(report.ok, report)
+
+    def test_a_copy_bound_while_the_rig_is_posed_joins_the_sources_own_bind(self):
+        """Bound at the pose it stood in, it left the source as soon as the rig moved on."""
+        for method in ("classic", "dqs"):
+            for association in ("closestPoint", "closestComponent"):
+                with self.subTest(method=method, association=association):
+                    cmds.file(new=True, force=True)
+                    source, joints, skin = self._posed_source(method)
+                    target = cmds.duplicate(source, name="copyDst")[0]
+                    copied = SkinUtils.copy_weights(source, target, association)
+                    self.assertGoAlike(source, target, joints)
+                    for i in range(3):
+                        bind = f"bindPreMatrix[{i}]"
+                        self.assertEqual(cmds.getAttr(f"{copied}.{bind}"), cmds.getAttr(f"{skin}.{bind}"))
+                    self.assertEqual(
+                        cmds.listConnections(f"{copied}.bindPose"), cmds.listConnections(f"{skin}.bindPose")
+                    )
+                    self.assertTrue(cmds.getAttr(f"{target}.translateX", lock=True), "held, as the source is")
+
+    def test_a_copy_blends_the_two_methods_as_its_source_does(self):
+        """A "blended" skin says of each vertex how much of it goes by dual quaternions."""
+        for bound in (False, True):
+            cmds.file(new=True, force=True)
+            source, joints, skin = self._posed_source("blended")
+            shares = np.linspace(0, 1, len(self._weights(skin)))
+            SkinRecord.write_blend(skin, shares)
+            target = cmds.duplicate(source, name="copyDst")[0]
+            if bound:
+                self._bend(joints, 0)
+                cmds.delete(target)
+                target = cmds.duplicate(source, name="copyDst")[0]
+                SkinUtils.bind(target, joints, skinning_method="blended")
+            copied = SkinUtils.copy_weights(source, target)
+            np.testing.assert_allclose(SkinRecord.read_blend(copied), shares, atol=1e-6)
+            self.assertGoAlike(source, target, joints)
+
+    def test_a_copy_goes_with_a_source_moved_since_its_bind(self):
+        source, joints, _skin = self._posed_source()
+        stage = cmds.group(source, name="stage")
+        cmds.setAttr(f"{stage}.scale", 2, 2, 2)
+        cmds.setAttr(f"{stage}.translateX", 9)
+        target = cmds.duplicate(source, name="copyDst")[0]
+        SkinUtils.copy_weights(source, target)
+        self.assertGoAlike(source, target, joints)
+        cmds.setAttr(f"{stage}.rotateY", 30)
+        self.assertGoAlike(source, target, joints)
+
+    def test_a_source_modeled_on_over_its_skin_gives_the_weights_of_the_mesh_under_that(self):
+        """An edit still in the history has other vertices than the skin has weights for."""
+        for kind, tool in (
+            ("split", lambda mesh: cmds.polyChipOff(f"{mesh}.f[0:20]", duplicate=False, keepFacesTogether=True)),
+            ("deleted", lambda mesh: cmds.delete(f"{mesh}.f[0:20]")),
+        ):
+            with self.subTest(kind=kind):
+                cmds.file(new=True, force=True)
+                source, joints, skin = self._posed_source("blended")
+                SkinRecord.write_blend(skin, np.linspace(0, 1, len(self._weights(skin))))
+                tool(source)
+                self._bend(joints, 0)
+                target = cmds.duplicate(source, name="copyDst")[0]
+                self._bend(joints, 50)
+                stood = np.array(SkinUtils._world_points(source))
+                self._bend(joints, 0)
+                SkinUtils.copy_weights(source, target)
+                self._bend(joints, 50)
+                there = np.array(SkinUtils._world_points(target))
+                self.assertLess(np.linalg.norm(there - stood, axis=1).max(), 1e-3)
+
+    def test_of_two_vertices_in_one_place_each_keeps_its_own_weights(self):
+        """A sleeve's edge against the hand's, a card against the scalp: a copy has both, too."""
+        left, right = self._sheet("left", 0), self._sheet("right", 0)
+        cmds.move(8, 0, 0, f"{right}.vtx[*]", relative=True)
+        source = cmds.polyUnite(left, right, ch=False, name="source")[0]
+        skin = SkinUtils.bind(source, _make_loose_joints([(0, -5, 0), (8, -5, 0)]))
+        first = np.arange(162) < 81
+        SkinUtils.set_weights(skin, np.stack([first, ~first], axis=1).astype(float).ravel(), normalize=False)
+        target = cmds.duplicate(source, name="target")[0]
+        np.testing.assert_array_equal(self._weights(SkinUtils.copy_weights(source, target)), self._weights(skin))
+
+    def test_a_copy_of_another_size_and_topology_takes_the_weights_beside_it(self):
+        source, _joints, skin = self._posed_source()
+        self._bend(["skinTestJnt1", "skinTestJnt2"], 0)
+        target = _make_cylinder("sleeve", sx=9, sy=31, r=1.3)
+        copied, given = self._weights(SkinUtils.copy_weights(source, target)), self._weights(skin)
+        along, across = (np.array([p[0] for p in _vertex_positions(mesh)]) for mesh in (source, target))
+        spots = np.unique(along.round(4))
+        body = np.abs(across) < 4.9  # the caps have a middle vertex of their own
+        for influence in range(3):
+            rings = [given[np.abs(along - x) < 1e-3, influence][:12].mean() for x in spots]
+            np.testing.assert_allclose(
+                copied[body, influence], np.interp(across[body], spots, rings), atol=0.05
+            )
+
+    def test_a_target_with_other_influences_takes_them_as_maya_matches_them(self):
+        """The rig stands posed, which moves what is compared but not whose weight it is. By default too
+        the target's joints each get their share: Maya's "oneToOne" gives the first one everything where
+        the two skins have not as many."""
+        source, _joints, skin = self._posed_source()
+        other = _make_loose_joints([(-5, 0, 0), (-2, 0, 0), (2, 0, 0), (5, 3, 0)], prefix="other")
+
+        def bound():
+            target = cmds.duplicate(source, name="target#")[0]
+            return target, SkinUtils.bind(target, other)
+
+        _target, cluster = bound()
+        cmds.copySkinWeights(ss=skin, ds=cluster, noMirror=True, sa="closestPoint", ia="closestJoint")
+        wanted = self._weights(cluster)
+        self.assertGreater(np.count_nonzero(wanted.max(axis=0) > 0.2), 1, "fixture: one joint took it all")
+        for how in ({"influence_association": ("closestJoint",)}, {}, {"surface_association": "closestComponent"}):
+            target, cluster = bound()
+            self.assertEqual(SkinUtils.copy_weights(source, target, **how), cluster)
+            np.testing.assert_allclose(self._weights(cluster), wanted, atol=1e-5, err_msg=str(how))
+        self.assertEqual(cmds.ls("pPlane*"), [])
+
+    def test_a_copy_keeps_to_as_many_influences_as_its_skin_may_have(self):
+        source, _joints, skin = self._posed_source()
+        cmds.setAttr(f"{skin}.maxInfluences", 2)
+        cmds.setAttr(f"{skin}.maintainMaxInfluences", True)
+        SkinUtils.set_weights(skin, np.tile([0.5, 0.3, 0.2], len(self._weights(skin))), normalize=False)
+        copied = self._weights(SkinUtils.copy_weights(source, _make_cylinder("other", sx=7)))
+        self.assertEqual(np.count_nonzero(copied, axis=1).max(), 2)
+        np.testing.assert_allclose(copied.sum(axis=1), 1)
+
+    def test_a_target_with_a_shape_of_its_own_keeps_it(self):
+        source, joints, _skin = self._posed_source()
+        self._bend(joints, 0)
+        target = cmds.duplicate(source, name="copyDst")[0]
+        smile = cmds.duplicate(source, name="smile")[0]
+        cmds.move(0, 1, 0, f"{smile}.vtx[0:20]", relative=True)
+        blend = cmds.blendShape(smile, target, name="faces")[0]
+        SkinUtils.copy_weights(source, target)
+        self.assertIn(blend, cmds.listHistory(target))
+        self.assertGoAlike(source, target, joints)
+        cmds.setAttr(f"{blend}.smile", 1)
+        moved = [round(p.y - q.y, 3) for p, q in zip(SkinUtils._world_points(target), SkinUtils._world_points(source))]
+        self.assertEqual(moved, [1.0] * 21 + [0.0] * (len(moved) - 21))
+        # Off its bind pose the shape cannot be taken back under it: said, and never dropped.
+        late = cmds.duplicate(source, name="late")[0]
+        blend = cmds.blendShape(smile, late, name="lateFaces")[0]
+        with mock.patch.object(cmds, "warning") as warned:
+            SkinUtils.copy_weights(source, late)
+        self.assertIn("lateFaces", str(warned.call_args_list))
+        self.assertIn(blend, cmds.listHistory(late))
+
+    def test_a_copy_is_one_undo_step(self):
+        cmds.undoInfo(state=True, infinity=True)
+        source, joints, skin = self._posed_source()
+        target = cmds.duplicate(source, name="copyDst")[0]
+        SkinUtils.copy_weights(source, target)
+        cmds.undo()
+        self.assertEqual(cmds.ls(type="skinCluster"), [skin])
+        cmds.redo()
+        self.assertGoAlike(source, target, joints)
 
     def test_mirror_weights(self):
         tube = _make_cylinder(sx=8, sy=10)
@@ -487,32 +699,46 @@ class TestWeightTransfer(MayaTkTestCase):
             self.assertEqual(os.path.basename(path), f"{tube}.xml")
         self.assertNotEqual(os.path.dirname(first), os.path.dirname(second))
 
+    def test_a_weight_file_gives_back_the_weights_it_was_given(self):
+        """Maya writes three decimals, and leaves out what is under a thousandth."""
+        tube = _make_cylinder()
+        skin = SkinUtils.bind(tube, _make_chain([(-5, 0, 0), (0, 0, 0), (5, 0, 0)]))
+        given = np.random.default_rng(2).random((len(self._weights(skin)), 3)) * [1, 1, 0.001]
+        given /= given.sum(axis=1, keepdims=True)
+        scramble = np.tile([1.0, 0.0, 0.0], len(given))
+        folder = self._weight_folder()
+        SkinUtils._write_exact(skin, given.ravel())
+        path = SkinUtils.export_weights(tube, os.path.join(folder, "exact.xml"))
+        cmds.deformerWeights("old.xml", path=folder, export=True, deformer=skin, vertexConnections=True)
+        for name, within in ((path, 1e-7), (os.path.join(folder, "old.xml"), 2e-3)):
+            SkinUtils._write_exact(skin, scramble)
+            SkinUtils.import_weights(tube, name)
+            read = self._weights(skin)
+            np.testing.assert_allclose(read, given, atol=within, err_msg=name)
+            np.testing.assert_allclose(read.sum(axis=1), 1, atol=1e-12)
+
+    def _weight_folder(self):
+        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp_tests", "skin_weights")
+        os.makedirs(folder, exist_ok=True)
+        self.addCleanup(shutil.rmtree, folder, True)
+        return folder
+
     def test_export_import_roundtrip(self):
         tube = _make_cylinder()
         joints = _make_chain([(-5, 0, 0), (0, 0, 0), (5, 0, 0)])
         sc = SkinUtils.bind_to_curve(
             tube, joints, centerline=[(-5, 0, 0), (0, 0, 0), (5, 0, 0)]
         )
-        export_dir = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "temp_tests", "skin_weights"
+        path = SkinUtils.export_weights(tube, os.path.join(self._weight_folder(), "roundtrip.xml"))
+        self.assertTrue(os.path.isfile(path))
+        check, close = SkinUtils.get_deform_check(tube), ptk.DeformLimits(stray=1e-4)
+        SkinUtils.set_weights(  # everything onto the first joint
+            sc, [1.0, 0.0, 0.0] * check.count, normalize=False, undoable=False
         )
-        try:
-            path = SkinUtils.export_weights(
-                tube, os.path.join(export_dir, "roundtrip.xml")
-            )
-            self.assertTrue(os.path.isfile(path))
-            before, _ = SkinUtils.get_weights(sc)
-            # Scramble: everything onto the first joint.
-            n_verts = len(before) // 3
-            SkinUtils.set_weights(
-                sc, [1.0, 0.0, 0.0] * n_verts, normalize=False, undoable=False
-            )
-            SkinUtils.import_weights(tube, path, method="index")
-            after, _ = SkinUtils.get_weights(sc)
-            for a, b in zip(after, before):
-                self.assertAlmostEqual(a, b, places=6)
-        finally:
-            shutil.rmtree(export_dir, ignore_errors=True)
+        self.assertFalse(SkinUtils.compare_deform(tube, check, close).ok)
+        SkinUtils.import_weights(tube, path, method="index")
+        report = SkinUtils.compare_deform(tube, check, close)
+        self.assertTrue(report.ok, report)
 
 
 # ----------------------------------------------------------------------
@@ -1232,6 +1458,39 @@ class TestAddToSkin(MayaTkTestCase):
             bind_before,
         )
         self.assertEqual(cmds.ls("addToSkin_tmp*"), [])
+
+    def test_a_rig_bound_the_older_way_takes_a_part_too(self):
+        """Its skin is fed through group nodes and a tweak, names no original shape, and deforms only the
+        vertices those list: a new one would have stood still."""
+        old = {"deformationUseComponentTags": 0, "deformationCreateTweak": 1}
+        for name, value in old.items():
+            was = cmds.optionVar(query=name) if cmds.optionVar(exists=name) else None
+            self.addCleanup(
+                cmds.optionVar, **({"remove": name} if was is None else {"intValue": (name, was)})
+            )
+            cmds.optionVar(intValue=(name, value))
+        tube, joints, sc, insert = self._posed_rig()
+        feeds = cmds.ls(cmds.listHistory(tube, pruneDagObjects=True), type=("groupParts", "tweak"))
+        parts = cmds.ls(feeds, type="groupParts")
+        self.assertTrue(parts and len(feeds) > len(parts), "fixture: not bound the older way")
+        for plug in cmds.listConnections(f"{sc}.originalGeometry", plugs=True, connections=True) or []:
+            if plug.startswith(sc):
+                cmds.disconnectAttr(cmds.connectionInfo(plug, sourceFromDestination=True), plug)
+        count = cmds.polyEvaluate(tube, vertex=True)
+        for part in parts:  # as an older file lists them
+            cmds.setAttr(f"{part}.inputComponents", 1, f"vtx[0:{count - 1}]", type="componentList")
+        cmds.move(0, 0.25, 0, f"{tube}.vtx[3]", relative=True)  # and a vertex the tweak holds
+        stood, added = self._points(tube), self._points(insert)
+
+        self.assertEqual(SkinUtils.add_to_skin(tube, insert), cmds.ls(tube, long=True))
+
+        points = self._points(tube)
+        self.assertEqual(len(points), count + len(added))
+        self.assertLess(self._worst(points[:count], stood), 1e-4)
+        self.assertLess(self._worst(points[count:], added), 1e-3)
+        cmds.setAttr(f"{joints[0]}.translateY", 12)
+        lifted = self._points(tube)
+        self.assertGreater(min((a - b).length() for a, b in zip(lifted[count:], points[count:])), 9)
 
     def test_combine_sweeps_only_the_cut_off_history(self):
         tube, joints, sc, insert = self._posed_rig()

@@ -36,6 +36,14 @@ class TestDuplicateLinear(MayaTkTestCase):
         self.assertIn(cube, result)
         self.assertEqual(len(result[cube]), 3)
 
+    def test_the_copies_are_redone_beneath_a_turned_parent(self):
+        """Maya redoes ``xform -worldSpace -matrix`` as if nothing stood above
+        the node. Fixed: 2026-12-24"""
+        (cube,) = self.beneath_a_turned_parent(cmds.polyCube(name="dl_turned")[0])
+        self.assertRedone(
+            lambda: DuplicateLinear.duplicate_linear([cube], num_copies=2, translate=(2, 1, 0))
+        )
+
     def test_creates_correct_number_of_copies(self):
         cube = cmds.polyCube(name="dl_count")[0]
         result = DuplicateLinear.duplicate_linear(
@@ -94,6 +102,20 @@ class TestDuplicateLinear(MayaTkTestCase):
         self.assertGreater(pos[0], 0.0)
 
 
+class TestWhatIsNamedOnce(MayaTkTestCase):
+    def test_one_name_of_two_objects_gives_the_copies_of_both(self):
+        """Only the last one's were returned.
+        Fixed: 2026-12-23
+        """
+        for tool in (DuplicateLinear.duplicate_linear, DuplicateRadial.duplicate_radial):
+            for name in ("twice", "twic*"):
+                cmds.file(new=True, force=True)
+                for group in ("a", "b"):
+                    cmds.group(cmds.polyCube(name="twice")[0], name=group)
+                made = tool([name], num_copies=3)
+                self.assertEqual(len(made[name]), 6 if tool == DuplicateLinear.duplicate_linear else 4, name)
+
+
 class TestDuplicateRadialValidation(QuickTestCase):
     """DuplicateRadial._validate_inputs is pure-Python — no Maya needed."""
 
@@ -122,7 +144,18 @@ class TestDuplicateRadialValidation(QuickTestCase):
 class TestDuplicateRadial(MayaTkTestCase):
     """DuplicateRadial.duplicate_radial — radial pattern."""
 
-    def test_creates_expected_number_of_copies(self):
+    @staticmethod
+    def _spots(nodes):
+        """The distinct world positions of *nodes*, rounded."""
+        return {
+            tuple(round(v, 3) for v in cmds.xform(n, q=True, ws=True, t=True))
+            for n in nodes
+        }
+
+    def test_the_source_is_the_first_of_the_positions(self):
+        """N positions: the source stands on the first, N - 1 copies on the
+        rest, so nothing stacks on the source and the source is never removed
+        (as Duplicate Grid takes the source as its first cell)."""
         cube = cmds.polyCube(name="dr_cube")[0]
         cmds.move(5, 0, 0, cube)
 
@@ -132,14 +165,46 @@ class TestDuplicateRadial(MayaTkTestCase):
             start_angle=0,
             end_angle=360,
             rotate_axis="y",
-            keep_original=True,
+            pivot="world",
             instance=True,
             suffix=False,
         )
-        self.assertIn(cube, result)
-        self.assertEqual(len(result[cube]), 4)
-        for copy in result[cube]:
-            self.assertTrue(cmds.objExists(copy))
+        copies = result[cube]
+        self.assertEqual(len(copies), 3)
+        self.assertTrue(cmds.objExists(cube))
+        self.assertEqual(
+            tuple(round(v, 3) for v in cmds.xform(cube, q=True, ws=True, t=True)),
+            (5.0, 0.0, 0.0),
+        )
+        self.assertEqual(len(self._spots([cube, *copies])), 4)
+
+    def test_the_source_moves_to_the_first_position_when_it_stands_elsewhere(self):
+        """A start angle past the source's own place takes the source there:
+        it is the pattern's first position, not a copy beside it."""
+        cube = cmds.polyCube(name="dr_start")[0]
+        cmds.move(5, 0, 0, cube)
+        result = DuplicateRadial.duplicate_radial(
+            objects=[cube],
+            num_copies=2,
+            start_angle=90,
+            end_angle=180,
+            rotate_axis="y",
+            pivot="world",
+            suffix=False,
+        )
+        self.assertEqual(len(result[cube]), 1)
+        self.assertEqual(
+            self._spots([cube, *result[cube]]), {(0.0, 0.0, -5.0), (-5.0, 0.0, 0.0)}
+        )
+
+    def test_one_position_makes_nothing(self):
+        cube = cmds.polyCube(name="dr_one")[0]
+        cmds.move(5, 0, 0, cube)
+        result = DuplicateRadial.duplicate_radial(
+            objects=[cube], num_copies=1, rotate_axis="y", suffix=False
+        )
+        self.assertEqual(result[cube], [])
+        self.assertTrue(cmds.objExists(cube))
 
     def test_invalid_axis_raises(self):
         cube = cmds.polyCube(name="dr_bad")[0]
@@ -150,47 +215,13 @@ class TestDuplicateRadial(MayaTkTestCase):
                 rotate_axis="bogus",
             )
 
-    def test_keep_original_true_preserves_input(self):
-        cube = cmds.polyCube(name="dr_keep")[0]
-        cmds.move(5, 0, 0, cube)
-        DuplicateRadial.duplicate_radial(
-            objects=[cube],
-            num_copies=3,
-            rotate_axis="y",
-            keep_original=True,
-            instance=True,
-            suffix=False,
-        )
-        self.assertTrue(cmds.objExists(cube))
-
-    def test_keep_original_false_deletes_input(self):
-        """Regression: keep_original=False deletes the input transform.
-
-        This is the documented behavior that broke Preview refresh — a
-        second refresh re-targets the captured name and fails. The fix
-        lives on the panel's DuplicateRadialSlots.MUTATES_SELECTION
-        (tentacle); this test pins the underlying deletion contract.
-        """
-        cube = cmds.polyCube(name="dr_del")[0]
-        cmds.move(5, 0, 0, cube)
-        DuplicateRadial.duplicate_radial(
-            objects=[cube],
-            num_copies=3,
-            rotate_axis="y",
-            keep_original=False,
-            instance=True,
-            suffix=False,
-        )
-        self.assertFalse(cmds.objExists(cube))
-
-    def test_combine_returns_single_mesh(self):
+    def test_combine_merges_the_copies_and_keeps_the_source(self):
         cube = cmds.polyCube(name="dr_combine")[0]
         cmds.move(5, 0, 0, cube)
         result = DuplicateRadial.duplicate_radial(
             objects=[cube],
             num_copies=4,
             rotate_axis="y",
-            keep_original=False,
             instance=False,  # combine requires real geometry, not instances
             combine=True,
             suffix=False,
@@ -198,9 +229,10 @@ class TestDuplicateRadial(MayaTkTestCase):
         # combine=True returns a single combined mesh per original.
         self.assertEqual(len(result[cube]), 1)
         self.assertTrue(cmds.objExists(result[cube][0]))
+        self.assertTrue(cmds.objExists(cube))
 
     def test_full_circle_does_not_overlap_first_and_last(self):
-        """Regression: a full 360 sweep must not stack the last copy on the
+        """Regression: a full 360 sweep must not stack the last position on the
         first.
 
         With the inclusive-endpoint divisor (num_copies - 1), num_copies=6
@@ -218,22 +250,17 @@ class TestDuplicateRadial(MayaTkTestCase):
             end_angle=360,
             rotate_axis="y",
             pivot="world",
-            keep_original=False,
             instance=True,
             suffix=False,
         )
-        copies = result[cube]
-        self.assertEqual(len(copies), 6)
-        positions = {
-            tuple(round(v, 3) for v in cmds.xform(c, q=True, ws=True, t=True))
-            for c in copies
-        }
         self.assertEqual(
-            len(positions), 6, "full-circle copies overlap (first == last)"
+            len(self._spots([cube, *result[cube]])),
+            6,
+            "full-circle positions overlap (first == last)",
         )
 
     def test_partial_arc_keeps_both_endpoints(self):
-        """A non-revolution sweep must remain endpoint-inclusive: 3 copies
+        """A non-revolution sweep must remain endpoint-inclusive: 3 positions
         over 0-180 belong at 0, 90, 180 -- dropping the endpoint here would
         regress the arc behavior the full-circle fix must not touch."""
         cube = cmds.polyCube(name="dr_arc")[0]
@@ -245,13 +272,12 @@ class TestDuplicateRadial(MayaTkTestCase):
             end_angle=180,
             rotate_axis="y",
             pivot="world",
-            keep_original=False,
             instance=True,
             suffix=False,
         )
-        copies = result[cube]
-        self.assertEqual(len(copies), 3)
-        xs = sorted(cmds.xform(c, q=True, ws=True, t=True)[0] for c in copies)
+        nodes = [cube, *result[cube]]
+        self.assertEqual(len(nodes), 3)
+        xs = sorted(cmds.xform(c, q=True, ws=True, t=True)[0] for c in nodes)
         # 0 deg -> +5x, 90 deg -> 0x, 180 deg -> -5x. Endpoints inclusive.
         self.assertAlmostEqual(xs[0], -5.0, places=3)
         self.assertAlmostEqual(xs[-1], 5.0, places=3)
@@ -605,6 +631,26 @@ class TestDuplicateGrid(MayaTkTestCase):
         }
         self.assertEqual(len(copy_uuids), 1)
         self.assertNotIn(src_uuid, copy_uuids)
+
+
+class TestDuplicatesOfWhatIsPicked(MayaTkTestCase):
+    """Faces or a shape picked stand for their object; a name that is gone for nothing."""
+
+    def test_each_tool(self):
+        from mayatk.testing.trial import Trial
+
+        for tool, options in (
+            (DuplicateLinear.duplicate_linear, {"num_copies": 2, "translate": (4, 0, 0)}),
+            (DuplicateRadial.duplicate_radial, {"num_copies": 3}),
+            (DuplicateGrid.duplicate_grid, {"dimensions": (2, 1, 1)}),
+        ):
+            for given, makes in (("faces", True), ("a shape", True), ("a name that is gone", False)):
+                with self.subTest(tool=tool.__name__, given=given):
+                    picked = Trial.scene(given=given)
+                    before = len(cmds.ls(type="mesh", allPaths=True))
+                    tool(picked, **options)
+                    made = len(cmds.ls(type="mesh", allPaths=True)) - before
+                    self.assertEqual(bool(made), makes)
 
 
 class _MockSignal:

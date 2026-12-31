@@ -554,7 +554,7 @@ def check_keep_stacked(stacked: int = 3, expect=True, tol: float = 1e-3):
 
 
 # ---------------------------------------------------------------------------
-# Script rendering (same steps as RizomUVBridge._construct_full_script)
+# Script rendering (same steps as Parameters.build_script, on an .obj)
 # ---------------------------------------------------------------------------
 
 

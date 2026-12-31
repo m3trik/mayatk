@@ -46,8 +46,9 @@ model -- and is never folded into the shared UVs, which is the one place per-ins
 data cannot survive: a rect written into UVs all copies share is wrong for every copy
 but one.
 
-**The Maya scene's lightmap records cross too** (the ``lightmap`` section of the document
-the sent scene carries, written by ``BlenderLightmapBake._manifest_lightmap``). A sent mesh in the scene's Exclude set is
+**The Maya scene's lightmap records cross too**, as the bake's request on the bake's own
+document (``ptk.LightmapReturn``'s ``request``, written by ``BlenderLightmapBake._request``
+on the sent scene; :func:`bake_request`). A sent mesh in the scene's Exclude set is
 imported and rendered like any other -- it still shadows and bounces light onto the rest --
 but gets no map: it joins blendertk's own Exclude set here, which every bake entry point
 subtracts. And the scene's map claims -- which file names its markers read, and who reads
@@ -73,18 +74,20 @@ travels separately, per instance.
    panels' switches, same meaning: ``INCLUDE_SCENE_LIGHTS`` (on) every light in the
    scene, one outside the send on a null of its own (off: only the lights inside
    the sent hierarchy, like meshes), and ``INCLUDE_HIDDEN_LIGHTS`` (off) the hidden
-   ones too, switched on. The Maya side decides which lights it states; this side
-   builds whatever arrives. Each light crosses as its statement in UsdLux's terms
-   (the manifest's ``lights`` section) on its own node -- see
+   ones too, switched on. The Maya side decides which lights it sends; the scene
+   says which is hidden or dark, as any scene does, and Blender's own baker switches
+   the hidden ones on as asked (``LightmapBaker.include_hidden_lights``). Each light
+   is read as its statement in UsdLux's terms (the reading's ``lights``) on its own node -- see
    :func:`rebuild_scene_lights`, which also explains why the light's aim has to
    travel with it -- and its power is the measured conversion of Arnold's to
    Cycles' (pythontk's light factor table), so a bake matches Maya's render.
    ``SCENE_LIGHT_STRENGTH`` scales the lot on top (1 keeps the match). The bake
    summary reports each light's final wattage.
 2. The world: ``ENVIRONMENT_HDR`` (+ ``WORLD_STRENGTH``), an equirect image -- or, left
-   empty, the Maya scene's own Arnold sky dome, which crosses as the manifest's
+   empty, the Maya scene's own Arnold sky dome, which is read as the scene's
    ``world`` (its image or flat color, the level Arnold renders it at, and the way it
-   is turned) unless Include Environment is off. The explicit image wins: it is the
+   is turned; ``ptk.MaReading.world``) unless Include Environment is off. A hidden dome
+   lights it only with Include Hidden Lights. The explicit image wins: it is the
    artist's override of what the scene says.
 
 Light-fixture geometry is deliberately NOT a third source. Turning fixture meshes
@@ -153,6 +156,8 @@ OUT_FILE = r"__OUT_FILE__"
 # nothing that lies beside them (``ptk.ScriptTemplate.import_text``).
 __TOOLKITS__
 APPLY_UNIT_SCALE = __APPLY_UNIT_SCALE__
+# 1.0 turns Maya's centimeters into Blender's meters; 100.0 keeps the numbers as they are.
+LANDED_SCALE = 1.0 if APPLY_UNIT_SCALE else 100.0
 
 # Quality: a named preset (blendertk's LightmapBaker.preset_store) sets resolution,
 # samples and bounces; the explicit values below override it when non-zero (bounces:
@@ -185,17 +190,18 @@ LIGHTMAP_AFFIX = __LIGHTMAP_AFFIX__
 LIGHTMAP_PREFIX = __LIGHTMAP_PREFIX__
 LIGHTMAP_SUFFIX = __LIGHTMAP_SUFFIX__
 
-# An explicit world image; empty lets the scene's own sky dome light the world when it
-# traveled -- sent = __INCLUDE_ENVIRONMENT__ (the Maya side decides whether to WRITE it).
+# An explicit world image; empty lets the scene's own sky dome light the world, with
+# Include Environment on.
 ENVIRONMENT_HDR = __ENVIRONMENT_HDR__
+INCLUDE_ENVIRONMENT = __INCLUDE_ENVIRONMENT__
 WORLD_STRENGTH = __WORLD_STRENGTH__
 EMISSION_STRENGTH = __EMISSION_STRENGTH__
-# The scene's own Maya lights: sent = __INCLUDE_LIGHTS__ (the Maya side decides
-# whether to WRITE the records; this side rebuilds them and rebalances the result).
+# The scene's own Maya lights: built here, and rebalanced, with Include Lights on.
+INCLUDE_LIGHTS = __INCLUDE_LIGHTS__
 SCENE_LIGHT_STRENGTH = __SCENE_LIGHT_STRENGTH__
-# Which of them: every scene light, or only the send's (Include Scene Lighting), and
-# the hidden ones switched on (Include Hidden Lights). Decided Maya-side as well --
-# here they only word the report.
+# Which of them: every scene light, or only the send's (Include Scene Lighting, which
+# the Maya side applies by what it sends; here it words the report), and the hidden
+# ones switched on (Include Hidden Lights, which the baker applies).
 INCLUDE_SCENE_LIGHTS = __INCLUDE_SCENE_LIGHTS__
 INCLUDE_HIDDEN_LIGHTS = __INCLUDE_HIDDEN_LIGHTS__
 
@@ -229,9 +235,13 @@ def open_scene():
     from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
 
     landed = MayaSceneImport(log_level="WARNING").land_still(
-        PAYLOAD, scale=1.0 if APPLY_UNIT_SCALE else 100.0, ambient_occlusion=False
+        PAYLOAD, scale=LANDED_SCALE, ambient_occlusion=False
     )
     SCENE["manifest"] = landed["manifest"]
+    # Its sky dome, as the world it lights (``ptk.MaReading.world``).
+    SCENE["world"] = landed["world"]
+    # What of its lights and its world could not be read: said again on the Maya side.
+    SCENE["notices"] = landed["notices"]
     # {an object's name: the Maya node it was made of, by its long name there}
     SCENE["nodes"] = landed["nodes"]
     return landed["objects"]
@@ -254,7 +264,9 @@ def rebuild_scene_lights():
     try:
         from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
 
-        built, notices = MayaSceneImport.build_lights(payload_manifest(), list(bpy.data.objects), SCENE["nodes"])
+        built, notices = MayaSceneImport.build_lights(
+            payload_manifest(), list(bpy.data.objects), SCENE["nodes"], scale=LANDED_SCALE
+        )
         for notice in notices:
             print(notice)
         return built
@@ -264,17 +276,25 @@ def rebuild_scene_lights():
         return []
 
 
+def bake_request():
+    """What the Maya scene asks of the bake beside the scene it sent: the ``request`` of
+    the bake's own document (``ptk.LightmapReturn``), which that scene carries."""
+    import pythontk as ptk
+
+    return ptk.Sidecar.read(PAYLOAD, ptk.LightmapReturn.SPEC).get("request") or {}
+
+
 def lightmap_records(meshes):
     """``(excluded meshes, claims)`` -- the Maya scene's lightmap records, as they arrived.
 
-    Read from the manifest's ``lightmap`` section, which names Maya's nodes: the excluded
+    Read from the bake's request (:func:`bake_request`), which names Maya's nodes: the excluded
     meshes among *meshes* (the imported ones -- not every imported object: the light rebuild
     replaces the lights' nulls, and a reference to one it removed raises on the first read),
     and ``{file name: readers}`` with the readers this bake re-bakes under the names they
     have here. Every other reader (one excluded, one that was not sent) keeps Maya's own,
     which no object here has, so its file stays its own.
     """
-    section = payload_manifest().get("lightmap") or {}
+    section = bake_request()
     away = set(section.get("exclude") or ())
     by_node = {SCENE["nodes"].get(obj.name): obj for obj in meshes}
     excluded = [by_node[node] for node in sorted(away) if node in by_node]
@@ -316,7 +336,7 @@ def emissive_material_count():
     """
     count = 0
     for mat in bpy.data.materials:
-        tree = mat.node_tree if mat.use_nodes else None
+        tree = mat.node_tree
         if tree is None:
             continue
         for node in tree.nodes:
@@ -326,7 +346,7 @@ def emissive_material_count():
             if node.type != "BSDF_PRINCIPLED":
                 continue
             strength = node.inputs.get("Emission Strength")
-            color = node.inputs.get("Emission Color") or node.inputs.get("Emission")
+            color = node.inputs.get("Emission Color")
             if strength is None or color is None:
                 continue
             lit = strength.is_linked or strength.default_value > 0
@@ -337,11 +357,12 @@ def emissive_material_count():
     return count
 
 
-def light_scene():
+def light_scene(baker):
     """Apply the world and build the scene's lights; report what actually lights the bake.
 
-    Both sources are optional and compose. A light built hidden (its statement
-    says it contributes nothing) neither renders nor counts.
+    Both sources are optional and compose. A light built hidden (the scene hides it, or
+    it is dark) neither renders nor counts, unless *baker* switches it on for the bake
+    (Include Hidden Lights: ``LightmapBaker._bake_lights``, the plan it bakes by).
 
     The returned summary rides home in the manifest. Printing it is not enough: this runs
     in a headless child whose stdout the bridge only surfaces when the run *fails*, so a
@@ -352,10 +373,21 @@ def light_scene():
     from blendertk.light_utils._light_utils import LightUtils
 
     warnings = []
-    # An explicit HDRI wins; else the scene's sky dome, when one traveled; else black
-    # (below). MayaSceneImport owns the manifest's world schema and that precedence.
-    world = MayaSceneImport.apply_world(payload_manifest(), hdri=ENVIRONMENT_HDR, strength=WORLD_STRENGTH)
+    # An explicit HDRI wins; else the scene's sky dome, with Include Environment; else
+    # black (below). MayaSceneImport owns the world's schema and that precedence.
+    world = MayaSceneImport.apply_world(
+        SCENE.get("world") if INCLUDE_ENVIRONMENT else None,
+        hdri=ENVIRONMENT_HDR,
+        strength=WORLD_STRENGTH,
+        include_hidden=INCLUDE_HIDDEN_LIGHTS,
+    )
     world_lit = bool(world["hdri"] or world["sky_dome"])
+    dome = SCENE.get("world") or {}
+    if INCLUDE_ENVIRONMENT and not ENVIRONMENT_HDR and dome.get("hidden") and not INCLUDE_HIDDEN_LIGHTS:
+        warnings.append(
+            "Sky dome %s is hidden or at intensity 0; the bake gets no world from it "
+            "(Include Hidden Lights takes it)." % dome.get("name")
+        )
     if not world_lit:
         # Nothing lights the world in Maya either: Arnold renders it black, so the bake
         # does too rather than adding a flat ambient Maya's own baker never sees.
@@ -369,11 +401,20 @@ def light_scene():
     )
 
     # The scene's own lights, built from their statements on their own nodes.
-    rebuild_scene_lights()
-
-    existing = [
-        o for o in bpy.data.objects if o.type == "LIGHT" and not o.hide_render
-    ]
+    if INCLUDE_LIGHTS:
+        rebuild_scene_lights()
+    # What of them the bake renders: the ones shown, and the hidden ones it switches on.
+    switched = set(baker._bake_lights().hidden)
+    lights = [o for o in bpy.data.objects if o.type == "LIGHT"]
+    existing = [o for o in lights if not o.hide_render or o.name in switched]
+    for obj in lights:
+        if obj not in existing:
+            warnings.append(
+                "Light %s is hidden or at intensity 0; it does not light the bake."
+                % SCENE["nodes"].get(obj.name, obj.name).rsplit("|", 1)[-1]
+            )
+    # What the scene's lights and world could not be read as, said again on the Maya side.
+    warnings.extend(SCENE.get("notices") or [])
     scene_light_report = {}
     if existing:
         # Two composable primitives: the build set each light's measured wattage,
@@ -396,7 +437,7 @@ def light_scene():
                 "The %d scene light(s) all ended at zero power. Raise Scene Light "
                 "Strength, or light the bake with an Environment HDRI." % len(existing)
             )
-    elif __INCLUDE_LIGHTS__:
+    elif INCLUDE_LIGHTS:
         # Asked for, but none arrived: worth saying, because the causes look
         # identical from here and only one of them is a mistake.
         print(
@@ -511,14 +552,15 @@ def make_baker():
         adaptive=LIGHTMAP_ADAPTIVE,
         beside_textures=LIGHTMAP_BESIDE_TEXTURES,
         device=LIGHTMAP_DEVICE or None,
-        # The Maya side already chose the lights and the world that crossed (the
-        # Include Scene Lighting / Environment / Hidden Lights rows); this baker
-        # renders exactly what arrived, whatever a saved preset of the same name
-        # says -- a lamp on a null of its own sits under no baked mesh, and the
-        # world is the one light_scene() built.
+        # The Maya side chose which lights crossed (Include Scene Lighting) and
+        # light_scene() the world (Include Environment); this baker renders every
+        # light that arrived, whatever a saved preset of the same name says -- a
+        # lamp on a null of its own sits under no baked mesh -- and switches the
+        # hidden ones on as asked (Include Hidden Lights), as it does for a scene
+        # made here.
         include_scene_lights=True,
         include_environment=True,
-        include_hidden_lights=False,
+        include_hidden_lights=INCLUDE_HIDDEN_LIGHTS,
         reflection_probe=LIGHTMAP_REFLECTION_PROBE,
         **overrides,
     )
@@ -542,7 +584,19 @@ def make_baker():
     return baker
 
 
-def capture_probe(baker, packed):
+def report_unbaked(baker, meshes, packed, lighting):
+    """The names among *meshes* the bake was asked for and gave no map (no lightmap
+    UVs, a failed render), said in Maya too: *lighting*'s warnings ride home, this
+    run's own log only when it fails."""
+    import pythontk as ptk
+
+    unbaked = [name for name in baker.bake_targets(meshes) if name not in packed]
+    if unbaked:
+        lighting["warnings"].append(ptk.BakeBaseline.unbaked_note(unbaked))
+    return unbaked
+
+
+def capture_probe(baker, packed, unbaked=()):
     """The room this bake lit as a reflection probe, for the return manifest, or ``None``.
 
     blendertk's own capture (``LightmapBaker.bake_probe``): placed by the shared
@@ -550,7 +604,8 @@ def capture_probe(baker, packed):
     them -- the record Maya's own Arnold bake leaves. Its point and box are in the probe
     record's frame (``LightmapRecords.probe``: Blender's Z-up axes read as Y-up,
     ``(x, z, -y)``), which is a Y-up Maya scene's own, and come back in its centimeters.
-    A probe that fails costs the probe, never the bake: logged, ``None``.
+    A probe that fails costs the probe, never the bake: logged, ``None``. The
+    *unbaked* meshes stand in the room it captures, as they lit the bake.
     """
     if not LIGHTMAP_REFLECTION_PROBE:
         return None
@@ -558,7 +613,7 @@ def capture_probe(baker, packed):
 
     maps = {name: path for name, (path, _rect) in packed.items()}
     try:
-        path = baker.bake_probe(maps)
+        path = baker.bake_probe(maps, room=unbaked)
     except Exception as e:  # noqa: BLE001 -- the maps are what the run is for
         print("WARNING: Reflection probe not captured: %s" % e)
         return None
@@ -567,7 +622,7 @@ def capture_probe(baker, packed):
         print("No reflection probe captured.")
         return None
 
-    centimeters = 100.0 if APPLY_UNIT_SCALE else 1.0
+    centimeters = 100.0 / LANDED_SCALE
 
     def in_maya(point):
         return [float(c) * centimeters for c in point]
@@ -677,8 +732,8 @@ def main():
     if not meshes:
         raise RuntimeError("No meshes imported; nothing to bake.")
 
-    lighting = light_scene()
     baker = make_baker()
+    lighting = light_scene(baker)
     excluded, claims = lightmap_records(meshes)
     hidden = [o for o in meshes if hidden_in_maya(o)]
     if hidden:
@@ -739,7 +794,8 @@ def main():
     for text in check_bake_level(packed):
         print("WARNING: %s" % text)
         lighting["warnings"].append(text)
-    write_return_manifest(packed, lighting, capture_probe(baker, packed), cells)
+    unbaked = report_unbaked(baker, meshes, packed, lighting)
+    write_return_manifest(packed, lighting, capture_probe(baker, packed, unbaked), cells)
 
 
 try:

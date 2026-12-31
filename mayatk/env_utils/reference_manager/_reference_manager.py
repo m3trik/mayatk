@@ -275,23 +275,21 @@ class _ReferenceManagerInternal(object):
     @staticmethod
     def _import_renames(authored, now):
         """``rename(name)`` for an import: a node's name in its own file (as
-        *authored*) -> where the import put it (*now*, the same nodes in the
+        *authored*) -> the one the import gave it (*now*, the same nodes in the
         same order), for each node the import renamed -- a clash digit, a kept
-        or re-applied namespace.  A leaf spelling maps too where it named one
-        node of the reference, and a plug (``node.attr``) through its node;
-        ``None`` for a name the import left alone."""
+        or re-applied namespace -- spelled as it was asked: a path by its path, a
+        name alone (every node of it renamed alike) by its name alone, and a plug
+        (``node.attr``) through its node; ``None`` for a name the import left
+        alone."""
         full: dict = {}
         leaves: dict = {}
-        counts: dict = {}
         for before, after in zip(authored, now):
-            if not before:
+            if not (before and after):
                 continue
-            leaf = before.rsplit("|", 1)[-1]
-            counts[leaf] = counts.get(leaf, 0) + 1
-            if after and after != before:
+            if after != before:
                 full[before] = after
-                leaves[leaf] = after
-        leaves = {leaf: to for leaf, to in leaves.items() if counts[leaf] == 1}
+            leaves.setdefault(before.rsplit("|", 1)[-1], set()).add(after.rsplit("|", 1)[-1])
+        leaves = {leaf: to for leaf, (to, *others) in leaves.items() if to != leaf and not others}
 
         def rename(name: str) -> Optional[str]:
             hit = full.get(name) or leaves.get(name)
@@ -354,7 +352,7 @@ class ReferenceManager(
     @classmethod
     def selected_reference_paths(cls, extensions=None) -> List[str]:
         """The files behind the selected objects' references, each once, in selection
-        order -- what the Mesh Converter's "From FBX references" toggle reads. A
+        order -- what the File Converter's "From FBX references" toggle reads. A
         reference reading a bake (a foreign row's, a multi-take FBX's) answers its
         bake's source (:meth:`bake_source`). Twin of blendertk's (linked libraries).
 
@@ -521,15 +519,11 @@ class ReferenceManager(
                 )
             if read:
                 # A USD row in another unit or up axis (a Blender default export
-                # is meter / Z-up; mayaUsd converts neither): its top nodes go
-                # under a host-side conform group -- a parent edit Maya re-applies
-                # on every reload, and an unlink keeps the group with its content.
-                UsdUtils.conform_roots(
-                    UsdUtils.top_transforms(
-                        cmds.referenceQuery(rn, nodes=True, dagPath=True) or []
-                    ),
-                    UsdUtils.stage_conform(file_path),
-                    f"{sanitized_namespace}_conform",
+                # is meter / Z-up): its top nodes go under a host-side conform
+                # group -- a parent edit Maya re-applies on every reload, and an
+                # unlink keeps the group with its content.
+                UsdUtils.conform_reference(
+                    rn, file_path, f"{sanitized_namespace}_conform"
                 )
             return True
         except RuntimeError as e:
@@ -1172,22 +1166,28 @@ class ReferenceManager(
             root_dir, recursive=recursive, extensions=extensions
         )
 
-    def bake_scene(self, path: str, **kwargs) -> str:
-        """Bake the foreign scene (or an FBX) *path* to a cached ``.ma`` and return its
-        path (``BlenderSceneImport.bake_scene``: ``via``, ``rig_mode``, ``progress``,
-        ``project``, ...)."""
+    @staticmethod
+    def _converter(run_on: str = ""):
+        """What brings a foreign scene in, its conversion made on the machine *run_on* names."""
         from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
 
-        return BlenderSceneImport().bake_scene(path, **kwargs)
+        converter = BlenderSceneImport()
+        converter.run_on = run_on
+        return converter
 
-    def import_scene(self, path: str, **kwargs) -> list:
+    def bake_scene(self, path: str, *, run_on: str = "", **kwargs) -> str:
+        """Bake the foreign scene (or an FBX) *path* to a cached ``.ma`` and return its
+        path (``BlenderSceneImport.bake_scene``: ``project``, ``progress``, each of
+        ``BlenderSceneImport.OPTIONS``, ...). *run_on* names the machine whose Blender
+        converts it; empty is this one."""
+        return self._converter(run_on).bake_scene(path, **kwargs)
+
+    def import_scene(self, path: str, *, run_on: str = "", **kwargs) -> list:
         """Import *path* as local data with no reference behind it
         (``BlenderSceneImport.import_scene``: a ``.blend`` converts through a headless
         Blender; a USD layer imports natively, its skins neutralized for the read).
-        Returns the nodes brought in."""
-        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
-
-        return BlenderSceneImport().import_scene(path, **kwargs)
+        Returns the nodes brought in. *run_on* as :meth:`bake_scene`'s."""
+        return self._converter(run_on).import_scene(path, **kwargs)
 
     def bake_project_root(self) -> Optional[str]:
         """The project a reference's bake goes in: the open scene's
@@ -1397,9 +1397,7 @@ class ReferenceManager(
                 new_workspace = EnvUtils.find_workspace_using_path(workspace_source)
                 if new_workspace:
                     current_workspace = cmds.workspace(q=True, rd=True)
-                    if os.path.normcase(
-                        os.path.normpath(current_workspace)
-                    ) != os.path.normcase(os.path.normpath(new_workspace)):
+                    if not ptk.FileUtils.is_same_file(current_workspace, new_workspace):
                         cmds.workspace(new_workspace, openWorkspace=True)
                         self.logger.info(f"Set workspace to: {new_workspace}")
                 else:

@@ -2,14 +2,15 @@
 # coding=utf-8
 """Curve and key discovery behind :class:`mayatk.AnimUtils`.
 
-Which animation curves drive a node (through unitConversion / pairBlend /
-animBlend intermediaries), which keys exist and at what times, and the
+Which animation curves key a node's channels (whatever stands between: a unit
+conversion, a layer, a mute, a pairBlend), which keys exist and at what times, and the
 channel-box / ignore-pattern filters every key operation scopes by, and
 the host-free reading of a curve (``ptk.KeyCurve``) with its writing half.
 Reached through :class:`mayatk.AnimUtils`; nothing here is called directly.
 """
 
 import math
+import re
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 try:
@@ -31,10 +32,18 @@ class _KeyQueryInternal:
     # checks) silently corrupt the rig's driven-key mapping or false-positive.
     TIME_CURVE_TYPES = ("animCurveTL", "animCurveTA", "animCurveTU", "animCurveTT")
 
-    #: DG node types that sit between an anim curve and the channel it
-    #: drives; ``Detection._DG_INTERMEDIARIES`` is this same tuple.  The
-    #: animBlendNode family is matched by prefix (see ``_is_curve_intermediary``).
-    _CURVE_INTERMEDIARIES = ("unitConversion", "pairBlend")
+    #: DG node types that stand between an anim curve and the channel it keys:
+    #: a unit conversion, a constraint's blend with the keys, a muted channel, an
+    #: animation layer (its blend nodes' base type).
+    _CURVE_INTERMEDIARIES = (
+        "unitConversion",
+        "pairBlend",
+        "mute",
+        "animBlendNodeBase",
+    )
+
+    #: How many of them the walks follow one behind the other (stacked layers).
+    _BLEND_DEPTH = 32
 
     @classmethod
     def _filter_time_curves(
@@ -95,45 +104,105 @@ class _KeyQueryInternal:
 
     @staticmethod
     def _is_curve_intermediary(node: str) -> bool:
-        """Whether *node* is a unitConversion / pairBlend / animBlendNode."""
-        try:
-            ntype = cmds.nodeType(node)
-        except RuntimeError:
-            return False
-        return ntype in _KeyQueryInternal._CURVE_INTERMEDIARIES or ntype.startswith(
-            "animBlendNode"
-        )
+        """Whether *node* stands between a curve and the channel it keys."""
+        return bool(cmds.ls(node, type=list(_KeyQueryInternal._CURVE_INTERMEDIARIES)))
 
     @staticmethod
-    def _curves_behind_blends(nodes: List[str], _depth: int = 0) -> List[str]:
-        """Anim curves feeding *nodes* through their data inputs.
-
-        Follows ``in*`` plugs only (``inputA`` / ``inputB`` on a blend node,
-        ``input`` on a unitConversion, ``inTranslateX1`` on a pairBlend) --
-        never a weight or ``message`` -- and recurses through nested
-        intermediaries (stacked layers).  Depth-bounded like
-        ``Detection.terminal_destinations``, its downstream mirror.
-        """
-        pairs = (
-            cmds.listConnections(
-                nodes, source=True, destination=False, plugs=True, connections=True
-            )
-            or []
+    def _blended_channel(plug: str) -> Optional[str]:
+        """Which channel of an intermediary *plug* carries: ``TranslateX`` for a
+        pairBlend's ``inTranslateX1`` and ``outTranslateX``, ``X`` for a layered
+        rotation's ``inputBX`` and ``outputX``, ``""`` where the node has one
+        alone, ``None`` for a plug that carries none (a weight, a setting)."""
+        leaf = plug.rsplit(".", 1)[-1]
+        found = re.match(
+            r"(?:in|out)(?:put)?(?:[AB](?=[XYZ]?$))?((?:[A-Z]\w*?)?)\d*$", leaf
         )
-        found: List[str] = []
-        walk = _KeyQueryInternal
-        for dst_on_node, src in zip(pairs[0::2], pairs[1::2]):
-            if not dst_on_node.rsplit(".", 1)[-1].startswith("in"):
-                continue
-            src_node = src.split(".")[0]
-            try:
-                ntype = cmds.nodeType(src_node)
-            except RuntimeError:
-                continue
-            if ntype.startswith("animCurve"):
-                found.append(src_node)
-            elif _depth < 3 and walk._is_curve_intermediary(src_node):
-                found.extend(walk._curves_behind_blends([src_node], _depth + 1))
+        return found and found.group(1)
+
+    @classmethod
+    def _channel_curves(cls, objects, driven: bool = False) -> List[Tuple[str, str]]:
+        """Body of :meth:`AnimUtils.channel_curves`; with *driven*, set-driven
+        curves too."""
+
+        def fed(targets) -> list:
+            """``(plug, the plug feeding it)`` of each connected input."""
+            pairs = cmds.listConnections(
+                targets,
+                source=True,
+                destination=False,
+                plugs=True,
+                connections=True,
+                skipConversionNodes=True,
+            )
+            return list(zip((pairs or [])[0::2], (pairs or [])[1::2]))
+
+        nodes = [objects] if isinstance(objects, str) else [str(o) for o in objects]
+        nodes = cmds.ls(nodes) if nodes else []
+        kinds = "animCurve" if driven else list(cls.TIME_CURVE_TYPES)
+        found: List[Tuple[str, str]] = []
+        # (the channel, the plug feeding it, what of it a node between has yet to name)
+        feeds = [(plug, src, "") for plug, src in fed(nodes)] if nodes else []
+        for _ in range(cls._BLEND_DEPTH):
+            sources = sorted({src.split(".", 1)[0] for _plug, src, _rest in feeds})
+            if not sources:
+                break
+            curves = set(cmds.ls(sources, type=kinds) or [])
+            others = [node for node in sources if node not in curves]
+            between = (
+                cmds.ls(others, type=list(cls._CURVE_INTERMEDIARIES)) if others else []
+            )
+            inputs: Dict[str, list] = {node: [] for node in between or ()}
+            for into, src in fed(between) if between else ():
+                channel = cls._blended_channel(into)
+                if channel is not None:
+                    inputs[into.split(".", 1)[0]].append((channel, src))
+            behind = []
+            for plug, src, rest in feeds:
+                node, _, out = src.partition(".")
+                if node in curves and out == "output":  # a message keys nothing
+                    found.append((plug, node))
+                want = (cls._blended_channel(src) or "") + rest
+                for channel, feeding in inputs.get(node, ()):
+                    if channel.startswith(want):  # a compound names its parts
+                        behind.append((plug + channel[len(want) :], feeding, ""))
+                    elif want.startswith(channel):
+                        behind.append((plug, feeding, want[len(channel) :]))
+            feeds = behind
+        return list(dict.fromkeys(found))
+
+    @classmethod
+    def _driven_plugs(cls, curve: str) -> List[str]:
+        """Body of :meth:`AnimUtils.driven_plugs`."""
+        found, front = [], [(f"{curve}.output", "")]
+        for _ in range(cls._BLEND_DEPTH):
+            behind, front = front, []
+            for out, rest in behind:
+                for into in (
+                    cmds.listConnections(
+                        out,
+                        source=False,
+                        destination=True,
+                        plugs=True,
+                        skipConversionNodes=True,
+                    )
+                    or []
+                ):
+                    node, channel = into.split(".", 1)[0], cls._blended_channel(into)
+                    if channel is None or not cls._is_curve_intermediary(node):
+                        found.append(into + rest)
+                        continue
+                    want = channel + rest
+                    pairs = cmds.listConnections(
+                        node,
+                        source=False,
+                        destination=True,
+                        plugs=True,
+                        connections=True,
+                    )
+                    for src in dict.fromkeys((pairs or [])[0::2]):
+                        carried = cls._blended_channel(src)
+                        if carried is not None and want.startswith(carried):
+                            front.append((src, want[len(carried) :]))
         return list(dict.fromkeys(found))
 
     @staticmethod
@@ -208,12 +277,7 @@ class _KeyQueryInternal:
             if curve_name in ignored_full:
                 continue
 
-            connections = (
-                cmds.listConnections(
-                    curve_node, plugs=True, destination=True, source=False
-                )
-                or []
-            )
+            connections = cls._driven_plugs(curve_node)
 
             include_curve = True
             for conn in connections:
@@ -360,26 +424,13 @@ class _KeyQueryInternal:
                 )
             # Batch: single listConnections for every probed node
             anim_curves.update(
-                cmds.listConnections(
+                (crv for _plug, crv in cls._channel_curves(probe, driven=True))
+                if through_blends
+                else cmds.listConnections(
                     probe, type="animCurve", source=True, destination=False
                 )
                 or []
             )
-            if through_blends:
-                # A layered / constrained / unit-converted channel is driven by
-                # an intermediary, not a curve: walk behind it.
-                blends = list(
-                    dict.fromkeys(
-                        n
-                        for n in cmds.listConnections(
-                            probe, source=True, destination=False
-                        )
-                        or []
-                        if cls._is_curve_intermediary(n)
-                    )
-                )
-                if blends:
-                    anim_curves.update(cls._curves_behind_blends(blends))
 
         # Return the results as a list, preserving the unique set of animCurves
         return list(anim_curves)
@@ -664,6 +715,7 @@ class _KeyQueryInternal:
                     weighted=weighted,
                     pre_infinity=infinity.get(pre, "constant"),
                     post_infinity=infinity.get(post, "constant"),
+                    ends_by_tangent=True,
                 )
             )
         return out

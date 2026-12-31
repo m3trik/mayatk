@@ -647,29 +647,11 @@ class _TaskChecksMixin(_TaskDataMixin):
         )
         return False, log_messages
 
-    #: Duplicate Names — how wide the short-name scan casts, narrowest first;
-    #: each tier is a superset of the one above it.  Keys are the combo's
-    #: labels, values the scope token :meth:`check_duplicate_names` resolves
-    #: (``None`` = OFF, which the panel's falsy filter drops before the check
-    #: is ever dispatched).
-    #:
-    #: The tiers answer "whose name is load-bearing downstream?".  FBX keeps
-    #: the hierarchy, so a short-name collision only bites where a consumer
-    #: resolves nodes by their FLAT name: sockets, skeleton bones, and the
-    #: animation/metadata that is re-bound by node name.  Plain groups collide
-    #: harmlessly all the time, which is why they arrive only under the
-    #: explicitly strictest option and never in a middle tier.
-    _duplicate_name_options: Dict[str, Any] = {
-        "OFF": None,
-        "Locators": "locators",
-        "Locators & Joints": "joints",
-        "Connected & Animated": "connected",
-        "All Export Objects": "all",
-    }
-
-    #: Scope token -> its combo label, for the failure report's header.
+    #: Duplicate Names: each scope token :meth:`check_duplicate_names` resolves
+    #: (how wide the short-name scan casts) -> its combo label, for the failure
+    #: report's header.
     _duplicate_name_labels: Dict[str, str] = {
-        v: k for k, v in _duplicate_name_options.items() if v
+        v: k for k, v in ptk.ExportProfile.DUPLICATE_NAME_OPTIONS.items() if v
     }
 
     #: Transform channels whose INCOMING connections make a node's name
@@ -785,7 +767,7 @@ class _TaskChecksMixin(_TaskDataMixin):
         """Check for duplicate short names within the export set.
 
         Parameters:
-            scope: One of :attr:`_duplicate_name_options`' values —
+            scope: One of ``ptk.ExportProfile.DUPLICATE_NAME_OPTIONS``' values:
                 ``"locators"``, ``"joints"``, ``"connected"`` or ``"all"``.
                 Falsy (or ``"OFF"``) skips the check; ``True`` is read as
                 ``"locators"``, the scope the pre-dial checkbox had.

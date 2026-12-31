@@ -64,7 +64,38 @@ class _GameShaderInternal(object):
                 cmds.disconnectAttr(src, f"{node}.{plug}")
 
     @staticmethod
-    def _connect_tangent_normal(texture: str, shader, attr: str) -> Optional[str]:
+    def _file_node(
+        texture: str,
+        color_space: Optional[str] = "Raw",
+        alpha_is_luminance: bool = False,
+    ) -> str:
+        """A file node for *texture*: DATA (linear) unless told otherwise.
+
+        Every slot but the color / emissive pair carries linear data (roughness,
+        metallic, normal, AO, the packed maps), and Maya's per-extension default
+        reads a PNG as sRGB, so an unmarked data map arrives gamma-DECODED: no
+        error, just wrong values everywhere.
+
+        Parameters:
+            texture (str): The map's path.
+            color_space (str, optional): None keeps Maya's default for the file.
+            alpha_is_luminance (bool): Read a gray map's value as its alpha.
+
+        Returns:
+            str: The created file node, named for the map.
+        """
+        kwargs = {"colorSpace": color_space} if color_space else {}
+        if alpha_is_luminance:
+            kwargs["alphaIsLuminance"] = 1
+        return NodeUtils.create_render_node(
+            "file",
+            fileTextureName=texture,
+            name=ptk.format_path(texture, section="name"),
+            **kwargs,
+        )
+
+    @classmethod
+    def _connect_tangent_normal(cls, texture: str, shader, attr: str) -> Optional[str]:
         """Feed a tangent-space normal map into *shader*.*attr* through bump2d.
 
         The one wiring every normal input on the physically-based surfaces
@@ -80,12 +111,7 @@ class _GameShaderInternal(object):
             str: The created file node; None, with nothing left behind, where
             the input refused it.
         """
-        texture_node = NodeUtils.create_render_node(
-            "file",
-            fileTextureName=texture,
-            colorSpace="Raw",
-            name=ptk.format_path(texture, section="name"),
-        )
+        texture_node = cls._file_node(texture)
         if ShaderAttributeMap._connect_tangent_normal(texture_node, str(shader), attr):
             return texture_node
         cmds.delete(texture_node)
@@ -119,12 +145,7 @@ class _GameShaderInternal(object):
             connected = self._connect_tangent_normal(texture, shader, slot[0]) is not None
         else:
             srgb = ptk.MapFactory.resolve_color_space(texture) == "sRGB"
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="sRGB" if srgb else "Raw",
-                name=ptk.format_path(texture, section="name"),
-            )
+            texture_node = self._file_node(texture, "sRGB" if srgb else "Raw")
             connected = ShaderAttributeMap.connect_channel(
                 texture_node, channel, str(shader)
             )
@@ -133,6 +154,109 @@ class _GameShaderInternal(object):
         if connected:
             ShaderAttributeMap.open_lobe_gate(str(shader), channel)
         return connected
+
+    def _connect_surface_nodes(
+        self, texture: str, texture_type: str, node, shader_type: str
+    ) -> bool:
+        """Wire a map into a surface shader whose inputs its type fixes: the one
+        body of ``connect_standard_surface_nodes`` and ``connect_open_pbr_nodes``.
+
+        ``ShaderAttributeMap`` names the type's inputs and ``ptk.MapRegistry``
+        a packed map's channels, so a type differs from another by its row there.
+
+        Parameters:
+            texture (str): The map's path.
+            texture_type (str): Its map type.
+            node: The shader node.
+            shader_type (str): Its row of ``ShaderAttributeMap``.
+
+        Returns:
+            bool: True when the map drives its input.
+        """
+        node = str(node)
+
+        def slot(channel: str) -> str:
+            return ShaderAttributeMap.get_attr(shader_type, channel)[0]
+
+        if texture_type in ("Base_Color", "Diffuse", "Albedo_Transparency"):
+            texture_node = self._file_node(texture, color_space=None)
+            cmds.connectAttr(
+                f"{texture_node}.outColor", f"{node}.{slot('baseColor')}", force=True
+            )
+            if texture_type == "Albedo_Transparency":
+                ShaderAttributeMap.connect_channel(
+                    texture_node, "opacity", node, shader_type=shader_type
+                )
+
+        elif texture_type in ("Roughness", "Metallic"):
+            texture_node = self._file_node(texture, alpha_is_luminance=True)
+            cmds.connectAttr(
+                f"{texture_node}.outAlpha",
+                f"{node}.{slot(texture_type.lower())}",
+                force=True,
+            )
+
+        elif texture_type in self.PACKED_CHANNEL_MAPS:
+            texture_node = self._file_node(texture)
+            channels = ptk.MapRegistry().get(texture_type).channels
+            for letters, carried in channels.items():
+                plug = f"{texture_node}." + (
+                    "outAlpha" if letters == "A" else f"outColor{letters[0]}"
+                )
+                if carried == "Smoothness":  # the shader takes its inverse
+                    reverse = NodeUtils.create_render_node(
+                        "reverse", name="invertSmoothness"
+                    )
+                    cmds.connectAttr(plug, f"{reverse}.inputX", force=True)
+                    plug, carried = f"{reverse}.outputX", "Roughness"
+                if carried in ("Metallic", "Roughness"):
+                    cmds.connectAttr(
+                        plug, f"{node}.{slot(carried.lower())}", force=True
+                    )
+                elif carried == "Ambient_Occlusion" and cmds.listConnections(
+                    f"{node}.{slot('baseColor')}", source=True, destination=False
+                ):
+                    ShaderAttributeMap.multiply_into(node, slot("baseColor"), plug)
+            self._ensure_fbx_safe_connection(texture_node, node, f"{texture_type}_Map")
+
+        elif texture_type in ptk.MapRegistry.NORMAL_TYPES:
+            # Asked of the node: which name the input has depends on Maya's version.
+            live = ShaderAttributeMap.resolve_live_slot(node, "normal", shader_type)
+            if not live:
+                return self._missing_slot(node, texture_type, slot("normal"))
+            return self._connect_tangent_normal(texture, node, live[0]) is not None
+
+        elif texture_type == "Emissive":
+            texture_node = self._file_node(texture, color_space=None)
+            cmds.connectAttr(
+                f"{texture_node}.outColor", f"{node}.{slot('emission')}", force=True
+            )
+            # Off by default on both types.
+            ShaderAttributeMap.open_emission_gate(node, shader_type)
+
+        elif texture_type == "Ambient_Occlusion":
+            # Neither type has an input for it: over the base color's map, or over
+            # white with none.
+            texture_node = self._file_node(texture)
+            ShaderAttributeMap.multiply_into(
+                node, slot("baseColor"), f"{texture_node}.outColor"
+            )
+
+        elif texture_type == "Opacity":
+            # The shared connector fits the alpha to the input: a color on Standard
+            # Surface, a number on OpenPBR.
+            texture_node = self._file_node(texture, alpha_is_luminance=True)
+            ShaderAttributeMap.connect_channel(
+                texture_node, "opacity", node, shader_type=shader_type
+            )
+
+        elif texture_type in ptk.MapRegistry.LOBE_TYPE_CHANNELS:
+            return self._connect_lobe_map(texture, texture_type, node)
+
+        else:
+            return False
+
+        return True
 
     @staticmethod
     def _graph_label(node) -> str:
@@ -303,12 +427,7 @@ class _GameShaderInternal(object):
             path = extracted.get(map_type)
             if not path:
                 continue
-            node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=path,
-                colorSpace="Raw",  # every one of these is linear data
-                name=ptk.format_path(path, section="name"),
-            )
+            node = self._file_node(path)
             connected = (
                 self._wire(sr_node, texture_type, slot, f"{node}.outColor") or connected
             )
@@ -803,6 +922,7 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
         "Metallic_Smoothness": "smoothness → roughness (inverted)",
         "ORM": "split R/G/B → AO / Roughness / Metallic",
         "MSAO": "smoothness → roughness; R/G channels split",
+        "MRAO": "split R/G/B → Metallic / Roughness / AO",
         "Albedo_Transparency": "alpha → opacity",
     }
 
@@ -1585,31 +1705,10 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
 
         # Slots are graph-dependent (see _has_attr): probe before creating any node
         # so a slot the graph lacks costs a skipped map, not an orphan file node.
-        def _file_node(color_space="Raw", alpha_is_luminance=False):
-            """A file node for this texture -- DATA (linear) unless told otherwise.
-
-            Every Stingray slot but the color/emissive pair carries linear data
-            (roughness, metallic, normal, AO, the packed maps), and Maya's
-            per-extension default reads a PNG as sRGB -- so an unmarked data map
-            arrives gamma-DECODED: no error, just wrong values everywhere. The
-            standardSurface path has always tagged these ``Raw``; this one did
-            not tag anything, which is why a Stingray rebuild produced sRGB
-            roughness (caught by the live send harness).
-            """
-            kwargs = {"colorSpace": color_space} if color_space else {}
-            if alpha_is_luminance:
-                kwargs["alphaIsLuminance"] = 1
-            return NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                name=ptk.format_path(texture, section="name"),
-                **kwargs,
-            )
-
         if texture_type in ["Base_Color", "Diffuse"]:
             if not self._has_attr(sr_node, "TEX_color_map"):
                 return self._missing_slot(sr_node, texture_type, "TEX_color_map")
-            texture_node = _file_node(color_space=None)  # color: Maya's sRGB default
+            texture_node = self._file_node(texture, color_space=None)  # color: Maya's sRGB default
             wired = self._wire(
                 sr_node, texture_type, "TEX_color_map", f"{texture_node}.outColor"
             )
@@ -1622,7 +1721,7 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
         elif texture_type == "Albedo_Transparency":
             if not self._has_attr(sr_node, "TEX_color_map"):
                 return self._missing_slot(sr_node, texture_type, "TEX_color_map")
-            texture_node = _file_node(color_space=None)  # color: Maya's sRGB default
+            texture_node = self._file_node(texture, color_space=None)  # color: Maya's sRGB default
             self._wire(
                 sr_node, texture_type, "TEX_color_map", f"{texture_node}.outColor"
             )
@@ -1640,7 +1739,7 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
             )
             if not self._has_attr(sr_node, target_attr_name):
                 return self._missing_slot(sr_node, texture_type, target_attr_name)
-            texture_node = _file_node()
+            texture_node = self._file_node(texture)
             # Connect RGB directly to ensure FBX export (Single channel maps are usually grayscale so RGB matches)
             return self._wire(
                 sr_node, texture_type, target_attr_name, f"{texture_node}.outColor"
@@ -1652,7 +1751,7 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
         elif texture_type in ptk.MapRegistry.NORMAL_TYPES:
             if not self._has_attr(sr_node, "TEX_normal_map"):
                 return self._missing_slot(sr_node, texture_type, "TEX_normal_map")
-            texture_node = _file_node()
+            texture_node = self._file_node(texture)
             return self._wire(
                 sr_node, texture_type, "TEX_normal_map", f"{texture_node}.outColor"
             )
@@ -1660,7 +1759,7 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
         elif texture_type == "Emissive":
             if not self._has_attr(sr_node, "TEX_emissive_map"):
                 return self._missing_slot(sr_node, texture_type, "TEX_emissive_map")
-            texture_node = _file_node(color_space=None)  # color: Maya's sRGB default
+            texture_node = self._file_node(texture, color_space=None)  # color: Maya's sRGB default
             wired = self._wire(
                 sr_node, texture_type, "TEX_emissive_map", f"{texture_node}.outColor"
             )
@@ -1672,7 +1771,7 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
         elif texture_type == "Ambient_Occlusion":
             if not self._has_attr(sr_node, "TEX_ao_map"):
                 return self._missing_slot(sr_node, texture_type, "TEX_ao_map")
-            texture_node = _file_node()
+            texture_node = self._file_node(texture)
             # Connect RGB directly to ensure FBX export (AO is usually grayscale so RGB matches)
             return self._wire(
                 sr_node, texture_type, "TEX_ao_map", f"{texture_node}.outColor"
@@ -1683,7 +1782,7 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
             # graph's sampler (`OPACITY_SLOTS`). Reaching this branch on the
             # transparent graph means `_pack_opacity_into_color_map` declined
             # (it said why); that graph has no sampler for a separate map.
-            texture_node = _file_node()
+            texture_node = self._file_node(texture)
             return self._wire_opacity(sr_node, texture_type, texture_node)
 
         elif texture_type in ["Specular", "Glossiness"]:
@@ -1694,7 +1793,7 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
             )
             if not self._has_attr(sr_node, target_attr_name):
                 return self._missing_slot(sr_node, texture_type, target_attr_name)
-            texture_node = _file_node()
+            texture_node = self._file_node(texture)
             # Connect RGB directly to ensure FBX export
             return self._wire(
                 sr_node, texture_type, target_attr_name, f"{texture_node}.outColor"
@@ -1716,196 +1815,9 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
         Returns:
             bool: True if connection successful, False otherwise.
         """
-        if texture_type in ["Base_Color", "Diffuse"]:
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                name=ptk.format_path(texture, section="name"),
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outColor", f"{std_node}.baseColor", force=True
-            )
-
-        elif texture_type == "Albedo_Transparency":
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                name=ptk.format_path(texture, section="name"),
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outColor", f"{std_node}.baseColor", force=True
-            )
-            # Opacity is RGB; the shared connector broadcasts the alpha across it.
-            ShaderAttributeMap.connect_channel(
-                texture_node, "opacity", std_node, shader_type="standardSurface"
-            )
-            return True
-
-        elif texture_type == "Roughness":
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="Raw",
-                alphaIsLuminance=1,
-                name=ptk.format_path(texture, section="name"),
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outAlpha", f"{std_node}.specularRoughness", force=True
-            )
-
-        elif texture_type == "Metallic":
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="Raw",
-                alphaIsLuminance=1,
-                name=ptk.format_path(texture, section="name"),
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outAlpha", f"{std_node}.metalness", force=True
-            )
-
-        elif texture_type == "Metallic_Smoothness":
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="Raw",
-                alphaIsLuminance=0,  # smoothness is the real alpha, not luminance
-                name=ptk.format_path(texture, section="name"),
-            )
-            # Metallic in RGB, smoothness in alpha (need to invert for roughness)
-            reverse_node = NodeUtils.create_render_node(
-                "reverse", name="invertSmoothness"
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outAlpha", f"{reverse_node}.inputX", force=True
-            )
-            cmds.connectAttr(
-                f"{reverse_node}.outputX", f"{std_node}.specularRoughness", force=True
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outColorR", f"{std_node}.metalness", force=True
-            )
-
-            # Ensure FBX export preserves the texture
-            self._ensure_fbx_safe_connection(
-                texture_node, std_node, "Metallic_Smoothness_Map"
-            )
-
-        elif texture_type == "ORM":
-            # Unreal/glTF ORM Map: R=AO, G=Roughness, B=Metallic
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="Raw",
-                alphaIsLuminance=0,
-                name=ptk.format_path(texture, section="name"),
-            )
-            # Metallic (B)
-            cmds.connectAttr(
-                f"{texture_node}.outColorB", f"{std_node}.metalness", force=True
-            )
-            # Roughness (G)
-            cmds.connectAttr(
-                f"{texture_node}.outColorG", f"{std_node}.specularRoughness", force=True
-            )
-            # AO (R) -> Multiply with Base Color
-            if cmds.listConnections(
-                f"{std_node}.baseColor", source=True, destination=False, plugs=True
-            ):
-                ShaderAttributeMap.multiply_into(
-                    str(std_node), "baseColor", f"{texture_node}.outColorR"
-                )
-
-            self._ensure_fbx_safe_connection(texture_node, std_node, "ORM_Map")
-
-        elif texture_type == "MSAO":
-            # Unity HDRP Mask Map: R=Metallic, G=AO, B=Detail, A=Smoothness
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="Raw",
-                alphaIsLuminance=0,  # smoothness is the real alpha, not luminance
-                name=ptk.format_path(texture, section="name"),
-            )
-            # Connect red channel (metallic) to metalness
-            cmds.connectAttr(
-                f"{texture_node}.outColorR", f"{std_node}.metalness", force=True
-            )
-            # Smoothness in alpha needs to be inverted to roughness
-            reverse_node = NodeUtils.create_render_node(
-                "reverse", name="invertSmoothness"
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outAlpha", f"{reverse_node}.inputX", force=True
-            )
-            cmds.connectAttr(
-                f"{reverse_node}.outputX", f"{std_node}.specularRoughness", force=True
-            )
-            # AO in green channel - multiply with base color if already connected
-            if cmds.listConnections(
-                f"{std_node}.baseColor", source=True, destination=False, plugs=True
-            ):
-                ShaderAttributeMap.multiply_into(
-                    str(std_node), "baseColor", f"{texture_node}.outColorG"
-                )
-
-            # Ensure FBX export preserves the texture
-            self._ensure_fbx_safe_connection(texture_node, std_node, "MSAO_Map")
-
-        elif texture_type in ptk.MapRegistry.NORMAL_TYPES:
-            # Standard Surface uses bump2d for normal maps
-            if self._connect_tangent_normal(texture, std_node, "normalCamera") is None:
-                return False
-
-        elif texture_type == "Emissive":
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                name=ptk.format_path(texture, section="name"),
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outColor", f"{std_node}.emissionColor", force=True
-            )
-            ShaderAttributeMap.open_emission_gate(str(std_node), "standardSurface")
-
-        elif texture_type == "Ambient_Occlusion":
-            # Standard Surface doesn't have direct AO input, multiply with base color
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="Raw",
-                name=ptk.format_path(texture, section="name"),
-            )
-            # Over the base color's map, or over white with none.
-            ShaderAttributeMap.multiply_into(
-                str(std_node), "baseColor", f"{texture_node}.outColor"
-            )
-
-        elif texture_type == "Opacity":
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="Raw",
-                alphaIsLuminance=1,
-                name=ptk.format_path(texture, section="name"),
-            )
-            # standardSurface.opacity is a float3, so a bare
-            # outAlpha -> opacity raised "Data types ... are not compatible"
-            # and the map arrived unconnected. Routed through the shared
-            # connector, which broadcasts the alpha across the compound's
-            # children (the Albedo_Transparency branch above did this by hand).
-            ShaderAttributeMap.connect_channel(
-                texture_node, "opacity", std_node, shader_type="standardSurface"
-            )
-
-        elif texture_type in ptk.MapRegistry.LOBE_TYPE_CHANNELS:
-            return self._connect_lobe_map(texture, texture_type, std_node)
-
-        else:
-            return False
-
-        return True
+        return self._connect_surface_nodes(
+            texture, texture_type, std_node, "standardSurface"
+        )
 
     def connect_open_pbr_nodes(
         self, texture: str, texture_type: str, op_node: object
@@ -1935,203 +1847,9 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
         Returns:
             bool: True if connection successful, False otherwise.
         """
-        if texture_type in ["Base_Color", "Diffuse"]:
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                name=ptk.format_path(texture, section="name"),
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outColor", f"{op_node}.baseColor", force=True
-            )
-
-        elif texture_type == "Albedo_Transparency":
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                name=ptk.format_path(texture, section="name"),
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outColor", f"{op_node}.baseColor", force=True
-            )
-            # The shared connector reconciles alpha -> geometryOpacity's arity.
-            ShaderAttributeMap.connect_channel(
-                texture_node, "opacity", op_node, shader_type="openPBRSurface"
-            )
-            return True
-
-        elif texture_type == "Roughness":
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="Raw",
-                alphaIsLuminance=1,
-                name=ptk.format_path(texture, section="name"),
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outAlpha", f"{op_node}.specularRoughness", force=True
-            )
-
-        elif texture_type == "Metallic":
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="Raw",
-                alphaIsLuminance=1,
-                name=ptk.format_path(texture, section="name"),
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outAlpha", f"{op_node}.baseMetalness", force=True
-            )
-
-        elif texture_type == "Metallic_Smoothness":
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="Raw",
-                alphaIsLuminance=0,  # smoothness is the real alpha, not luminance
-                name=ptk.format_path(texture, section="name"),
-            )
-            # Metallic in RGB, smoothness in alpha (need to invert for roughness)
-            reverse_node = NodeUtils.create_render_node(
-                "reverse", name="invertSmoothness"
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outAlpha", f"{reverse_node}.inputX", force=True
-            )
-            cmds.connectAttr(
-                f"{reverse_node}.outputX", f"{op_node}.specularRoughness", force=True
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outColorR", f"{op_node}.baseMetalness", force=True
-            )
-
-            self._ensure_fbx_safe_connection(
-                texture_node, op_node, "Metallic_Smoothness_Map"
-            )
-
-        elif texture_type == "ORM":
-            # Unreal/glTF ORM Map: R=AO, G=Roughness, B=Metallic
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="Raw",
-                alphaIsLuminance=0,
-                name=ptk.format_path(texture, section="name"),
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outColorB", f"{op_node}.baseMetalness", force=True
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outColorG", f"{op_node}.specularRoughness", force=True
-            )
-            # AO (R) -> Multiply with Base Color
-            if cmds.listConnections(
-                f"{op_node}.baseColor", source=True, destination=False, plugs=True
-            ):
-                ShaderAttributeMap.multiply_into(
-                    str(op_node), "baseColor", f"{texture_node}.outColorR"
-                )
-
-            self._ensure_fbx_safe_connection(texture_node, op_node, "ORM_Map")
-
-        elif texture_type == "MSAO":
-            # Unity HDRP Mask Map: R=Metallic, G=AO, B=Detail, A=Smoothness
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="Raw",
-                alphaIsLuminance=0,  # smoothness is the real alpha, not luminance
-                name=ptk.format_path(texture, section="name"),
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outColorR", f"{op_node}.baseMetalness", force=True
-            )
-            # Smoothness (alpha) -> invert -> roughness
-            reverse_node = NodeUtils.create_render_node(
-                "reverse", name="invertSmoothness"
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outAlpha", f"{reverse_node}.inputX", force=True
-            )
-            cmds.connectAttr(
-                f"{reverse_node}.outputX", f"{op_node}.specularRoughness", force=True
-            )
-            # AO (G) -> multiply with base color if already connected
-            if cmds.listConnections(
-                f"{op_node}.baseColor", source=True, destination=False, plugs=True
-            ):
-                ShaderAttributeMap.multiply_into(
-                    str(op_node), "baseColor", f"{texture_node}.outColorG"
-                )
-
-            self._ensure_fbx_safe_connection(texture_node, op_node, "MSAO_Map")
-
-        elif texture_type in ptk.MapRegistry.NORMAL_TYPES:
-            # Feed via bump2d in tangent-space mode. The vector input's name is
-            # version-dependent: Maya 2025's openPBRSurface exposes the classic
-            # `normalCamera` and has NO `geometryNormal` (probed on 2025 —
-            # connecting to it raised "destination attribute cannot be found"
-            # and lost the normal map entirely). Prefer the OpenPBR-spec name
-            # where a newer Maya provides it, then fall back.
-            normal_plug = next(
-                (
-                    a
-                    for a in ("geometryNormal", "normalCamera")
-                    if self._has_attr(op_node, a)
-                ),
-                None,
-            )
-            if not normal_plug:
-                return self._missing_slot(op_node, texture_type, "geometryNormal")
-            if self._connect_tangent_normal(texture, op_node, normal_plug) is None:
-                return False
-
-        elif texture_type == "Emissive":
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                name=ptk.format_path(texture, section="name"),
-            )
-            cmds.connectAttr(
-                f"{texture_node}.outColor", f"{op_node}.emissionColor", force=True
-            )
-            # The luminance (nits) defaults to 0: no emission.
-            ShaderAttributeMap.open_emission_gate(str(op_node), "openPBRSurface")
-
-        elif texture_type == "Ambient_Occlusion":
-            # OpenPBR has no native AO input — multiply with base color
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="Raw",
-                name=ptk.format_path(texture, section="name"),
-            )
-            # Over the base color's map, or over white with none.
-            ShaderAttributeMap.multiply_into(
-                str(op_node), "baseColor", f"{texture_node}.outColor"
-            )
-
-        elif texture_type == "Opacity":
-            texture_node = NodeUtils.create_render_node(
-                "file",
-                fileTextureName=texture,
-                colorSpace="Raw",
-                alphaIsLuminance=1,
-                name=ptk.format_path(texture, section="name"),
-            )
-            # The shared connector reconciles alpha -> geometryOpacity's arity.
-            ShaderAttributeMap.connect_channel(
-                texture_node, "opacity", op_node, shader_type="openPBRSurface"
-            )
-
-        elif texture_type in ptk.MapRegistry.LOBE_TYPE_CHANNELS:
-            return self._connect_lobe_map(texture, texture_type, op_node)
-
-        else:
-            return False
-
-        return True
+        return self._connect_surface_nodes(
+            texture, texture_type, op_node, "openPBRSurface"
+        )
 
     def filter_for_correct_metallic_map(
         self,

@@ -177,8 +177,7 @@ class TestImportSurface(unittest.TestCase):
         """Imports have no side effects (CODE_STANDARD section 4): a module that
         builds a QApplication at import hands every importer -- the test
         runner, the registry, a headless script -- an application it never
-        asked for. ``env_utils.maya_connection`` did, beside the lazy one its
-        connect dialog already built. Added: 2026-10-29"""
+        asked for. Added: 2026-10-29"""
         self.assertIsNone(
             self.found["app"], "importing this module created a QApplication"
         )

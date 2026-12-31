@@ -161,6 +161,8 @@ class Selection(ptk.LoggingMixin, ptk.HelpMixin):
                 except Exception:
                     continue
 
+            if scope == "visible" and result:
+                result = Selection._less_hidden_instances(result, objects)
             Selection._apply_selection_mode(result, mode)
             return list(result)
 
@@ -175,6 +177,8 @@ class Selection(ptk.LoggingMixin, ptk.HelpMixin):
             raise ValueError(f"Unknown selection type: {selection_type}")
 
         result = handler(objects)
+        if scope == "visible" and result:
+            result = Selection._less_hidden_instances(result, objects)
 
         # Apply selection mode
         Selection._apply_selection_mode(result, mode)
@@ -477,7 +481,8 @@ class Selection(ptk.LoggingMixin, ptk.HelpMixin):
 
         Parameters:
             scope (str): ``"all"`` (every node in the scene), ``"selected"`` or
-                ``"visible"``.
+                ``"visible"`` (what the viewport in use shows,
+                :meth:`DisplayUtils.shown_in_view`, a templated object too).
 
         Raises:
             ValueError: An unknown *scope*.
@@ -485,12 +490,39 @@ class Selection(ptk.LoggingMixin, ptk.HelpMixin):
         if scope == "selected":
             return cmds.ls(selection=True) or []
         if scope == "visible":
-            return cmds.ls(visible=True) or []
+            from mayatk.display_utils._display_utils import DisplayUtils
+
+            shown = DisplayUtils.shown_in_view(consider_templated_visible=True)
+            # Every path (which ``ls`` gives of the DAG alone): an instance may show
+            # where the one that stands for all does not.
+            names, paths = (
+                cmds.ls(visible=True, dag=True, allPaths=True, long=x) or []
+                for x in (False, True)
+            )
+            found = [name for name, path in zip(names, paths) if shown(path)]
+            others = cmds.ls(visible=True, long=True) or []
+            return found + [name for name in others if not name.startswith("|")]
         if scope == "all":
             return cmds.ls() or []
         raise ValueError(
             f"Unknown scope {scope!r}: use 'all', 'selected' or 'visible'."
         )
+
+    @staticmethod
+    def _less_hidden_instances(found, scope):
+        """*found* less the instances the scope's objects *scope* leave out: a
+        filter by type goes from a shape to every transform that wears it."""
+        beyond = set(cmds.ls(list(found), type="transform", long=True) or [])
+        beyond -= set(cmds.ls(scope, type="transform", long=True) or [])
+        hidden = {
+            path
+            for path in beyond
+            for shape in cmds.listRelatives(path, shapes=True, fullPath=True) or []
+            if len(cmds.listRelatives(shape, allParents=True, fullPath=True)) > 1
+        }
+        if not hidden:
+            return found
+        return [o for o in found if not hidden.intersection(cmds.ls(o, long=True))]
 
     @staticmethod
     def reorder_selection(

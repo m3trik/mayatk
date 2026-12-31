@@ -35,9 +35,12 @@ DEFAULT_INCLUDE = {
     "rig_utils._rig_utils": "*",
     "ui_utils._ui_utils": "*",
     "uv_utils._uv_utils": "*",
+    # A tool tried over awkward scenes (development only): mtk.Trial(tool).run().
+    "testing.trial": ["Trial"],
+    "testing.trial_host": ["MayaTrialHost"],
     "uv_utils.texture_transfer": "TextureTransfer",
     # Texture Combine engine (its panel is tentacle's shared Texture Combine tool).
-    "uv_utils.texture_combine.texture_combine": ["TextureCombine", "CombineInputs"],
+    "uv_utils.texture_combine.texture_combine": ["TextureCombine"],
     "xform_utils._xform_utils": "*",
     "nurbs_utils._nurbs_utils": "*",
     "light_utils._light_utils": "*",
@@ -152,8 +155,8 @@ DEFAULT_INCLUDE = {
     "display_utils.exploded_view": "ExplodedView",
     # Environment utilities
     "env_utils.devtools": "*",
-    "env_utils.maya_connection": "MayaConnection",
-    "env_utils.maya_scene_files": "MayaSceneFiles",
+    "env_utils.command_ports": "CommandPorts",
+    "env_utils.maya_scene_files": ["MayaSceneFiles", "MayaWindowSceneFiles"],
     "env_utils.workspace_manager": "WorkspaceManager",
     "env_utils.workspace_map": "WorkspaceMap",
     "env_utils.namespace_sandbox": "NamespaceSandbox",
@@ -171,6 +174,8 @@ DEFAULT_INCLUDE = {
     # What the shared Hierarchy Sync panel asks of the scene (its panel is tentacle's).
     "env_utils.hierarchy_sync.hierarchy_sync_session": "HierarchySyncSession",
     "env_utils.hierarchy_sync.scene_data_sidecar": "SceneDataSidecar",
+    # The open scene's census in pythontk's shape, held against itself after a trip.
+    "env_utils.scene_census": "SceneCensus",
     "env_utils.fbx_utils": "FbxUtils",
     # USD import/export over the native mayaUsd runtime — the USD sibling of
     # FbxUtils (mirrored by blendertk's ``env_utils.usd``: mtk.UsdUtils ↔
@@ -180,7 +185,7 @@ DEFAULT_INCLUDE = {
     # Blender bridge engine — one-way send of the selection to a fresh Blender (its panel
     # is tentacle's DCC Bridge, the Blender Bridge in Maya).
     # Counterpart of blendertk's ``MayaBridge``.
-    "env_utils.blender_bridge._blender_bridge": "BlenderBridge",
+    "env_utils.blender_bridge._blender_bridge": ["BlenderBridge", "ForeignSceneBridge"],
     # Maya's half of a lightmap bake run in Blender: the tool the bake's script names.
     "env_utils.blender_bridge.blender_lightmap_bake": "BlenderLightmapBake",
     # Pull direction — import a .blend into the CURRENT Maya scene via a headless
@@ -281,6 +286,59 @@ DEFAULT_INCLUDE = {
 #: read raises MovedNameError naming the new home. ``{name: (new home, version)}``;
 #: a move adds its names here in the same change set.
 MOVED_NAMES = {
+    # Every app starts through one runner; what was Maya's alone is its ports (2026-12-26).
+    "MayaConnection": ("mayatk.MayaSceneFiles.operation_host (a script in a Maya of its own; MayaWindowSceneFiles for one with its window), mayatk.CommandPorts (this session's ports)", "0.42.0"),
+    "MayaConnection.MAYA_DISCOVERY": ("mayatk.MayaSceneFiles.APP", "0.42.0"),
+    "MayaConnection.open_command_ports": ("mayatk.CommandPorts.open", "0.42.0"),
+    "MayaConnection.close_command_ports": ("mayatk.CommandPorts.close", "0.42.0"),
+    "MayaConnection.toggle_command_ports": ("mayatk.CommandPorts.toggle", "0.42.0"),
+    "MayaConnection.reload_modules": ("pythontk.ModuleReloader", "0.42.0"),
+    # The Graph view is one class for both hosts, over what `SequencerHost` answers (2026-12-26).
+    "anim_utils.shots.shot_sequencer.GraphSync": ("tentacle.slots.tools._shot_sequencer.graph_sync.GraphSync", "0.42.0"),
+    "SequencerHost.graph_sync_cls": ("tentacle.slots.tools._shot_sequencer.graph_sync.GraphSync", "0.42.0"),
+    # Which keys a panel row draws is decided in pythontk (2026-12-25).
+    "KEY_PROXIMITY_EPS": ("removed: a detail of pythontk.core_utils.engines.shots.segment_collector.SegmentCollector", "0.42.0"),
+    # The sandbox imports a small part cut out of a file, whatever its format (2026-12-25).
+    "env_utils.MayaImporter": ("mayatk.NamespaceSandbox.import_with_namespace", "0.42.0"),
+    "env_utils.FBXImporter": ("mayatk.NamespaceSandbox.import_with_namespace (or mayatk.FbxUtils.import_scene)", "0.42.0"),
+    "env_utils.BlenderImporter": ("mayatk.NamespaceSandbox.import_with_namespace (or mayatk.BlenderSceneImport.convert_file)", "0.42.0"),
+    "env_utils.CameraTracker": ("removed: an import brings none of Maya's own cameras", "0.42.0"),
+    "NamespaceSandbox.import_for_analysis": ("mayatk.NamespaceSandbox.import_with_namespace", "0.42.0"),
+    "NamespaceSandbox.import_objects_for_swapping": ("mayatk.NamespaceSandbox.import_with_namespace", "0.42.0"),
+    "NamespaceSandbox.import_to_target_scene": ("removed: with the target open, mayatk.HierarchySyncSession.pull", "0.42.0"),
+    "NamespaceSandbox.export_objects_to_temp": ("mayatk.CoreUtils.export_selected (to a pythontk.TempArtifacts path)", "0.42.0"),
+    "NamespaceSandbox.get_supported_formats": ("mayatk.HierarchySyncSession.reference_formats", "0.42.0"),
+    "NamespaceSandbox.find_objects_in_namespace": ("mayatk.env_utils.hierarchy_sync._hierarchy_sync.MayaObjectMatcher.find_matches", "0.42.0"),
+    "NamespaceSandbox.find_objects_with_hierarchy_matching": ("mayatk.env_utils.hierarchy_sync._hierarchy_sync.MayaObjectMatcher.find_matches", "0.42.0"),
+    "NamespaceSandbox.get_namespace_hierarchy": ("removed: import_with_namespace answers the full paths of what it brought", "0.42.0"),
+    "NamespaceSandbox.cleanup_namespace": ("mayatk.NamespaceSandbox.cleanup_import", "0.42.0"),
+    "NamespaceSandbox.cleanup_analysis_namespace": ("mayatk.NamespaceSandbox.cleanup_import", "0.42.0"),
+    "NamespaceSandbox.get_imported_cameras": ("removed: an import brings none of Maya's own cameras", "0.42.0"),
+    "NamespaceSandbox.cleanup_imported_cameras": ("removed: an import brings none of Maya's own cameras", "0.42.0"),
+    # A combine's inputs are pythontk's, shared by both hosts (2026-12-23).
+    "CombineInputs": ("pythontk.CombineInputs", "0.42.0"),
+    # The Marmoset bake is a tool its script names, not the bridge's own code (2026-12-24).
+    "MarmosetBridge.source_material_name": ("mayatk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.source_material_name", "0.42.0"),
+    "MarmosetBridge.baked_material_name": ("mayatk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.baked_material_name", "0.42.0"),
+    "MarmosetBridge.texture_set_aliases": ("mayatk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.texture_set_aliases", "0.42.0"),
+    "MarmosetBridge.BAKED_SUFFIX": ("mayatk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.BAKED_SUFFIX", "0.42.0"),
+    "MarmosetBridge.COINCIDENT_FRACTION": ("mayatk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.COINCIDENT_FRACTION", "0.42.0"),
+    "MarmosetBridge.build_bake_pairs_manifest": ("mayatk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.pairs (over HOST.meshes)", "0.42.0"),
+    "MarmosetBridge.baked_texture_dir": ("mayatk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.HOST.texture_dir", "0.42.0"),
+    "MarmosetBridge.BAKED_TEXTURE_SUBDIR": ("mayatk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.HOST.TEXTURE_SUBDIR", "0.42.0"),
+    "MarmosetBridge.source_model_path_for": ("mayatk.mat_utils.bake_sets.BakeSourceSet.companion_path", "0.42.0"),
+    # The Blendshape Animator is one model over a host adapter, shared with blendertk (2026-12-23).
+    "anim_utils.blendshape_animator.Creator": ("pythontk.BlendshapeAnimatorBase (edit_weight_based, edit_frame_based)", "0.42.0"),
+    "anim_utils.blendshape_animator.Applicator": ("pythontk.BlendshapeAnimatorBase.apply_tweens", "0.42.0"),
+    "anim_utils.blendshape_animator.ApplyStatus": ("pythontk.TweenStatus", "0.42.0"),
+    "anim_utils.blendshape_animator.Target": ("pythontk.BlendshapeTween", "0.42.0"),
+    "anim_utils.blendshape_animator.Targets": ("pythontk.BlendshapeAnimatorBase.tween_topology (a setup's own tweens)", "0.42.0"),
+    "anim_utils.blendshape_animator.Validator": ("pythontk.BlendshapeAnimatorBase (has_setup, diagnose_topology_issues)", "0.42.0"),
+    "anim_utils.blendshape_animator.Keyframes": ("mayatk.anim_utils.blendshape_animator.blendshape_host.MayaBlendshapeHost (keys, set_keys, try_weight)", "0.42.0"),
+    "anim_utils.blendshape_animator.BlendshapeHistory": ("removed: MayaBlendshapeHost.blendshape_of finds a mesh's blendShape", "0.42.0"),
+    "anim_utils.blendshape_animator.Recovery.recover_with_targets": ("mayatk.BlendshapeAnimator.recover_setup", "0.42.0"),
+    # The embedding is one pass of the ones a written FBX takes; nothing ran it alone (2026-12-23).
+    "FbxUtils.embed_dependencies": ("mayatk.FbxUtils.finish_deliverable (or pythontk.FbxMedia.embed_dependencies)", "0.42.0"),
     # Pure pxr, identical in mayatk and blendertk: written once in pythontk,
     # over the host's own USD (2026-12-02).
     "UsdUtils.author_lod_variants": ("pythontk.UsdLayers.author_lod_variants", "0.37.0"),
@@ -319,7 +377,11 @@ MOVED_NAMES = {
     # The lightmap bake is the tool its script names, apart from the bridge (2026-12-17).
     "BlenderBridge.bake_lightmaps": ("mayatk.BlenderLightmapBake.bake", "0.41.0"),
     "BlenderBridge.reassemble_lightmaps": ("mayatk.BlenderLightmapBake.reassemble", "0.41.0"),
-    "BlenderBridge.LIGHTMAP_SECTION": ("pythontk.HandoffManifest.LIGHTMAP", "0.41.0"),
+    "BlenderBridge.LIGHTMAP_SECTION": ("pythontk.LightmapReturn.SPEC (its request section)", "0.41.0"),
+    # The bridge to the other app is the toolkit's own name, ranked with the bridges;
+    # EnvUtils, a library below them, no longer names it (2026-12-18).
+    "EnvUtils.foreign_scene_bridge": ("mayatk.ForeignSceneBridge (the class itself)", "0.42.0"),
+    "EnvUtils.foreign_scene_import": ("mayatk.ForeignSceneBridge.importer()", "0.42.0"),
     # What each shader calls a channel is pythontk's table, read with no Maya (2026-12-17).
     "LOBE_CHANNELS": ("mayatk.ShaderAttributeMap.LOBE_CHANNELS", "0.41.0"),
     # A rig from Blender is written as Maya's own text (2026-12-16).
@@ -378,6 +440,7 @@ MOVED_NAMES = {
     "load_plugin": ("mayatk.Plugins.load", "0.31.0"),
     # The constant-attribute table, its window closed (2026-11-03): read it
     # through ShaderAttributeMap.read_constant.
+    "TextureCombine.SOURCE_UV_SET": ("removed: the combined picture knows its sources, no mesh keeps a set", "0.42.0"),
     "TextureTransfer.CONSTANT_ATTRS": (
         "mayatk.mat_utils.shader_attribute_map.ShaderAttributeMap.CONSTANT_ATTRS",
         "0.31.0",
@@ -912,8 +975,8 @@ MOVED_NAMES = {
     "MayaEmissiveGroups.merge_stores": ("mayatk.mat_utils.emissive_groups.MayaEmissiveGroups.copies", "0.32.0"),
     "MayaEmissiveGroups.discard_stores": ("mayatk.mat_utils.emissive_groups.MayaEmissiveGroups.remove_legacy", "0.32.0"),
     "MayaEmissiveGroups.publish": ("pythontk.EmissiveGroupsModel.render_effect_materials", "0.32.0"),
-    # Retired aliases whose window closed (2026-11-26). The flat names
-    # (``mtk.scene_source``, ``mtk.get_bounding_box``) reach the owners still.
+    # Retired aliases whose window closed (2026-11-26). The flat name
+    # ``mtk.get_bounding_box`` reaches the owner still.
     "CoreUtils.get_bounding_box": ("mayatk.XformUtils.get_bounding_box (its 'box' value)", "0.35.0"),
     "EnvUtils.set_scene_source": ("mayatk.DataNodes.set_scene_source", "0.35.0"),
     "EnvUtils.twin_save_target": ("mayatk.DataNodes.twin_save_target", "0.35.0"),
@@ -921,6 +984,30 @@ MOVED_NAMES = {
     "EnvUtils.scene_project_root": ("mayatk.DataNodes.scene_project_root", "0.35.0"),
     "EnvUtils.scene_workspace": ("mayatk.DataNodes.scene_workspace", "0.35.0"),
     "EnvUtils.scene_source_images_dir": ("mayatk.DataNodes.scene_source_images_dir", "0.35.0"),
+    # An export takes an old shadow rig as it stands (2026-12-24).
+    "ShadowRig.stage_v2_fade": ("removed: an old rig's fade keys ship beside the shadows record (mayatk.ShadowRig.unbake_planes clears them)", "0.42.0"),
+    "ShadowRig.stage_preview_fade": ("removed: an old rig ships as it stands (mayatk.ShadowRig.rebuild moves its fade onto its material)", "0.42.0"),
+    "ShadowRig.retire_v2_fade": ("mayatk.ShadowRig.unbake_planes", "0.42.0"),
+    "ShadowRig.retire_preview_fade": ("mayatk.ShadowRig.rebuild", "0.42.0"),
+    "FbxUtils.write_context": ("removed: no stager reads the write's context any more", "0.42.0"),
+    # What an auto-instancing run finds is pythontk's, one for both hosts (2026-12-24).
+    "core_utils.auto_instancer.InstanceCandidate": ("pythontk.core_utils.engines.instancing.auto_instancer.InstanceCandidate (transform is node)", "0.42.0"),
+    "core_utils.auto_instancer.InstanceGroup": ("pythontk.core_utils.engines.instancing.auto_instancer.InstanceGroup", "0.42.0"),
+    # How the matcher reads a Maya mesh is its host adapter's.
+    "core_utils.auto_instancer.GeometryMatcher.mesh_points": ("mayatk.core_utils.auto_instancer.geometry_matcher.GeometryMatcher.HOST.points (world_points for the world's)", "0.42.0"),
+    "core_utils.auto_instancer.GeometryMatcher.mesh_get_uvs": ("mayatk.core_utils.auto_instancer.geometry_matcher.GeometryMatcher.HOST.uvs", "0.42.0"),
+    "core_utils.auto_instancer.GeometryMatcher.mesh_num_uvs": ("mayatk.core_utils.auto_instancer.geometry_matcher.GeometryMatcher.HOST.uvs (a UV for each face corner, no count)", "0.42.0"),
+    "core_utils.auto_instancer.GeometryMatcher.mesh_uv_set_names": ("mayatk.core_utils.auto_instancer.geometry_matcher.GeometryMatcher.HOST.uv_sets", "0.42.0"),
+    "core_utils.auto_instancer.GeometryMatcher.mesh_triangles": ("removed: only calculate_mesh_volume read it", "0.42.0"),
+    "core_utils.auto_instancer.GeometryMatcher.calculate_mesh_volume": ("removed: nothing read it", "0.42.0"),
+    "core_utils.auto_instancer.ShellInfo": ("removed: nothing read it", "0.42.0"),
+    # The scene's source and project are its store's, inherited (2026-12-23).
+    "set_scene_source": ("mayatk.DataNodes.set_scene_source", "0.42.0"),
+    "twin_save_target": ("mayatk.DataNodes.twin_save_target", "0.42.0"),
+    "scene_source": ("mayatk.DataNodes.scene_source", "0.42.0"),
+    "scene_project_root": ("mayatk.DataNodes.scene_project_root", "0.42.0"),
+    "scene_workspace": ("mayatk.DataNodes.scene_workspace", "0.42.0"),
+    "scene_source_images_dir": ("mayatk.DataNodes.scene_source_images_dir", "0.42.0"),
     # A record's key and version are its declaration's.
     "DataNodes.SHOT_METADATA": ("pythontk.SceneRecords.SHOTS.key", "0.35.0"),
     "DataNodes.FBX_TAKES": ("pythontk.SceneRecords.SHOTS (each shot's range rides its clip)", "0.35.0"),
@@ -971,6 +1058,8 @@ MOVED_NAMES = {
     # The Material Updater is the Material Converter (2026-12-12): it converts a
     # scene's materials to a target workflow's layout; "update" said none of it.
     "MatUpdater": ("mayatk.MatConverter (update_materials is convert_materials)", "0.40.0"),
+    "LightmapRecords.withheld": ("removed: a producer refuses its own record (pythontk.ExportContext.withhold)", "0.42.0"),
+    "DataNodes.discard_if_empty": ("removed: a write makes no carrier in the scene", "0.42.0"),
 }
 
 bootstrap_package(

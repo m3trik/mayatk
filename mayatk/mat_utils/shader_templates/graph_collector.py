@@ -373,7 +373,7 @@ class GraphCollector(_GraphCollectorInternal):
             held = {
                 attr: cls._plain(cmds.getAttr(f"{name}.{attr}"))
                 for attr in asked
-                if cmds.attributeQuery(attr, node=name, exists=True)
+                if cmds.objExists(f"{name}.{attr}")  # not a part of a list's entries: a ramp's color
             }
             if held:
                 entry["values"] = held

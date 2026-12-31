@@ -19,20 +19,27 @@ flag, it strays a third as far from the source at the same triangle count,
 reaches every count asked, and is faster. The newer one folds a mesh with
 faces of no area, stalls where each shell reaches its floor, and, told to
 hold hard edges, wrecks a mesh whose every edge is hard (an imported
-assembly). Holding hard edges or UV borders costs shape on either, so each
+assembly). The older one slides the picture on a mesh further, though: a copy
+whose shape holds and whose picture does not is tried with the newer one too,
+and the better is kept (:meth:`LodUtils._reduce_levels`). Holding hard edges or UV borders costs shape on either, so each
 is a choice, off by default. Each level is measured against LOD0
 (``Components.get_surface_deviation``) and none that breaks its shape is kept
-(``ptk.LodChain.descend``): a level is raised, not repaired. A part of a
-combined mesh that a level left as a sliver (a wiper, a bolt: little of the
-mesh's size, so the level still measures within its limit) can be left out
-of that level (:meth:`LodUtils.drop_broken_parts`, *part_deviation*), and a
-large part that strays past the level's limit of its OWN size is made again
-on its own and swapped in (``ptk.MeshReduction.strained_parts``: the reduction
-weighs the whole mesh at once, and took a cab's window frames for the count
-a hundred bolts kept). Reducing every part on its own was weighed: at a
-tenth of a production assembly's triangles an equal share leaves its cab 25
-of 242 triangles and each bolt 43 of 416, where the shared reduction leaves
-186 and 20. On an assembly
+(``ptk.LodChain.descend``): a level is raised, not repaired. A level whose
+parts are judged by sight (*part_thinning* under 100, the default) is made
+part by part (``ptk.PartReduction``, :meth:`LodUtils._reduce_by_parts`): each
+part takes the lightest form that keeps its silhouette and does not sink into
+the part it stands on, and the triangles left of the target go, one step at a
+time, to the part whose picture gains most by them. A tube keeps its shape by
+dissolving whole edges, so its UVs and joints stay; any other part is cut out
+and reduced alone, by whichever of Maya's two reducers keeps more of it.
+This took the place of reducing the mesh as one and making its failing parts
+again: a straight rod kept the triangles a dense neighbor's share gave it.
+Sharing the triangles by size alone was measured and looks worse than the
+reduction it replaced; sharing by what shows does not. Where parts are not
+judged by sight, the mesh is reduced as one, each part that strays too far
+for its OWN size is made again alone (:meth:`LodUtils._mend_parts`), and
+where a level's parts may go (*part_thinning* 100), the slivers past
+*part_deviation* are only left out (:meth:`LodUtils.drop_broken_parts`). On an assembly
 of many small parts no reducer measured (this one under four settings, the
 newer one, Blender's Decimate, PyMeshLab's) held its thin frames at a
 sixteenth of its triangles, and dropping the smallest parts before
@@ -54,7 +61,7 @@ the mesh's parent space was, so nothing moves. Twin of blendertk's
 ``LodUtils``.
 """
 
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 try:
     import maya.cmds as cmds
@@ -69,6 +76,7 @@ import pythontk as ptk
 from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.core_utils.components import Components
 from mayatk.edit_utils._edit_utils import EditUtils
+from mayatk.xform_utils._xform_utils import XformUtils
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +95,7 @@ class LodUtils(ptk.HelpMixin):
         "unit",
         "deviation",
         "part_deviation",
+        "part_thinning",
         "preserve_borders",
         "preserve_hard_edges",
         "preserve_uv_borders",
@@ -188,8 +197,14 @@ class LodUtils(ptk.HelpMixin):
         onto its root and drops the heights)."""
         if cmds is None:
             return None
+        from mayatk.node_utils.data_nodes import DataNodes
+
         entries = ptk.LodChain.record_groups(
-            cls.groups(list(ctx.scope) if ctx.scope else None), ctx.ships, cls.heights, note=ctx.note
+            cls.groups(list(ctx.scope) if ctx.scope else None),
+            ctx.ships,
+            cls.heights,
+            note=ctx.note,
+            paths_of=DataNodes.record_paths,
         )
         if not entries:
             return None
@@ -261,10 +276,12 @@ class LodUtils(ptk.HelpMixin):
         unit: str,
         deviation: Any = ptk.MeshReduction.SHAPE_LIMIT,
         part_deviation: Any = None,
+        part_thinning: Any = None,
     ) -> List[tuple]:
         """What each level to make below *mesh* is asked to be
         (``ptk.LodChain.goals``: a triangle count as stated, else the ladder,
-        or none, the max deviation it is held to and its part deviation)."""
+        or none, the max deviation it is held to, and its part deviation and
+        part thinning)."""
         triangles = cmds.polyEvaluate(mesh, triangle=True)
         return ptk.LodChain.goals(
             triangles if isinstance(triangles, int) else 0,
@@ -272,6 +289,7 @@ class LodUtils(ptk.HelpMixin):
             unit,
             deviation=deviation,
             part_deviation=part_deviation,
+            part_thinning=part_thinning,
             levels=levels,
             ratio=ratio,
         )
@@ -301,7 +319,9 @@ class LodUtils(ptk.HelpMixin):
         """A ``lodGroup`` named *name* under *parent*, switching by :attr:`CAMERA`."""
         group = cmds.createNode("lodGroup", name=name, parent=parent, skipSelect=True)
         group = cmds.ls(group, long=True)[0]
-        shapes = cmds.listRelatives(cls.CAMERA, shapes=True, fullPath=True) or []
+        # By its path: a scene may hold another node of that name (an import's).
+        camera = cmds.ls(f"|{cls.CAMERA}") or cls.CAMERA
+        shapes = cmds.listRelatives(camera, shapes=True, fullPath=True) or []
         if shapes:
             cmds.connectAttr(f"{shapes[0]}.worldMatrix[0]", f"{group}.cameraMatrix")
             cmds.connectAttr(f"{shapes[0]}.focalLength", f"{group}.focalLength")
@@ -362,17 +382,11 @@ class LodUtils(ptk.HelpMixin):
     #: normals are rebuilt (:meth:`_rebuild_normals`).
     NORMAL_ANGLE = 30.0
 
-    @staticmethod
-    def _normals_locked(mesh: str) -> bool:
-        """Whether most of *mesh*'s normals are locked (an imported mesh)."""
-        locks = cmds.polyNormalPerVertex(f"{mesh}.vtxFace[*][*]", query=True, freezeNormal=True) or []
-        return 2 * sum(1 for lock in locks if lock) > len(locks)
-
     @classmethod
     def _rebuild_normals(cls, level: str) -> None:
         """Rebuild *level*'s normals from its own faces, soft under
         :attr:`NORMAL_ANGLE`: for a level reduced from a mesh whose normals
-        are locked (:meth:`_normals_locked`). A locked normal cannot follow
+        are locked (``Components._normals_locked``). A locked normal cannot follow
         the faces a reduction leaves, and carried over it shades them in
         blotches (measured: up to an eighth of a level's area leaning over
         60 degrees off its face, none once rebuilt). Free normals are left
@@ -381,10 +395,14 @@ class LodUtils(ptk.HelpMixin):
         cmds.polySoftEdge(level, angle=cls.NORMAL_ANGLE, constructionHistory=False)
 
     @classmethod
-    def _reduce_copy(cls, source: str, name: str, target: int, preserve: Dict[str, bool]) -> str:
-        """A copy of *source* named *name*, reduced to *target* triangles,
-        its normals as the reduction carries them (:meth:`_rebuild_normals`
-        is for the levels kept: a trial's shading is never seen)."""
+    def _reduce_copy(
+        cls, source: str, name: str, target: Optional[int], preserve: Dict[str, bool], quads: bool = False
+    ) -> str:
+        """A copy of *source* named *name*, reduced to *target* triangles (``None``: not at all; *quads*: by the reducer
+        that keeps them, cut into triangles after, for a part alone: :meth:`_reduce_part`), its
+        normals as the reduction carries them. Locked ones are let go first: a
+        level kept has them rebuilt (:meth:`_rebuild_normals`), and carrying them
+        (``EditUtils.decimate``) took half the time of a chain."""
         # Renamed after, not ``duplicate -name``: that makes the name unique
         # scene-wide, so a namesake's levels numbered this one's on (LOD3, LOD4).
         # A DAG namesake is fine under another parent; a non-DAG one is not.
@@ -394,6 +412,10 @@ class LodUtils(ptk.HelpMixin):
         if copy.rsplit("|", 1)[-1] != name:  # a non-DAG node (a shader, a set) holds it: names are global there
             cmds.delete(copy)
             raise ValueError(f"{name} names another node (not a transform); rename it to make this level.")
+        if Components._normals_locked(copy):
+            cmds.polyNormalPerVertex(copy, unFreezeNormal=True)
+        if target is None:
+            return copy
         # The Reduce procedure, as triangles (the module's opening says why):
         # a level is one reduction of it, and what it says of a trial is the chain's to say.
         EditUtils.decimate(
@@ -403,7 +425,7 @@ class LodUtils(ptk.HelpMixin):
             preserve_borders=preserve["borders"],
             preserve_hard_edges=preserve["hard_edges"],
             preserve_uv_borders=preserve["uv_borders"],
-            preserve_quads=False,
+            preserve_quads=quads,
             note=lambda _sentence: None,
         )
         if cmds.polyEvaluate(copy, triangle=True) != cmds.polyEvaluate(copy, face=True):
@@ -419,7 +441,7 @@ class LodUtils(ptk.HelpMixin):
         for its caller to delete."""
         shape = cmds.listRelatives(mesh, shapes=True, noIntermediate=True, fullPath=True)[0]
         holder = cmds.createNode("transform", name="lodPartTrial#", skipSelect=True)
-        cmds.xform(holder, matrix=cmds.xform(mesh, query=True, matrix=True, worldSpace=True), worldSpace=True)
+        XformUtils.set_object_matrix(holder, XformUtils.get_object_matrix(mesh, world=True), world=True)
         copy = cmds.createNode("mesh", parent=holder, skipSelect=True)
         # The mesh's own space, placed by the holder (measured: worldMesh
         # into inMesh arrives in the mesh's own space too).
@@ -476,7 +498,7 @@ class LodUtils(ptk.HelpMixin):
                 return Components.get_surface_distances(points, [lod0 if surface == "source" else level], triangles=True)
             trial = cls._placed_copy(level)  # the level without them: its faces are numbered as the level's
             try:
-                cmds.delete(faces_of(trial, without))
+                Components._delete_faces(faces_of(trial, without))
                 distances = Components.get_surface_distances(points, [trial])
             finally:
                 cmds.delete(trial)
@@ -488,12 +510,12 @@ class LodUtils(ptk.HelpMixin):
         if not triangles:
             return 0, 0
         before = cmds.polyEvaluate(level, triangle=True)
-        cmds.delete(faces_of(level, triangles))
+        Components._delete_faces(faces_of(level, triangles))
         return parts, before - cmds.polyEvaluate(level, triangle=True)
 
     @staticmethod
-    def _faces(mesh: str, faces) -> List[str]:
-        """*faces* of *mesh* as component names, each run of numbers one
+    def _faces(mesh: str, faces, kind: str = "f") -> List[str]:
+        """*faces* of *mesh* (its edges or vertices, with *kind* ``"e"`` or ``"vtx"``) as component names, each run of numbers one
         name (``mesh.f[4:9]``): a part's faces are thousands in a few runs."""
         import numpy as np
 
@@ -502,7 +524,7 @@ class LodUtils(ptk.HelpMixin):
             return []
         breaks = np.flatnonzero(np.diff(numbers) > 1)
         starts, ends = np.r_[numbers[0], numbers[breaks + 1]], np.r_[numbers[breaks], numbers[-1]]
-        return [f"{mesh}.f[{first}:{last}]" for first, last in zip(starts.tolist(), ends.tolist())]
+        return [f"{mesh}.{kind}[{first}:{last}]" for first, last in zip(starts.tolist(), ends.tolist())]
 
     @staticmethod
     def _to_root(node: str) -> str:
@@ -511,20 +533,225 @@ class LodUtils(ptk.HelpMixin):
             node = cmds.parent(node, world=True)[0]
         return cmds.ls(node, long=True)[0]
 
+    @staticmethod
+    def _drawn(mesh: str) -> tuple:
+        """*mesh*'s ``(points, triangles)`` in the world."""
+        return Components.get_world_triangles([mesh])[:2]
+
     @classmethod
-    def _mend_parts(cls, level: str, lod0: str, limit: float, preserve: Dict[str, bool]) -> Tuple[int, int]:
-        """Make again each large part of *level* that strays past *limit* of
-        its OWN size (``ptk.MeshReduction.strained_parts``): the part's LOD0
-        form, alone, is reduced to the fewest triangles that hold *limit*
-        (``ptk.MeshReduction.lightest``; whole where nothing lighter does) and
-        takes the place of what the level kept of it
-        (:meth:`_swap_parts`). Both meshes are read where they stand in the
+    def _reduce_part(
+        cls, form: str, name: str, target: int, preserve: Dict[str, bool], strain: Callable[[str], float]
+    ) -> str:
+        """The part *form* alone, reduced to about *target* triangles by whichever of Maya's two
+        reducers holds it better: the one that keeps quads, which the few faces of a pipe, a collar or a
+        ring come through whole, and where that does not hold, the one a whole mesh is reduced
+        by. Measured on such parts of 144 to 432 triangles at 12 to 30: the first kept 81 to 92
+        percent of their silhouettes, the second 50 to 76. A part of many UV shells is the other way about.
+        The first takes no non-manifold part.
+
+        Parameters:
+            strain: ``strain(copy)``: how much of the part's limits a copy takes up, 1 at them.
+        """
+        best, least = None, None
+        for quads in (False,) if cls._torn(form) else (True, False):
+            made = cls._reduce_copy(form, f"{name}_{'quads' if quads else 'triangles'}", target, preserve, quads=quads)
+            share = strain(made)
+            if best is not None:
+                cmds.delete(made if share >= least else best)
+            if best is None or share < least:
+                best, least = made, share
+            if least <= 1.0:
+                break
+        return best
+
+    @classmethod
+    def _cut_part(cls, lod0: str, faces: Sequence[int], name: str) -> str:
+        """The part of *lod0* made of *faces* alone, standing where it stands, at the scene's root."""
+        import numpy as np
+
+        form = cls._to_root(cmds.duplicate(lod0, name=name, renameChildren=True)[0])
+        others = np.setdiff1d(np.arange(cmds.polyEvaluate(form, face=True)), np.asarray(faces, dtype=np.int64))
+        Components._delete_faces(cls._faces(form, others))
+        return form
+
+    @classmethod
+    def _cut_parts(cls, mesh: str, parts: Sequence[Sequence[int]], name: str) -> Iterator[str]:
+        """Each of *parts* of *mesh*, its faces, cut out alone (:meth:`_cut_part`), in their order; the
+        caller deletes them. The mesh is halved down to them: a copy of the whole for each took as long
+        again for every part a mesh has."""
+        import numpy as np
+
+        every = np.unique(np.concatenate([np.asarray(part, dtype=np.int64) for part in parts]))
+        stocks = [(cls._cut_part(mesh, every, name), every, list(parts))]
+        try:
+            while stocks:
+                stock, held, own = stocks[-1]
+                if len(own) == 1:
+                    stocks.pop()
+                    yield stock
+                    continue
+                half = len(own) // 2
+                first, rest = (np.unique(np.concatenate(some)) for some in (own[:half], own[half:]))
+                stocks.append((cls._cut_part(stock, np.searchsorted(held, first), name), first, own[:half]))
+                Components._delete_faces(cls._faces(stock, np.searchsorted(held, first)))
+                stocks[-2] = stock, rest, own[half:]
+        finally:
+            if stocks:
+                cmds.delete([stock for stock, *_ in stocks])
+
+    @staticmethod
+    def _torn(mesh: str) -> bool:
+        """Whether *mesh* has non-manifold geometry, which the reducer that keeps quads does not take."""
+        return any(cmds.polyInfo(mesh, **{kind: True}) for kind in ("nonManifoldEdges", "nonManifoldVertices"))
+
+    @staticmethod
+    def _pictures(mesh: str) -> Optional["ptk.UvSlip"]:
+        """What the UVs of *mesh* draw on it, to tell which level of two slides it less; ``None`` where it has none."""
+        import numpy as np
+
+        points, rows, _faces = Components.get_world_triangles([mesh])
+        uvs = Components._drawn_on(mesh, rows)["uvs"]
+        return ptk.UvSlip(points[rows], uvs) if any(np.isfinite(each).any() for each in uvs) else None
+
+    #: Maya's two reducers, as the parts of a mesh are tried by them (``ptk.PartReduction``'s ways): the
+    #: one that keeps quads and the one that does not (:meth:`_reduce_part` says which is better at what).
+    WAYS = ("quads", "triangles")
+
+    @classmethod
+    def _part_reduction(cls, lod0: str, preserve: Dict[str, bool], forms: Dict[int, str]) -> "ptk.PartReduction":
+        """*lod0*'s parts, to be made lighter one by one (``ptk.PartReduction``). The parts a reducer is
+        asked of are cut out at the first it is asked, into *forms* by their first triangles: the caller
+        deletes them. Hard edges to preserve are held on a tube as its seams are.
+        Twin of blendertk's."""
+        import numpy as np
+
+        points, rows, faces = Components.get_world_triangles([lod0])
+        torn: Dict[int, bool] = {}
+
+        def trial(triangles, way, ask):
+            first = int(triangles[0])
+            if not forms:
+                alone = reduction.alone
+                cuts = cls._cut_parts(lod0, [np.unique(faces[each]) for each in alone], "lodPartForm")
+                forms.update((int(each[0]), form) for each, form in zip(alone, cuts))
+            if first not in torn:
+                torn[first] = cls._torn(forms[first])
+            if way == "quads" and torn[first]:
+                return None  # that one takes no non-manifold part
+            made = cls._reduce_copy(forms[first], "lodPartTrial", ask, preserve, quads=way == "quads")
+            drawn = cls._drawn(made)
+            wears = Components._drawn_on(made, drawn[1])["uvs"]
+            cmds.delete(made)
+            return (*drawn, wears)
+
+        held = Components._seams(lod0)
+        if preserve["hard_edges"]:
+            held = np.concatenate([held, Components._hard_edges(lod0)])
+        reduction = ptk.PartReduction(points, rows, trial, cls.WAYS, held, **Components._drawn_on(lod0, rows))
+        return reduction
+
+    @classmethod
+    def _dissolve(cls, mesh: str, edges, vertices) -> None:
+        """Dissolve *edges* of *mesh*, each as its two vertices, and those of *vertices* that leaves between
+        two edges. Maya's own cleaning leaves some of those (measured: up to one in five of a pipe's), and
+        takes others that stay: the corners of a cap whose wall is apart."""
+        import numpy as np
+
+        def places():
+            points = CoreUtils.get_mfn_mesh(mesh).getPoints()
+            return np.ascontiguousarray(np.array(points)[:, :3]).view(np.dtype((np.void, 24))).reshape(-1)
+
+        go = places()[vertices]  # by where they are: their numbers change
+        numbers = cls._faces(mesh, Components._edge_numbers(mesh, edges), "e")
+        if numbers:
+            cmds.polyDelEdge(numbers, cleanVertices=False, constructionHistory=False)
+        counts, corners = (np.array(row, dtype=np.int64) for row in CoreUtils.get_mfn_mesh(mesh).getVertices())
+        after = np.arange(1, len(corners) + 1)
+        after[np.cumsum(counts) - 1] -= counts  # a face's last corner is followed by its first
+        sides = np.unique(np.sort(np.stack([corners, corners[after]], axis=1), axis=1), axis=0)
+        between = np.flatnonzero(np.bincount(sides.reshape(-1), minlength=int(corners.max()) + 1) == 2)
+        left = between[np.isin(places()[between], go)]
+        if len(left):
+            cmds.delete(cls._faces(mesh, left, "vtx"))
+
+    @classmethod
+    def _reduce_by_parts(
+        cls, lod0: str, name: str, plan: "ptk.PartReduction.Level", preserve: Dict[str, bool]
+    ) -> str:
+        """The level *name* of *lod0* as *plan* says (``ptk.PartReduction.level``): a copy whose tubes have
+        the edges it names dissolved, and whose other parts are each reduced alone, in triangles.
+        Twin of blendertk's."""
+        import numpy as np
+
+        faces = Components.get_world_triangles([lod0])[2]
+        level = cls._reduce_copy(lod0, name, None, preserve)
+        pieces, lone, cuts = [], np.zeros(0, dtype=np.int64), None
+        try:
+            if plan.lone:
+                own = [np.unique(faces[np.asarray(triangles, dtype=np.int64)]) for triangles, _way, _ask in plan.lone]
+                lone = np.concatenate(own)
+                cuts = cls._cut_parts(lod0, own, "lodPartForm")
+                for form, (_triangles, way, ask) in zip(cuts, plan.lone):
+                    pieces.append(form)
+                    made = f"lodPartMade{len(pieces)}"  # they stand side by side at the root, so each its own
+                    pieces.append(cls._reduce_copy(form, made, ask, preserve, quads=way == "quads"))
+                    cmds.delete(form)
+                    pieces.remove(form)
+            if plan.edges or plan.vertices:
+                stay = np.arange(cmds.polyEvaluate(level, vertex=True))
+                if len(lone):  # their vertices go, and the others close up in their order
+                    fn = CoreUtils.get_mfn_mesh(level)
+                    counts, vertices = (np.array(row, dtype=np.int64) for row in fn.getVertices())
+                    of = np.repeat(np.arange(len(counts)), counts)
+                    stay = np.unique(vertices[~np.isin(of, lone)])
+                    Components._delete_faces(cls._faces(level, lone))
+                    lone = lone[:0]
+                gone = np.asarray(plan.edges, dtype=np.int64).reshape(-1, 2), np.asarray(plan.vertices, dtype=np.int64)
+                cls._dissolve(level, *(np.searchsorted(stay, each) for each in gone))
+            if pieces:
+                cls._swap_parts(level, lone, pieces)
+                pieces = []
+        finally:
+            if cuts is not None:
+                cuts.close()  # what it holds of the mesh goes now, a reducer that raised included
+            stranded = [piece for piece in pieces if cmds.objExists(piece)]
+            if stranded:
+                cmds.delete(stranded)
+        if cmds.polyEvaluate(level, triangle=True) != cmds.polyEvaluate(level, face=True):
+            cmds.polyTriangulate(level, constructionHistory=False)
+        return level
+
+    @classmethod
+    def _mend_parts(
+        cls,
+        level: str,
+        lod0: str,
+        limit: Optional[float],
+        preserve: Dict[str, bool],
+        *,
+        part_deviation: Optional[float] = None,
+        thinning: Optional[float] = None,
+        tried: Optional[Dict[Any, list]] = None,
+    ) -> Tuple[int, int]:
+        """Make again each part of *level* that no longer holds its OWN form
+        (``ptk.MeshReduction.failing_parts``: a large one that strays past
+        *limit* of its own size, one of any size that lost more than
+        *thinning* of its silhouette, a small one past *part_deviation*): its
+        LOD0 form, alone, is reduced to the fewest triangles that hold it
+        (``ptk.MeshReduction.remade`` over :meth:`_reduce_part`; whole where
+        nothing lighter does) and takes the place of what the level kept of
+        it (:meth:`_swap_parts`). Both meshes are read where they stand in the
         world. The selection is not kept (its callers put theirs back).
         Twin of blendertk's.
 
+        Parameters:
+            tried: What was found for each form of part so far, by
+                ``MeshReduction.Part.like``, and added to: fifty collars of one
+                form are searched for once, whichever level they are in.
+
         Returns:
             ``(parts made again, triangles added)``; ``(0, 0)`` when every
-            large part holds.
+            part holds.
         """
         import numpy as np
 
@@ -534,45 +761,47 @@ class LodUtils(ptk.HelpMixin):
         def nearest(points, surface, _without):
             return Components.get_surface_distances(points, [lod0 if surface == "source" else level], triangles=True)
 
-        strained = ptk.MeshReduction.strained_parts((points0, rows0), (points1, rows1), nearest, deviation=limit)
-        if not strained:
+        failing = ptk.MeshReduction.failing_parts(
+            (points0, rows0),
+            (points1, rows1),
+            nearest,
+            deviation=limit,
+            part_deviation=part_deviation,
+            thinning=thinning,
+        )
+        if not failing:
             return 0, 0
+        tried = {} if tried is None else tried
         before = cmds.polyEvaluate(level, triangle=True)
-        every = np.arange(cmds.polyEvaluate(lod0, face=True))
-        samples = ptk.MeshReduction.MEND_SAMPLES
         pieces: List[str] = []
         remains: List[int] = []
+        # The failing parts' LOD0 forms, where LOD0 stands, its materials with them.
+        cuts = cls._cut_parts(lod0, [np.unique(faces0[part.source]) for part in failing], "lodPartForm")
         try:
-            for number, (of_lod0, of_level) in enumerate(strained):
-                # The part's LOD0 form alone, where LOD0 stands: a copy of LOD0
-                # (its materials with it) at the scene's root, its other faces gone.
-                form = cls._to_root(cmds.duplicate(lod0, name="lodPartForm", renameChildren=True)[0])
+            for number, (part, form) in enumerate(zip(failing, cuts)):
                 pieces.append(form)
-                cmds.delete(cls._faces(form, np.setdiff1d(every, faces0[of_lod0])))
-                spread = Components.get_surface_points([form], samples)
+                shape = Components.get_shape_check(form)
 
-                def make(count, form=form, number=number):
-                    return cls._reduce_copy(form, f"lodPartTrial{number}_{count}", count, preserve)
-
-                def measure(made, form=form, spread=spread):
-                    count = cmds.polyEvaluate(made, triangle=True)
-                    strays = Components.get_surface_deviation(made, form, reference_points=spread, samples=samples)
-                    return (count if isinstance(count, int) else None), strays
+                def make(count, strain, form=form, number=number):
+                    return cls._reduce_part(form, f"lodPartTrial{number}_{count}", count, preserve, strain)
 
                 whole = cmds.polyEvaluate(form, triangle=True)
-                made, _count = ptk.MeshReduction.lightest(len(of_level), whole, limit, make, measure, cmds.delete)
+                made = None
+                if shape is not None:
+                    made = ptk.MeshReduction.remade(part, shape, whole, make, cls._drawn, cmds.delete, tried=tried)
                 if made is None:  # nothing lighter holds: the part whole, in triangles as a level is
                     cmds.polyTriangulate(form, constructionHistory=False)
                 else:
                     cmds.delete(form)
                     pieces[-1] = made
-                remains.extend(faces1[of_level].tolist())
+                remains.extend(faces1[part.reduced].tolist())
             cls._swap_parts(level, remains, pieces)
         finally:  # a trial that raised leaves its forms behind; a swap that ran took them
+            cuts.close()
             stranded = [piece for piece in pieces if cmds.objExists(piece)]
             if stranded:
                 cmds.delete(stranded)
-        return len(strained), cmds.polyEvaluate(level, triangle=True) - before
+        return len(failing), cmds.polyEvaluate(level, triangle=True) - before
 
     @classmethod
     def _swap_parts(cls, level: str, remains: Sequence[int], pieces: Sequence[str]) -> None:
@@ -589,8 +818,7 @@ class LodUtils(ptk.HelpMixin):
         joined = list(pieces)
         if len(set(remains)) < cmds.polyEvaluate(level, face=True):  # something of the level stays
             stand = cls._to_root(cmds.duplicate(level, name="lodPartStand", renameChildren=True)[0])
-            if remains:
-                cmds.delete(cls._faces(stand, remains))
+            Components._delete_faces(cls._faces(stand, remains))
             joined.insert(0, stand)
         # Uniting reads the world, and the level's shape is in its own space:
         # each mesh is stood where the world's numbers are the level's own.
@@ -599,7 +827,7 @@ class LodUtils(ptk.HelpMixin):
             placed = np.array(cmds.xform(mesh, query=True, matrix=True, worldSpace=True)).reshape(4, 4) @ inverse
             if np.allclose(placed, np.eye(4), atol=1e-9):
                 placed = np.eye(4)  # a level stands where LOD0 does: to the digit
-            cmds.xform(mesh, matrix=placed.reshape(-1).tolist(), worldSpace=True)
+            XformUtils.set_object_matrix(mesh, placed.reshape(-1).tolist(), world=True)
         united = joined[0]
         if len(joined) > 1:
             united = cmds.polyUnite(joined, constructionHistory=False, mergeUVSets=True, name="lodPartUnited")[0]
@@ -633,66 +861,130 @@ class LodUtils(ptk.HelpMixin):
         numbered from *first*, under a level of *above* triangles that
         stands already (:meth:`rebuild`'s *keep*). What ended the chain goes
         to *note*, the log when ``None``. What every trial shares is asked
-        of *lod0* once: its spread of points, and whether its normals are
+        of *lod0* once: its shape, and whether its normals are
         locked (the levels kept then have theirs rebuilt,
-        :meth:`_rebuild_normals`). Goals that state no limit are not
-        measured. Each level kept whose goal states a part deviation is left
-        without the small parts that broke past it (:meth:`drop_broken_parts`);
-        each level held to a limit has the large parts that strayed past it
-        made again (:meth:`_mend_parts`). Each is said in one sentence.
+        :meth:`_rebuild_normals`; else each has the hard edges of *lod0*,
+        ``ptk.MeshCorners.carry_lines``). Goals that state no limit are not
+        measured. Each level kept has the parts that no longer hold their own
+        form made again (:meth:`_mend_parts`); where its goal lets a part's
+        silhouette go (a part thinning of 100, or none) and states a part
+        deviation, the small ones past it are left out instead
+        (:meth:`drop_broken_parts`). Each is said in one sentence.
 
         Returns:
             How many levels were made.
         """
-        held = any(limit is not None for _count, limit, _part in goals)
-        parted = any(part is not None for _count, _limit, part in goals)
-        lod0_points = Components.get_surface_points([lod0], ptk.MeshReduction.DEVIATION_SAMPLES) if held else None
+        limits = [goal[1] for goal in goals if goal[1] is not None]
+        parted = any(each is not None for goal in goals for each in goal[2:])
+        shape = Components.get_shape_check(lod0) if limits else None
+        pictures = cls._pictures(lod0) if shape else None
+        known: Dict[str, float] = {}  # how far each copy tried strays, by its UUID: measured once
+
+        def strays(level):
+            """How far the surface of *level* is off *lod0*'s, in percent of its size. One trial answers for every
+            level's limit, so it is known as closely as the lowest asks."""
+            (uuid,) = cmds.ls(level, uuid=True)
+            if uuid not in known:
+                known[uuid] = Components.get_surface_deviation(level, shape, limit=min(limits))
+            return known[uuid]
+
+        def slips(level):
+            """How far what the UVs draw on *level* is off where *lod0* has it, in percent of its size."""
+            points, rows, _faces = Components.get_world_triangles([level])
+            return 100.0 * pictures.of(points, rows, Components._drawn_on(level, rows)["uvs"]) / shape.size
 
         def measure(level):
             count = cmds.polyEvaluate(level, triangle=True)
-            strays = Components.get_surface_deviation(level, lod0, reference_points=lod0_points) if held else None
-            return (count if isinstance(count, int) else None), strays
+            return (count if isinstance(count, int) else None), strays(level) if shape else None
 
         dropped: Dict[int, Tuple[int, int]] = {}
         mended: Dict[int, Tuple[int, int]] = {}
+        tried: Dict[Any, list] = {}
 
-        def finish(level, index, limit, part):
-            if part is not None:
+        def finish(level, index, limit, part, thinning=None):
+            seen = thinning is not None and thinning < 100.0  # its parts are judged by sight
+            if part is not None and not seen:
                 removed = cls.drop_broken_parts(level, lod0, deviation=limit, part_deviation=part)
                 if removed[0]:
                     dropped[index] = removed
-            if limit is not None:
-                again = cls._mend_parts(level, lod0, limit, preserve)
+            if index not in apart and (limit is not None or seen):  # made part by part, each holds
+                by_sight = {"part_deviation": part, "thinning": thinning} if seen else {}
+                again = cls._mend_parts(level, lod0, limit, preserve, tried=tried, **by_sight)
                 if again[0]:
                     mended[index] = again
-            if index not in dropped and index not in mended:
+            if limit is not None:
+                EditUtils._mend_reduced(level, shape, limit)
+            elif index not in dropped and index not in mended:
                 return None
             count = cmds.polyEvaluate(level, triangle=True)
             return count if isinstance(count, int) else None
 
-        locked = cls._normals_locked(lod0)
+        forms: Dict[int, str] = {}
+        parts: List["ptk.PartReduction"] = []  # read once, where a level is judged by sight
+        apart: set = set()  # the levels made part by part
+
+        def by_parts(index, count, limit, part, thinning):
+            if not parts:
+                parts.append(cls._part_reduction(lod0, preserve, forms))
+            if parts[0].parts < 2:
+                return None
+            with CoreUtils.undo_disabled():  # a thousand trials, none left: an undo step would hold them all
+                plan = parts[0].level(count, deviation=limit, part_deviation=part, thinning=thinning)
+            level = cls._reduce_by_parts(lod0, ptk.LodChain.level_name(base, index), plan, preserve)
+            apart.add(index)
+            return level, cmds.polyEvaluate(level, triangle=True)
+
+        def make(index, count):
+            apart.discard(index)  # a level made part by part was given up for this one
+            name = ptk.LodChain.level_name(base, index)
+            level = cls._reduce_copy(lod0, name, count, preserve)
+            # Its shape holds and its picture slid: the other reducer's may not. Over the 158 parts of a kit that one
+            # kept shapes worse and pictures better: a gridded box at half its triangles, 0 percent off against 6.
+            # No level is made heavier for its picture: about the poles of a plain ball one slips past any limit.
+            if not pictures or strays(level) > min(limits):
+                return level
+            slid = slips(level)
+            if slid > min(limits) and not cls._torn(lod0):
+                other = cls._reduce_copy(lod0, f"{name}_quads", count, preserve, quads=True)
+                if strays(other) <= min(limits) and slips(other) < slid:
+                    cmds.delete(level)
+                    return cmds.ls(cmds.rename(other, name), long=True)[0]
+                cmds.delete(other)
+            return level
+
+        locked = Components._normals_locked(lod0)
         triangles = cmds.polyEvaluate(lod0, triangle=True)
-        kept = ptk.LodChain.descend(
-            base,
-            triangles if isinstance(triangles, int) else 0,
-            goals,
-            make=lambda index, count: cls._reduce_copy(lod0, ptk.LodChain.level_name(base, index), count, preserve),
-            measure=measure,
-            discard=cmds.delete,
-            note=note or logger.warning,
-            first=first,
-            above=above,
-            finish=finish if parted or held else None,
-        )
+        try:
+            kept = ptk.LodChain.descend(
+                base,
+                triangles if isinstance(triangles, int) else 0,
+                goals,
+                make=make,
+                measure=measure,
+                discard=cmds.delete,
+                note=note or logger.warning,
+                first=first,
+                above=above,
+                finish=finish if parted or limits else None,
+                by_parts=by_parts,
+            )
+        finally:
+            if forms:
+                with CoreUtils.undo_disabled():  # as they were made
+                    cmds.delete(list(forms.values()))
         # A level finished as heavy as the one above was not kept: nothing is said of it.
         stand = range(first, first + len(kept))
         dropped, mended = ({index: told for index, told in found.items() if index in stand} for found in (dropped, mended))
         for sentence in (ptk.LodChain.left_out(base, dropped), ptk.LodChain.made_again(base, mended)):
             if sentence:
                 (note or logger.info)(sentence)
-        if locked:
-            for level in kept:
+        was, hard = (Components._read_corners(lod0)[0], Components._hard_edges(lod0)) if kept else (None, None)
+        for level in kept:
+            if locked:
                 cls._rebuild_normals(level)
+            else:  # the reducer loses most of the marks, told to hold those edges or not
+                due = was.carry_lines(hard, Components._read_corners(level)[0])
+                Components._write_hard_edges(level, due)
         return len(kept)
 
     @classmethod
@@ -711,6 +1003,7 @@ class LodUtils(ptk.HelpMixin):
         unit: str = "percent",
         deviation: Any = ptk.MeshReduction.SHAPE_LIMIT,
         part_deviation: Any = None,
+        part_thinning: Any = ptk.LodChain.BY_SIGHT,
         note: Optional[Callable[[str], Any]] = None,
     ) -> List[str]:
         """Make a LOD group of each mesh in *objects* (the selection when
@@ -734,11 +1027,15 @@ class LodUtils(ptk.HelpMixin):
             levels: Levels in all, LOD0 included (the ladder).
             ratio: Each level's share of the last's triangles (the ladder).
             preserve_borders: Hold open borders (an open mesh loses its
-                outline without it).
-            preserve_hard_edges: Hold hard edges. Off by default: the level
-                strays further at the same count, most where every edge is
-                hard (measured on such a mesh at a tenth of its triangles:
-                five times as far).
+                outline without it). The open end of a pipe still loses sides
+                with its pipe, but for one that meets another part.
+            preserve_hard_edges: Whether the reducer holds hard edges in
+                place. Off by default: held, the level strays further at the
+                same count, most where every edge is hard (measured on such
+                a mesh at a tenth of its triangles: five times as far). An
+                edge of a level that runs along a hard one of LOD0 is hard
+                either way, and no other is; where normals are locked, a
+                level's are rebuilt by angle instead.
             preserve_uv_borders: Hold UV borders. Off by default: on meshes
                 cut into many UV shells the UVs slip a third less and the
                 shape strays about twice as far (measured on production
@@ -754,18 +1051,36 @@ class LodUtils(ptk.HelpMixin):
                 ``"triangles"``.
             deviation: The max deviation each level is held to, as a percent
                 of LOD0's size (``ptk.LodChain.check_deviation``): one for
-                every level, or one per level. A large part of a combined mesh is held to
-                it too, of the part's own size: one a level left past it is
+                every level, or one per level. A large part of a combined
+                mesh is held to it too, of the part's own size, and its
+                texture as its shape: one a level left past it is
                 made again on its own from LOD0 (:meth:`_mend_parts`), so a
                 level can hold more triangles than asked. ``None``: no level
-                is held or measured, and each stands at the count asked.
+                is held or measured as a whole.
             part_deviation: How far a small part of a combined mesh may
                 stray from its own form, as a percent of the PART's size
                 (``ptk.MeshReduction.PART_LIMIT``), one for every level or
-                one per level (``ptk.LodChain.check_part_deviation``): each
-                level is left without the small parts past its own
-                (:meth:`drop_broken_parts`), so it can hold fewer triangles
-                than asked. ``None``: every part stays.
+                one per level (``ptk.LodChain.check_part_deviation``). One
+                past it is made again on its own; at a level whose
+                *part_thinning* is 100 or ``None`` it is left out
+                (:meth:`drop_broken_parts`), so that level can hold fewer
+                triangles than asked. ``None``: 8 (``PART_LIMIT``), or as much
+                more or less as *part_thinning* is than 25. No part strays
+                further than *deviation* lets the whole mesh.
+            part_thinning: How much of its silhouette (the area it covers,
+                seen from all around) any part may lose, in percent of it,
+                one for every level or one per level
+                (``ptk.LodChain.check_part_thinning``), or by default
+                ``ptk.LodChain.BY_SIGHT``, each level's own (25 at LOD1,
+                twice that at LOD2: ``ptk.LodChain.thinnings``). A part that
+                lost more is made again on its own from LOD0, to the fewest
+                triangles that hold it, whatever its size: a pipe's collar the
+                reduction squashed flat for the count others kept stands
+                again at a dozen. One that would sink into the part it stands
+                on is kept rounder, or that part is, unless that costs more
+                triangles than it, or as large a surface of the mesh, has.
+                100: at that level a part may go.
+                ``None``: no part is judged by sight.
             note: Where each sentence goes that says a level is not what was
                 asked (its parts left out too), or why a mesh's chain ended
                 short; the log when ``None``.
@@ -774,10 +1089,11 @@ class LodUtils(ptk.HelpMixin):
             The groups made, by path.
 
         Raises:
-            ValueError: *targets*, *deviation* or *part_deviation* are out
-                of range or out of order; nothing is changed.
+            ValueError: *targets*, *deviation*, *part_deviation* or
+                *part_thinning* are out of range or out of order; nothing is
+                changed.
         """
-        ptk.LodChain.check_goals(targets, unit, deviation, levels, part_deviation)
+        ptk.LodChain.check_goals(targets, unit, deviation, levels, part_deviation, part_thinning)
         preserve = {"borders": preserve_borders, "hard_edges": preserve_hard_edges, "uv_borders": preserve_uv_borders}
         meshes: List[str] = []
         skipped: Dict[str, List[str]] = {}
@@ -793,7 +1109,7 @@ class LodUtils(ptk.HelpMixin):
         made = []
         try:
             for mesh in meshes:
-                goals = cls._level_goals(mesh, levels, ratio, targets, unit, deviation, part_deviation)
+                goals = cls._level_goals(mesh, levels, ratio, targets, unit, deviation, part_deviation, part_thinning)
                 if not goals:
                     continue
                 base = mesh.rsplit("|", 1)[-1]
@@ -842,6 +1158,7 @@ class LodUtils(ptk.HelpMixin):
         unit: str = "percent",
         deviation: Any = ptk.MeshReduction.SHAPE_LIMIT,
         part_deviation: Any = None,
+        part_thinning: Any = ptk.LodChain.BY_SIGHT,
         keep: int = 0,
         note: Optional[Callable[[str], Any]] = None,
     ) -> List[str]:
@@ -864,7 +1181,8 @@ class LodUtils(ptk.HelpMixin):
             levels: Levels in all, LOD0 included (the ladder).
             ratio: Each level's share of the last's triangles (the ladder).
             preserve_borders: Hold open borders.
-            preserve_hard_edges: Hold hard edges (:meth:`generate`).
+            preserve_hard_edges: Whether the reducer holds hard edges in
+                place (:meth:`generate`).
             preserve_uv_borders: Hold UV borders (:meth:`generate`).
             targets: Each lower level's target, in place of the ladder, or
                 ``ptk.LodChain.LIGHTEST`` (:meth:`generate`).
@@ -872,7 +1190,9 @@ class LodUtils(ptk.HelpMixin):
             deviation: The max deviation each level is held to
                 (:meth:`generate`).
             part_deviation: How far a small part of a combined mesh may
-                stray before a level is left without it (:meth:`generate`).
+                stray (:meth:`generate`).
+            part_thinning: How much of its silhouette a part may lose
+                (:meth:`generate`).
             keep: How many levels under LOD0 stand as they are, a level
                 modeled by hand among them: only the ones below are remade,
                 and *targets* (of LOD0 still) state the levels after them.
@@ -885,10 +1205,11 @@ class LodUtils(ptk.HelpMixin):
             The groups rebuilt, by path.
 
         Raises:
-            ValueError: *targets*, *deviation* or *part_deviation* are out
-                of range or out of order; nothing is changed.
+            ValueError: *targets*, *deviation*, *part_deviation* or
+                *part_thinning* are out of range or out of order; nothing is
+                changed.
         """
-        ptk.LodChain.check_goals(targets, unit, deviation, levels, part_deviation)
+        ptk.LodChain.check_goals(targets, unit, deviation, levels, part_deviation, part_thinning)
         keep = max(int(keep), 0)
         preserve = {"borders": preserve_borders, "hard_edges": preserve_hard_edges, "uv_borders": preserve_uv_borders}
         chosen: List[str] = []
@@ -911,7 +1232,7 @@ class LodUtils(ptk.HelpMixin):
                 else:
                     reason = cls._unfit(lod0)
                 goals = (
-                    cls._level_goals(lod0, levels, ratio, targets, unit, deviation, part_deviation)
+                    cls._level_goals(lod0, levels, ratio, targets, unit, deviation, part_deviation, part_thinning)
                     if reason is None
                     else []
                 )
@@ -967,6 +1288,7 @@ class LodUtils(ptk.HelpMixin):
         *,
         deviation: Any = ptk.MeshReduction.SHAPE_LIMIT,
         part_deviation: Any = None,
+        part_thinning: Any = ptk.LodChain.BY_SIGHT,
         note: Optional[Callable[[str], Any]] = None,
         **switches,
     ) -> List[str]:
@@ -984,6 +1306,7 @@ class LodUtils(ptk.HelpMixin):
                 (:meth:`generate`); of one per level, the last.
             part_deviation: Their part deviation (:meth:`generate`); of
                 one per level, the last.
+            part_thinning: Their part thinning, the same way.
             note: Where each sentence goes that says a level is not what was
                 asked, or that fewer levels fit than were asked; the log
                 when ``None``.
@@ -997,17 +1320,25 @@ class LodUtils(ptk.HelpMixin):
         Raises:
             ValueError: *group* is no group of named levels, each present;
                 *count* is below 1 or past what a group holds; its last
-                level has too few triangles for another; or *deviation* or
-                *part_deviation* is out of range. Nothing is changed.
+                level has too few triangles for another; or *deviation*,
+                *part_deviation* or *part_thinning* is out of range. Nothing
+                is changed.
         """
         path = (cmds.ls(group, long=True) or [None])[0]
         row = next((row for row in cls.groups([path]) if row["node"] == path), None) if path else None
         if row is None or row["form"] != "names" or None in row["nodes"]:
             raise ValueError(f"{group} is no LOD group of named levels, each present.")
         goals = ptk.LodChain.goals_to_add(
-            row["triangles"], count, deviation, part_deviation=part_deviation, name=row["base"], note=note
+            row["triangles"],
+            count,
+            deviation,
+            part_deviation=part_deviation,
+            part_thinning=part_thinning,
+            name=row["base"],
+            note=note,
         )
-        return cls.rebuild([path], note=note, **goals, **switches)
+        # None stated is none, never rebuild's own default.
+        return cls.rebuild([path], note=note, **{"part_thinning": None, **goals}, **switches)
 
     @classmethod
     @CoreUtils.undoable

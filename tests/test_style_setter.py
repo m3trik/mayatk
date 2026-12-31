@@ -9,7 +9,7 @@ exposes scriptably (see the module docstring in ``ui_utils/style_setter/_style_s
 
 Session-safety note: ``cmds.displayRGBColor`` / ``colorIndex`` / ``displayColor`` all raise in
 batch mode ("unavailable in batch mode"), so this suite only passes when run the normal
-``run_tests.py`` way (a real, interactive Maya launched via ``MayaConnection`` port mode) — never
+``run_tests.py`` way (a real, interactive Maya, the runner's GUI pass) — never
 under plain ``mayapy`` standalone.
 
 ``StyleSetter`` itself has no backup/restore of its own (removed 2026-07-05 — see the package

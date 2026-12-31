@@ -119,7 +119,9 @@ class MeshDiagnostics(_MeshDiagnosticsInternal):
             )
 
         if bakePartialHistory:
-            cmds.bakePartialHistory(objects, prePostDeformers=True)
+            from mayatk.node_utils._node_utils import NodeUtils
+
+            NodeUtils.delete_history(objects)
 
         cmds.select(objects)
 
@@ -220,6 +222,7 @@ class MeshDiagnostics(_MeshDiagnosticsInternal):
         Raises:
             RuntimeError / ValueError: Maya's report from a pass.
         """
+        from mayatk.core_utils.components import Components
         from mayatk.edit_utils._edit_utils import EditUtils
 
         report = {
@@ -254,7 +257,7 @@ class MeshDiagnostics(_MeshDiagnosticsInternal):
         faces = (EditUtils.get_overlapping_faces(pool) or []) if overlapping_faces else []
         report["overlapping_faces"] = len(faces)
         if repair and faces:
-            cmds.delete(faces)  # reported apart, so counted before ``before``
+            Components._delete_faces(faces)  # reported apart, so counted before ``before``
         if not (repair or report["checks"]):  # overlapping faces alone
             cmds.select(faces, replace=True) if faces else cmds.select(clear=True)
             return report

@@ -21,7 +21,9 @@ from mayatk.edit_utils.bevel import Bevel
 from mayatk.edit_utils.bridge import Bridge
 from mayatk.edit_utils.snap import Snap
 from mayatk.edit_utils.cut_on_axis import CutOnAxis
+from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.edit_utils._edit_utils import EditUtils
+from mayatk.mat_utils._mat_utils import MatUtils
 from mayatk.xform_utils._xform_utils import XformUtils
 from mayatk.core_utils.preview import Preview, OperationError
 
@@ -1506,6 +1508,449 @@ class TestMirrorObjectAxes(MayaTkTestCase):
         EditUtils.mirror(cube, axis="x", pivot="object", mergeMode=0)
 
         self.assertTrue(self._covered_by(want, self._points(cube)))
+
+
+class TestMirrorCost(MayaTkTestCase):
+    """A mirror's time grows with the mesh, not with its square.
+
+    Maya's ``polyMirrorFace`` node takes twelve times as long on four times the
+    faces, and the command after it evaluates it again (measured: 1.4 s each at
+    22k faces), so the everyday modes go through one ``polyUnite`` instead. A
+    clock would flake; what is held is that the quadratic node, and the query
+    per face the symmetrize made, are not used -- and that the result is the
+    one ``polyMirrorFace`` gives.
+    """
+
+    def _half(self, name, gap=0.0):
+        """A 4x2x2 box open at its +x end, *gap* short of x = 2."""
+        box = cmds.polyCube(name=name, w=4, h=2, d=2, sx=4, sy=2, sz=2)[0]
+        end = [
+            f
+            for f in cmds.ls(f"{box}.f[*]", flatten=True)
+            if cmds.exactWorldBoundingBox(f)[0] > 1.99
+        ]
+        cmds.delete(end)
+        cmds.move(-gap, 0, 0, f"{box}.vtx[*]", relative=True)
+        cmds.delete(box, constructionHistory=True)
+        return box
+
+    @staticmethod
+    def _state(obj):
+        """The mesh as data: its counts, and its points in no order."""
+        count = cmds.polyEvaluate(obj, vertex=True)
+        points = sorted(
+            tuple(round(v, 3) + 0.0 for v in cmds.pointPosition(f"{obj}.vtx[{i}]"))
+            for i in range(count)
+        )
+        kinds = ("edge", "face", "uvcoord", "shell")
+        fn = CoreUtils.get_mfn_mesh(obj)
+        hard = sum(not fn.isEdgeSmooth(e) for e in range(fn.numEdges))
+        return points, [cmds.polyEvaluate(obj, **{k: True}) for k in kinds], hard
+
+    def test_every_mode_leaves_the_quadratic_node_out(self):
+        for mode in EditUtils.MIRROR_MERGE_MODES:
+            for grouped in (False, True):
+                with self.subTest(mergeMode=mode, grouped=grouped):
+                    box = self._half(f"cost_{mode + 1}")
+                    box = cmds.group(box) if grouped else box
+                    with mock.patch.object(
+                        cmds, "polyMirrorFace", side_effect=AssertionError("quadratic")
+                    ):
+                        EditUtils.mirror(
+                            box, axis="x", pivot=(2, 0, 0), mergeMode=mode, children=grouped
+                        )
+
+    def test_same_mesh_as_poly_mirror_face(self):
+        """Combined or welded, at the plane and short of it: a border vertex
+        welds to its own twin, halfway, within twice the border's edge length,
+        and the seam is soft where it is flat."""
+        for mode, gap, scale in (
+            (0, 0.0, 1),
+            (1, 0.0, 1),
+            (1, 0.3, 1),
+            (1, 1.5, 1),
+            (1, 0.3, 0.5),
+        ):
+            with self.subTest(mergeMode=mode, gap=gap, scale=scale):
+                ours = self._half("ours", gap)
+                maya = self._half("maya", gap)
+                for obj in (ours, maya):
+                    cmds.xform(obj, scale=(scale, 1, 1))
+                EditUtils.mirror(ours, axis="x", pivot=(2, 0, 0), mergeMode=mode)
+                cmds.polyMirrorFace(
+                    maya,
+                    worldSpace=True,
+                    pivot=(2, 0, 0),
+                    axis=0,
+                    axisDirection=0,
+                    mergeMode=mode,
+                )
+                self.assertEqual(self._state(ours), self._state(maya))
+
+    @staticmethod
+    def _corners(obj):
+        """Every face as its corners' ``(point, uv and color per set)``, in no
+        order."""
+        fn = CoreUtils.get_mfn_mesh(obj)
+        points = [tuple(round(c, 3) + 0.0 for c in p)[:3] for p in fn.getPoints()]
+        return sorted(
+            sorted(
+                (
+                    points[v],
+                    *(
+                        tuple(round(c, 3) + 0.0 for c in fn.getPolygonUV(f, i, name))
+                        for name in fn.getUVSetNames()
+                    ),
+                    *(
+                        tuple(
+                            round(c, 3)
+                            for c in fn.getColor(fn.getColorIndex(f, i, name), name)
+                        )
+                        for name in fn.getColorSetNames()
+                    ),
+                )
+                for i, v in enumerate(fn.getPolygonVertices(f))
+            )
+            for f in range(fn.numPolygons)
+        )
+
+    def test_extrude_bridges_as_poly_mirror_face(self):
+        """Merge: Extrude joins every border edge to its twin by one face, near
+        the plane or far from it, at the UVs (each set's) and in the vertex
+        colors of the edge."""
+
+        def shells(name):
+            """Two flat shells that touch, with a second UV set."""
+            parts = [cmds.polyPlane(w=2, h=2, sx=2, sy=2)[0] for _ in range(2)]
+            cmds.move(0, 0, 2, parts[1])
+            both = cmds.polyUnite(*parts, constructionHistory=False, name=name)[0]
+            cmds.polyUVSet(both, copy=True, uvSet="map1", newUVSet="second")
+            cmds.polyUVSet(both, currentUVSet=True, uvSet="second")
+            cmds.polyEditUV(f"{both}.map[*]", scaleU=0.5, scaleV=2)
+            cmds.polyUVSet(both, currentUVSet=True, uvSet="map1")
+            for index in range(cmds.polyEvaluate(both, vertex=True)):
+                cmds.polyColorPerVertex(
+                    f"{both}.vtx[{index}]", rgb=(index / 20, 0.5, 0), alpha=0.5
+                )
+            cmds.delete(both, constructionHistory=True)
+            return both
+
+        for label, make in (
+            ("at the plane", self._half),
+            ("near it", lambda name: self._half(name, 0.3)),
+            ("far from it", lambda name: self._half(name, 1.5)),
+            ("open all round", shells),
+        ):
+            with self.subTest(label):
+                ours, maya = make("ours"), make("maya")
+                EditUtils.mirror(ours, axis="x", pivot=(2, 0, 0), mergeMode=2)
+                cmds.polyMirrorFace(
+                    maya,
+                    worldSpace=True,
+                    pivot=(2, 0, 0),
+                    axis=0,
+                    axisDirection=0,
+                    mergeMode=2,
+                )
+                self.assertEqual(self._corners(ours), self._corners(maya))
+                (points, counts, hard), (want, wanted, crisp) = (
+                    self._state(ours),
+                    self._state(maya),
+                )
+                self.assertEqual((points, hard), (want, crisp))
+                self.assertEqual(counts[:2], wanted[:2])  # edges, faces
+
+    def test_split_shells_at_the_plane_stay_split(self):
+        """Two shells whose borders coincide on the plane weld to their own
+        mirrors, never to each other."""
+        a = cmds.polyPlane(w=2, h=2, sx=2, sy=2)[0]
+        b = cmds.polyPlane(w=2, h=2, sx=2, sy=2)[0]
+        cmds.move(0, 0, 2, b)
+        both = cmds.polyUnite(a, b, constructionHistory=False)[0]
+        EditUtils.mirror(both, axis="x", pivot=(1, 0, 0), mergeMode=1)
+        self.assertEqual(cmds.polyEvaluate(both, shell=True), 2)
+        self.assertEqual(cmds.polyEvaluate(both, vertex=True), 30)
+
+    def test_symmetrize_leaves_the_quadratic_node_out(self):
+        """The Center pivot cuts, then welds a mirror to the cut: a cut through a
+        ball's own vertices leaves slivers there, and the ball closes again."""
+        ball = cmds.polySphere(sx=24, sy=24, r=5)[0]
+        with mock.patch.object(
+            cmds, "polyMirrorFace", side_effect=AssertionError("quadratic")
+        ):
+            EditUtils.cut_along_axis(ball, axis="x", delete=True, mirror=True)
+        self.assertEqual(cmds.polyEvaluate(ball, shell=True), 1)
+        self.assertFalse(cmds.polyListComponentConversion(
+            f"{ball}.f[*]", fromFace=True, toEdge=True, border=True
+        ))
+        for value, want in zip(cmds.exactWorldBoundingBox(ball), (-5, -5, -5, 5, 5, 5)):
+            self.assertAlmostEqual(value, want, places=3)
+
+    def test_mirrored_faces_keep_their_materials(self):
+        for mode in EditUtils.MIRROR_MERGE_MODES:
+            with self.subTest(mergeMode=mode):
+                box = self._half(f"mats_{mode + 1}")
+                faces = cmds.polyEvaluate(box, face=True)
+                groups = []
+                for first, last in ((0, 9), (10, faces - 1)):
+                    sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True)
+                    cmds.sets(f"{box}.f[{first}:{last}]", edit=True, forceElement=sg)
+                    groups.append(sg)
+                result = EditUtils.mirror(
+                    box, axis="x", pivot=(2, 0, 0), mergeMode=mode
+                )
+                offsets = (0,) if mode == -1 else (0, faces)
+                want = {
+                    groups[0]: [i + o for o in offsets for i in range(10)],
+                    groups[1]: [i + o for o in offsets for i in range(10, faces)],
+                }
+                for obj in result if isinstance(result, list) else [result]:
+                    found = MatUtils.get_shading_assignments(obj)
+                    halves = {
+                        k: sorted(f for f in v if f < 2 * faces)
+                        for k, v in found.items()
+                    }
+                    self.assertEqual(halves, want)
+                    # The bridge: each face in its own edge's material.
+                    bridge = sum(len(v) for v in found.values()) - sum(
+                        len(v) for v in want.values()
+                    )
+                    self.assertEqual(bridge, 8 if mode == 2 else 0)
+                    self.assertTrue(bridge == 0 or len(found) == 2)
+
+    def test_moved_vertices_are_mirrored_as_they_stand(self):
+        """An unbaked vertex move is part of the shape on both halves."""
+        cube = cmds.polyCube(name="tweaked")[0]
+        cmds.delete(cube, constructionHistory=True)
+        cmds.move(0, 3, 0, f"{cube}.vtx[2]", relative=True)
+        EditUtils.mirror(cube, axis="x", pivot=(2, 0, 0), mergeMode=0)
+        high = [p for p in self._state(cube)[0] if p[1] > 3]
+        self.assertEqual(high, [(-0.5, 3.5, 0.5), (4.5, 3.5, 0.5)])
+
+    def test_separate_mode_leaves_the_source_alone(self):
+        """The source keeps its name, identity, history and children; the
+        mirrored half is a new object beside it."""
+        group = cmds.group(empty=True, name="sep_grp")
+        src = cmds.parent(cmds.polyCube(name="sep_src")[0], group)[0]
+        kid = cmds.parent(cmds.spaceLocator(name="sep_kid")[0], src)[0]
+        cmds.move(3, 0, 0, src)
+        uuid = cmds.ls(src, uuid=True)
+
+        new, kept = EditUtils.mirror(src, axis="x", pivot="world", mergeMode=-1)
+
+        self.assertEqual(cmds.ls(kept, uuid=True), uuid)
+        self.assertEqual(cmds.ls(uuid, long=True), ["|sep_grp|sep_src"])
+        self.assertTrue(cmds.ls(cmds.listHistory(kept), type="polyCube"))
+        self.assertEqual(cmds.listRelatives(kept, type="transform"), [kid])
+        self.assertIsNone(cmds.listRelatives(new, type="transform"))
+        self.assertEqual(cmds.listRelatives(new, parent=True), [group])
+        self.assertAlmostEqual(cmds.exactWorldBoundingBox(new)[0], -3.5, places=4)
+
+    def test_deleting_the_source_keeps_its_children(self):
+        src = cmds.polyCube(name="del_src")[0]
+        kid = cmds.parent(cmds.spaceLocator(name="del_kid")[0], src)[0]
+        cmds.move(3, 0, 0, src)
+        uuid = cmds.ls(src, uuid=True)
+        new = EditUtils.mirror(
+            src, axis="x", pivot="world", mergeMode=-1, delete_original=True
+        )
+        self.assertFalse(cmds.ls(uuid))
+        self.assertEqual(new.split("|")[-1], "del_src")
+        self.assertAlmostEqual(cmds.xform(kid, q=True, ws=True, t=True)[0], 3.0)
+
+    def _group(self, name):
+        """``(group, near, far)``: a turned, scaled group of two cubes, one an
+        instance of the other, a locator beside them; its pivot at the origin."""
+        near = cmds.polyCube(name="near")[0]
+        cmds.move(3, 0, 0, near)
+        far = cmds.instance(near, name="far")[0]
+        cmds.move(6, 1, 0, far)
+        cmds.rotate(0, 0, 45, far)
+        spot = cmds.spaceLocator(name="spot")[0]
+        group = cmds.group(near, far, spot, name=name)
+        cmds.xform(group, pivots=(0, 0, 0), worldSpace=True)
+        cmds.xform(group, rotation=(0, 90, 0), scale=(2, 1, 1))
+        return (group, *(f"{group}|{n}" for n in ("near", "far")))
+
+    @staticmethod
+    def _box(obj):
+        return [round(v, 3) + 0.0 for v in cmds.exactWorldBoundingBox(obj)]
+
+    def test_a_group_is_mirrored_whole_across_its_own_plane(self):
+        """Every mesh in it, not the first alone, and across one plane: the
+        group's, not each mesh's own."""
+        group, near, far = self._group("own_plane")
+        before = {n: self._box(n) for n in (near, far)}
+        for mode in (0, 1, 2):
+            with self.subTest(mergeMode=mode):
+                cmds.file(new=True, force=True)
+                group, near, far = self._group("own_plane")
+                result = EditUtils.mirror(
+                    group, axis="x", pivot="object", mergeMode=mode, children=True
+                )
+                self.assertEqual(result, f"|{group}")
+                for mesh in (near, far):
+                    # The group is turned: its x is the world's -z.
+                    low, high = before[mesh][2], before[mesh][5]
+                    box = self._box(mesh)
+                    self.assertAlmostEqual(box[2], min(low, -high), places=2)
+                    self.assertAlmostEqual(box[5], max(high, -low), places=2)
+                    self.assertEqual(cmds.polyEvaluate(mesh, face=True), 12)
+
+    def test_a_separate_mirror_of_a_group_is_a_group_beside_it(self):
+        group, near, far = self._group("arm")
+        before = {n: self._box(n) for n in (near, far)}
+        new, kept = EditUtils.mirror(
+            group, axis="x", pivot="object", mergeMode=-1, children=True
+        )
+        self.assertEqual(kept, f"|{group}")
+        self.assertEqual({n: self._box(n) for n in (near, far)}, before)
+        self.assertEqual(
+            sorted(cmds.listRelatives(new, type="transform")), ["far", "near", "spot"]
+        )
+        for name in ("near", "far"):
+            box, source = self._box(f"{new}|{name}"), before[f"{group}|{name}"]
+            self.assertAlmostEqual(box[2], -source[5], places=2)
+
+    def test_deleting_a_mirrored_group_keeps_what_else_it_held(self):
+        group, near, _far = self._group("arm")
+        high = self._box(near)[5]
+        new = EditUtils.mirror(
+            group, axis="x", pivot="object", mergeMode=-1, delete_original=True, children=True
+        )
+        self.assertEqual(cmds.ls("arm*", type="transform"), ["arm"])
+        self.assertEqual(
+            sorted(cmds.listRelatives(new, type="transform")), ["far", "near", "spot"]
+        )
+        self.assertAlmostEqual(self._box(f"{new}|near")[2], -high, places=2)
+
+    def test_two_meshes_of_one_name_are_each_mirrored(self):
+        """A shape is found by its path: two groups may hold one name."""
+        cubes = []
+        for index in range(2):
+            cube = cmds.polyCube(name="twin")[0]
+            cmds.move(3, index, 0, cube)
+            cubes.append(cmds.ls(cube, long=True)[0])
+            cubes[-1] = f"|{cmds.group(cubes[-1])}|twin"
+        for mode in EditUtils.MIRROR_MERGE_MODES:
+            with self.subTest(mergeMode=mode):
+                EditUtils.mirror(cubes[0], axis="x", pivot="world", mergeMode=mode)
+                self.assertEqual(cmds.polyEvaluate(cubes[1], face=True), 6)
+        self.assertEqual(cmds.polyEvaluate(cubes[0], face=True), 48)
+
+    def test_a_mesh_picked_with_its_group_is_mirrored_once(self):
+        group, near, _far = self._group("both")
+        EditUtils.mirror([group, near], axis="x", pivot="world", mergeMode=0, children=True)
+        self.assertEqual(cmds.polyEvaluate(near, face=True), 12)
+
+    def test_symmetrize_takes_a_group_as_one(self):
+        """The Center pivot on a group: one plane through the middle of the whole.
+        A mesh across it is cut, one on the side kept is mirrored, one on the
+        other side goes, though not what is parented to it, and one flat on the
+        plane stays as it is."""
+        group = cmds.group(empty=True, name="sym")
+        for name, x in (("across", 0.25), ("kept", 4), ("gone", -4)):
+            cube = cmds.parent(cmds.polyCube(name=name)[0], group)[0]
+            cmds.move(x, 0, 0, cube)
+        kid = cmds.parent(cmds.polyCube(name="kid")[0], "|sym|gone")[0]
+        cmds.move(2, 0, 0, kid, absolute=True, worldSpace=True)
+        card = cmds.polyPlane(name="card", axis=(1, 0, 0), sx=1, sy=1)[0]
+        cmds.parent(card, group)
+
+        EditUtils.cut_along_axis(
+            group, axis="x", invert=True, delete=True, mirror=True
+        )
+
+        want = {"across": 0.75, "kept": 4.5, "gone|kid": 2.5}
+        for name, reach in want.items():
+            box = self._box(f"|sym|{name}")
+            self.assertEqual((box[0], box[3]), (-reach, reach), name)
+        self.assertFalse(cmds.listRelatives("|sym|gone", shapes=True))
+        self.assertEqual(cmds.polyEvaluate("|sym|card", face=True), 1)
+
+    def test_symmetrize_takes_what_is_under_an_object_when_asked(self):
+        """The Mirror panel's Center: only what is given, or with ``children`` all under it as one."""
+        for children, reach in ((True, (-4.5, 4.5)), (False, (3.5, 4.5))):
+            with self.subTest(children=children):
+                cmds.file(new=True, force=True)
+                top = cmds.polyCube(name="top")[0]
+                kid = cmds.parent(cmds.polyCube(name="kid")[0], top)[0]
+                cmds.move(4, 0, 0, kid)
+                cmds.move(-4, 0, 0, cmds.parent(cmds.polyCube(name="far")[0], top)[0])
+                picked = [top, kid] if children else [top]
+                EditUtils.cut_along_axis(
+                    picked, axis="x", invert=True, delete=True, mirror=True, children=children
+                )
+                box = self._box("kid")
+                self.assertEqual((box[0], box[3]), reach)
+                self.assertEqual(bool(cmds.ls("farShape")), not children)
+
+    def test_symmetrize_skips_a_group_given_alone(self):
+        group, near, _far = self._group("alone")
+        before = self._box(near)
+        with mock.patch.object(cmds, "warning") as warned:
+            EditUtils.cut_along_axis(
+                group, axis="x", invert=True, delete=True, mirror=True, children=False
+            )
+        self.assertIn("alone", warned.call_args[0][0])
+        self.assertEqual(self._box(near), before)
+
+    def test_a_surface_is_skipped_and_said(self):
+        """With no mesh there is nothing to mirror; it used to raise Maya's own "Current selection
+        doesn't match", which also left what came after it in the selection unmirrored."""
+        for mode in EditUtils.MIRROR_MERGE_MODES:
+            with self.subTest(mergeMode=mode):
+                ball = cmds.sphere()[0]
+                nodes = set(cmds.ls())
+                with mock.patch.object(cmds, "warning") as warned:
+                    EditUtils.mirror(ball, axis="x", mergeMode=mode)
+                self.assertIn(ball, warned.call_args[0][0])
+                self.assertEqual(set(cmds.ls()), nodes)
+
+    def test_undo_takes_the_mirror_back_in_one_step(self):
+        for mode in (-1, 0, 1):
+            with self.subTest(mergeMode=mode):
+                box = self._half(f"undo_{mode + 1}", gap=0.3)
+                before = self._state(box)
+                nodes = set(cmds.ls())
+                cmds.undoInfo(state=True)
+                EditUtils.mirror(box, axis="x", pivot=(2, 0, 0), mergeMode=mode)
+                cmds.undo()
+                self.assertEqual(self._state(box), before)
+                self.assertEqual(set(cmds.ls()), nodes)
+
+    def test_faces_on_an_axis_are_found_without_a_query_each(self):
+        ball = cmds.polySphere(sx=12, sy=12)[0]
+        cmds.xform(ball, ws=True, t=(1, 2, 3), ro=(20, 30, 40), s=(1, 2, 1))
+        for pivot in ("center", "object"):
+            for axis in ("x", "-y"):
+                with self.subTest(pivot=pivot, axis=axis):
+                    with mock.patch.object(
+                        XformUtils,
+                        "get_bounding_box",
+                        side_effect=XformUtils.get_bounding_box,
+                    ) as asked:
+                        found = EditUtils.get_all_faces_on_axis(ball, axis, pivot)
+                    self.assertLessEqual(asked.call_count, 1)  # the pivot's own
+                    index = "xyz".index(axis[-1])
+                    world = pivot == "center"
+                    at = XformUtils.get_operation_axis_pos(ball, pivot)
+                    if not world:
+                        at = list(om.MPoint(*at) * self._matrix(ball).inverse())
+                    want = []
+                    for face in cmds.ls(f"{ball}.f[*]", flatten=True):
+                        flat = cmds.xform(face, q=True, t=True, ws=world, os=not world)
+                        values = flat[index::3]
+                        if axis[0] == "-" and max(values) <= at[index] + 1e-5:
+                            want.append(face)
+                        elif axis[0] != "-" and min(values) >= at[index] - 1e-5:
+                            want.append(face)
+                    self.assertTrue(want)
+                    self.assertEqual(found, want)
+
+    @staticmethod
+    def _matrix(obj):
+        return om.MMatrix(cmds.xform(obj, q=True, m=True, ws=True))
 
 
 if __name__ == "__main__":

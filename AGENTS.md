@@ -10,9 +10,9 @@ Shared rules (packs; Claude Code loads them, other agents read them first): [doc
 
 ## Hard rule — session safety (protect user work)
 
-`MayaConnection.connect()` defaults to `launch=True, force_new_instance=True`: every call launches a **fresh** Maya on an unused port; the user's session is never disturbed. `run_tests.py` defaults the same way; it, and a driver that closes its Maya, launch it `hidden=True`.
+A script that needs a Maya gets one from `MayaSceneFiles.operation_host()` (mayapy) or `MayaWindowSceneFiles.operation_host()` (a whole Maya, hidden unless `show=True`): each run launches a **fresh** one, hands it the script as a file and ends it; the user's session is never reached. `run_tests.py` uses both.
 
-**AI agent rule — HARD BLOCK**: never pass `force_new_instance=False` or attach to a Maya the tooling did not launch (sole exception: mock-only unit tests that launch nothing): both reach whichever Maya holds the port, usually the user's. `--reuse` is safe: its chunks run in mayapy instances this tooling launched and keeps (claimed per run, ended when idle). Never kill Maya processes you did not launch. `_launch_maya_gui()` delegates to `pythontk.AppLauncher` — never bypass it with `subprocess`.
+**AI agent rule — HARD BLOCK**: never attach to, drive or send code to a Maya the tooling did not launch (sole exception: mock-only unit tests that launch nothing). A command port is a person's, for their own editor (`CommandPorts`): whatever answers on 7001/7002 is usually the user's session, so nothing of ours connects to one. `--reuse` is safe: its chunks run in mayapy instances this tooling launched and keeps (claimed per run, ended when idle). Never kill Maya processes you did not launch. Never start one with `subprocess`: the operation host goes through `pythontk.AppLauncher`, which ends only what it started.
 
 ## API surface
 
@@ -45,11 +45,11 @@ $env:PYTHONPATH = "$PWD\mayatk;$PWD\pythontk;$PWD\uitk"
 ```
 
 - **Pre-flight (no Maya)** — `ruff check . --select E9,F82` (syntax + undefined names, tests included) is green — keep it so. Bare `ruff check .` reports legacy errors — fix only what you introduce. **Command-name check (mayapy)** — `check_cmds_syntax.py` validates every `cmds.*` / `mel.eval` name and flag against the live registry, in an app folder of its own; `test_cmds_syntax` runs it in every full run (by hand: `& $MAYAPY mayatk/tests/check_cmds_syntax.py`; `--report` writes a file; append paths to scope).
-- **Base classes** `tests/base_test.py` → `MayaTkTestCase` (scene reset in `setUp`) / `QuickTestCase` (no reset); interactive-only tests `@skipIfBatch`. **Runner** `tests/run_tests.py` (in-session harness `tests/_suite_driver.py`). **Connection** `env_utils/maya_connection.py` (Port / Standalone / Interactive).
+- **Base classes** `tests/base_test.py` → `MayaTkTestCase` (scene reset in `setUp`) / `QuickTestCase` (no reset); interactive-only tests `@skipIfBatch`. **Runner** `tests/run_tests.py` (in-session harness `tests/_suite_driver.py`). **A Maya for one script**: `ptk.PythonConsole.run_in(mtk.MayaSceneFiles.operation_host(), code, scenes, host="maya")`.
 
 | Test kind | How to tell | Run |
 |:---|:---|:---|
-| Standalone repro | has `maya.standalone.initialize()` + `__main__` | `& $MAYAPY <script.py>` |
+| Standalone repro | has `maya.standalone.initialize()` + `__main__`, ends in `ptk.ProcessExit.hard_exit(0)` (`os._exit` crashes Maya on the way out) | `& $MAYAPY <script.py>` |
 | Production module | uses `MayaTkTestCase` / `QuickTestCase` | Pointed: `python mayatk/tests/run_tests.py edit_utils -k mirror` (`--list`); `--all` = review / release. Headless: chunked fresh-mayapy processes; modules that native-crash mayapy defer to one GUI pass (`GUI_REQUIRED`) |
 | GUI-dependent | needs Qt / viewport (→ `GUI_REQUIRED`) | auto GUI pass, or `--gui` to force the whole run through a launched GUI Maya. In-session (Script Editor), `mayatk/tests` on `sys.path`: `import run_tests as r; r.MayaTestRunner().run_tests(['core_utils'])` |
 

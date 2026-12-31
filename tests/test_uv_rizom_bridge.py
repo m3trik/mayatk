@@ -414,52 +414,38 @@ class TestRizomBridgeLogic(MayaTkTestCase):
         self.assertTrue(mine.is_file(), "explicit export_path was deleted")
         self.assertEqual(str(mine), str(Path(self.bridge.export_path)))
 
-    def test_no_save_diagnosis_flags_a_mid_run_overwrite(self):
-        """The no-save error must name the script and detect a clobber.
+    def test_a_run_that_saved_nothing_names_the_script_and_a_clobber(self):
+        """RizomUV that ends well without reaching ZomSave leaves the FBX as it was: the
+        run fails, naming the script, the FBX, and, only where it happened, that
+        another process replaced the script during the run (the judge is
+        ``ptk.ScriptRunner.run_script_in_place``).
 
         The old message told the user to "enable debug logging to see the Lua
         traceback" -- RizomUV emits nothing on stdout/stderr in ``-cfi``
         mode, so no log level could ever produce one.
         """
-        self.bridge.script_path = "ZomPack({})"
-        script = Path(self.bridge.script_path)
-
-        intact = self.bridge._no_save_diagnosis(script.read_text(encoding="utf-8"))
-        self.assertIn(str(script), intact)
-        self.assertIn(str(Path(self.bridge.export_path)), intact)
-        self.assertNotIn("no longer matches", intact)
-        self.assertNotIn("enable debug logging", intact)
-
-        clobbered = self.bridge._no_save_diagnosis("ZomPack({}) -- what we wrote")
-        self.assertIn("no longer matches", clobbered)
-
-    def test_unmodified_fbx_raises_through_the_real_run_path(self):
-        """Drive ``_execute_uv_script``'s no-save branch, not just its message.
-
-        The formatter test above can't catch a name/scope error in the branch
-        that calls it -- and that branch only ever fires on failure, so a
-        mistake there would ship silently.
-        """
         self.bridge.export_path = str(Path(self.tmp_dir) / "untouched.fbx")
         Path(self.bridge.export_path).write_bytes(b"pre-run FBX")
-        self.bridge.script_path = "ZomPack({})"
 
-        calls = []
-
-        def fake_run(exe, args=None, timeout=None, **kwargs):  # RizomUV that does nothing
-            calls.append(args)
+        def idle(exe, args=None, timeout=None, **kwargs):  # RizomUV that does nothing
             return subprocess.CompletedProcess(args=[exe], returncode=0, stdout="")
 
-        with mock.patch.object(AppLauncher, "run", staticmethod(fake_run)):
-            with self.assertRaises(RuntimeError) as ctx:
-                self.bridge._execute_uv_script()
+        def clobbered(exe, args=None, timeout=None, **kwargs):
+            Path(self.bridge.script_path).write_text("-- another run's", encoding="utf-8")
+            return idle(exe)
 
-        self.assertTrue(calls, "RizomUV was never invoked")
-        message = str(ctx.exception)
-        self.assertIn("never wrote the FBX", message)
-        self.assertIn(str(Path(self.bridge.script_path)), message)
-        # The script it ran is the one we wrote, so no clobber must be claimed.
-        self.assertNotIn("no longer matches", message)
+        for run, replaced in ((idle, False), (clobbered, True)):
+            self.bridge.script_path = "ZomPack({})"
+            with mock.patch.object(AppLauncher, "run", staticmethod(run)):
+                with self.assertRaises(RuntimeError) as ctx:
+                    self.bridge._execute_uv_script()
+            message = str(ctx.exception)
+            self.assertIn("never wrote", message)
+            self.assertIn(str(Path(self.bridge.export_path)), message)
+            self.assertIn(str(Path(self.bridge.script_path)), message)
+            self.assertIn("Script Editor", message)
+            self.assertNotIn("enable debug logging", message)
+            self.assertEqual("no longer matches" in message, replaced, message)
 
     def test_rizomuv_runs_hidden_unless_asked_to_show(self):
         """RizomUV has no headless mode: a run goes where no one sees it
@@ -533,7 +519,7 @@ class TestRizomBridgeLogic(MayaTkTestCase):
 
     def test_a_cancel_ends_the_run_and_says_so(self):
         """Holding Esc during a hidden run (the ambient CancelScope a real run
-        polls) returns at once: the bridge logs that RizomUV was cancelled and
+        polls) returns at once: the bridge logs that RizomUV was canceled and
         raises ``OperationCancelled`` -- never the ``RuntimeError`` a failure
         becomes, which the panel would report as a crash. Added: 2026-10-19"""
         import pythontk as ptk
@@ -552,7 +538,7 @@ class TestRizomBridgeLogic(MayaTkTestCase):
             with scope.activate(), self.assertRaises(ptk.OperationCancelled):
                 self.bridge._execute_uv_script()
         logged = " ".join(str(call.args[0]) for call in warned.call_args_list)
-        self.assertIn("cancelled", logged)
+        self.assertIn("canceled", logged)
 
     def test_passthrough_script_still_substitutes_params(self):
         """A script with its own ZomLoad/ZomSave skips the wrapper but must
@@ -2097,9 +2083,8 @@ class TestRizomBridgeNonAsciiPaths(MayaTkTestCase):
                 cmds.polyAutoProjection(f"{cube}.f[*]", constructionHistory=False)
                 cmds.polyEditUV(f"{cube}.map[*]", uValue=1.5, vValue=0.25)
                 cmds.delete(cube, constructionHistory=True)
-                self._bridge(name, timeout=120).process_with_rizomuv(
-                    [cube], preset="pack"
-                )
+                # The bridge's own time limit: on a busy machine RizomUV alone took over two minutes.
+                self._bridge(name).process_with_rizomuv([cube], preset="pack")
                 us = cmds.polyEditUV(f"{cube}.map[*]", query=True)[0::2]
                 self.assertLessEqual(max(us), 1.0, "the pack never landed")
 
@@ -2360,6 +2345,12 @@ class TestRizomBridgeReview(MayaTkTestCase):
             self.bridge._construct_full_script(Path(self.bridge.script_path).read_text(encoding="utf-8"))
         self.assertIn("__ITERATION__", str(ctx.exception))
         self.assertIn("__ITERATIONS__", str(ctx.exception), "the ones that exist are listed")
+
+    def test_a_line_another_language_would_read_as_a_comment_is_code(self):
+        """``;`` ends a statement in Lua, and may open a line. Added: 2026-12-23"""
+        with self.assertRaises(ValueError) as ctx:
+            self.bridge._construct_full_script(";ZomSet({Path=\"Vars\", Value=__TYPO__})")
+        self.assertIn("__TYPO__", str(ctx.exception))
 
     def test_a_comment_may_name_a_token(self):
         script = self.bridge._construct_full_script("-- see __NOT_A_SETTING__\nZomUnfold({Iterations=__ITERATIONS__})")
@@ -2649,7 +2640,7 @@ class TestRizomBridgeSendFlow(MayaTkTestCase):
         ):
             with self.assertRaises(RuntimeError) as ctx:
                 self.bridge.send_to_rizomuv([cube])
-        self.assertIn("not found", str(ctx.exception))
+        self.assertEqual(str(ctx.exception), RizomUVBridge.APP.not_found_message)
         self.bridge._export_for_send.assert_not_called()
         self.assertEqual(self._launch_calls, [])
 

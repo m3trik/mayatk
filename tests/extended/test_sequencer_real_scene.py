@@ -46,12 +46,10 @@ try:
     HAS_MAYA = True
 except Exception:
     try:
-        from mayatk.env_utils.maya_connection import MayaConnection
+        import maya.standalone
 
-        _conn = MayaConnection.get_instance()
-        if not _conn.is_connected:
-            _conn.connect(mode="standalone")
-        HAS_MAYA = _conn.is_connected
+        maya.standalone.initialize(name="python")
+        HAS_MAYA = True
     except Exception:
         pass
 

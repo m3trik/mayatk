@@ -10,7 +10,6 @@ rests on.
 Reached through :class:`mayatk.MatUtils`; nothing here is called directly.
 """
 
-import hashlib
 import os
 import re
 from typing import List, Tuple, Dict, Any, Optional
@@ -87,14 +86,7 @@ class _TextureFilesInternal:
         if not probe:
             return None
         try:
-            size = os.path.getsize(probe)
-            h = hashlib.md5()
-            with open(probe, "rb") as f:
-                h.update(f.read(65536))
-                if size > 131072:
-                    f.seek(-65536, os.SEEK_END)
-                    h.update(f.read(65536))
-            return (size, h.hexdigest())
+            return (os.path.getsize(probe), ptk.FileUtils.file_digest(probe, "md5", ends=65536))
         except OSError:
             return None
 
@@ -356,6 +348,8 @@ class _TextureFilesInternal:
         #: still finds it, and a reader outside the batch -- or one whose plug
         #: refused the repath -- keeps it.
         staged_pairs: List[Tuple[str, str]] = []
+        #: What a referenced scene's nodes read here: that scene reads it still.
+        referenced: List[str] = []
 
         def _unread_by_scene(path: str) -> bool:
             """True when no ``file`` node in the scene reads *path*.
@@ -532,6 +526,8 @@ class _TextureFilesInternal:
                 # resident made the copy unnecessary; the original goes once
                 # the batch is repointed (below).
                 staged_pairs.extend((src, _dst_for(src, index)) for src in sources)
+                if cmds.referenceQuery(node, isNodeReferenced=True):
+                    referenced.extend(sources)
 
             staged = _variant_name(basename, index)
             if index:
@@ -587,7 +583,8 @@ class _TextureFilesInternal:
             # sourceimages), and never while any texture reader still reads it
             # -- one outside the batch, or one whose plug refused the repath.
             _taken, kept = ptk.FileCollect.finish_move(
-                staged_pairs, keep=cls._texture_reader_paths((), workspace, src_dir)
+                staged_pairs,
+                keep=cls._texture_reader_paths((), workspace, src_dir) + referenced,
             )
             if kept:
                 cmds.warning(
@@ -1131,6 +1128,13 @@ class _TextureFilesInternal:
             )
             if resolved and os.path.normcase(os.path.normpath(resolved)) == key:
                 readers.append((node, stored))
+        theirs = [n for n, _ in readers if cmds.referenceQuery(n, isNodeReferenced=True)]
+        if theirs:
+            raise ValueError(
+                f"{os.path.basename(old_abs)} is read by what a reference brings "
+                f"({', '.join(theirs)}): its own scene would find nothing under the "
+                "new name. Rename it there."
+            )
 
         def move(steps):
             for src, dst in steps:

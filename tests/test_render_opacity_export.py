@@ -503,7 +503,7 @@ class TestVisibilityTracksProducer(MayaTkTestCase):
         published = self._carrier(RenderEffects.DATA_CHANNEL)
 
         self.assertEqual(published["version"], RenderEffects.SCHEMA_VERSION)
-        self.assertEqual(published["version"], 3)
+        self.assertEqual(published["version"], 4)
         self.assertEqual(set(published), {"version", "tracks", "curves"})
         curves = _record_curves(published)
         self.assertEqual(
@@ -544,18 +544,19 @@ class TestVisibilityTracksProducer(MayaTkTestCase):
             {t for _c, t, _ch in _record_curves(whole)}, {"GATE_LOC", "OTHER_LOC"}
         )
 
-    def test_a_publish_with_no_keyed_visibility_clears_the_channel(self):
-        """No carrier is made for an empty channel, and a stale channel does
-        not outlive its curves."""
+    def test_a_publish_with_no_keyed_visibility_states_no_channel(self):
+        """No carrier is made for an empty channel, and a stale channel is in no
+        file, the scene's left as it is."""
+        spec = ptk.SceneRecords.VISIBILITY
         ctx = FbxUtils.export_context()
-        ptk.SceneRecords.VISIBILITY.clear(DataNodes)
-        FbxUtils.publish(ctx, only=[ptk.SceneRecords.VISIBILITY])
+        spec.clear(DataNodes)
+        self.assertNotIn(spec.key, FbxUtils.publish(ctx, only=[spec]).written)
         self.assertIsNone(DataNodes.get_export_node(create=False))
 
-        stale = {"version": 1, "tracks": []}
-        ptk.SceneRecords.VISIBILITY.save(DataNodes, stale)
-        FbxUtils.publish(ctx, only=[ptk.SceneRecords.VISIBILITY])
-        self.assertFalse(ptk.SceneRecords.VISIBILITY.is_present(DataNodes))
+        spec.save(DataNodes, {"version": spec.version, "tracks": []})
+        held = DataNodes.dump_export_nodes()
+        self.assertNotIn(spec.key, FbxUtils.publish(ctx, only=[spec]).written)
+        self.assertEqual(DataNodes.dump_export_nodes(), held)
 
     def test_a_scene_with_no_keyed_visibility_leaves_no_channel(self):
         """An empty carrier is worse than no carrier."""
@@ -579,7 +580,6 @@ class TestVisibilityTracksProducer(MayaTkTestCase):
 
         for mode in (
             ptk.ExportContext.PIPELINE,
-            ptk.ExportContext.HANDOFF,
             ptk.ExportContext.AUTHORING,
         ):
             FbxUtils.publish(
@@ -620,9 +620,7 @@ class TestVisibilityTracksProducer(MayaTkTestCase):
         RenderEffects.key_fade([self.grp], start=8, end=23, direction="in")
         ptk.SceneRecords.VISIBILITY.clear(DataNodes)
 
-        FbxUtils.publish()
-
-        self.assertTrue(ptk.SceneRecords.VISIBILITY.is_present(DataNodes))
+        self.assertTrue(FbxUtils.publish().written[ptk.SceneRecords.VISIBILITY.key])
 
 
 class TestHandoffClipOrigin(MayaTkTestCase):
@@ -742,9 +740,7 @@ class TestRenderEffectsExport(MayaTkTestCase):
             # The bracket restores the selection the preparers may have moved.
             self.assertEqual(cmds.ls(selection=True), [self.cube])
             self.assertEqual(cmds.ls("glow__*"), [], "nothing staged")
-            mel.eval("FBXResetExport")
-            cmds.select([self.cube, DataNodes.EXPORT], replace=True)
-            mel.eval(f'FBXExport -f "{fbx.replace(chr(92), "/")}" -s')
+            FbxUtils.export(fbx, selection_only=True, reset=True)
         record = ptk.FbxMedia.record(fbx, ptk.SceneRecords.VISIBILITY.key)
         self.assertEqual(set(_record_curves(record)), {("", "glow", "highlight")})
 
@@ -770,9 +766,8 @@ class TestRenderEffectsExport(MayaTkTestCase):
 
         fbx = self.temp_path("namespace_twins.fbx")
         with FbxUtils.export_prepared(FbxUtils.export_context()):
-            mel.eval("FBXResetExport")
-            cmds.select(doors + [DataNodes.EXPORT], replace=True)
-            mel.eval(f'FBXExport -f "{fbx.replace(chr(92), "/")}" -s')
+            cmds.select(doors, replace=True)
+            FbxUtils.export(fbx, selection_only=True, reset=True)
         glb = self.temp_path("namespace_twins.glb")
         ptk.MeshConvert.fbx_to_glb(fbx, dst=glb, overwrite=True, prompt=False, lightmaps=False)
         with ptk.MeshConvert.open_glb(glb) as edit:
@@ -1027,7 +1022,7 @@ class TestRenderEffectsExport(MayaTkTestCase):
 
 
 class TestRenderEffectsRealExport(MayaTkTestCase):
-    """``render_effects`` v3 end to end on a real Maya export: two shots, one
+    """``render_effects`` end to end on a real Maya export: two shots, one
     take each; a box fading out in the first and in again in the second, a
     sphere pulsing a highlight, a cube switched off and on by its keyed
     visibility. Read back from the file's record (its curves, per take) and
@@ -1086,7 +1081,7 @@ class TestRenderEffectsRealExport(MayaTkTestCase):
         fbx = self._export(self._scene())
         self.assertEqual(sorted(ptk.FbxFile.load(fbx).take_names()), ["ShotA", "ShotB"])
         record = ptk.FbxMedia.record(fbx, ptk.SceneRecords.VISIBILITY.key)
-        self.assertEqual(record["version"], 3)
+        self.assertEqual(record["version"], 4)
         self.assertEqual(set(record), {"version", "tracks", "curves"}, "no frame, no rate")
         self.assertEqual([t["node"] for t in record["tracks"]], ["glower"], "the highlight's color")
         curves = _record_curves(record)
@@ -1116,7 +1111,7 @@ class TestRenderEffectsRealExport(MayaTkTestCase):
             {m.get("alphaMode", "OPAQUE") for m in gltf["materials"]}, {"OPAQUE"},
             "no material written BLEND",
         )
-        self.assertEqual(gltf["extras"][ptk.SceneRecords.VISIBILITY.key]["version"], 3)
+        self.assertEqual(gltf["extras"][ptk.SceneRecords.VISIBILITY.key]["version"], 4)
         names = {i: n.get("name") for i, n in enumerate(gltf["nodes"])}
         self.assertFalse([n for n in names.values() if n and "__" in n], "no transport node")
         played = {}

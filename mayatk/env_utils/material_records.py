@@ -29,6 +29,7 @@ reads its own host's shaders).
 """
 
 import logging
+import math
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 try:
@@ -206,14 +207,8 @@ class MaterialRecords(ptk.HelpMixin):
         return found
 
     # ---------------------------------------------------------------- values
-    #: A ``place2dTexture``'s attributes the record has no term for, and the
-    #: value at which each changes nothing.
-    UNSTATED_PLACEMENT: Dict[str, Any] = {
-        "rotateUV": 0.0,
-        "rotateFrame": 0.0,
-        "coverage": (1.0, 1.0),
-        "translateFrame": (0.0, 0.0),
-    }
+    #: The numbers a ``place2dTexture`` lays an image by: its own, then its frame's.
+    PLACED_BY: Tuple[str, ...] = ("repeatUV", "offset", "rotateUV", "coverage", "translateFrame", "rotateFrame")
 
     @classmethod
     def _uv_values(
@@ -226,9 +221,11 @@ class MaterialRecords(ptk.HelpMixin):
         (``uv_offset``, ``uv_scale``: Maya's UV space, which the model turns
         into glTF's): the ``place2dTexture`` feeding its file nodes
         (*file_nodes*, ``{channel: file node}``, when the caller has read
-        them), its ``offset`` and ``repeatUV``. Empty with none, or one that
-        changes nothing. Maps placed differently state the first one's, and a
-        rotation or a frame the record has no term for is said in *notes*."""
+        them), its frame told with its ``offset`` and ``repeatUV``
+        (``ptk.MaMaterials.placement_of``, the law a ``.ma`` read without Maya
+        follows). Empty with none, or one that changes nothing. Maps placed
+        differently state the first one's, and a turn, or a frame that shears
+        its image, which the record has no term for, is said in *notes*."""
         from mayatk.mat_utils.mat_manifest import MatManifest
 
         if file_nodes is None:
@@ -247,27 +244,29 @@ class MaterialRecords(ptk.HelpMixin):
             if not placed:
                 continue
             node = placed[0]
-            value = (
-                tuple(round(v, 6) for v in cls._value(node, "offset") or (0.0, 0.0)),
-                tuple(round(v, 6) for v in cls._value(node, "repeatUV") or (1.0, 1.0)),
-            )
+            numbers = {attr: cls._value(node, attr) for attr in cls.PLACED_BY}
+            numbers = {attr: value for attr, value in numbers.items() if value is not None}
+            lies, unstated = ptk.MaMaterials.placement_of(numbers), []
+            if lies is None:
+                unstated.append("frame, which shears its image,")
+                lies = ptk.MaMaterials.placement_of({a: v for a, v in numbers.items() if a in cls.PLACED_BY[:3]})
+            if abs(math.remainder(lies.rotation, 360.0)) > 1e-6:
+                unstated.append("turn")
+            # Its turn about the image's middle left out, the picture stays where it is.
+            scale, offset, _turn = lies.centered()
+            value = tuple(tuple(round(v, 6) + 0.0 for v in pair) for pair in (offset, scale))
             if found is None:
                 found = value
-            elif value != found and notes is not None:
+            elif notes is not None and any(abs(a - b) > 1e-5 for held, one in zip(found, value) for a, b in zip(held, one)):
                 notes.append(
                     f"Material {mat}: its maps are placed differently; the record "
                     f"states the first map's placement for all of them."
                 )
-            for attr, rest in cls.UNSTATED_PLACEMENT.items():
-                current = cls._value(node, attr)
-                if current is None or notes is None:
-                    continue
-                current = tuple(current) if isinstance(current, (list, tuple)) else current
-                if current != rest:
-                    notes.append(
-                        f"Material {mat}: its {node}.{attr} is not stated (the record "
-                        "carries a UV offset and scale alone)."
-                    )
+            for what in unstated if notes is not None else ():
+                notes.append(
+                    f"Material {mat}: its {node} {what} is not stated (the record "
+                    "carries a UV offset and scale alone)."
+                )
         if found is None or found == ((0.0, 0.0), (1.0, 1.0)):
             return {}
         return {"uv_offset": found[0], "uv_scale": found[1]}
@@ -282,7 +281,16 @@ class MaterialRecords(ptk.HelpMixin):
         for attr in ptk.MaterialFamilies.PROPS["stingray_pbs"]:
             if cmds.attributeQuery(attr, node=mat, exists=True):
                 values[attr] = cls._value(mat, attr)
+        values["emission_driven"] = cls._emission_is_switched(mat)
         return values
+
+    @staticmethod
+    def _emission_is_switched(mat: str) -> bool:
+        """Is *mat* an Emissive Groups copy, whose states light it later: its map is
+        stated though its weight is 0 now."""
+        from mayatk.mat_utils.emissive_groups import MayaEmissiveGroups
+
+        return bool(cmds.attributeQuery(MayaEmissiveGroups.TAG_GROUP, node=mat, exists=True))
 
     @classmethod
     def _surface_values(cls, mat: str, node_type: str) -> Dict[str, Any]:
@@ -315,6 +323,7 @@ class MaterialRecords(ptk.HelpMixin):
             "roughness": held("roughness"),
             "emission_color": held("emission"),
             "emission_weight": ShaderAttributeMap.emission_weight(mat, node_type),
+            "emission_driven": cls._emission_is_switched(mat),
             "opacity": 1.0 if factor is None else factor,
             "opacity_driven": cls._surface_opacity_is_driven(mat, node_type),
             # The record has no field for it; the family says so.
@@ -361,14 +370,14 @@ class MaterialRecords(ptk.HelpMixin):
     @classmethod
     def _opacity_factor(cls, mat: str, node_type: str) -> Optional[float]:
         """The scalar part of a :attr:`SURFACE_OPACITY_SHADERS` opacity --
-        what glTF states as ``baseColorFactor[3]`` -- or None at 1.0.
-
-        Two shapes carry one: a bare constant (a tint), and a texture's alpha
+        what glTF states as ``baseColorFactor[3]`` -- or None at 1.0: a bare
+        constant (a tint). What drives the opacity is its map's, read off the
+        graph with the rest of its maps (``MatManifest``): a texture's alpha
         times a scalar through a ``multiplyDivide`` -- the shadow rig's
-        silhouette x its plane's ``opacity`` fade, read at the current frame
-        (a keyed fade also ships as a fade track, which drives the same
-        factor). A texture alone states nothing: its alpha rides the base
-        color texture. The FBX carries neither: a shadow plane held at 0.836
+        silhouette x its plane's ``opacity`` fade -- is that map with a gain,
+        which the statement folds into the factor (``ptk.MaterialFamilies``);
+        stated here too, the fade was applied twice (a 0.226 fade shipped
+        0.051). The FBX carries neither: a shadow plane held at 0.836
         reached WebXR at alpha 1.0, solid black where VP2 drew it
         half-transparent (2026-10-15).
         """
@@ -380,43 +389,13 @@ class MaterialRecords(ptk.HelpMixin):
         plug = f"{mat}.{slot[0]}" if slot else None
         if not plug or not cmds.objExists(plug):
             return None
-        sources = (
-            cmds.listConnections(plug, source=True, destination=False, plugs=True) or []
-        )
+        if cmds.listConnections(plug, source=True, destination=False):
+            return None
         try:
-            if not sources:
-                value = ShaderAttributeMap.read_constant(mat, "opacity", node_type)
-                if not value:
-                    return None
-                factor = ptk.MaterialFamilies.opacity_scalar(value)
-            else:
-                node = sources[0].split(".")[0]
-                if cmds.nodeType(node) != "multiplyDivide" or (
-                    cmds.getAttr(f"{node}.operation") != 1
-                ):
-                    return None
-                factor = None
-                for texture_in, scalar_in in (
-                    ("input1X", "input2X"),
-                    ("input2X", "input1X"),
-                ):
-                    upstream = (
-                        cmds.listConnections(
-                            f"{node}.{texture_in}", source=True, destination=False
-                        )
-                        or []
-                    )
-                    if (
-                        upstream
-                        and "texture"
-                        in (cmds.getClassification(cmds.nodeType(upstream[0])) or [""])[
-                            0
-                        ]
-                    ):
-                        factor = float(cmds.getAttr(f"{node}.{scalar_in}"))
-                        break
-                if factor is None:
-                    return None
+            value = ShaderAttributeMap.read_constant(mat, "opacity", node_type)
+            if not value:
+                return None
+            factor = ptk.MaterialFamilies.opacity_scalar(value)
         except (RuntimeError, ValueError, TypeError, IndexError):
             return None
         factor = min(1.0, max(0.0, factor))

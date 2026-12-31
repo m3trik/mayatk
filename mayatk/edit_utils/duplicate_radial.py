@@ -13,6 +13,7 @@ except ImportError:
 # from this package:
 from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.node_utils._node_utils import NodeUtils
+from mayatk.node_utils.attributes._attributes import Attributes
 from mayatk import DisplayUtils
 from mayatk import XformUtils
 from mayatk.edit_utils.naming._naming import Naming
@@ -20,6 +21,7 @@ from mayatk.edit_utils.naming._naming import Naming
 
 class DuplicateRadial(ptk.LoggingMixin):
     @staticmethod
+    @CoreUtils.undoable
     def duplicate_radial(
         objects: List[str],
         num_copies: int,
@@ -33,16 +35,26 @@ class DuplicateRadial(ptk.LoggingMixin):
         rotate: Tuple[float, float, float] = (0, 0, 0),
         scale: Tuple[float, float, float] = (1, 1, 1),
         pivot: Union[str, Tuple[float, float, float]] = "object",
-        keep_original: bool = False,
         instance: bool = False,
         combine: bool = False,
         suffix: bool = True,
     ) -> Dict[str, List[str]]:
         """Duplicate objects in a radial pattern.
 
+        The source is the pattern's first position: it is placed there (where
+        it already stands when the start angle and the per-copy rotate, scale
+        and translate leave it as it is) and copies fill the other positions,
+        so none stands on the source and the source is never removed, as
+        Duplicate Grid takes the source as its first cell. One that a lock, a
+        key, a driver or a constraint holds stays where it is, and is named: a
+        copy takes the first position too. The copies have no locked channels,
+        as the pattern places them.
+
         Parameters:
             objects (List[str]): List of objects to duplicate.
-            num_copies (int): Number of copies to create.
+            num_copies (int): Positions in the pattern, the source's own
+                included: ``num_copies - 1`` copies are made, or as many as
+                there are positions where the source is held elsewhere.
             start_angle (float): Starting angle for duplication.
             end_angle (float): Ending angle for duplication.
             weight_bias (float): Bias for the weight curve.
@@ -53,13 +65,15 @@ class DuplicateRadial(ptk.LoggingMixin):
             rotate (Tuple[float, float, float]): Rotation vector.
             scale (Tuple[float, float, float]): Scale vector.
             pivot (Union[str, Tuple[float, float, float]]): Pivot point type or position.
-            keep_original (bool): Whether to keep the original object.
             instance (bool): Whether to create instances of the duplicates.
-            combine (bool): Whether to combine the duplicates into one mesh.
-            suffix (bool): Whether to add a suffix to the duplicated objects.
+            combine (bool): Whether to combine the copies into one mesh (the
+                source stays apart).
+            suffix (bool): Whether to add a suffix to the duplicated objects,
+                its letters by distance from the source.
 
         Returns:
-            Dict[str, List[str]]: Mapping of original objects to their duplicates.
+            Dict[str, List[str]]: Mapping of original objects to their copies
+            (the source itself is not among them).
 
         Raises:
             ValueError: If invalid parameters are provided.
@@ -67,12 +81,9 @@ class DuplicateRadial(ptk.LoggingMixin):
         DuplicateRadial._validate_inputs(rotate_axis, weight_bias, weight_curve)
         originals_to_copies = {}
 
-        for orig in CoreUtils.as_strings(objects):
-            # Resolve to a full path for the scene ops below — especially
-            # _cleanup_original's delete when keep_original=False — so an
-            # ambiguous short name can't hit the wrong same-named object. The
-            # result stays keyed by the caller's original reference.
-            node = (cmds.ls(orig, long=True) or [orig])[0]
+        # By full path, so an ambiguous short name can't hit the wrong
+        # same-named object. The result stays keyed by the caller's reference.
+        for node, orig in NodeUtils.resolve_transforms(objects).items():
             print(f"\n[duplicate radial] Processing node: {node} ..")
 
             driven_group, driven_node, pivot_pos = (
@@ -93,12 +104,13 @@ class DuplicateRadial(ptk.LoggingMixin):
                 instance,
             )
 
+            copies = DuplicateRadial._take_the_first_position(node, copies)
             cmds.delete(driven_group)
-            DuplicateRadial._cleanup_original(node, keep_original)
+            if not copies:
+                originals_to_copies.setdefault(orig, [])
+                continue
 
-            finalized = DuplicateRadial._finalize_output(
-                node, copies, keep_original, combine
-            )
+            finalized = DuplicateRadial._finalize_output(node, copies, combine)
 
             if suffix:
                 # The suffix pass RENAMES the copies — keep the returned
@@ -106,27 +118,42 @@ class DuplicateRadial(ptk.LoggingMixin):
                 # objExists guard then silently no-ops the whole commit).
                 finalized = (
                     Naming.append_location_based_suffix(
-                        finalized, first_obj_as_ref=True, alphabetical=True
+                        finalized, first_obj_as_ref=node, alphabetical=True
                     )
                     or finalized
                 )
 
-            originals_to_copies[orig] = finalized
-            print(
-                f"[duplicate radial] [{node}] Created {len(finalized)} total instances"
-            )
+            originals_to_copies.setdefault(orig, []).extend(finalized)
+            print(f"[duplicate radial] [{node}] Created {len(finalized)} copies")
 
         return originals_to_copies
+
+    @classmethod
+    def _take_the_first_position(cls, node: str, copies: List[str]) -> List[str]:
+        """Place *node* where the first of *copies* stands and remove that copy:
+        the source is the pattern's first position. Returns the rest: all of them
+        where the source is not there and something holds it."""
+        if not copies:
+            return []
+        first = copies[0]
+        place, stands = (cmds.xform(n, q=True, worldSpace=True, matrix=True) for n in (first, node))
+        if max(abs(a - b) for a, b in zip(place, stands)) > 1e-6:
+            if not XformUtils._stays_put(node):
+                name = CoreUtils.short_name(node)
+                cmds.warning(f"duplicate_radial: {name} is not moved to the first position: something holds it.")
+                return copies
+            XformUtils.set_object_matrix(node, place, world=True)
+        cmds.delete(cmds.listRelatives(first, parent=True, fullPath=True) or first)
+        return copies[1:]
 
     @classmethod
     def _finalize_output(
         cls,
         node: str,
         copies: List[str],
-        keep_original: bool,
         combine: bool,
     ) -> List[str]:
-        if combine:
+        if combine and len(copies) > 1:
             combined = cmds.polyUnite(copies, ch=False, mergeUVSets=True)[0]
             combined = cmds.rename(combined, f"{node}_radialCombined")
             transforms_under = cmds.listRelatives(
@@ -145,12 +172,12 @@ class DuplicateRadial(ptk.LoggingMixin):
             parent = cmds.listRelatives(copy, parent=True, fullPath=True)
             if parent:
                 copy = cmds.parent(copy, world=True)[0]
-                if not keep_original:
-                    cmds.delete(parent[0])
+                cmds.delete(parent[0])  # the copy's emptied holder
             clean_copies.append(copy)
 
         group_name = f"{node}_radialGroup"
         container_group = cmds.group(clean_copies, name=group_name)
+        XformUtils._center_on_geometry(container_group)
         cls.logger.debug(f"Grouped all instances under: {container_group}")
 
         # Re-resolve after grouping — the pre-group names (world paths like
@@ -161,12 +188,6 @@ class DuplicateRadial(ptk.LoggingMixin):
             )
             or clean_copies
         )
-
-    @classmethod
-    def _cleanup_original(cls, node: str, keep_original: bool) -> None:
-        if not keep_original:
-            cls.logger.debug(f"Deleting original node: {node}")
-            cmds.delete(node)
 
     @classmethod
     def _prepare_driven_group(
@@ -181,6 +202,7 @@ class DuplicateRadial(ptk.LoggingMixin):
     ) -> Tuple[str, str, Tuple[float, float, float]]:
         driven_node = cmds.duplicate(node, rr=True, instanceLeaf=instance)[0]
         cls.logger.debug(f"[{node}] Duplicated original → driven node: {driven_node}")
+        Attributes.get_lock_state([driven_node], unlock=True)  # a locked channel would leave it part of the way
 
         cls._apply_initial_transformations(driven_node, rotate, scale, translate)
 

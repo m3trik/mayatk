@@ -2,8 +2,9 @@
 # coding=utf-8
 """The Auto Instancer: geometrically identical meshes made instances of one (``AutoInstancer``).
 
-- ``GeometryMatcher``: shells compared and matched; ``AssemblyReconstructor``: a combined mesh separated into its
-  repeated assemblies and reassembled.
+- The run, the geometry match and the taking apart of combined meshes into their repeated assemblies are pythontk's
+  (``AutoInstancerBase``, ``GeometryMatcherBase``, ``AssemblyReconstructorBase``), bound here to Maya's scene by a host
+  adapter each.
 - ``instancing_strategy``: pythontk's instancing engine, at its mayatk path.
 """
 
