@@ -370,7 +370,7 @@ class _EditUtilsInternal(object):
         if not names:
             return {}
         # Drop names that no longer exist: ``filterExpand`` raises on them, where the
-        # transform pass merely skips them. (Guarded — a bare ``ls([])`` is scene-wide.)
+        # transform pass merely skips them.
         names = cmds.ls(names) or []
         if not names:
             return {}
@@ -607,6 +607,9 @@ class _EditUtilsInternal(object):
         locked = ", ".join(map(CoreUtils.leaf_name, cmds.ls(meshes, shapes, lockedNodes=True)))
         if locked:  # Maya would leave it beside the result, its skin gone
             raise RuntimeError(f"{locked} is locked")
+        held = ", ".join(map(CoreUtils.leaf_name, cmds.ls(meshes, referencedNodes=True)))
+        if held:  # its skin cannot be taken off it: Maya would add clusters to the reference
+            raise RuntimeError(f"{held} is referenced: import the reference to combine it")
         skins = [SkinRecord.of(mesh) for mesh in meshes]
         skin = SkinRecord.joined(skins)
         if skin is None:
@@ -1887,6 +1890,10 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
             original_name = str(obj).split("|")[-1].split(":")[-1]
             current_results: List[str] = []
             separated = False
+            if any(cmds.referenceQuery(mesh, isNodeReferenced=True) and SkinRecord.cluster_of(mesh)
+                   for mesh in _EditUtilsInternal._meshes_in(obj)):
+                cmds.warning(f"{original_name} is referenced and skinned: import the reference to separate it")
+                continue
             mats = MatUtils.get_mats(obj) if by_material else []
 
             # Fork what will come apart to a unique shape first — see
@@ -2797,7 +2804,8 @@ class EditUtils(ptk.HelpMixin, _EditUtilsInternal):
         """
         names = CoreUtils.as_strings(objects) or cmds.ls(selection=True) or []
         faces = cmds.filterExpand(names, sm=34, expand=False) or [] if names else []
-        others = [n for n in names if n not in faces] if faces else names
+        # Asked of each: the faces come back by their shortest names, whatever they were given by.
+        others = [n for n in names if not cmds.filterExpand(n, sm=34, expand=False)] if faces else names
         regions = _EditUtilsInternal._mesh_targets(faces, "f") if faces else {}
         targets = _EditUtilsInternal._mesh_targets(others, "vtx") if others else {}
         shapes = {}  # instances share one mesh, which is worked on once: as the first one stands

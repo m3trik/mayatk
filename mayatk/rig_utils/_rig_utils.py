@@ -377,7 +377,6 @@ class RigUtils(ptk.HelpMixin):
             if objects
             else []
         )
-        # An empty list would make the filtered ``ls`` answer the whole scene.
         targets = (
             cmds.ls(objects_str, long=True, type="transform", flatten=True) or []
             if objects_str

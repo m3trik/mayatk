@@ -7411,9 +7411,27 @@ class TestFlatKeysKeepTheMotion(MayaTkTestCase):
                         with patch.object(cmds, "warning") as warned:
                             call(plug, crv)
                         self.assertEqual(self._times(crv), [t for t, _v in keys])
+                        self.assertEqual(self._times(free), [t for t, _v in moving], "no curve was left to work on, so none was touched")
                         self.assertEqual(cmds.keyTangent(crv, query=True, inTangentType=True), kinds)
                         self.assertEqual(warned.call_count, 1)
                         self.assertIn(crv, warned.call_args[0][0])
+
+    def test_what_has_no_curve_to_work_on_leaves_the_scene_alone(self):
+        """Every key of the scene stays, whatever else is keyed in it."""
+        still, moving = ((0, 0), (5, 0), (10, 0)), ((0, 0), (5, 0), (10, 0), (15, 3))
+        curves = [self._keyed(keys, "translateX", "linear")[1] for keys in (still, moving)]
+        bare = cmds.createNode("transform", name="bare")
+        for name, call in {
+            "optimize": lambda: AnimUtils.optimize_keys([bare], quiet=True, simplify_keys=True),
+            "optimize to extremes": lambda: AnimUtils.optimize_keys([bare], quiet=True, value_tolerance=-1),
+            "optimize nothing": lambda: AnimUtils.optimize_keys([], quiet=True),
+            "baked only": lambda: AnimUtils.optimize_keys([bare], quiet=True, baked_only=True),
+            "intermediate": lambda: AnimUtils.remove_intermediate_keys([]),
+            "euler": lambda: AnimUtils.euler_filter([]),
+        }.items():
+            with self.subTest(name):
+                call()
+                self.assertEqual([self._times(c) if cmds.objExists(c) else None for c in curves], [[t for t, _v in keys] for keys in (still, moving)])
 
     def test_a_locked_curve_is_passed_over_in_silence_where_its_node_was_named(self):
         """And no key of it is told of; the free curve beside it is thinned."""

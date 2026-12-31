@@ -208,7 +208,7 @@ class ShotSequencer(_ShotSequencerCore):
         return [fn.evaluate(om.MTime(float(t), unit)) * scale for t in frames]
 
     @staticmethod
-    def _open_curves(curves) -> list:
+    def open_curves(curves) -> list:
         """Not one whose keys are locked, whose layer is, or that is a
         reference's while the preference that lets those be edited is off:
         Maya's own edit of its node writes none, and says nothing."""
@@ -247,7 +247,7 @@ class ShotSequencer(_ShotSequencerCore):
                     f"Nothing was changed: {plug} has keys here on {layer}, a "
                     "locked animation layer. Unlock it first."
                 )
-            takes = self._open_curves(crvs) if len(crvs) > 1 else crvs
+            takes = self.open_curves(crvs) if len(crvs) > 1 else crvs
             kept = [c for c in crvs if c not in takes]
             if kept and len(kept) < len(crvs):
                 return (

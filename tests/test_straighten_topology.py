@@ -161,6 +161,13 @@ class TestStraightenTopology(MayaTkTestCase):
         (result,) = EditUtils.straighten_topology().values()
         self.assertEqual({v // SIDES for v in result.moved}, {3, 4})
 
+    def test_faces_by_their_long_path_hold_their_border_too(self):
+        for loop in (3, 4, 6):
+            self.turn_loop(self.pipe, loop, 15)
+        (path,) = cmds.ls(self.pipe, long=True)
+        (result,) = EditUtils.straighten_topology([f"{path}.f[{2 * SIDES}:{5 * SIDES - 1}]"]).values()
+        self.assertEqual({v // SIDES for v in result.moved}, {3, 4})
+
     def test_a_locked_normal_turns_with_its_face_and_hard_edges_stay(self):
         cmds.delete(self.pipe, constructionHistory=True)
         cmds.polySoftEdge(self.pipe, angle=80, constructionHistory=False)

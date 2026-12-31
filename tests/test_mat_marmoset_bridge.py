@@ -1264,9 +1264,9 @@ class TestWhatABakeSends(MayaTkTestCase):
         )
         materials = self._json("scene.materials.json")["materials"]
         self.assertEqual(list(materials), ["PIN_SRC"])
-        self.assertTrue(materials["PIN_SRC"]["roughness"].endswith("/scene_staging/PinSrc_Roughness.png"), materials)
+        self.assertTrue(materials["PIN_SRC"]["roughness"].endswith("/scene_staging/0/PinSrc_Roughness.png"), materials)
         self.assertEqual(
-            self.staged, {"scene_staging": ["PinSrc_AO.png", "PinSrc_Metallic.png", "PinSrc_Roughness.png"]}
+            self.staged, {"0": ["PinSrc_AO.png", "PinSrc_Metallic.png", "PinSrc_Roughness.png"]}
         )
         self.assertTrue(self._stated("SOURCE_MODEL_FILE").endswith("/out/scene_source.fbx"))
         self.assertEqual(self._stated("PAIRS_FILE"), "")

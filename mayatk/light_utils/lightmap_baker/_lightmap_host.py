@@ -115,7 +115,7 @@ class MayaLightmapHost(ptk.PureLightmapHost):
 
     @staticmethod
     def _long(objects: Iterable[Any]) -> List[str]:
-        """The long names of *objects*, none for none (``ls([])`` lists the scene)."""
+        """The long names of *objects*, none for none."""
         names = [str(o) for o in objects]
         return (cmds.ls(names, long=True) or []) if names else []
 

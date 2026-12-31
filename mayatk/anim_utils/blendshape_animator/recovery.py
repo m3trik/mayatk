@@ -108,7 +108,7 @@ class Recovery(ptk.LoggingMixin):
                 cls._carry_shapes(setups[0], new)
             character = host.character_of(old_weight)
             if character:  # first: one without a member goes with its last
-                cmds.character(new.weight_plug, forceElement=character)
+                cmds.character(f"{new_blendshape}.weight[0]", forceElement=character)
             cmds.delete(old_blendshape)
         except (RuntimeError, ValueError, TypeError) as e:
             why = e

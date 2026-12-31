@@ -423,7 +423,7 @@ class _PivotInternal:
         pivot ops require.
         """
         objects = CoreUtils.as_strings(objects)
-        if not objects:  # an empty list would turn the filtered ``ls`` scene-wide
+        if not objects:
             return []
         resolved = cmds.ls(objects, objectsOnly=True, long=True) or []
         transforms = cmds.ls(resolved, transforms=True, long=True) or []

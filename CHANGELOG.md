@@ -1,6 +1,11 @@
 # mayatk — Changelog
 
 ## 2026
+- **2026-12-31 -- Fixed: Combine and Separate leave a referenced skinned mesh as it is, and say so (`edit_utils/_edit_utils.py`).** Maya cannot take a skin off a reference: it got clusters of its own beside it. Tests (red first): `test_group_combine.py`.
+- **2026-12-31 -- Fixed: *Straighten Topology* on faces given by their long path holds the border of the pick (`straighten_topology`).** The whole mesh was worked on. Test (red first): `test_straighten_topology.py`.
+- **2026-12-31 -- Fixed: a corrupted blend shape with no setup left, but in a character set, is rebuilt (`blendshape_animator/recovery.py`).** It raised a `NameError`, the new node left beside the old.
+- **2026-12-31 -- Removed: `MaterialRecords.UNSTATED_PLACEMENT` (use `PLACED_BY`) and `NamespaceSandbox.DRY_RUN_NAMESPACE` (each sandbox makes a namespace of its own).**
+- **2026-12-31 -- Changed: `ShotSequencer.open_curves` is public.** Needs the pythontk of the same day.
 - **2026-12-31 -- Added: a scene's record says and takes how its colors are managed (`env_utils/_env_utils.py` `EnvUtils.scene_settings`, `apply_scene_settings`).** The field is `color_management`, by `ptk.SceneColors`: the view, the rendering space and whether management is on, and None where the scene does as a new one of Maya's. A scene sent to Blender or brought from there keeps the look it was made in.
 - **2026-12-31 -- Tests: a light's own settings are looked for where they now cross (`tests/test_blender_bridge.py`).** Maya's penumbra and decay stay on the light's node by their own names, no longer in the light's statement.
 - **2026-12-30 -- Fixed: a scene opened from a `.blend` or another foreign file, then saved, always keeps its lightmap folders and audio paths (`node_utils/data_nodes.py` `DataNodes._rebase_before_save`).** The first save goes into the source's project, and the scene's own paths are spelled for it. Maya calls those two steps in an order that differs from session to session: the other way round, the paths were spelled for the temp folder, and the saved scene no longer found its maps. The spelling now gives the scene its place first. Test (red first): `test_workspace` saves in both orders.

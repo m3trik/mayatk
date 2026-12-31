@@ -3495,7 +3495,6 @@ class LightmapBaker(ptk.LightmapBakerBase, ptk.LoggingMixin):
         if cmds is None:
             return []
         names = [str(obj) for obj in objects or () if obj]
-        # ``cmds.ls([])`` would list the whole scene: no names, nothing selected.
         nodes = (cmds.ls(names, long=True) or []) if names else []
         if nodes:
             cmds.select(nodes, replace=True)

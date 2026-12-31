@@ -2,7 +2,7 @@
 # coding=utf-8
 """ScratchProject -- the project a Maya the tooling launched works in.
 
-``MayaConnection`` has the Maya it launches run this file by its path, before
+``MayaSceneFiles`` (and ``MayaWindowSceneFiles``) has the Maya it launches run this file by its path, before
 anything else reaches it: that Maya may not have mayatk on its path, so the
 module imports nothing but Maya.
 """

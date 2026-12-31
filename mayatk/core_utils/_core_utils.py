@@ -503,7 +503,6 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         if mode not in ("replace", "add", "remove"):
             raise ValueError(f"mode must be 'replace', 'add' or 'remove', not {mode!r}")
         names = [str(obj) for obj in objects or () if obj]
-        # ``cmds.ls([])`` lists the whole scene: no names, nothing found.
         found = (cmds.ls(names, long=True) or []) if names else []
         if mode == "replace":
             cmds.select(found, replace=True) if found else cmds.select(clear=True)

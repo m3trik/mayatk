@@ -533,6 +533,29 @@ class TestCombineSkinned(SkinnedMeshes, MayaTkTestCase):
         self._pose(self.joints, -25)
         self.assertInPlace([combined], there)
 
+    def test_a_referenced_skinned_mesh_is_left_as_it_is(self):
+        """Its history cannot go, so its skin was switched off and nothing came of it. Fixed: 2026-12-31"""
+        with ptk.TempArtifacts("mayatk_test") as temp:
+            path = temp.path(extension=".ma").replace("\\", "/")
+            boxes = self._boxes()
+            cmds.polyUnite(cmds.polyCube(ch=False)[0], cmds.polyCube(ch=False)[0], name="twin", ch=False)
+            cmds.skinCluster(self.joints, "twin", toSelectedBones=True)
+            cmds.file(rename=path)
+            cmds.file(save=True, type="mayaAscii")
+            cmds.file(new=True, force=True)
+            cmds.file(path, reference=True, namespace="ref")
+            clusters = cmds.ls(type="skinCluster")
+            for name, act in {
+                "combine": lambda: EditUtils.combine_objects([f"ref:{box}" for box in boxes]),
+                "separate": lambda: EditUtils.separate_objects(["ref:twin"]),
+            }.items():
+                with self.subTest(name), mock.patch.object(cmds, "warning") as warned:
+                    act()
+                    self.assertEqual(cmds.ls(type="skinCluster"), clusters)
+                    self.assertEqual({cmds.getAttr(f"{c}.nodeState") for c in clusters}, {0})
+                    self.assertIn("referenced", str(warned.call_args_list))
+            cmds.file(new=True, force=True)
+
     def test_meshes_bound_in_different_poses_are_bound_anew_and_said_so(self):
         """One skin holds one bind a joint: the mesh is right where the rig stands, and said to part from there."""
         boxes = [self._box(0)]

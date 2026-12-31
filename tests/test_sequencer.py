@@ -13575,6 +13575,26 @@ class TestTheKeysBehindABlend(unittest.TestCase):
                 self.assertEqual(state(held), was[0])
                 self.assertNotEqual(state(free), was[1], "the base's own go")
 
+    def test_with_only_a_locked_layers_keys_picked_no_other_key_goes(self):
+        """No curve is left to edit: the scene's others stay as they are."""
+        self._scene("layer")
+        cmds.animLayer("L1", edit=True, lock=True)
+        (held,) = [c for c in self.curves if "L1" in c]
+        attr = next(attr for attr, crv, _id in SequencerHost.attribute_curves("a")[1] if crv == held)
+        row = [("a", attr, [10.0, 30.0], None)]
+        cmds.createNode("transform", name="b")
+        for frame, turn in ((1, 0), (20, 350), (40, -10)):
+            cmds.setKeyframe("b", attribute="rotateX", time=frame, value=turn)
+        state = lambda: [
+            (cmds.keyframe(c, q=True, timeChange=True), cmds.keyframe(c, q=True, valueChange=True))
+            for c in cmds.ls(type="animCurve")
+        ]
+        was = state()
+        self.assertEqual(SequencerHost.thin_keys(row, (1, 60)), 0)
+        self.assertEqual(SequencerHost.euler_filter_keys(row), [])
+        SequencerHost.simplify_keys(row, (1, 60))
+        self.assertEqual(state(), was)
+
     def test_with_only_a_locked_layers_keys_picked_nothing_is_inverted(self):
         """``invert_keys`` with no key selected takes them all."""
         self._scene("layer")
@@ -13755,7 +13775,7 @@ class TestTheKeysBehindABlend(unittest.TestCase):
         rows = [("a", at, [1.0, 30.0]) for at in ("translateX", "translateY", "rotateZ")]
         asked = AnimUtils._locked_layer_curves
         for what, edit in {
-            "a pass": lambda: ShotSequencer._open_curves(cmds.ls(type="animCurve")),
+            "a pass": lambda: ShotSequencer.open_curves(cmds.ls(type="animCurve")),
             "a selection": lambda: SequencerHost.select_keys(rows),
         }.items():
             with mock.patch.object(AnimUtils, "_locked_layer_curves", side_effect=asked) as ask:

@@ -4,7 +4,7 @@ from pythontk.core_utils.module_resolver import bootstrap_package
 
 
 __package__ = "mayatk"
-__version__ = "0.41.0"
+__version__ = "0.42.0"
 
 """Dynamic Attribute Resolver for Module-based Packages
 
@@ -286,6 +286,11 @@ DEFAULT_INCLUDE = {
 #: read raises MovedNameError naming the new home. ``{name: (new home, version)}``;
 #: a move adds its names here in the same change set.
 MOVED_NAMES = {
+    # A placement is read whole, and a sandbox names its own namespace (2026-12-31).
+    "MaterialRecords.UNSTATED_PLACEMENT": ("mayatk.MaterialRecords.PLACED_BY", "0.42.0"),
+    "NamespaceSandbox.DRY_RUN_NAMESPACE": ("(removed: each sandbox makes a namespace of its own)", "0.42.0"),
+    # What a reference may be baked from is the converter's to say (2026-12-29).
+    "env_utils.blender_bridge.BAKE_SOURCE_EXTENSIONS": ("mayatk.BlenderSceneImport.SCENE_EXTENSIONS and DIRECT_EXTENSIONS", "0.42.0"),
     # Every app starts through one runner; what was Maya's alone is its ports (2026-12-26).
     "MayaConnection": ("mayatk.MayaSceneFiles.operation_host (a script in a Maya of its own; MayaWindowSceneFiles for one with its window), mayatk.CommandPorts (this session's ports)", "0.42.0"),
     "MayaConnection.MAYA_DISCOVERY": ("mayatk.MayaSceneFiles.APP", "0.42.0"),

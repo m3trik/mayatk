@@ -1006,7 +1006,7 @@ class SequencerHost:
 
         deleted = 0
         curves = cls.curves_for_attrs(full, attrs) if attrs else cls.object_curves(full)
-        for crv in ShotSequencer._open_curves(curves):
+        for crv in ShotSequencer.open_curves(curves):
             try:
                 # Read first: a curve that loses every key goes with them.
                 times = cmds.keyframe(crv, q=True, tc=True, time=(start, end))
@@ -1186,7 +1186,7 @@ class SequencerHost:
             ShotSequencer,
         )
 
-        curves = ShotSequencer._open_curves(cls.curves_for_attr(obj_name, attr_name))
+        curves = ShotSequencer.open_curves(cls.curves_for_attr(obj_name, attr_name))
         if not curves or abs(old_end - old_start) < 1e-6:
             return False
         ratio = (new_end - new_start) / (old_end - old_start)
@@ -1251,7 +1251,7 @@ class SequencerHost:
         )
 
         cut = 0
-        curves = ShotSequencer._open_curves(map(str, curves))
+        curves = ShotSequencer.open_curves(map(str, curves))
         for t in times:
             gone = [c for c in curves if ShotSequencer._cut_keys(c, t, t)]
             for crv in gone if release is not None else ():
@@ -1487,7 +1487,7 @@ class SequencerHost:
         n = 0
         with CoreUtils.undo_chunk("Key Tangents"):
             for obj, attr, times, _sid in targets:
-                for curve in ShotSequencer._open_curves(cls.curves_for_attr(obj, attr)):
+                for curve in ShotSequencer.open_curves(cls.curves_for_attr(obj, attr)):
                     batched: dict = {}
                     for t in times:
                         flags = resolve(obj, attr, curve, t)
@@ -1545,7 +1545,7 @@ class SequencerHost:
     @classmethod
     def target_curves(cls, targets: list) -> list:
         """The anim curves behind *targets*' (object, attribute) pairs that take
-        an edit (``ShotSequencer._open_curves``), each once: the attribute-level
+        an edit (``ShotSequencer.open_curves``), each once: the attribute-level
         scope -- an edit handed these reaches only the highlighted channels,
         where one handed the objects reaches every curve they carry."""
         from mayatk.anim_utils.shots.shot_sequencer._shot_sequencer import (
@@ -1555,7 +1555,7 @@ class SequencerHost:
         curves: list = []
         for obj, attr, _times, _sid in targets:
             curves.extend(str(c) for c in cls.curves_for_attr(obj, attr))
-        return ShotSequencer._open_curves(dict.fromkeys(curves))
+        return ShotSequencer.open_curves(dict.fromkeys(curves))
 
     @classmethod
     def simplify_keys(
@@ -1777,7 +1777,7 @@ class SequencerHost:
             ShotSequencer,
         )
 
-        if not keys or not ShotSequencer._open_curves([curve]):
+        if not keys or not ShotSequencer.open_curves([curve]):
             return False
         landing = [(kd["time"] + offset, kd["value"]) for kd in keys]
         _crv, replaced = AnimUtils._keyed_over(curve, landing)
@@ -1958,7 +1958,7 @@ class SequencerHost:
         Parameters:
             rows: ``[(object, attribute, [times]), ...]``; a row without an
                 attribute contributes the clear and nothing more, a curve that
-                takes no edit (``ShotSequencer._open_curves``) no key: the
+                takes no edit (``ShotSequencer.open_curves``) no key: the
                 edits below read this selection.
         """
         if cmds is None:
@@ -1979,7 +1979,7 @@ class SequencerHost:
                 if attr_name and len(times)
             ]
             takes = set(
-                ShotSequencer._open_curves(
+                ShotSequencer.open_curves(
                     dict.fromkeys(str(c) for _tt, curves in picked for c in curves)
                 )
             )

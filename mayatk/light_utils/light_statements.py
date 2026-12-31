@@ -488,7 +488,6 @@ class _LightStatementsInternal(ptk.MaLightTable):
         scope = None
         if nodes is not None:
             nodes = [nodes] if isinstance(nodes, str) else list(nodes)
-            # Guarded: an empty list makes ``ls`` list every node.
             scope = set(cmds.ls(nodes, dag=True, long=True) or []) if nodes else set()
         entries: List[Dict[str, Any]] = []
         refused: Dict[str, List[str]] = {}
