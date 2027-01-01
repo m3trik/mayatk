@@ -140,7 +140,7 @@ class MatUtils(_MatUtilsInternal):
 
     @classmethod
     def get_scene_mat_names(
-        cls, exclude_defaults: bool = False, exc_renderer=None
+        cls, exclude_defaults: bool = False, exc_renderer=None, scope: str = "scene"
     ) -> List[str]:
         """The names of the scene's materials, sorted: what a material list
         shows. Twin of blendertk's ``MatUtils.get_scene_mat_names``.
@@ -151,12 +151,15 @@ class MatUtils(_MatUtilsInternal):
             exc_renderer (str/list): Drop these renderers' shaders: ``"arnold"``
                 is the ``rendernode/arnold*`` classification (the parallel preview
                 shaders the Arnold bridge adds, say).
+            scope (str): Keep only the materials in this scope
+                (:meth:`get_mats_by_scope`): ``"scene"`` (all), ``"visible"`` or
+                ``"selected"``.
 
         Returns:
             list[str]: Material names, sorted by short name.
         """
         return cls._get_scene_mat_names(
-            exclude_defaults=exclude_defaults, exc_renderer=exc_renderer
+            exclude_defaults=exclude_defaults, exc_renderer=exc_renderer, scope=scope
         )
 
     @classmethod
@@ -491,20 +494,26 @@ class MatUtils(_MatUtilsInternal):
     def get_mats_by_scope(
         cls, scope: str = "selected", mat_type: Optional[str] = None
     ) -> List[str]:
-        """Materials in the given scope.
+        """Materials in the given scope. Twin of blendertk's
+        ``MatUtils.get_mats_by_scope``.
 
         The scope primitive behind material tools that offer a Selected /
         Visible / Scene choice, so each one resolves the same way.
 
         Parameters:
             scope (str): ``"selected"`` — materials on the current selection.
-                ``"visible"`` — materials on visible geometry.
+                ``"visible"`` — materials on geometry that shows
+                (:meth:`DisplayUtils.is_visible`), and that Isolate Select
+                leaves in the viewport in use.
                 ``"scene"`` — every scene material, assigned or not.
             mat_type (str, optional): Maya node type filter (e.g.
                 ``"StingrayPBS"``).
 
         Returns:
             list[str]: Material names (duplicates removed).
+
+        Raises:
+            ValueError: An unknown *scope*.
         """
         return cls._get_mats_by_scope(scope=scope, mat_type=mat_type)
 
@@ -946,14 +955,36 @@ class MatUtils(_MatUtilsInternal):
 
     @classmethod
     def find_by_mat_id(
-        cls, material: str, objects: Optional[List[str]] = None, shell: bool = False
+        cls,
+        material: str,
+        objects: Optional[List[str]] = None,
+        shell: bool = False,
+        scope: str = "scene",
     ) -> List[str]:
-        """Find objects or faces by the material ID."""
-        return cls._find_by_mat_id(material=material, objects=objects, shell=shell)
+        """Find objects or faces by the material ID.
+
+        Parameters:
+            material: The material.
+            objects: Search only these; None or empty: the whole scene.
+            shell: Whole objects instead of the faces it is assigned to.
+            scope: Keep only what is ``"visible"`` (as in
+                :meth:`get_mats_by_scope`) or ``"selected"`` (a component
+                stands for its object, a group for what is under it);
+                ``"scene"`` keeps all.
+
+        Raises:
+            ValueError: An unknown *scope*.
+        """
+        return cls._find_by_mat_id(
+            material=material, objects=objects, shell=shell, scope=scope
+        )
 
     @classmethod
     def find_unassigned(
-        cls, objects: Optional[List[str]] = None, include_default: bool = True
+        cls,
+        objects: Optional[List[str]] = None,
+        include_default: bool = True,
+        scope: str = "scene",
     ) -> List[str]:
         """Objects carrying no material — the complement of :meth:`find_by_mat_id`.
 
@@ -979,16 +1010,24 @@ class MatUtils(_MatUtilsInternal):
                 as :meth:`find_by_mat_id`.
             include_default: Count default-shaded geometry as unassigned.
                 False restricts the result to orphaned shapes.
+            scope: Keep only what is in this scope, as :meth:`find_by_mat_id`.
 
         Returns:
             list[str]: Full-path transforms, in scene order.
         """
-        return cls._find_unassigned(objects=objects, include_default=include_default)
+        return cls._find_unassigned(
+            objects=objects, include_default=include_default, scope=scope
+        )
 
     @classmethod
     @CoreUtils.undoable
     def select_by_mat(
-        cls, material: str, objects=None, shell: bool = False, add: bool = False
+        cls,
+        material: str,
+        objects=None,
+        shell: bool = False,
+        add: bool = False,
+        scope: str = "scene",
     ) -> List[str]:
         """Select what carries *material* (:meth:`find_by_mat_id`), one undo
         step. Twin of blendertk's ``MatUtils.select_by_mat``.
@@ -999,32 +1038,37 @@ class MatUtils(_MatUtilsInternal):
                 None or empty: the whole scene.
             shell (bool): Whole objects instead of the faces it is assigned to.
             add (bool): Add to the selection instead of replacing it.
+            scope (str): Select only what is ``"visible"`` or ``"selected"``;
+                ``"scene"``: wherever the material is used.
 
         Returns:
             list[str]: What was selected; ``[]``, the selection untouched, when
             nothing carries it.
 
         Raises:
-            ValueError: No material named *material*.
+            ValueError: No material named *material*, or an unknown *scope*.
         """
         return cls._select_by_mat(
-            material=material, objects=objects, shell=shell, add=add
+            material=material, objects=objects, shell=shell, add=add, scope=scope
         )
 
     @classmethod
     @CoreUtils.undoable
-    def select_unassigned(cls, objects=None, add: bool = False) -> List[str]:
+    def select_unassigned(
+        cls, objects=None, add: bool = False, scope: str = "scene"
+    ) -> List[str]:
         """Select the objects carrying no material (:meth:`find_unassigned`), one
         undo step. Twin of blendertk's ``MatUtils.select_unassigned``.
 
         Parameters:
             objects: Search only these; None or empty: the whole scene.
             add (bool): Add to the selection instead of replacing it.
+            scope (str): As :meth:`select_by_mat`.
 
         Returns:
             list[str]: What was selected; ``[]`` when every object has one.
         """
-        return cls._select_unassigned(objects=objects, add=add)
+        return cls._select_unassigned(objects=objects, add=add, scope=scope)
 
     @classmethod
     def show_mat_attributes(cls, material: str) -> List[str]:
@@ -1346,7 +1390,7 @@ class MatUtils(_MatUtilsInternal):
 
         Raises:
             ValueError: See ``ptk.TiledPath.rename`` (bad name, token mismatch,
-                nothing on disk).
+                nothing on disk), or a referenced node reads the file.
             FileExistsError: A target is another existing file.
         """
         return cls._rename_texture_file(

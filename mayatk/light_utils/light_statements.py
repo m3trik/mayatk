@@ -3,11 +3,13 @@
 """Maya's read and build adapter for the light statement (:class:`pythontk.LightStatement`).
 
 A light is stated once, in UsdLux's terms and meters; this is the one place
-that reads a Maya light as a statement and makes a Maya node a statement's
-light. Every factor between Maya's values and the statement's is the factor
-table's (:class:`pythontk.LightFactors`, host ``"maya"``); this module holds
-only how Maya and Arnold spell each control, measured on Maya 2025 and MtoA
-5.4 in instances the tooling launched:
+that reads an open scene's light as a statement and makes a Maya node a
+statement's light. Every factor between Maya's values and the statement's is the
+factor table's (:class:`pythontk.LightFactors`, host ``"maya"``), and what a
+light's controls state is the rule a Maya file is read by
+(``ptk.MaLights``), here over the scene Maya
+has open (:class:`_OpenScene`). How Maya and Arnold spell each control was
+measured on Maya 2025 and MtoA 5.4 in instances the tooling launched:
 
 - Arnold renders in Maya's internal centimeters whatever the working unit,
   so every size here is read and set in centimeters: a point's or spot's
@@ -44,76 +46,83 @@ from mayatk.core_utils.plugins._plugins import Plugins
 from mayatk.core_utils.units import Units
 
 
-class _LightStatementsInternal(ptk.MaLightTable):
-    """Maya's spelling of each control, behind :class:`LightStatements`. The tables
-    (which light is which, what a statement cannot hold, the names a control goes
-    under) are ``ptk.MaLightTable``'s, the one statement of them: the reader of a
-    Maya file answers from the same."""
+class _OpenScene:
+    """The scene Maya has open, as ``ptk.MaLights`` asks after it
+    (``ptk.MaLightScene``), a node its full path. Made for one read: what a node
+    type declares is asked of Maya once."""
 
-    #: How far apart a disk's X and Y radii may be before it is an ellipse.
-    _ROUND = 1e-4
-
-    @staticmethod
-    def _name(node: str) -> str:
-        """*node*'s shortest unique name, for a notice."""
-        named = cmds.ls(node) or [node]
-        return named[0]
+    def __init__(self) -> None:
+        self._own: Dict[str, List[str]] = {}
+        self._declared: Dict[Tuple[str, str], Optional[Dict[str, Any]]] = {}
 
     @staticmethod
-    def _is_light(shape: str) -> bool:
-        from mayatk.light_utils._light_utils import LightUtils
+    def type(node: str) -> str:
+        return cmds.nodeType(node)
 
-        if cmds.ls(shape, lights=True):
-            return True
-        return cmds.nodeType(shape) in LightUtils.ARNOLD_LIGHT_TYPES
+    @staticmethod
+    def is_a(node: str, kind: str) -> bool:
+        return cmds.objectType(node, isAType=kind)
+
+    @staticmethod
+    def name(node: str) -> str:
+        """*node*'s shortest unique name."""
+        return (cmds.ls(node) or [node])[0]
+
+    @staticmethod
+    def above(node: str) -> Optional[str]:
+        return (cmds.listRelatives(node, parent=True, fullPath=True) or [None])[0]
+
+    @staticmethod
+    def below(node: str, kind: str) -> List[str]:
+        return cmds.listRelatives(node, children=True, type=kind, fullPath=True) or []
+
+    @staticmethod
+    def source(node: str, attr: str) -> Optional[Tuple[str, str]]:
+        plugs = cmds.listConnections(f"{node}.{attr}", source=True, destination=False, plugs=True)
+        return tuple(plugs[0].split(".", 1)) if plugs else None
+
+    @staticmethod
+    def get(node: str, attr: str) -> Any:
+        value = cmds.getAttr(f"{node}.{attr}")
+        return value[0] if isinstance(value, list) else value
+
+    def declared(self, node: str, attr: str) -> Optional[Dict[str, Any]]:
+        if node not in self._own:
+            self._own[node] = cmds.listAttr(node, userDefined=True) or []
+        key = (node if attr in self._own[node] else cmds.nodeType(node), attr)
+        if key not in self._declared:
+            self._declared[key] = self._ask(node, attr)
+        return self._declared[key]
+
+    @staticmethod
+    def _ask(node: str, attr: str) -> Optional[Dict[str, Any]]:
+        if not cmds.attributeQuery(attr, node=node, exists=True):
+            return None
+        kids = cmds.attributeQuery(attr, node=node, listChildren=True)
+        if kids:
+            return {"children": kids}
+        return {"default": (cmds.attributeQuery(attr, node=node, listDefault=True) or [0.0])[0]}
+
+    @staticmethod
+    def world(node: str) -> List[float]:
+        return cmds.xform(node, query=True, matrix=True, worldSpace=True)
+
+
+class _OpenLights(ptk.MaLights):
+    """The open scene's lights, stated by the rules a file's are."""
+
+    #: A light made in Maya has its node's own defaults, not a written file's.
+    WRITTEN: Dict[str, Any] = {}
+    #: No light is passed over as the world's: a sky dome is named like any the
+    #: statement does not hold.
+    DOME = ""
+    #: A light is built again from its statement here, as the type it was.
+    NAMES_REBUILT = True
 
     @classmethod
-    def _light_shapes(cls, nodes: Optional[Iterable[str]]) -> List[Tuple[str, str]]:
-        """``(transform, shape)`` for each light under *nodes* (transforms or
-        light shapes), or in the scene when *nodes* is None."""
-        from mayatk.light_utils._light_utils import LightUtils
-
-        if nodes is None:
-            shapes = LightUtils.all_lights()
-        else:
-            if isinstance(nodes, str):
-                nodes = [nodes]
-            shapes = []
-            for node in cmds.ls(list(nodes), long=True) or []:
-                if cmds.objectType(node, isAType="shape"):
-                    candidates = [node]
-                else:
-                    candidates = (
-                        cmds.listRelatives(node, shapes=True, fullPath=True) or []
-                    )
-                shapes += [
-                    s
-                    for s in candidates
-                    if not cmds.getAttr(f"{s}.intermediateObject") and cls._is_light(s)
-                ]
-        out = []
-        for shape in dict.fromkeys(shapes):
-            parents = cmds.listRelatives(shape, parent=True, fullPath=True)
-            if parents:
-                out.append((parents[0], shape))
-        return out
-
-    @staticmethod
-    def _get(shape: str, names: Sequence[str], default: Any) -> Any:
-        """The first of *names* the shape has (MtoA spells its controls on
-        Maya's lights ``ai*``, and on an ``aiAreaLight`` aliases them), else *default*."""
-        for name in names:
-            if cmds.attributeQuery(name, node=shape, exists=True):
-                value = cmds.getAttr(f"{shape}.{name}")
-                return value[0] if isinstance(value, list) else value
-        return default
-
-    @staticmethod
-    def _plug(shape: str, names: Sequence[str]) -> Optional[str]:
-        for name in names:
-            if cmds.attributeQuery(name, node=shape, exists=True):
-                return f"{shape}.{name}"
-        return None
+    def here(cls) -> "_OpenLights":
+        """The open scene's, as it stands."""
+        return cls(_OpenScene(), cls._rendering_space())
 
     @staticmethod
     def _rendering_space() -> Optional[str]:
@@ -125,252 +134,29 @@ class _LightStatementsInternal(ptk.MaLightTable):
         except RuntimeError:
             return None
 
-    @classmethod
-    def _convert(
-        cls, color: Sequence[float], src: Optional[str], dst: Optional[str]
-    ) -> List[float]:
-        """*color* from *src* to *dst* (None: Rec.709).
 
-        Raises:
-            KeyError: A space pythontk does not convert.
-        """
-        import numpy as np
-
-        src, dst = src or cls.REC709, dst or cls.REC709
-        out = ptk.ImgUtils.convert_scene_linear(np.asarray(color, dtype=float), src, dst)
-        return [float(v) for v in out[:3]]
+class _LightStatementsInternal(ptk.MaLightTable):
+    """Maya's spelling of each control, behind :class:`LightStatements`. The tables
+    (which light is which, what a statement cannot hold, the names a control goes
+    under) are ``ptk.MaLightTable``'s, the one statement of them: the reader of a
+    Maya file answers from the same."""
 
     @staticmethod
-    def _world_axes(transform: str) -> Tuple[float, float, float]:
-        """The lengths of *transform*'s world X, Y and Z axes (its world scale)."""
-        m = cmds.xform(transform, query=True, matrix=True, worldSpace=True)
-        return tuple(math.sqrt(sum(v * v for v in m[i : i + 3])) for i in (0, 4, 8))
-
-    @classmethod
-    def _states(cls, shape: str) -> Tuple[Optional[str], Optional[str]]:
-        """``(statement type, refusal)`` for *shape*."""
-        kind = cmds.nodeType(shape)
-        refusal = ptk.LightFactors.refusal(cls.HOST, kind)
-        if refusal:
-            return None, refusal
-        if kind in cls.UNSTATED:
-            return None, cls.UNSTATED[kind]
-        entry = ptk.LightFactors.lights(cls.HOST).get(kind)
-        if entry is None:
-            return None, f"a {kind}, which the light factor table has no entry for"
-        if kind == "aiAreaLight":
-            shape_name = cls._get(shape, ("aiTranslator",), "") or "quad"
-            if shape_name == "cylinder":
-                return None, (
-                    "an Arnold cylinder light, whose length and radius are not "
-                    "measured yet"
-                )
-            if shape_name not in ("quad", "disk"):
-                return None, f"an Arnold area light of shape {shape_name!r}"
-            return ("DiskLight" if shape_name == "disk" else "RectLight"), None
-        return entry["states"][0], None
-
-    @classmethod
-    def _normalize_of(cls, kind: str, shape: str) -> Optional[bool]:
-        """The light's normalize, or None where the table has one entry for it."""
-        if len(ptk.LightFactors.lights(cls.HOST)[kind]["factors"]) == 1:
-            return None
-        return bool(cls._get(shape, ("aiNormalize", "normalize"), True))
-
-    @classmethod
-    def _maya_attrs(cls, shape: str) -> Dict[str, Any]:
-        """``attrs["maya"]``: each of :attr:`MAYA_ATTRS` the shape holds off its default."""
-        out: Dict[str, Any] = {}
-        for attr in cls.MAYA_ATTRS:
-            if not cmds.attributeQuery(attr, node=shape, exists=True):
-                continue
-            value = cmds.getAttr(f"{shape}.{attr}")
-            if isinstance(value, list):  # a compound (aiShadowColor)
-                value = list(value[0])
-                default = [
-                    float(
-                        (cmds.attributeQuery(child, node=shape, listDefault=True) or [0])[0]
-                    )
-                    for child in cmds.attributeQuery(attr, node=shape, listChildren=True)
-                    or []
-                ]
-                if default and all(abs(a - b) < 1e-6 for a, b in zip(value, default)):
-                    continue
-            elif isinstance(value, str):
-                if value in ("", "default"):
-                    continue
-            else:
-                default = cmds.attributeQuery(attr, node=shape, listDefault=True)
-                if default and abs(float(value) - float(default[0])) < 1e-6:
-                    continue
-            out[attr] = value
-        return out
-
-    @classmethod
-    def _read_one(
-        cls, transform: str, shape: str, space: Optional[str], notices: List[str]
-    ) -> Optional[Dict[str, Any]]:
-        """*shape*'s statement, or None having said why."""
-        name = cls._name(transform)
-        light_type, refusal = cls._states(shape)
-        if light_type is None:
-            notices.append(f"The light {name} is {refusal}; it was not stated.")
-            return None
-        kind = cmds.nodeType(shape)
-        intensity = float(cmds.getAttr(f"{shape}.intensity"))
-        if cmds.listConnections(f"{shape}.intensity", source=True, destination=False):
-            notices.append(
-                f"The light {name}'s intensity is driven; its value now is stated."
-            )
-        kelvin = None
-        if cls._get(shape, ("aiUseColorTemperature",), False):
-            kelvin = float(cls._get(shape, ("aiColorTemperature",), 6500.0))
-        try:
-            conv = ptk.LightFactors.to_statement(
-                cls.HOST,
-                kind,
-                intensity,
-                normalize=cls._normalize_of(kind, shape),
-                kelvin=kelvin,
-                statement_type=light_type,
-            )
-        except ValueError as error:
-            notices.append(f"The light {name} was not stated: {error}")
-            return None
-        statement: Dict[str, Any] = {
-            "type": conv.type,
-            "intensity": conv.intensity,
-            "exposure": float(cls._get(shape, cls.EXPOSURE, 0.0)),
-            "normalize": conv.normalize,
-        }
-        statement["color"] = cls._read_color(shape, name, kelvin, space, notices)
-        if kelvin is not None:
-            statement["enableColorTemperature"] = True
-            statement["colorTemperature"] = kelvin
-        diffuse = float(cls._get(shape, ("aiDiffuse",), 1.0)) * float(
-            bool(cls._get(shape, ("emitDiffuse",), True))
-        )
-        specular = float(cls._get(shape, ("aiSpecular",), 1.0)) * float(
-            bool(cls._get(shape, ("emitSpecular",), True))
-        )
-        if diffuse != 1.0:
-            statement["diffuse"] = diffuse
-        if specular != 1.0:
-            statement["specular"] = specular
-        if not cls._get(shape, ("aiCastShadows",), True):
-            statement["shadow:enable"] = False
-        statement.update(cls._read_size(transform, shape, conv.type, name, notices))
-        attrs = cls._maya_attrs(shape)
-        if kind == "spotLight":
-            statement["shaping:cone:angle"] = float(cmds.getAttr(f"{shape}.coneAngle")) / 2.0
-            if attrs.get("penumbraAngle") or attrs.get("dropoff"):
-                notices.append(
-                    f"The light {name}'s cone edge rides Maya's own attributes "
-                    f"(pending: {ptk.LightFactors.pending_note('cone edge')})"
-                )
-        if kind != cls._builds(conv.type, statement):
-            attrs[cls.NODE_TYPE] = kind
-        if attrs:
-            statement["attrs"] = {cls.HOST: attrs}
-        if (
-            conv.type == "SphereLight"
-            and statement.get("treatAsPoint")
-            and not conv.normalize
-            and intensity
-        ):
-            notices.append(
-                f"The light {name} renders no light in Arnold (a point with "
-                "normalize off and radius 0); it is stated as it is set."
-            )
-        for note in conv.pending:
-            notices.append(
-                f"The light {name} is stated through a pending factor "
-                f"({note}: {ptk.LightFactors.pending_note(note)})"
-            )
-        return statement
-
-    @classmethod
-    def _read_color(
-        cls,
-        shape: str,
-        name: str,
-        kelvin: Optional[float],
-        space: Optional[str],
-        notices: List[str],
-    ) -> List[float]:
-        """The statement's color: linear Rec.709, unclamped."""
-        authored = [float(v) for v in cmds.getAttr(f"{shape}.color")[0]]
-        if kelvin is not None:
-            if any(abs(v - 1.0) > 1e-6 for v in authored):
-                notices.append(
-                    f"The light {name}'s color is unused under its color temperature "
-                    "(Arnold replaces it); it is not stated."
-                )
-            try:
-                return ptk.LightFactors.kelvin_color(kelvin, space)
-            except KeyError:
-                notices.append(
-                    f"The light {name}'s rendering space {space!r} is not one pythontk "
-                    "converts; its temperature is stated as a Rec.709 scene renders it."
-                )
-                return [1.0, 1.0, 1.0]
-        if cmds.listConnections(f"{shape}.color", source=True, destination=False):
-            notices.append(
-                f"The light {name}'s color is driven (a texture or a connection); "
-                "its value now is stated."
-            )
-        try:
-            color = cls._convert(authored, space, None)
-        except KeyError:
-            notices.append(
-                f"The light {name}'s rendering space {space!r} is not one pythontk "
-                "converts; its color is stated as authored."
-            )
-            return authored
-        if any(v < -1e-6 for v in color):
-            notices.append(
-                f"The light {name}'s color lies outside Rec.709 ("
-                + ", ".join(f"{v:.4g}" for v in color)
-                + " in linear Rec.709); it is stated unclamped."
-            )
-        return color
-
-    @classmethod
-    def _read_size(
-        cls, transform: str, shape: str, light_type: str, name: str, notices: List[str]
-    ) -> Dict[str, Any]:
-        """The statement's sizes, in world meters."""
-        if light_type == "SphereLight":
-            radius = float(cls._get(shape, ("aiRadius",), 0.0)) / cls.CM
-            return {"radius": radius, **({"treatAsPoint": True} if radius == 0 else {})}
-        if light_type == "DistantLight":
-            return {"angle": float(cls._get(shape, ("aiAngle",), 0.0))}
-        sx, sy, _sz = cls._world_axes(transform)
-        if light_type == "DiskLight":
-            if abs(sx - sy) > cls._ROUND * max(sx, sy, 1.0):
-                notices.append(
-                    f"The light {name} is an elliptical disk, which UsdLux has no "
-                    "shape for; it is stated round, at its X radius."
-                )
-            return {"radius": sx / cls.CM}
-        return {"width": 2.0 * sx / cls.CM, "height": 2.0 * sy / cls.CM}
-
-    @classmethod
-    def _builds(cls, light_type: str, statement: Dict[str, Any]) -> Optional[str]:
-        """The Maya light a statement of *light_type* builds by default."""
-        if light_type == "SphereLight" and "shaping:cone:angle" in statement:
-            return "spotLight"
-        return cls.BUILDS.get(light_type)
+    def _plug(shape: str, names: Sequence[str]) -> Optional[str]:
+        for name in names:
+            if cmds.attributeQuery(name, node=shape, exists=True):
+                return f"{shape}.{name}"
+        return None
 
     @classmethod
     def _kind_to_build(cls, statement: Dict[str, Any]) -> Optional[str]:
         """The Maya light *statement* builds: the node type its ``attrs["maya"]``
-        names where that type states it, else :meth:`_builds`."""
+        names where that type states it, else :meth:`built_as`."""
         named = ((statement.get("attrs") or {}).get(cls.HOST) or {}).get(cls.NODE_TYPE)
         lights = ptk.LightFactors.lights(cls.HOST)
         if named in lights and statement["type"] in lights[named]["states"]:
             return named
-        return cls._builds(statement["type"], statement)
+        return cls.built_as(statement)
 
     @staticmethod
     def _arnold() -> bool:
@@ -389,12 +175,13 @@ class _LightStatementsInternal(ptk.MaLightTable):
     def _shape_for(cls, transform: str, kind: str) -> str:
         """*transform*'s light shape of *kind*: kept where it has one, else made,
         every other light or locator shape under it removed."""
+        lights = _OpenLights.here()
         shapes = cmds.listRelatives(transform, shapes=True, fullPath=True) or []
         keep = next((s for s in shapes if cmds.nodeType(s) == kind), None)
         drop = [
             s
             for s in shapes
-            if s != keep and (cls._is_light(s) or cmds.nodeType(s) == "locator")
+            if s != keep and (lights.is_light(s) or cmds.nodeType(s) == "locator")
         ]
         if drop:
             cmds.delete(drop)
@@ -443,7 +230,7 @@ class _LightStatementsInternal(ptk.MaLightTable):
                 "temperature replaces)."
             )
         try:
-            out = cls._convert(color, None, space)
+            out = ptk.MaLights.convert(color, None, space)
         except KeyError:
             notices.append(
                 f"The rendering space {space!r} is not one pythontk converts; the "
@@ -483,7 +270,7 @@ class _LightStatementsInternal(ptk.MaLightTable):
             return
         before = cmds.getAttr(plug)[0]
         cmds.setAttr(plug, 1.0, 1.0, before[2])
-        px, py, _ = cls._world_axes(transform)
+        px, py, _ = _OpenLights.here().axes(transform)
         sx = size[0] / px if px else size[0]
         sy = size[1] / py if py else size[1]
         cmds.setAttr(
@@ -504,7 +291,8 @@ class _LightStatementsInternal(ptk.MaLightTable):
         """:meth:`build` on *transform*: its notices."""
         notices: List[str] = []
         checked = ptk.LightStatement.validate(dict(statement))
-        name = cls._name(transform)
+        lights = _OpenLights.here()
+        name = lights.scene.name(transform)
         if not checked.ok:
             return [
                 f"{name}'s light is no light statement ({'; '.join(checked.errors)}); "
@@ -515,7 +303,7 @@ class _LightStatementsInternal(ptk.MaLightTable):
         held = [
             s
             for s in cmds.listRelatives(transform, shapes=True, fullPath=True) or []
-            if not (cls._is_light(s) or cmds.nodeType(s) == "locator")
+            if not (lights.is_light(s) or cmds.nodeType(s) == "locator")
         ]
         if held:
             return [
@@ -533,8 +321,7 @@ class _LightStatementsInternal(ptk.MaLightTable):
                 f"{kind}; Arnold (mtoa) is not available, so it was not built."
             ]
         resolved = ptk.LightStatement.resolved(dict(statement))
-        space = cls._rendering_space()
-        color, kelvin = cls._build_color(resolved, space, name, notices)
+        color, kelvin = cls._build_color(resolved, lights.space, name, notices)
         try:
             conv = ptk.LightFactors.from_statement(
                 cls.HOST,
@@ -577,6 +364,10 @@ class _LightStatementsInternal(ptk.MaLightTable):
             light_type = resolved["type"]
             if kind == "aiAreaLight":
                 put(("aiTranslator",), cls.AI_AREA_SHAPES[light_type])
+            elif light_type == "DiskLight":  # Maya's own plate, which says what it stands for
+                if cls._plug(shape, (cls.OUTLINE,)) is None:
+                    cmds.addAttr(shape, longName=cls.OUTLINE, dataType="string", keyable=True)
+                put((cls.OUTLINE,), "DISK")
             if light_type == "SphereLight":
                 radius = 0.0 if resolved["treatAsPoint"] else float(resolved["radius"])
                 put(("aiRadius",), radius * cls.CM)
@@ -697,7 +488,6 @@ class _LightStatementsInternal(ptk.MaLightTable):
         scope = None
         if nodes is not None:
             nodes = [nodes] if isinstance(nodes, str) else list(nodes)
-            # Guarded: an empty list makes ``ls`` list every node.
             scope = set(cmds.ls(nodes, dag=True, long=True) or []) if nodes else set()
         entries: List[Dict[str, Any]] = []
         refused: Dict[str, List[str]] = {}
@@ -724,7 +514,7 @@ class _LightStatementsInternal(ptk.MaLightTable):
         by what the writer keys none of (an Arnold control: exposure, color
         temperature; measured 2026-12-08), and the file states it at the
         scene's frame. Returns the names."""
-        names = [cls._name(path) for path in stated if cmds.objExists(path) and cls._animated(path)]
+        names = [_OpenScene.name(path) for path in stated if cmds.objExists(path) and cls._animated(path)]
         if names:
             (logger or logging.getLogger(__name__)).info(
                 "%s: %s animated, stated at frame %g (its writer keys none of what animates it).",
@@ -733,7 +523,6 @@ class _LightStatementsInternal(ptk.MaLightTable):
                 cmds.currentTime(query=True),
             )
         return names
-
 
 
 class LightStatements(_LightStatementsInternal):
@@ -761,29 +550,14 @@ class LightStatements(_LightStatementsInternal):
             to say (a color outside Rec.709, stated unclamped; a spot's cone
             edge, pending the proof).
         """
-        notices: List[str] = []
-        out: Dict[str, Dict[str, Any]] = {}
-        space = cls._rendering_space()
+        if nodes is None:
+            from mayatk.light_utils._light_utils import LightUtils
+
+            nodes = LightUtils.all_lights()
+        else:
+            nodes = cmds.ls([nodes] if isinstance(nodes, str) else list(nodes), long=True)
         with Units.working_as("cm", "deg"):
-            for transform, shape in cls._light_shapes(nodes):
-                if transform in out:
-                    notices.append(
-                        f"{cls._name(transform)} holds more than one light; "
-                        f"{cls._name(shape)} was not stated."
-                    )
-                    continue
-                statement = cls._read_one(transform, shape, space, notices)
-                if statement is None:
-                    continue
-                checked = ptk.LightStatement.validate(statement)
-                if not checked.ok:  # a plate scaled to no area, say
-                    notices.append(
-                        f"The light {cls._name(transform)} was not stated: "
-                        f"{'; '.join(checked.errors)}."
-                    )
-                    continue
-                out[transform] = statement
-        return list(out.items()), notices
+            return _OpenLights.here().read(nodes)
 
     @classmethod
     @CoreUtils.undoable

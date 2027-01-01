@@ -66,8 +66,8 @@ DEFAULTS: Dict[str, Any] = {
     # by 100x between a centimeter and a meter scene, and source geometry
     # standing further off the target than it allows is silently not baked.
     "AUTO_CAGE": True,
-    # Host-measured input for AUTO_CAGE, filled in per send by the DCC bridge
-    # (see MarmosetBridge._cage_measurements) -- never user-tunable, and empty
+    # Host-measured input for AUTO_CAGE, filled in per send by the host's half
+    # of the bake (the script's ``# Tool:``) -- never user-tunable, and empty
     # for a caller with no scene to measure. CAGE_STANDOFFS maps each source
     # mesh to how far its FURTHEST point stands off the target surface;
     # CAGE_HOST_DIAGONAL is the host's target bounding-box diagonal, which

@@ -237,29 +237,6 @@ _DEFAULT_FLAGS = {
 }
 
 
-def _write_png(path, width, height, gray):
-    """Write a solid 8-bit grayscale PNG without PIL (mayapy ships none)."""
-    import struct
-    import zlib
-
-    def chunk(tag, data):
-        body = tag + data
-        crc = zlib.crc32(body) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + body + struct.pack(">I", crc)
-
-    # No escape sequences on purpose (patch tooling collapses them).
-    signature = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
-    no_filter = bytes([0])
-    raw = b"".join(no_filter + bytes([gray]) * width for _ in range(height))
-    with open(path, "wb") as handle:
-        handle.write(signature)
-        handle.write(
-            chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
-        )
-        handle.write(chunk(b"IDAT", zlib.compress(raw)))
-        handle.write(chunk(b"IEND", b""))
-
-
 class TestPlayblastExporter(MayaTkTestCase):
     def setUp(self):
         super().setUp()
@@ -357,6 +334,31 @@ class TestPlayblastExporter(MayaTkTestCase):
                 PlayblastExporter().capture_movie(
                     os.path.join(self.tmp, "x.avi"), fmt="avi"
                 )
+
+    def test_a_capture_leaves_what_a_person_set_and_did_not_key(self):
+        """Bug: ``cmds.playblast`` walks the timeline, and a control posed and not keyed yet was back on its
+        keys after. Fixed: 2026-12-29"""
+        posed = cmds.polyCube(name="posed")[0]
+        for time, value in ((1, 0), (20, 5)):
+            cmds.setKeyframe(posed, attribute="translateX", time=time, value=value)
+        cmds.currentTime(7)
+
+        def walk(*_args, **kwargs):
+            if kwargs.get("query"):
+                return ["avi", "image", "qt"]
+            for frame in (1, 20, 7):
+                cmds.currentTime(frame)
+
+        exporter = PlayblastExporter()
+        for name, capture in (
+            ("frames", lambda: MayaPlayblastHost().capture_frames(exporter, self.tmp, "x", 1, 3, None, "jpg", 4, {})),
+            ("a still", lambda: MayaPlayblastHost().capture_still(exporter, os.path.join(self.tmp, "x.jpg"), 3, None, "jpg", {})),
+            ("a movie", lambda: MayaPlayblastHost().capture_movie(exporter, os.path.join(self.tmp, "x.avi"), "avi", "none", 1, 3, None, None, {})),
+        ):
+            with self.subTest(name), patch.object(playblast_module.cmds, "playblast", side_effect=walk):
+                cmds.setAttr("posed.translateX", 9)
+                capture()
+                self.assertEqual(cmds.getAttr("posed.translateX"), 9.0)
 
     def test_invalid_camera_raises(self):
         exporter = PlayblastExporter()
@@ -523,7 +525,9 @@ class TestPlayblastExporter(MayaTkTestCase):
         if not FFMPEG_AVAILABLE:
             self.skipTest("ffmpeg not available")
         for f in (1, 2, 3):
-            _write_png(os.path.join(self.tmp, f"odd.{f:04d}.png"), 979, 551, f * 40)
+            with open(os.path.join(self.tmp, f"odd.{f:04d}.png"), "wb") as handle:
+                gray = bytes([f * 40]) * (979 * 551)
+                handle.write(ptk.ImgUtils.encode_png(gray, 979, 551, channels=1))
         capture = CaptureResult(
             directory=self.tmp,
             prefix="odd",

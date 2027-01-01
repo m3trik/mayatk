@@ -63,15 +63,12 @@ class MayaUiHandler(UiHandler):
         ShortcutManager.register_host_window("MayaWindow")
         PresetEditor.register_app_label("mayatk", "Maya")
 
-        # Route the log panel's node actions (select/reveal) through uitk's
+        # Route the log panel's links (node actions, the preview) through uitk's
         # dependency-inverted registry so uitk needn't import mayatk. Registered
         # here (a runtime init point, not on module import) per the no-import-
         # side-effects rule; idempotent, so repeated handler construction is safe.
         try:
-            from uitk import ParamPanelSlots
-            from mayatk.ui_utils._ui_utils import UiUtils
-
-            ParamPanelSlots.register_log_link_handler(UiUtils.dispatch_log_link)
+            self.wire_log_links()
         except Exception:  # never let a wiring hiccup block UI-handler startup
             pass
 
@@ -81,6 +78,12 @@ class MayaUiHandler(UiHandler):
         # And keep the scene records' paths spelled from the scene's own
         # project across a Save As into another one (the re-base hook).
         self._install_record_path_rebase()
+        # And have a File > Export ship a referenced asset's objects, whose
+        # leaving out crashes a later export (see _install_asset_content).
+        self._install_asset_content()
+        # And have a File > Export ship the shadow planes of a scene saved with
+        # their preview on as they are (see _install_shadow_preview).
+        self._install_shadow_preview()
         # And teach uitk how to cancel in this host (see _install_cancel_provider).
         self._install_cancel_provider()
 
@@ -93,6 +96,31 @@ class MayaUiHandler(UiHandler):
             from mayatk.node_utils.data_nodes import DataNodes
 
             return DataNodes.install_path_rebase()
+        except Exception:  # never let a wiring hiccup block UI-handler startup
+            return False
+
+    @staticmethod
+    def _install_asset_content() -> bool:
+        """``FbxUtils.install_asset_content``, once per session: a person's own
+        File > Export may come before any export of ours. Never blocks UI-handler
+        startup."""
+        try:
+            from mayatk.env_utils.fbx_utils import FbxUtils
+
+            FbxUtils.install_asset_content()
+            return True
+        except Exception:  # never let a wiring hiccup block UI-handler startup
+            return False
+
+    @staticmethod
+    def _install_shadow_preview() -> bool:
+        """``ShadowPreview.install``, once per session: a scene opened with a
+        shadow preview on ships the plane's own material from a File > Export
+        too. Never blocks UI-handler startup."""
+        try:
+            import mayatk as mtk  # the root: rig_utils ranks above ui_utils
+
+            return mtk.ShadowPreview.install()
         except Exception:  # never let a wiring hiccup block UI-handler startup
             return False
 
@@ -123,6 +151,22 @@ class MayaUiHandler(UiHandler):
             return MayaCancelProvider.install() is not None
         except Exception:  # never let a wiring hiccup block UI-handler startup
             return False
+
+    @staticmethod
+    def wire_log_links() -> None:
+        """Route ``action://`` links to the parts that act on them.
+
+        uitk's log panel hands its links to ``UiUtils.dispatch_log_link``, and
+        that hands ``preview`` to the WebXR preview. Wired here, the
+        composition root, so neither uitk nor the UI utilities name a part
+        above them. Idempotent.
+        """
+        from uitk import ParamPanelSlots
+        from mayatk.env_utils.webxr_preview import WebXrPreview
+        from mayatk.ui_utils._ui_utils import UiUtils
+
+        ParamPanelSlots.register_log_link_handler(UiUtils.dispatch_log_link)
+        UiUtils.register_link_action("preview", WebXrPreview.open_link)
 
     @staticmethod
     def _install_deprecation_sink() -> bool:

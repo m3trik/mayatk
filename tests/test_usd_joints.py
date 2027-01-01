@@ -235,6 +235,121 @@ class TestUsdJointParts(MayaTkTestCase):
         binding = UsdSkel.BindingAPI(stage.GetPrimAtPath("/PROP/Hose"))
         self.assertEqual(str(binding.GetInheritedSkeleton().GetPath()), "/PROP/root")
 
+    def test_a_figure_spelled_as_the_one_beside_it_is_written_whole(self):
+        """Bug (2026-12-29): the two were one prim. Its skin, its skeleton and what hangs on
+        its joint come with it, its material the file's one."""
+        cmds.namespace(add="ns")
+        nodes = {}
+        for index, name in enumerate(("ns_fig", "ns:fig")):
+            figure = cmds.ls(cmds.group(empty=True, name=name, parent=self.group), long=True)[0]
+            cmds.move(4 * index, 0, 0, figure, relative=True)
+            arm = self.chain(["hip", "knee"], figure)[1]
+            self.hose(cmds.ls(arm.rpartition("|")[0], arm), f"Hose{index}", figure)
+            nodes[name] = figure, self.mesh("cuff", arm, shader="paint")
+        path = self.export(name="figures.usda")
+        shape = self.shape(path)
+        for name, index in (("ns_fig", 0), ("ns_fig_1", 1)):
+            kinds = {p.rpartition("/")[2]: kind for p, kind in shape.items() if p.startswith(f"/PROP/{name}/")}
+            self.assertEqual((kinds["hip"], kinds[f"Hose{index}"]), ("Skeleton", "Mesh"), shape)
+            figure, cuff = nodes["ns:fig" if index else "ns_fig"]
+            self.assertStands(path, {f"/PROP/{name}": figure, f"/PROP/{name}/cuff": cuff})
+            self.assertEqual(self.material(path, f"/PROP/{name}/cuff"), "paint")
+        from pxr import Usd, UsdSkel
+
+        stage = Usd.Stage.Open(path)
+        skin = UsdSkel.BindingAPI(stage.GetPrimAtPath("/PROP/ns_fig_1/Hose1"))
+        self.assertEqual([str(t) for t in skin.GetSkeletonRel().GetTargets()], ["/PROP/ns_fig_1/hip"])
+        self.assertFalse([p for p in shape if p.count("fig") > 1], shape)
+
+    def test_lod_groups_spelled_alike_are_a_prim_each(self):
+        """Bug (2026-12-29): a LOD group is a transform of its own kind, which was not looked
+        at: the levels of both stood in the first one's place, and nothing said so."""
+        cmds.namespace(add="ns")
+        nodes = {}
+        for index, name in enumerate(("ns_crate", "ns:crate")):
+            group = cmds.createNode("lodGroup", name=name, parent=self.group)
+            group = cmds.ls(group, long=True)[0]
+            cmds.move(4 * index, 0, 0, group, relative=True)
+            nodes[f"/PROP/ns_crate{'_1' * index}"] = group
+            nodes[f"/PROP/ns_crate{'_1' * index}/level{index}"] = self.mesh(f"level{index}", group)
+        self.assertStands(self.export(name="lods.usda"), nodes)
+
+    def test_a_blended_object_spelled_as_the_one_beside_it_keeps_its_shapes(self):
+        """Bug (2026-12-29): mayaUsd writes the weights on a prim beside the mesh, which the
+        second one's was left without: it was bound to the first one's, if that had any."""
+        from pxr import Usd, UsdSkel
+
+        cmds.namespace(add="ns")
+        for shaped in (("ns_face", "ns:face"), ("ns:face",)):
+            with self.subTest(shaped=shaped):
+                room = cmds.group(empty=True, name=f"Room{len(shaped)}", parent=self.group)
+                room, stands = cmds.ls(room, long=True)[0], {}
+                for index, name in enumerate(("ns_face", "ns:face")):
+                    face = self.mesh(f"f{index}", room, at=(3 * index, 0, 0))
+                    if name in shaped:
+                        smile = cmds.polyCube(constructionHistory=False)[0]
+                        cmds.move(0, 1, 0, smile + ".vtx[0:3]", relative=True)
+                        blend = cmds.blendShape(smile, face)[0]
+                        cmds.delete(smile)
+                        for frame in (1, 4):
+                            cmds.setKeyframe(blend, attribute="w[0]", time=frame, value=float((frame == 4) == bool(index)))
+                    face = f"{room}|{cmds.rename(face, name).rpartition('|')[2]}"
+                    stands[f"/PROP/Room{len(shaped)}/ns_face{'_1' * index}"] = face
+                path = self.export(name=f"faces{len(shaped)}.usda", objects=[room])
+                self.assertStands(path, stands)
+                stage, played = Usd.Stage.Open(path), []
+                for prim in map(stage.GetPrimAtPath, stands):
+                    skeleton = UsdSkel.BindingAPI(prim).GetInheritedSkeleton()
+                    if skeleton:
+                        self.assertTrue(UsdSkel.Root.Find(prim), prim)
+                        source = UsdSkel.BindingAPI(skeleton).GetAnimationSource()
+                        weights = UsdSkel.Animation(source).GetBlendShapeWeightsAttr()
+                        played.append([list(weights.Get(frame)) for frame in (1, 4)])
+                    else:
+                        played.append(None)
+                self.assertEqual(played, [[[1], [0]] if len(shaped) > 1 else None, [[0], [1]]])
+
+    def test_two_spelled_alike_in_an_instanced_group_are_two_in_each(self):
+        """Bug (2026-12-29): they were one prim in every instance but the first."""
+        cmds.namespace(add="ns")
+        first = cmds.ls(cmds.group(empty=True, name="A", parent=self.group), long=True)[0]
+        for index, name in enumerate(("ns_cup", "ns:cup")):
+            cmds.rename(self.mesh(f"c{index}", first, at=(index, 0, 0)), name)
+        cmds.move(0, 0, 9, cmds.instance(first, name="B")[0], relative=True)
+        nodes = {f"/PROP/{g}/{p}": f"|PROP|{g}|{n}" for g in "AB" for p, n in (("ns_cup", "ns_cup"), ("ns_cup_1", "ns:cup"))}
+        for objects in (None, ["|PROP|B"]):
+            with self.subTest(objects=objects):
+                here = {p: n for p, n in nodes.items() if not objects or "/B/" in p}
+                self.assertStands(self.export(name=f"cups{len(here)}.usda", objects=objects), here)
+
+    def test_two_spelled_alike_under_one_spelled_as_another_are_written_once(self):
+        """Bug (2026-12-29): written in one go, the one room took the other's place and a
+        second copy of its cup, and nothing said so."""
+        for namespace in ("ns", "n"):
+            cmds.namespace(add=namespace)
+        nodes = {}
+        for index, name in enumerate(("ns_Room", "ns:Room")):
+            room = cmds.ls(cmds.group(empty=True, name=name, parent=self.group), long=True)[0]
+            cmds.move(100 - 100 * index, 0, 0, room, relative=True)
+            for at, part in enumerate(("box",) if index else ("n_cup", "n:cup")):
+                held = self.mesh(f"m{index}{at}", room, at=(1 + at, 0, 0), shader=f"paint{index}{at}")
+                held = f"{room}|{cmds.rename(held, part).rpartition('|')[2]}"
+                nodes[f"/PROP/ns_Room{'_1' * index}/{part.replace(':', '_')}{'_1' * at}"] = held
+        path = self.export(name="rooms.usda")
+        self.assertStands(path, nodes)
+        meshes = [p for p, kind in self.shape(path).items() if kind == "Mesh"]
+        self.assertEqual(sorted(meshes), sorted(nodes))
+        self.assertEqual([self.material(path, p) for p in nodes], ["paint00", "paint01", "paint10"])
+
+    def test_a_joint_spelled_as_the_one_beside_it_is_named(self):
+        """No write of its own cures these two: the export says so."""
+        cmds.namespace(add="ns")
+        self.chain(["ns:hip"])
+        self.chain(["ns_hip"])
+        with self.assertLogs("mayatk.env_utils._usd_joint_trees", "WARNING") as said:
+            self.export()
+        self.assertIn("|PROP|ns:hip", "".join(said.output))
+
     def test_a_skin_parented_under_its_own_joint_is_written_bound(self):
         from pxr import Usd, UsdSkel
 

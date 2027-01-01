@@ -15,9 +15,11 @@ import unittest
 import maya.api.OpenMaya as om2
 import maya.api.OpenMayaAnim as oma2
 import maya.cmds as cmds
+import pythontk as ptk
 
 from base_test import MayaTkTestCase
 from mayatk.core_utils._core_utils import CoreUtils
+from mayatk.core_utils.components import Components
 from mayatk.core_utils.undo_recorder import UndoRecorder
 
 
@@ -149,14 +151,10 @@ class TestUndoRecorder(MayaTkTestCase):
         cmds.polyNormalPerVertex(cyl + ".vtx[*]", freezeNormal=True)
         fn = CoreUtils.get_mfn_mesh(cyl)
 
-        def hard():
-            return {e for e in range(fn.numEdges) if not fn.isEdgeSmooth(e)}
+        def unlike(look):
+            return Components.compare_surface(cyl, look, ptk.SurfaceLimits(normals=0.01)).issues
 
-        def state():
-            flat = cmds.polyNormalPerVertex(cyl + ".vtx[*]", query=True, xyz=True)
-            return hard(), [round(v, 4) for v in flat]
-
-        before = state()
+        before = Components.get_surface_check(cyl)
         edges = om2.MIntArray(range(fn.numEdges))
         smooth = [fn.isEdgeSmooth(e) for e in edges]
         _counts, normal_ids = fn.getNormalIds()
@@ -171,12 +169,38 @@ class TestUndoRecorder(MayaTkTestCase):
             fn.setFaceVertexNormals(turned, faces, vertex_ids)
             fn.setEdgeSmoothings(edges, smooth)
             fn.updateSurface()
-        after = state()
-        self.assertNotEqual(after[1], before[1], "fixture: no normal moved")
+        after = Components.get_surface_check(cyl)
+        self.assertIn("surface.normals", [issue.code for issue in unlike(before)], "fixture: no normal moved")
         cmds.undo()
-        self.assertEqual(state(), before)
+        self.assertEqual(unlike(before), [])
         cmds.redo()
-        self.assertEqual(state(), after)
+        self.assertEqual(unlike(after), [])
+
+    def test_a_skin_works_from_newly_written_normals_from_the_start(self):
+        """What a skinCluster kept of the normals before crashes Maya on some rigs
+        (``test_components`` has one), at an undo and a redo too: all it holds is
+        dropped, settings the write does not touch included."""
+        mesh, joints, skin = self.create_skinned_mesh("normals_skin")
+        orig = cmds.ls(cmds.listRelatives(mesh, shapes=True, fullPath=True), intermediateObjects=True)[0]
+        fn = CoreUtils.get_mfn_mesh(orig)
+
+        def stale():
+            return not cmds.isDirty(skin + ".geomMatrix", datablock=True)
+
+        def deform():
+            cmds.dgeval(skin + ".outputGeometry")
+            self.assertTrue(stale(), "fixture: the skin was not evaluated")
+
+        deform()
+        with UndoRecorder.record() as recorder, recorder.normals(fn):
+            fn.setVertexNormal(om2.MVector(0.0, 0.0, 1.0), 0)
+        self.assertFalse(stale())
+        for step in (cmds.undo, cmds.redo):
+            cmds.undoInfo(stateWithoutFlush=False)
+            deform()
+            cmds.undoInfo(stateWithoutFlush=True)
+            step()
+            self.assertFalse(stale(), step.__name__)
 
     def test_nothing_is_recorded_while_the_queue_is_off(self):
         """No cost where nobody can undo -- the export path runs this way."""

@@ -375,29 +375,15 @@ class TubePath(_TubePathInternal):
         the tube, a double-walled hose's other wall -- must keep bending with
         the tube, not ride one station as a rigid stick.
         """
-        parent = list(range(fn_mesh.numVertices))
-
-        def root(v):
-            while parent[v] != v:
-                parent[v] = parent[parent[v]]
-                v = parent[v]
-            return v
-
-        for e in range(fn_mesh.numEdges):
-            a, b = (root(v) for v in fn_mesh.getEdgeVertices(e))
-            if a != b:
-                parent[a] = b
-        tube = {root(v) for ring in rings for v in ring}
-        shells = {}
-        for v in range(fn_mesh.numVertices):
-            r = root(v)
-            if r not in tube:
-                shells.setdefault(r, []).append(v)
+        edges = (fn_mesh.getEdgeVertices(e) for e in range(fn_mesh.numEdges))
+        shells = ptk.IterUtils.group_linked(range(fn_mesh.numVertices), edges)
+        tube = {v for ring in rings for v in ring}
+        shells = [ids for ids in shells if tube.isdisjoint(ids)]
         if max_radius is None:
-            return list(shells.values())
+            return shells
         points = fn_mesh.getPoints(om.MSpace.kWorld)
         compact = []
-        for ids in shells.values():
+        for ids in shells:
             center = sum((om.MVector(points[v]) for v in ids), om.MVector()) / len(ids)
             if all(
                 (om.MVector(points[v]) - center).length() <= max_radius for v in ids

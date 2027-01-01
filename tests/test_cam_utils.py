@@ -13,6 +13,7 @@ Tests for CamUtils class functionality including:
 import os
 import struct
 import unittest
+from unittest import mock
 import maya.cmds as cmds
 import mayatk as mtk
 import pythontk as ptk
@@ -253,6 +254,14 @@ class TestViewStateAndClipFitting(MayaTkTestCase):
             cmds.getAttr(f"{self.cam_shape}.tumblePivot")[0], (1.0, 2.0, 3.0)
         )
 
+    def test_a_view_put_back_is_redone_beneath_a_turned_parent(self):
+        """Maya redoes ``xform -worldSpace -matrix`` as if nothing stood above
+        the node. Fixed: 2026-12-24"""
+        (cam,) = self.beneath_a_turned_parent(self.cam)
+        state = mtk.get_view_state(camera=cam)
+        cmds.setAttr(f"{cam}.t", 50, 50, 50)
+        self.assertRedone(lambda: mtk.set_view_state(state))
+
     def test_set_view_state_handles_missing_state(self):
         self.assertFalse(mtk.set_view_state(None))
         self.assertFalse(mtk.set_view_state({"transform": "no_such_camera_xf"}))
@@ -376,6 +385,32 @@ class TestCameraPanelOperations(MayaTkTestCase):
         for startup in ("persp", "top", "front", "side"):
             self.assertNotIn(startup, names)
 
+    def test_get_cameras_default_lists_mayas_own_in_menu_order(self):
+        cmds.camera(name="panel_cam")
+        self.assertEqual(
+            mtk.CamUtils.get_cameras(default=True), ["persp", "top", "front", "side"]
+        )
+
+    def test_a_camera_a_view_button_made_is_a_default_one(self):
+        """Back, Left, Bottom and Align View each make a camera on first use; it
+        read as the user's own. Grouped away, it is still theirs."""
+        cam = cmds.camera(name="panel_cam")[0]
+        for name in ("alignToPoly", "left", "back"):
+            cmds.rename(cmds.camera()[0], name)
+        cmds.group("left", name="view_cams")
+        self.assertEqual(mtk.CamUtils.get_cameras(), [cam])
+        self.assertEqual(
+            mtk.CamUtils.get_cameras(default=True),
+            ["persp", "top", "front", "side", "back", "left", "alignToPoly"],
+        )
+
+    def test_an_assets_own_left_camera_is_not_a_default_one(self):
+        """In a namespace it is not the one the Left button looks through."""
+        cmds.namespace(add="asset")
+        cam = cmds.rename(cmds.camera()[0], "asset:left")
+        self.assertEqual(mtk.CamUtils.get_cameras(), [cam])
+        self.assertNotIn(cam, mtk.CamUtils.get_cameras(default=True))
+
     def test_create_camera_sets_the_focal_length_and_selects_it(self):
         cam = mtk.CamUtils.create_camera(focal_length=85)
         self.assertAlmostEqual(cmds.camera(cam, query=True, focalLength=True), 85.0)
@@ -486,6 +521,13 @@ class TestCaptureView(MayaTkTestCase):
     def test_the_whole_scene_by_default(self):
         self.assertEqual(self.png_size(mtk.CamUtils.capture_view(width=64, height=48)), (64, 48))
 
+    def test_a_second_node_named_persp_is_not_taken_for_the_camera(self):
+        """An imported file brings its own ``persp`` under a group, and the bare
+        name then matches both."""
+        group = cmds.group(empty=True, name="imported")
+        cmds.createNode("transform", name="persp", parent=group)
+        self.assertEqual(self.png_size(mtk.CamUtils.capture_view(width=64, height=48)), (64, 48))
+
     def test_through_a_camera(self):
         camera = cmds.camera(name="capture_cam")[0]
         cmds.setAttr(f"{camera}.t", 0, 2, 20)
@@ -517,6 +559,25 @@ class TestCaptureView(MayaTkTestCase):
                 self.assertEqual(os.listdir(project), [], "nothing is written to the project")
             finally:
                 cmds.workspace(previous, openWorkspace=True)
+
+    @unittest.skipUnless(os.name == "nt", "a reader blocks no rename elsewhere")
+    def test_a_numbered_image_another_program_reads_is_taken_once_it_lets_go(self):
+        """A scene set to render frames numbers the file, which is renamed to the
+        one handed back: a virus scanner may be reading it by then."""
+        cmds.setAttr("defaultRenderGlobals.animation", 1)
+        render, readers = cmds.ogsRender, []
+
+        def rendered(**kwargs):
+            written = render(**kwargs)
+            readers.append(open(written, "rb"))
+            return written
+
+        with mock.patch.object(cmds, "ogsRender", rendered), mock.patch(
+            "time.sleep", side_effect=lambda _: readers[0].close()
+        ):
+            path = mtk.CamUtils.capture_view(width=64, height=48)
+        self.assertTrue(readers[0].closed, "the rename met the reader")
+        self.assertEqual(self.png_size(path), (64, 48))
 
     def _card(self, color):
         """A card of one flat *color* (a surface shader: no light changes it),

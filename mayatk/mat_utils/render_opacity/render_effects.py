@@ -464,7 +464,10 @@ class RenderEffects(ptk.LoggingMixin):
         stated at the key) or ``"linear"``, and a curved segment as the
         curve's own values at each frame inside it, linear between.
         ``visibility`` is the boolean Maya draws (:meth:`_stepped_track`),
-        stepped. Each animated emissive-group copy's weight rides as its
+        stepped; a fade another record states (:meth:`_stated_fades`) is
+        the ``visibility`` a person keyed beside it, else ``visibility`` 1
+        over its keys, so no reader plays it twice.
+        Each animated emissive-group copy's weight rides as its
         material's ``emission`` (``EmissiveGroups.weight_curves``), a keyed
         tint as its ``tint_r``, ``tint_g`` and ``tint_b``
         (``EmissiveGroups.tint_curves``).
@@ -478,18 +481,27 @@ class RenderEffects(ptk.LoggingMixin):
             ``{}`` when no effect is keyed.
         """
         curves = []
-        for node, plug, channel in cls._keyed_channels():
+        rows = cls._keyed_channels()
+        stated = cls._stated_fades() if any(row[2] == PRESENCE.name for row in rows) else {}
+        for node, plug, channel in rows:
             # Named as the file names it: no DAG path, its namespace kept, so
             # two references' copies of one node stay two targets.
             name = CoreUtils.leaf_name(node)
-            if ctx is not None and not ctx.ships(name):
+            if not cls._ships(ctx, node):
                 continue
-            if channel == "visibility":
+            if channel == PRESENCE.name and node in stated:
+                channel = "visibility"
+                own = [] if channel in stated[node] else cls._stepped_track(f"{node}.{channel}")
+                own = own or [[f, 1.0] for f, _v in cls._curve_keys(plug)]
+                keys = [[f, v, "step"] for f, v in own]
+            elif channel == "visibility":
                 keys = [[f, v, "step"] for f, v in cls._stepped_track(plug)]
             else:
                 keys = cls._segment_keys(plug)
             if keys:
-                curves.append({"target": name, "channel": channel, "keys": keys})
+                curves.append(
+                    {"target": name, **DataNodes.record_paths(target=node), "channel": channel, "keys": keys}
+                )
         # Each animated emissive-group copy's weight, as its material's
         # ``emission``.
         from mayatk.mat_utils.emissive_groups import EmissiveGroups
@@ -502,6 +514,21 @@ class RenderEffects(ptk.LoggingMixin):
         if not curves:
             return {}
         return {"curves": curves, "fps": cls._scene_fps() or 24.0}
+
+    @staticmethod
+    def _ships(ctx: Optional[ptk.ExportContext], node: str) -> bool:
+        """Whether the write of *ctx* (None: any) carries *node*, a long name: asked by its
+        path, any an instance has, for another node may have its name."""
+        paths = [] if ctx is None else [*(cmds.ls(node, long=True, allPaths=True) or ()), *DataNodes.places(node)]
+        return ctx is None or any(map(ctx.ships, paths))
+
+    @staticmethod
+    def _stated_fades() -> Dict[str, Tuple[str, ...]]:
+        """The nodes (long names) whose presence channel's keys are a fade
+        another record states, each with the channels that hold it: an old
+        shadow bake's planes (``FbxUtils.HOOKS``, ``"stated_fades"``)."""
+        found = FbxUtils.hook("stated_fades")
+        return found() if found else {}
 
     @classmethod
     def _segment_keys(cls, plug: str) -> List[List[Any]]:
@@ -753,7 +780,7 @@ class RenderEffects(ptk.LoggingMixin):
         """The WebXR-push overlay that previews one effect on *objects* at *keys*.
 
         Nothing is created, keyed or colored -- the preview never touches the
-        scene. The objects' names go into
+        scene. The objects' names and places go into
         ``ptk.MeshConvert.effect_preview_channels``, and the result goes to
         ``WebXrPreview.push(data_export=...)``, which builds the GLB exactly as
         if these keys had been authored. Whatever the objects already carry is
@@ -779,7 +806,7 @@ class RenderEffects(ptk.LoggingMixin):
         transforms = NodeUtils.get_transform_node(list(objects or [])) or []
         # The name the producer publishes (``render_effects``) and the file
         # carries: no DAG path, its namespace kept.
-        nodes = [CoreUtils.leaf_name(t) for t in transforms]
+        nodes = [(CoreUtils.leaf_name(t), DataNodes.places(t)) for t in transforms]
         return ptk.MeshConvert.effect_preview_channels(
             nodes,
             spec.name,
@@ -975,20 +1002,20 @@ class RenderEffects(ptk.LoggingMixin):
     SCHEMA_VERSION = ptk.SceneRecords.VISIBILITY.version
 
     @classmethod
-    def visibility_tracks(cls) -> List[Dict]:
-        """Each node whose keyed render effects have settings, as
-        ``render_effects`` v3 tracks: ``{"node", "highlight_color"?,
-        "highlight_color_dim"?}``.
+    def visibility_tracks(cls, ctx: Optional[ptk.ExportContext] = None) -> List[Dict]:
+        """Each node (of those the write of *ctx* ships) whose keyed render
+        effects have settings, as ``render_effects`` v3 tracks: ``{"node",
+        "highlight_color"?, "highlight_color_dim"?}``.
 
         The curves name the channels (:meth:`effect_curves`); a track holds
         only what they scale: the highlight's color stops, the node's own,
         read once. A node missing a stop states nothing for it, so a reader
         falls back to THAT stop's default; a node with no stop needs no track.
         """
-        tracks: List[Dict] = []
+        tracks: Dict[str, Dict] = {}
         for node, _plug, spec in sorted(cls._channel_curves(), key=lambda row: (row[0], row[2].name)):
             track_keys = spec.track_color_stops
-            if track_keys is None:
+            if track_keys is None or node in tracks or not cls._ships(ctx, node):
                 continue
             track: Dict = {"node": CoreUtils.leaf_name(node)}
             for attr, key in zip(spec.color_stops.keys, track_keys.keys):
@@ -1000,9 +1027,9 @@ class RenderEffects(ptk.LoggingMixin):
                     track[key] = [float(c) for c in rgb[:3]]
                 except (RuntimeError, TypeError, IndexError):
                     pass
-            if len(track) > 1 and all(t["node"] != track["node"] for t in tracks):
-                tracks.append(track)
-        return tracks
+            if len(track) > 1:
+                tracks[node] = {**track, **DataNodes.record_paths(node=node)}
+        return list(tracks.values())
 
     @staticmethod
     def _mirrored(node: str) -> bool:
@@ -1041,7 +1068,7 @@ class RenderEffects(ptk.LoggingMixin):
             The record, or ``None`` when no effect is keyed (the publisher then
             clears the channel).
         """
-        tracks = [track for track in cls.visibility_tracks() if ctx.ships(track["node"])]
+        tracks = cls.visibility_tracks(ctx)
         from mayatk.mat_utils.emissive_groups import EmissiveGroups
 
         materials = EmissiveGroups.render_effect_materials(ctx)

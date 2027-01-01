@@ -4,8 +4,7 @@
 
 The decision tree, its config and the strategy enum live once in pythontk's
 instancing engine and are re-exported here. Its one scene read, the
-prototype's triangle count, is an adapter the AutoInstancer injects
-(``count_triangles=AutoInstancer._triangle_count``, Maya's ``polyEvaluate``).
+prototype's triangle count, is ``MayaAutoInstancerHost.triangle_count``.
 """
 
 from pythontk import InstancingStrategy, StrategyConfig, StrategyType

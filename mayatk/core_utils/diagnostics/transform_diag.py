@@ -347,7 +347,7 @@ class TransformDiagnostics(_TransformDiagnosticsInternal):
                 world[node] = m
             return m
 
-        with CoreUtils.preserved_frame():
+        with CoreUtils.preserved_unkeyed(), CoreUtils.preserved_frame():
             for frame in list(frames) if frames else [None]:
                 if frame is not None:
                     cmds.currentTime(frame)

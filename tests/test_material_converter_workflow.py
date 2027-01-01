@@ -27,6 +27,7 @@ import unittest
 from unittest.mock import patch
 
 import maya.cmds as cmds
+import pythontk as ptk
 
 from base_test import MayaTkTestCase
 from mayatk.mat_utils.mat_converter import MatConverter
@@ -35,24 +36,6 @@ from mayatk.mat_utils.mat_converter import MatConverter
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _make_png(path: str, size: int = 4) -> str:
-    """Write a tiny valid PNG so PIL/MapFactory can open it."""
-    try:
-        from PIL import Image
-
-        Image.new("RGB", (size, size), (128, 128, 128)).save(path)
-    except Exception:
-        # Fallback: a minimal 1x1 PNG byte sequence
-        with open(path, "wb") as f:
-            f.write(
-                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
-                b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90"
-                b"wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00\x00\x04\x00"
-                b"\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82"
-            )
-    return path
 
 
 def _short(node) -> str:
@@ -787,7 +770,9 @@ class TestEndToEndIntegration(MayaTkTestCase):
         for d in (self.src_dir, self.out_dir):
             os.makedirs(d, exist_ok=True)
 
-        self.color = _make_png(os.path.join(self.src_dir, "asset_BaseColor.png"))
+        self.color = os.path.join(self.src_dir, "asset_BaseColor.png")
+        with open(self.color, "wb") as f:
+            f.write(ptk.ImgUtils.encode_png(bytes([128]) * 48, 4, 4, channels=3))
 
         self.mat = cmds.shadingNode("standardSurface", asShader=True, name="e2e_mat")
         fn = cmds.shadingNode("file", asTexture=True, name="e2e_file")

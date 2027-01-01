@@ -46,29 +46,9 @@ class _MaterialSceneMixin:
     @staticmethod
     def _png(directory, stem):
         """A real 8x8 RGBA PNG, named so the map-type resolver classifies it."""
-        import os
-        import struct
-        import zlib
-
         path = os.path.join(directory, f"{stem}.png").replace("\\", "/")
-
-        def chunk(tag, data):
-            return (
-                struct.pack(">I", len(data))
-                + tag
-                + data
-                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-            )
-
-        raw = (b"\x00" + bytes((128, 128, 128, 255)) * 8) * 8
-        ihdr = struct.pack(">IIBBBBB", 8, 8, 8, 6, 0, 0, 0)
         with open(path, "wb") as fh:
-            fh.write(
-                b"\x89PNG\r\n\x1a\n"
-                + chunk(b"IHDR", ihdr)
-                + chunk(b"IDAT", zlib.compress(raw))
-                + chunk(b"IEND", b"")
-            )
+            fh.write(ptk.ImgUtils.encode_png(bytes((128, 128, 128, 255)) * 64, 8, 8))
         return path
 
 

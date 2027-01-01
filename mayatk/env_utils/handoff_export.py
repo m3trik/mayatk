@@ -20,6 +20,7 @@ maya.cmds`` is deferred so the engine surface still resolves headlessly; ``FbxUt
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -32,6 +33,7 @@ import pythontk as ptk
 from pythontk import Payload
 
 from mayatk.node_utils._node_utils import NodeUtils
+from mayatk.env_utils._env_utils import EnvUtils
 from mayatk.env_utils.fbx_utils import FbxUtils
 from mayatk.env_utils.usd import UsdUtils
 
@@ -77,29 +79,20 @@ class MayaExportMixin:
     def _handoff_context(
         self,
         transforms: List[str],
-        writer: str = "fbx",
         animated: Optional[bool] = None,
     ) -> ptk.ExportContext:
-        """The export context of a send of *transforms*: a HANDOFF context
-        (only the DERIVED records refresh) scoped to the roots it sends, as
-        the Scene Exporter's is -- so its export-scoped records state what it
-        ships, not the whole scene, and the bracket puts the scene's own
-        copy back after the write (``ptk.ExportSnapshot.restore_scene_wide``).
-        An empty send is scoped to nothing it could ship. *writer* is the
-        carrier the send writes, which states the records' unit; *animated*
-        whether that write carries animation (``ptk.ExportContext.animated``),
+        """The export context of a send of *transforms*, scoped to the roots
+        it sends as the Scene Exporter's is -- so its export-scoped records state what it
+        ships, not the whole scene.
+        An empty send is scoped to nothing it could ship. *animated* is
+        whether the write carries animation (``ptk.ExportContext.animated``),
         as the write's own settings say (:meth:`_export_fbx`); ``None`` lets
         ``FbxUtils.export_context`` read the writer's settings as they stand.
         A still send of a bridge that plays one take (:attr:`plays_still_take`)
         states it, the playback range."""
         roots = cmds.ls([str(t) for t in transforms], long=True) if transforms else []
         decisions = {} if animated is None else {"animated": bool(animated)}
-        ctx = FbxUtils.export_context(
-            mode=ptk.ExportContext.HANDOFF,
-            writer=writer,
-            scope=tuple(roots or ()),
-            **decisions,
-        )
+        ctx = FbxUtils.export_context(scope=tuple(roots or ()), **decisions)
         if ctx.animated is False and self.plays_still_take:
             ctx.take_window = FbxUtils._take_window(ptk.ExportContext())  # the playback range
         return ctx
@@ -118,14 +111,12 @@ class MayaExportMixin:
         previews as an unlit push and reads as a broken bake. Supplied here, on
         the mixin every Maya-originating bridge already carries, so it is one
         answer rather than one per bridge; the exporter's GLB conversion reaches
-        the same :meth:`LightmapRecords.search_dirs` -- the workspace's texture
-        folders plus wherever the markers' maps were actually found, so a map
-        the walk had to go looking for still reaches a consumer that can only
-        join a basename against a list.
+        the same :meth:`FbxUtils.dependency_dirs` -- the workspace's texture
+        folders plus wherever the markers' maps were actually found and the
+        shadow planes' images are, so a map the walk had to go looking for still
+        reaches a consumer that can only join a basename against a list.
         """
-        from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
-
-        return LightmapRecords.search_dirs()
+        return FbxUtils.dependency_dirs()
 
     def highlight_lights(self) -> List[Dict[str, Any]]:
         """The lights a GLB build draws into the probe as highlights
@@ -162,17 +153,9 @@ class MayaExportMixin:
         furniture, not content, and the FBX export excludes cameras anyway; keeping
         them would only make the exported set lie about what is being saved.
         """
-        keep = []
-        for node in cmds.ls(assemblies=True, long=True) or []:
-            shapes = cmds.listRelatives(node, shapes=True, fullPath=True) or []
-            if any(
-                cmds.nodeType(shape) == "camera"
-                and cmds.camera(shape, query=True, startupCamera=True)
-                for shape in shapes
-            ):
-                continue
-            keep.append(node)
-        return keep
+        startup = EnvUtils._startup_cameras()
+        roots = cmds.ls(assemblies=True, long=True) or []
+        return [root for root in roots if root not in startup]
 
     @staticmethod
     def _visible_objects() -> List[str]:
@@ -231,7 +214,7 @@ class MayaExportMixin:
         return out
 
     def _produce(self, objects, request) -> Payload:
-        """Export the selection to a temp payload in the request's carrier."""
+        """A hook. Export the selection to a temp payload in the request's carrier."""
         path = request.get("payload_path") or self._make_payload_path(self.payload_extension(request))
         self._export_payload(objects, path, request.params)
         return Payload(primary=path)
@@ -257,57 +240,24 @@ class MayaExportMixin:
 
         A transient edit (``ShotStore.transient_edit``): the write stages,
         bakes and puts the scene back, so the Shot Sequencer credits none of
-        its key edits to a shot (mirror of blendertk's).
+        its key edits to a shot (mirror of blendertk's). For the same reason the
+        write is off the undo queue, as the Scene Exporter's run is: the
+        selections it makes and puts back were five steps to undo that did
+        nothing.
+
+        A send that ships animation is written at rest
+        (``XformUtils.at_rest``), as the Scene Exporter's file is, so the two
+        state one shadow map and one rest pose; one that ships none is the pose
+        on screen. As any step of time does, it drops what was posed by hand on
+        a keyed channel and not keyed.
         """
+        from mayatk.core_utils._core_utils import CoreUtils
+        from mayatk.xform_utils._xform_utils import XformUtils
+
+        posed = XformUtils.at_rest() if self._includes_animation(params) else nullcontext()
         with ptk.ShotStore.transient_edit():
-            transforms = self._settled(transforms)
-            self._payload_writers()[self.carrier_of(path)](transforms, path, params)
-
-    @staticmethod
-    def _settled(transforms: List[str]) -> List[str]:
-        """*transforms* once the scene's records are settled
-        (``DataNodes.migrate``), without the ones that removed: a carrier an
-        import left beside the scene's own.
-
-        The write's own bracket settles them too, but with its list already
-        made, and an export fails on a name that is gone.
-        """
-        from mayatk.node_utils.data_nodes import DataNodes
-
-        held = {t for t in transforms if cmds.objExists(t)}
-        DataNodes.migrate()
-        return [t for t in transforms if t not in held or cmds.objExists(t)]
-
-    def _data_export_carrier(self) -> List[str]:
-        """Every ``data_export`` carrier this bridge ships, else ``[]``.
-
-        Never manufactures an EMPTY one: a scene with no in-band metadata gets
-        no carrier, because a stray null in the deliverable is worse than an
-        absent one. The export bracket's refresh (which ran before this) can
-        still bring a carrier into being -- but only by writing a channel, i.e.
-        only when the scene turned out to have metadata after all, which is
-        the case the rule was never about.
-        Always a list -- callers concatenate rather than
-        branch, and an assembly legitimately has several; a whole-scene ``save_as``
-        already passes every DAG root -- the carriers among them -- and the
-        resulting repeat is harmless, since the export realizes the list as a
-        Maya selection.
-        """
-        if not self.include_data_export:
-            return []
-        from mayatk.node_utils.data_nodes import DataNodes
-
-        # The DERIVED records were made current by the export bracket the
-        # writer opened around this call with a HANDOFF context, which refreshes
-        # those alone: a hand-off is no authority on the rest.
-        #
-        # EVERY carrier, not the canonical one: an assembly's referenced modules
-        # each publish onto their own ``NS:data_export``, and shipping only the
-        # root carrier left a referenced module's whole lightmap manifest out of
-        # the deliverable (measured: a selection export of a lit module previewed
-        # unlit, its bake sitting one namespace away). ``get_export_nodes``
-        # documents why several are safe to ship.
-        return DataNodes.get_export_nodes()
+            with CoreUtils.undo_disabled(), posed:
+                self._payload_writers()[self.carrier_of(path)](transforms, path, params)
 
     def _fbx_options(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Maya ``FBXExport*`` flags derived from the bridge params.
@@ -380,18 +330,25 @@ class MayaExportMixin:
         With ``INCLUDE_MATERIALS`` off the shading is taken out of the written
         file (``ptk.FbxMedia.drop_materials``; the FBX exporter has no flag for
         it), so the objects ship as themselves, under the names the scene's
-        records join them by. The ``data_export`` carrier (when
-        :attr:`include_data_export`) joins the export set.
+        records join them by. The scene's records are stated in the file when
+        :attr:`include_data_export`, or when what is sent holds the data node.
+        The plug-in's options are this send's alone (``FbxUtils.session_options_kept``).
         """
+        with FbxUtils.session_options_kept():
+            self._export_fbx_from_factory(transforms, fbx_path, params)
+
+    def _export_fbx_from_factory(
+        self, transforms: List[str], fbx_path: str, params: Dict[str, Any]
+    ) -> None:
+        """:meth:`_export_fbx` from the plug-in's factory options, which it leaves
+        changed."""
         # Inside the export bracket, like the Scene Exporter: the stagers
-        # prepare on entry and the DERIVED records are
-        # published with a HANDOFF context scoped to what this sends
+        # prepare on entry and the records are
+        # published scoped to what this sends
         # (:meth:`_handoff_context`); the stagers finish on exit, AFTER the
         # file exists -- so the deliverable carries the staged scene and the
         # artist gets the viewport back as it was.
         #
-        # Live Maya doesn't always pre-load fbxmaya -- load before exporting.
-        FbxUtils.load_plugin()
         # Reset BEFORE anything arms state, so the write starts from the factory
         # baseline and only :meth:`_fbx_options` moves it. Pinning alone is not
         # enough: the plugin's export flags are sticky for the life of the
@@ -425,26 +382,17 @@ class MayaExportMixin:
         # take and no curve -- what blendertk's twin writes (``bake_anim``).
         # Best-effort like the reset, but WARNED: a pin that failed ships the
         # old file, and the context below reads the group as it is, so it
-        # still states what the file carries. Put back as the reset left it
-        # after the write (``finally``), so a static hand-off does not turn
-        # animation off for the user's next File > Export.
+        # still states what the file carries.
         wants = self._includes_animation(params)
-        baseline = FbxUtils.animation_export_enabled()
         try:
             FbxUtils.set_animation_export(wants)
-            pinned = baseline != wants
         except Exception:  # noqa: BLE001
-            pinned = False
             self.logger.warning(
                 f"FBX Animation include group not set to {wants}: the file "
                 "carries what the plug-in's current setting includes.",
                 exc_info=True,
             )
-        try:
-            self._write_fbx(transforms, fbx_path, params, plan)
-        finally:
-            if pinned:
-                FbxUtils.set_animation_export(baseline)
+        self._write_fbx(transforms, fbx_path, params, plan)
 
     def _write_fbx(
         self,
@@ -464,9 +412,9 @@ class MayaExportMixin:
         # an animated send ship no ``animation`` record (no rate for its GLB).
         # Mirror of blendertk's hand-off, which states its writer's options.
         animated = FbxUtils.animation_export_enabled()
-        with FbxUtils.export_prepared(self._handoff_context(transforms, animated=animated)):
+        ctx = self._handoff_context(transforms, animated=animated)
+        with self._published(FbxUtils.export_prepared(ctx)):
             options = self._fbx_options(params)
-            carrier = self._data_export_carrier()
             # What the USER had selected, captured before the export selects anything.
             # Restoring *transforms* instead would silently hand the artist a different
             # selection whenever the exported set isn't the selection -- an explicit
@@ -530,17 +478,18 @@ class MayaExportMixin:
                     options["FBXExportEmbeddedTextures"] = False  # none to embed
                 FbxUtils.export(
                     file_path=fbx_path,
-                    objects=list(transforms) + carrier,
+                    objects=list(transforms),
                     options=options,
                     selection_only=True,
                     plan=plan,
+                    # The bracket's, on the one node the file needs; none where the
+                    # send leaves the data node out.
+                    records=None if self.include_data_export or ctx.ships_carrier else {},
                 )
                 if not shaded:
                     ptk.FbxMedia.drop_materials(fbx_path)
                 if self.drop_rig_apparatus:
-                    FbxUtils.drop_rig_apparatus(
-                        fbx_path, list(transforms) + carrier, logger=self.logger
-                    )
+                    FbxUtils.drop_rig_apparatus(fbx_path, list(transforms), logger=self.logger)
                 if wants_animation and takes:
                     # One take per shot: Maya's whole-timeline take leaves the
                     # file, as it leaves the Scene Exporter's.
@@ -656,9 +605,7 @@ class MayaExportMixin:
     def _drop_empty_internal_carrier() -> None:
         """Delete ``data_internal`` when it holds no value: what a send's bake
         leaves of a carrier it made only for its session record, cleared by the
-        restore. Called only for a carrier the send made
-        (``DataNodes.discard_if_empty`` keeps a scene's private carrier by
-        contract)."""
+        restore. Called only for a carrier the send made."""
         from mayatk.node_utils.data_nodes import DataNodes
 
         node = DataNodes.get_internal_node(create=False)
@@ -753,7 +700,7 @@ class MayaExportMixin:
                 f"USD carrier: instancing is flattened for this hand-off ({detail})."
             )
 
-        with FbxUtils.export_prepared(self._handoff_context(transforms, writer="usd")):
+        with FbxUtils.export_prepared():  # staged, and nothing published
             options = self._usd_options(params, transforms)
             prior = cmds.ls(selection=True, long=True) or []
 

@@ -61,14 +61,14 @@ CARRIER_NODE: str = DataNodes.INTERNAL
 """Single carrier: the shared ``data_internal`` network node (SSoT:
 :class:`mayatk.node_utils.data_nodes.DataNodes`)."""
 
-ATTR_PREFIX: str = "audio_clip_"
+ATTR_PREFIX: str = ptk.AudioUtils.TRACK_SWITCH
 """Per-track keyed enum attrs have names of the form ``audio_clip_<track_id>``."""
 
 FILE_MAP_ATTR: str = ptk.SceneRecords.AUDIO_FILE_MAP.key
 """Shared JSON map ``{track_id: path}`` on the carrier (the
 ``ptk.SceneRecords.AUDIO_FILE_MAP`` record)."""
 
-MARKER_ATTR: str = "audio_node_source"
+MARKER_ATTR: str = ptk.AudioUtils.NODE_TRACK
 """String attr stamped on compositor-produced DG audio nodes; value = track_id."""
 
 LEGACY_CACHE_DIR_NAMES: Tuple[str, ...] = ("_maya_audio_cache", "_audio_cache")
@@ -181,19 +181,11 @@ class AudioUtils(ptk.HelpMixin):
     def normalize_track_id(cls, raw: str) -> str:
         """Derive a canonical ``track_id`` from arbitrary text.
 
-        Rules: lowercase, non-alphanumeric → underscore, collapsed
-        consecutive underscores, stripped leading/trailing underscores,
-        leading digit → prefixed with ``t_``.
+        The rules are ``ptk.AudioUtils.track_id``'s; a reserved name is refused.
         """
         if not isinstance(raw, str):
             raise ValueError(f"raw must be str, got {type(raw).__name__}")
-        s = raw.lower()
-        s = re.sub(r"[^a-z0-9]+", "_", s)
-        s = re.sub(r"_+", "_", s).strip("_")
-        if not s:
-            raise ValueError(f"cannot normalize {raw!r} to a valid track_id")
-        if s[0].isdigit():
-            s = "t_" + s
+        s = _PtkAudioUtils.track_id(raw)
         if s in RESERVED_TRACK_IDS:
             raise ValueError(f"normalized track_id {s!r} is reserved")
         cls.validate_track_id(s)
@@ -279,7 +271,7 @@ class AudioUtils(ptk.HelpMixin):
         ``audio`` event names its track, and a consumer matches the
         clip by that name (a Unity importer, by stem) -- so an FBX
         deliverable embeds each track's audio under it
-        (``FbxUtils.embed_dependencies``). A track with no file on disk is
+        (``FbxUtils.finish_deliverable``). A track with no file on disk is
         left out.
 
         Parameters:
@@ -826,7 +818,12 @@ class AudioUtils(ptk.HelpMixin):
         carrier: Optional[str] = None,
         ledger=None,
     ) -> List[str]:
-        """Shift audio keys in ``[old_start, old_end]`` by *delta*.
+        """Shift the audio clips that start in ``[old_start, old_end]`` by
+        *delta*, each whole, wherever it ends: as blendertk shifts a strip
+        (``shift_clips_in_range``).  An end key with no start goes by itself.
+
+        A track plays one clip at a time, so one that lands inside another cuts
+        it short: that one's own end key, left inside the later clip, goes.
 
         Uses a set-then-cut pattern to work around Maya's broken
         ``cmds.keyframe(edit=True, timeChange=delta)`` for enum attrs.
@@ -868,17 +865,35 @@ class AudioUtils(ptk.HelpMixin):
             if existing_attrs is not None and attr_name not in existing_attrs:
                 continue
             attr = f"{carrier}.{attr_name}"
-            keys = cmds.keyframe(attr, q=True, time=tr) or []
-            if not keys:
+            if not cmds.keyframe(attr, q=True, time=tr, keyframeCount=True):
                 continue
-            vals = cmds.keyframe(attr, q=True, time=tr, valueChange=True) or []
-            pairs = list(zip(keys, vals))
-            new_frames = [f + delta for f, _ in pairs]
+            keys = cmds.keyframe(attr, q=True) or []
+            vals = cmds.keyframe(attr, q=True, valueChange=True) or []
+            rows, start = [], None  # (frame, on, new frame, its clip's new start)
+            moves = False
+            for f, v in sorted(zip(keys, vals)):
+                on = int(round(v)) >= 1
+                if on or start is None:
+                    moves = tr[0] <= f <= tr[1]
+                to = f + delta if moves else f
+                rows.append((f, int(round(v)), to, None if on else start))
+                start = to if on else None
+            starts = [to for _f, v, to, _s in rows if v >= 1]
+            cut_short = [
+                f
+                for f, _v, to, own in rows
+                if own is not None and any(own + eps < s <= to + eps for s in starts)
+            ]
+            pairs = [(f, v) for f, v, to, _s in rows if to != f]
+            if not pairs:
+                continue
+            put = [(f, v) for f, v in pairs if f not in cut_short]
+            new_frames = [f + delta for f, _ in put]
             any_ok = False
             # Phase 1: write new keys.
-            for f, v in pairs:
+            for f, v in put:
                 try:
-                    cmds.setKeyframe(attr, time=f + delta, value=int(round(v)))
+                    cmds.setKeyframe(attr, time=f + delta, value=v)
                     any_ok = True
                 except RuntimeError as exc:
                     logger.debug(
@@ -889,7 +904,7 @@ class AudioUtils(ptk.HelpMixin):
                         exc,
                     )
             # Phase 2: cut old positions not occupied by a new key.
-            for f, _ in pairs:
+            for f in {f for f, _ in pairs}.union(cut_short):
                 if any(abs(f - nf) < eps for nf in new_frames):
                     continue
                 try:
@@ -906,7 +921,9 @@ class AudioUtils(ptk.HelpMixin):
                 if ledger is not None:
                     curve = cls.track_curve(tid, carrier)
                     if curve:
-                        ledger.remap(curve, [(f, f + delta) for f, _ in pairs])
+                        for f in cut_short:
+                            ledger.release(curve, f)
+                        ledger.remap(curve, [(f, f + delta) for f, _ in put])
         return shifted
 
     # ------------------------------------------------------------------

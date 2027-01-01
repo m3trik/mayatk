@@ -13,7 +13,6 @@ try:
     import maya.mel as mel
 except ImportError:  # the surface must import without Maya (registry, docs tooling)
     cmds = mel = None
-import pythontk as ptk
 
 # From this package:
 from mayatk.anim_utils._anim_utils import AnimUtils
@@ -135,6 +134,12 @@ class _AnimationTasksMixin(_TaskDataMixin):
             )
 
         self.logger.info(", ".join(log_parts) + ".")
+        if result.declined:
+            told = [f"{obj} ({reason})" for obj, reason in result.declined.items()]
+            self.logger.warning(
+                "Smart bake could not bake these, and the file may ship them still: "
+                + ", ".join(self._truncate_obj_entries(told))
+            )
 
         # Refresh self.objects (no deletions expected, but re-validate). The
         # objects.setter already invalidates the key-range cache, so no
@@ -441,33 +446,14 @@ class _AnimationTasksMixin(_TaskDataMixin):
             )
             return
 
-        # Never clip a span another task claimed, whatever the selected source
-        # measured.
-        resolved, source = self._covering_range(*self._bake_range_for_mode(mode))
-        if resolved is None:
-            self.logger.debug(
-                f"Nothing to measure for bake range mode {mode!r}. Skipping."
-            )
+        found = self._bake_range_to_set(mode)
+        if found is None:
             return
-
-        start, end = int(math.floor(resolved[0])), int(math.ceil(resolved[1]))
+        start, end, source = found
         self._stage_bake_range_restore()
         mel.eval(f"FBXExportBakeComplexStart -v {start}")
         mel.eval(f"FBXExportBakeComplexEnd -v {end}")
         self.logger.info(f"Set bake range to {start}-{end} ({source}).")
-
-    def _bake_range_for_mode(self, mode: str) -> Tuple[Optional[Tuple], str]:
-        """What Bake Range *mode* (a token) measures, and what it measured --
-        the one reading :meth:`set_bake_animation_range` sets and
-        :meth:`write_plan` plans."""
-        if mode == "auto":
-            resolved = self._bake_range_from_shots()
-            if resolved is not None:
-                return resolved, "shot union"
-            return self._bake_range_from_keys(), "keyframe extent (no shots declared)"
-        if mode == "keys":
-            return self._bake_range_from_keys(), "keyframe extent"
-        return self._bake_range_from_scene(), "scene animation range"
 
     def _stage_bake_range_restore(self) -> None:
         """Stage the FBX bake range's restore to the range it holds NOW.
@@ -536,143 +522,60 @@ class _AnimationTasksMixin(_TaskDataMixin):
         self.logger.info("Keyframes have been snapped.")
 
     def export_data_node(self):
-        """Publish the scene records and ship the carrier (default on).
+        """State the scene's records in the file, on its data node (default on).
 
         The ONE publish of an export: every producer in ``FbxUtils.PRODUCERS``
         runs here, in dependency order, with the run's decisions as INPUT --
         the export set, whether the write carries animation -- and the
-        carrier is committed once. This task sits after every key-editing
+        scene is only read. This task sits after every key-editing
         task, so what the producers read is what ships, and nothing later
         patches a record: the exporter once published its own decisions
         AFTER the producers, and a second producer run before the write
         overwrote them (measured on the PROPS assembly, three exports cut 81
-        frames early while logging the right number).  Then the carrier(s) join the export set so the records
-        ride into the FBX regardless of export mode -- the ``visible`` set is
-        geometry-only and ``selected`` ships only what the user picked.
+        frames early while logging the right number).  The write puts what it states
+        in the file, whatever the export mode picked.
         """
-        from mayatk.env_utils.fbx_utils import FbxUtils
-
-        # Stage the write NOW (a preview that must detach, an old scene's
-        # migration): the checks after this task and the hierarchy baseline the
-        # write records must see the same nodes, and producers read the staged
-        # scene. The bracket stages again (idempotent) and finishes after the
-        # write -- but a run that stops before the bracket opens (a declined
-        # failed check, an empty export set, a cancel, a raising task) never
-        # reaches it, so the finish is also a deferred restore, run on every
-        # exit. Finishing twice is safe: each stager's finish is idempotent.
-        table = FbxUtils.stage()
-        self.stage_deferred_restore(
-            "export_stagers", lambda: FbxUtils._run_stagers("finish", table)
-        )
-        # Carriers that already exist join the export set BEFORE the publish:
-        # the producers read the set. A carrier the publish creates joins
-        # after it.
-        self._include_data_export_node()
+        self._data_node_ships = True
         self._scene_snapshot = self._publish_scene_records()
-        self._include_data_export_node()
         self._log_data_node_summary()
 
-    def _publish_scene_records(self, only=None):
-        """``FbxUtils.publish`` with THIS run's context.
+    def _stage_session(self) -> None:
+        """Stage the session stagers for the whole run, before it reads the
+        scene (mirror of blendertk's).
 
-        Never raises -- a record that cannot be produced is logged and left
-        as stored.
+        A shadow preview stands its shader in for its plane's own material, so
+        a material check or task that ran first read the preview's. They stay
+        prepared through the checks and the write, whichever task publishes.
+        """
+        self._stage_write(())
 
-        Outside the write's bracket the publish PREPARES the session stagers
-        (a shadow preview stands down so no producer reads it), and a run that
-        stops before its write -- a declined check, a cancel -- never reaches
-        the bracket that finishes them; so their finish is staged here too,
-        under the key :meth:`export_data_node` stages it by (first wins), as
-        blendertk's mirror does.  A finish tolerates running twice.
+    def _stage_write(self, names=None) -> None:
+        """``FbxUtils.stage`` for the rest of the run, before the write's bracket
+        opens: that one stages again (idempotent) and finishes after the write.
 
-        The context carries the export set as its ``scope``: an export-scoped
-        record (the lightmaps, the shadow planes) names only the nodes the
-        write ships, so the post-write embed never ships the maps of a node
-        left out -- a hidden group of stale copies shipped five outdated
-        lightmaps and failed the verifier on two it could not find
-        (2026-10-09). The scene's own copy of each narrowed record is put back
-        after the run (``ExportSnapshot.restore_scene_wide``): the carrier the
-        scene keeps, and a later hand-off ships as stored, describes it all --
-        and a transient record (the materials, which name this run's staged
-        maps) is cleared there, the scene never holding one.
+        A run that stops before it (a declined check, an empty export set, a
+        cancel, a raising task) never reaches it, so the finish is a deferred
+        restore too, run on every exit. A completed run finishes twice, which a
+        stager's ``finish`` tolerates.
         """
         from mayatk.env_utils.fbx_utils import FbxUtils
-        from mayatk.node_utils.data_nodes import DataNodes
 
-        try:
-            ctx = FbxUtils.export_context(
-                # The FBX's ``rendering`` record states the lighting recipe with
-                # this run's choices, as the GLB's does.
-                rendering=self.run.rendering,
-                scope=tuple(self._live_objects()) or None,
-                # Most Detailed Only: the levels the write leaves out ship no record.
-                omit=self.lod_omitted(),
-                # Exclude Audio: the deliverable carries no audio record.
-                excluded=self.run.excluded_records,
-                # Its notes are this run's report (``_log_snapshot_notes``):
-                # the assembly logs none of them too.
-                reported=True,
-            )
-            if not FbxUtils._export_depth:
-                staged = dict(FbxUtils._session_stagers)
-                self.stage_deferred_restore(
-                    "export_stagers", lambda: FbxUtils._run_stagers("finish", staged)
-                )
-            snapshot = FbxUtils.publish(ctx, only=only)
-            if snapshot is not None and snapshot.scene_wide:
-                self.stage_deferred_restore(
-                    "scene_wide_records",
-                    lambda: snapshot.restore_scene_wide(DataNodes),
-                )
-                narrowed = [
-                    key
-                    for key in snapshot.scene_wide
-                    if not ptk.SceneRecords.resolve(key).transient
-                    and key not in ctx.excluded
-                ]
-                if narrowed:
-                    self.logger.info(
-                        "Narrowed to the export set: "
-                        f"{', '.join(narrowed)} (the scene keeps its whole copy)."
-                    )
-            return snapshot
-        except Exception:  # noqa: BLE001 - the write goes on; say what ships
-            self.logger.warning(
-                "Scene records not published; the carrier ships as last stored.",
-                exc_info=True,
-            )
-            return None
+        # Every stager's, whichever call stages it (first wins).
+        self.stage_deferred_restore(
+            "export_stagers", lambda: FbxUtils._run_stagers("finish", FbxUtils.stagers())
+        )
+        FbxUtils.stage(names)
 
-    def _include_data_export_node(self):
-        """Append the ``data_export`` carrier(s) to the export set.
+    def _publish_records(self, **stated):
+        """``FbxUtils.publish`` over the export set, its context stating
+        *stated* too, on the scene staged for that write: the producers, the
+        checks after them and the hierarchy baseline the write records see the
+        same one."""
+        from mayatk.env_utils.fbx_utils import FbxUtils
 
-        Idempotent: a no-op when no carrier exists (nothing to ship) and skips
-        any already in the set.  Shared by :meth:`export_data_node` and
-        :meth:`apply_declared_takes`.
-
-        EVERY carrier, not just the canonical one: an assembly's referenced
-        modules publish onto their own ``NS:data_export``, so shipping the root
-        alone dropped a referenced module's lightmap manifest from the
-        deliverable (see ``DataNodes.get_export_nodes``). A carrier the
-        publish removed -- an import's leftover (``ptk.SceneStoreBase.migrate``)
-        -- leaves the set with it, or the write would warn it no longer exists.
-        """
-        from mayatk.node_utils.data_nodes import DataNodes
-
-        objects = self.objects or []
-        live = [o for o in objects if not DataNodes.is_carrier(o) or cmds.objExists(o)]
-        if len(live) != len(objects):
-            self.objects = live
-        nodes = DataNodes.get_export_nodes()
-        if not nodes:
-            self.logger.debug("No data_export node in scene — nothing to include.")
-            return
-        added = [n for n in nodes if n not in (self.objects or [])]
-        if added:
-            self.objects = list(self.objects or []) + added
-            self.logger.info(
-                f"data_export carrier(s) added to the export set: {len(added)}."
-            )
+        ctx = FbxUtils.export_context(scope=tuple(self._live_objects()) or None, **stated)
+        self._stage_write()
+        return FbxUtils.publish(ctx)
 
     def apply_declared_takes(self, enabled: bool = True):
         """Split the write into the takes the shots hold.
@@ -693,7 +596,7 @@ class _AnimationTasksMixin(_TaskDataMixin):
 
         Producer-agnostic: publishes the scene records once when no task has
         this run (``ensure_scene_records_published`` -- ``export_data_node``
-        normally has), folding the carrier into the export selection with the
+        normally has), stating the records in the file with the
         takes. Runs BEFORE ``set_bake_animation_range``, which widens whatever
         range it sets to cover the union these takes claim.
 
@@ -716,12 +619,11 @@ class _AnimationTasksMixin(_TaskDataMixin):
         self._stage_bake_range_restore()
         count = FbxUtils.apply_takes_from_node(resample=True)
         if count:
-            # The carrier ships WITH the clips, never instead of them: its
-            # record names each shot by take name, so it is folded in only
-            # once takes were realized, by a run that never named the data node
-            # task (one that turned it off leaves the node out of the finished
-            # file: ``ExportRun.plain``).
-            self._include_data_export_node()
+            # The data node ships WITH the clips, never instead of them: its
+            # record names each shot by take name, so a run that never named its
+            # task states it only once takes were realized (one that turned it off
+            # leaves the node out of the finished file: ``ExportRun.plain``).
+            self._data_node_ships = True
             # Take splits + bake-complex are sticky global FBX exporter state
             # that must live THROUGH the write, so the cleanup is staged
             # deferred (post-write) rather than revert-paired.  Idempotent
@@ -822,7 +724,7 @@ class _AnimationTasksMixin(_TaskDataMixin):
                         f"SmartBake restore failed for session '{session}' — "
                         "the bake override layer is deleted as a fallback, but "
                         "IK/visibility state may need a manual "
-                        f"SmartBake.restore('{session}')."
+                        f"SmartBake.restore('{session}'). {' '.join(restore.warnings)}"
                     )
             except Exception as e:  # noqa: BLE001 -- a restore never raises
                 self.logger.error(f"SmartBake restore failed: {e}")

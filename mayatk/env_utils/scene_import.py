@@ -5,7 +5,7 @@
 The neutral importer. Each format has ONE reader, which holds every correction of how
 Maya reads it (``FbxUtils.import_scene``, ``UsdUtils.import_scene``); :class:`SceneImport`
 picks the reader by the file's extension and adds what every import shares: the scene's
-clock, thinner baked keys, the records carriers settled, textures out of temp and
+clock, baked keys thinned when asked, the records carriers settled, textures out of temp and
 progress. It names no other application and reads no hand-off document. Another application's scene is the bridge's
 (``blender_bridge.BlenderSceneImport``), which stands on this for the files it does not
 convert. A glTF is converted (Maya ships no reader of it), so it is the bridge's too.
@@ -34,7 +34,7 @@ class SceneImport(ptk.LoggingMixin):
     FBX_IMPORT_OPTIONS: Dict[str, Any] = {"FBXImportMode": "add"}
 
     #: How imported, per-frame animation is thinned before it is a person's to edit.
-    REDUCE_KEYS_DEFAULT: str = ptk.ForeignSceneImport.REDUCE_KEYS_DEFAULT
+    REDUCE_KEYS_DEFAULT: Optional[str] = ptk.ForeignSceneImport.REDUCE_KEYS_DEFAULT
     #: The largest deviation an ``"extremes"`` key reduction may leave on a curve, by
     #: its type: in centimeters, radians and scale factor. Mirror of blendertk's one
     #: number (1e-4 m, radians, factor), in the units Maya's curves hold.
@@ -167,9 +167,14 @@ class SceneImport(ptk.LoggingMixin):
         """The time setup the file at *path* states (``EnvUtils.scene_settings``' keys),
         ``{}`` for one that states none. A USD stage's is the one reading every
         application shares (``ptk.UsdLayers.clock``, through the ``pxr`` bindings
-        mayaUsd ships); an FBX's has no reader here, so it keeps the importer's result."""
-        if os.path.splitext(str(path))[1].lower() in cls.USD_EXTENSIONS:
+        mayaUsd ships); a ``.ma``'s is read of the file with no Maya (``ptk.MaFile.clock``),
+        since Maya takes a clock only from a file it opens; an FBX's has no reader here,
+        so it keeps the importer's result."""
+        extension = os.path.splitext(str(path))[1].lower()
+        if extension in cls.USD_EXTENSIONS:
             return dict(ptk.UsdLayers.clock(path))
+        if extension == ".ma":
+            return dict(ptk.MaFile.clock(path))
         return {}
 
     def adopt_clock(self, path: str) -> Dict[str, Any]:

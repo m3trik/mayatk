@@ -49,6 +49,7 @@ import pythontk as ptk
 
 from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.core_utils.plugins._plugins import Plugins
+from mayatk.uv_utils._uv_read import _UvReadInternal
 
 # Solve tolerance in UV units, calibrated against the engine (measured over
 # cube/cylinder/sphere/torus/cone/pipe/prism/helix at padding 0-8): a shell the
@@ -128,7 +129,7 @@ class _UvPackInternal:
         """Just the current UV-set coordinates, ``(N, 2)`` float64.
 
         The snapshot path needs positions only; going through
-        :meth:`_uv_arrays` would also run its per-face triangulation loop —
+        :meth:`_uv_arrays` would also read every face's triangles —
         pure waste on a heavy mesh, and it runs once per mesh per pack.
         """
         us, vs = cls._fn_mesh(mesh).getUVs()
@@ -228,11 +229,9 @@ class _UvPackInternal:
         uv_ids (N,), world areas (M,) or None)``, where ``uv_ids`` maps each
         returned row back to the mesh's own UV index and, with *areas*, each
         triangle's world area is what the pack evens texel density by
-        (``ptk.UvPack.pack_islands(surface_areas=)``), walked over the same
-        fan. Triangles are fan-triangulated per polygon over
-        the assigned UV ids — exact for convex faces, and only
-        chart-connectivity/coverage input for the packer, so concave n-gons
-        cost at most slight pack looseness.
+        (``ptk.UvPack.pack_islands(surface_areas=)``). The triangles are those
+        Maya draws, so a concave face covers its own outline and no island
+        nested in its notch.
 
         *faces* restricts the triangles to those polygons. Rows are then
         compacted to just the UVs those triangles reference, so the engine's
@@ -241,47 +240,17 @@ class _UvPackInternal:
         """
         uvs = cls._uv_positions(mesh)
         fn = cls._fn_mesh(mesh)
-        counts, uv_ids = fn.getAssignedUVs()
-        # `starts` is what gives a scoped pack random access to a face's UV ids
-        # (``getAssignedUVs`` carries one count per polygon, 0 for an unmapped
-        # one, so the offsets stay aligned with face indices). Both are
-        # materialized as plain Python ints: the loop below touches every
-        # face-vertex, and indexing numpy arrays there boxes each element as an
-        # np.int64. Timing the LOOP alone over a 102k-face plane: 198ms with
-        # plain ints, 296ms indexing numpy arrays, 300ms for the sequential
-        # walk this replaced. (Whole-mesh `_uv_arrays` is ~283ms end to end;
-        # the rest is the two whole-mesh API reads and the compaction. A scope
-        # of 100 faces on that mesh still costs ~103ms, since UV positions and
-        # shell ids are whole-mesh reads either way — proportional-to-scope
-        # extraction would need a branch here and buys nothing next to the
-        # engine's own scale search.)
-        starts = [0, *np.cumsum(np.asarray(counts, dtype=np.int64)).tolist()]
-        uv_ids = list(uv_ids)
-        if areas:
-            # A mapped face maps every corner, in its vertices' order: one walk
-            # gives each triangle its UVs and its points.
-            vcounts, vids = fn.getVertices()
-            vstarts = [0, *np.cumsum(np.asarray(vcounts, dtype=np.int64)).tolist()]
-            vids = list(vids)
-
-        face_ids = (
-            range(len(counts)) if faces is None else cls._face_ids(faces, len(counts))
-        )
-        tris, corners = [], []
-        for face in face_ids:
-            ids = uv_ids[starts[face] : starts[face + 1]]
-            for k in range(1, len(ids) - 1):
-                tris.append((ids[0], ids[k], ids[k + 1]))
-            if areas and ids:
-                vs = vids[vstarts[face] : vstarts[face + 1]]
-                corners.extend((vs[0], vs[k], vs[k + 1]) for k in range(1, len(vs) - 1))
-        if not tris:
+        rows = _UvReadInternal.triangles(fn, fn.currentUVSetName())
+        kept = rows.mapped
+        if faces is not None:
+            kept &= np.isin(rows.faces, cls._face_ids(faces, fn.numPolygons))
+        tris = rows.uv_ids[kept]
+        if not len(tris):
             raise ValueError(
                 "no UV-mapped faces in the pack scope"
                 if faces is not None
                 else "no UV-mapped faces"
             )
-        tris = np.asarray(tris, dtype=np.int64)
 
         used = np.unique(tris.reshape(-1))
         # -1 for anything outside the scope: every triangle row is in `used` by
@@ -293,8 +262,7 @@ class _UvPackInternal:
         _, shell_ids = fn.getUvShellsIds()
         world = None
         if areas:
-            points = np.asarray(fn.getPoints(om.MSpace.kWorld), dtype=np.float64)[:, :3]
-            p = points[np.asarray(corners, dtype=np.int64)]
+            p = _UvReadInternal.points(fn)[rows.vertex_ids[kept]]
             world = np.linalg.norm(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1) / 2.0
         return (
             uvs[used],
@@ -537,11 +505,11 @@ class _UvPackInternal:
                 continue
             planned.append((mesh, solved, placed, tris, uv_ids))
         overlap = ptk.UvPack.island_overlaps(
-            [(placed - corner, tris) for _m, _s, placed, tris, _i in planned], map_size
+            [(placed, tris) for _m, _s, placed, tris, _i in planned]
         )
         if overlap:
             why = (
-                f"the pack put {overlap} texel(s) of islands on each other; "
+                f"the pack put {overlap} triangle(s) of islands on each other; "
                 "nothing written"
             )
             result.failed.extend((CoreUtils.short_name(m), why) for m, *_ in planned)
@@ -556,11 +524,8 @@ class _UvPackInternal:
     def _island_overlaps(
         cls,
         scope: Sequence[Tuple[str, Optional[Sequence[str]]]],
-        map_size: int = 1024,
-        corner: Tuple[float, float] = (0.0, 0.0),
-        extent: int = 1,
     ) -> int:
-        """Texels where two islands of *scope*'s current UVs meet, across every
+        """Triangles of *scope*'s current UVs that lie on another island's, across every
         mesh of it (``ptk.UvPack.island_overlaps``) -- what no pack may leave.
 
         Parameters:
@@ -569,10 +534,6 @@ class _UvPackInternal:
                 where the caller left it, and the scope may land on it). The
                 paths of one instanced shape are one layout, judged once
                 (their faces together).
-            map_size: The map's texels per side, the probe's within
-                ``ptk.UvPack.OVERLAP_PROBE``.
-            corner: The region's lower-left UV corner (a UDIM tile's).
-            extent: The region's tiles per side (a tile grid's larger side).
         """
         shapes: dict = {}  # shape -> (mesh, faces or None)
         for mesh, faces in scope:
@@ -588,8 +549,8 @@ class _UvPackInternal:
                 uvs, tris, _shells, _ids, _areas = cls._uv_arrays(mesh, faces)
             except (RuntimeError, ValueError):  # nothing mapped there
                 continue
-            meshes.append(((uvs - np.asarray(corner)) / float(extent), tris))
-        return ptk.UvPack.island_overlaps(meshes, map_size * extent)
+            meshes.append((uvs, tris))
+        return ptk.UvPack.island_overlaps(meshes)
 
     @classmethod
     def _restore(cls, mesh: str, original_uvs: Optional[np.ndarray]) -> Optional[str]:
@@ -936,7 +897,7 @@ class _U3dPackInternal:
         reaches that had UVs to snapshot: only those are judged.
         """
         guard = _UvPackInternal
-        u_tile, v_tile, tiles_u, tiles_v = region
+        _u, _v, tiles_u, tiles_v = region
         # What packed, as the meshes it reaches: a component-scoped pack is
         # judged on what it placed.
         packed = [
@@ -944,12 +905,10 @@ class _U3dPackInternal:
             for mesh, faces in guard._resolve_scope(result.succeeded or [])
             if mesh in original
         ]
-        overlap = guard._island_overlaps(
-            packed, map_size, corner=(u_tile, v_tile), extent=max(tiles_u, tiles_v)
-        )
+        overlap = guard._island_overlaps(packed)
         if not overlap:
             return
-        why = f"u3dLayout put {overlap} texel(s) of shells on each other"
+        why = f"u3dLayout put {overlap} triangle(s) of shells on each other"
         result.succeeded, result.targets = [], []  # every packed mesh is redone
         reasons = {mesh: why for mesh, _faces in packed}
         if (tiles_u, tiles_v) == (1, 1) and ptk.UvPack.available():

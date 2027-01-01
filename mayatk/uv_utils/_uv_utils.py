@@ -1,6 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
 import contextlib
+import itertools
 import uuid
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple, Union
 from dataclasses import dataclass, field
@@ -378,20 +379,13 @@ class UvUtils(ptk.HelpMixin):
     def get_uv_triangles(shape: str, uv_set: Optional[str] = None, faces=None):
         """``(N, 3, 2)`` array of *shape*'s UV-space triangles for *uv_set*.
 
-        The raw geometry of a UV layout -- every polygon fan-triangulated over
-        its ASSIGNED UVs -- so the result describes exactly the area the layout
-        occupies. Pair it with
+        The raw geometry of a UV layout, cut into the triangles Maya draws, so
+        the result describes exactly the area the layout occupies, a concave
+        face's included. Pair it with
         :meth:`pythontk.ImgUtils.rasterize_uv_triangles` to turn a layout into
         a per-texel coverage mask (which texels a bake actually owns), or use
-        it directly for UV area / overlap math.
-
-        Fan triangulation over the assigned UVs is deliberate.
-        ``MFnMesh.getTriangles`` triangulates concave faces properly but
-        indexes VERTICES, and a vertex carries one position for every UV shell
-        meeting at it -- so it cannot express a seam, and a lightmap layout is
-        nothing but seams. The cost is that a concave n-gon can contribute a
-        sliver outside its own outline; for a coverage consumer that is a
-        slightly generous mask, never a missing texel.
+        it directly for UV area math; whether a layout overlaps is
+        :meth:`get_uv_check`'s to say.
 
         Parameters:
             shape: Mesh shape, or a transform (its shape is resolved).
@@ -403,30 +397,16 @@ class UvUtils(ptk.HelpMixin):
             ``(N, 3, 2)`` float array of ``(u, v)`` corners; ``(0, 3, 2)`` when
             the set has no assigned UVs.
         """
-        import maya.api.OpenMaya as om
         import numpy as np
+        from mayatk.uv_utils._uv_read import _UvReadInternal as read
 
-        empty = np.zeros((0, 3, 2), dtype=float)
-        shape = NodeUtils.get_shape(shape) or shape
-        selection = om.MSelectionList()
-        selection.add(str(shape))
-        mesh = om.MFnMesh(selection.getDagPath(0))
-
+        mesh = read.mesh(NodeUtils.get_shape(shape) or shape)
         name = uv_set or mesh.currentUVSetName()
-        us, vs = mesh.getUVs(name)
-        counts, uv_ids = mesh.getAssignedUVs(name)
-        if not len(uv_ids):
-            return empty
-        offsets, of_face = UvUtils._fan_offsets(counts)
+        rows = read.triangles(mesh, name)
+        kept = rows.mapped
         if faces is not None:
-            offsets = offsets[np.isin(of_face, np.asarray(list(faces), dtype=np.int64))]
-        if not len(offsets):
-            return empty
-
-        uvs = np.stack(
-            [np.asarray(us, dtype=float), np.asarray(vs, dtype=float)], axis=1
-        )
-        return uvs[np.asarray(uv_ids, dtype=np.int64)[offsets]]
+            kept = kept & np.isin(rows.faces, np.asarray(list(faces), dtype=np.int64))
+        return read.uvs(mesh, name)[rows.uv_ids[kept]]
 
     #: A file node's placement, each attribute at the value that reads its map one to one.
     _PLAIN_PLACEMENT = {
@@ -535,8 +515,7 @@ class UvUtils(ptk.HelpMixin):
     def get_uv_world_triangles(shape: str, uv_set: Optional[str] = None):
         """*shape*'s UV-space triangles paired with the world-space corners they map.
 
-        The triangles of :meth:`get_uv_triangles` -- the same fan over the same
-        assigned UVs, in the same order -- each with its corners' world
+        The triangles of :meth:`get_uv_triangles`, in the same order, each with its corners' world
         positions: what relates a layout to the surface it covers.
         ``ptk.ImgUtils.uv_axis_scale`` reads from them how much surface each UV
         axis spans (a layout stretched to fill its square shows its stretch);
@@ -551,68 +530,74 @@ class UvUtils(ptk.HelpMixin):
             ``(uvs, points)``: ``(N, 3, 2)`` UV corners and ``(N, 3, 3)`` world
             corners, row for row; both empty when the set has no assigned UVs.
         """
-        import maya.api.OpenMaya as om
         import numpy as np
+        from mayatk.uv_utils._uv_read import _UvReadInternal as read
 
-        empty = (np.zeros((0, 3, 2), dtype=float), np.zeros((0, 3, 3), dtype=float))
-        node = str(shape)
-        if cmds.objectType(node, isAType="transform"):
-            shapes = cmds.listRelatives(
-                node, shapes=True, noIntermediate=True, fullPath=True, type="mesh"
-            )
-            if not shapes:
-                return empty
-            node = shapes[0]
-        selection = om.MSelectionList()
-        selection.add(node)
-        mesh = om.MFnMesh(selection.getDagPath(0))
-
+        mesh = read.mesh(shape)
+        if mesh is None:
+            return np.zeros((0, 3, 2), dtype=float), np.zeros((0, 3, 3), dtype=float)
         name = uv_set or mesh.currentUVSetName()
-        us, vs = mesh.getUVs(name)
-        counts, uv_ids = mesh.getAssignedUVs(name)
-        if not len(uv_ids):
-            return empty
-        offsets, faces = UvUtils._fan_offsets(counts)
-        if not len(offsets):
-            return empty
-        # The same corners in the per-face VERTEX list: it holds every face,
-        # where the assigned-uv list skips unmapped ones, so each triangle is
-        # moved from its face's start in one list to its start in the other.
-        vertex_counts, vertex_ids = mesh.getVertices()
-        counts = np.asarray(counts, dtype=np.int64)
-        vertex_counts = np.asarray(vertex_counts, dtype=np.int64)
-        shift = (np.cumsum(vertex_counts) - vertex_counts) - (
-            np.cumsum(counts) - counts
-        )
-        points = np.asarray(
-            [(p.x, p.y, p.z) for p in mesh.getPoints(om.MSpace.kWorld)], dtype=float
-        )
-        uvs = np.stack(
-            [np.asarray(us, dtype=float), np.asarray(vs, dtype=float)], axis=1
-        )
-        corners = np.asarray(vertex_ids, dtype=np.int64)[offsets + shift[faces, None]]
-        return uvs[np.asarray(uv_ids, dtype=np.int64)[offsets]], points[corners]
+        rows = read.triangles(mesh, name)
+        kept = rows.mapped
+        return read.uvs(mesh, name)[rows.uv_ids[kept]], read.points(mesh)[rows.vertex_ids[kept]]
 
     @staticmethod
-    def _fan_offsets(counts):
-        """Every polygon's fan as offsets into its per-face-vertex list.
+    def get_uv_check(objects, uv_set: Optional[str] = None) -> Optional["ptk.UvCheck"]:
+        """The UV layout of the meshes in *objects* (descendants included), read once where they
+        stand: to ask whether it is sound (``ptk.UvCheck.report``), or to hold it to later
+        (:meth:`compare_uvs`). Several are read as one layout, as they lie on one map. Changes
+        nothing, the current UV set included. Twin of blendertk's.
 
-        ``(offsets, faces)``: ``(T, 3)`` positions of each triangle's corners in
-        the flat list *counts* describes (one entry per polygon; 0 for an
-        unmapped one, which gets no triangles) and ``(T,)`` the polygon each
-        came from -- triangles in face order, each face's fan ``(0, k, k + 1)``.
+        Parameters:
+            objects: The meshes / groups. A transform is read with what it holds, each instance in it
+                a part of the layout; name its shape to read the one mesh alone.
+            uv_set: UV set name. Each mesh's current set when omitted.
+
+        Returns:
+            The ``ptk.UvCheck``, its faces numbered as the mesh's own, a later mesh's on from the one
+            before. A mesh with no such set has no UVs in it; ``None`` where none has it, so one such
+            object stops no batch.
+
+        Example:
+            report = UvUtils.get_uv_check("wall", "lightmap").report(ptk.UvLimits(outside=0, overlap=0))
+            cmds.select([f"wall.f[{face}]" for face in report.overlap.faces])
         """
-        import numpy as np
+        from mayatk.uv_utils._uv_read import _UvReadInternal as read
 
-        counts = np.asarray(counts, dtype=np.int64)
-        per_face = np.maximum(counts - 2, 0)
-        faces = np.repeat(np.arange(len(counts), dtype=np.int64), per_face)
-        k = (
-            np.arange(len(faces), dtype=np.int64)
-            - (np.cumsum(per_face) - per_face)[faces]
+        names, shapes = CoreUtils.as_strings(objects), []
+        nodes = cmds.ls(names, objectsOnly=True, long=True) if names else []
+        # The lookup takes a shape's name for all its instances; here it is the one mesh.
+        for is_mesh, run in itertools.groupby(nodes, lambda node: cmds.objectType(node, isAType="mesh")):
+            shapes += run if is_mesh else Components._drawn_shapes(list(run))
+        return read.check(dict.fromkeys(shapes), uv_set)
+
+    @staticmethod
+    def compare_uvs(
+        objects, original, uv_set: Optional[str] = None, tolerance: Optional[float] = None
+    ) -> "ptk.UvChange":
+        """Whether the meshes in *objects* still have the UVs of *original* (``ptk.UvCheck.compare``),
+        also where their faces were renumbered, cut, added to, joined or split among objects:
+        matched by number, else by where they stand in the world. Changes nothing. Twin of
+        blendertk's.
+
+        Parameters:
+            objects: The changed meshes / groups.
+            original: What they were made from: meshes / groups, or their :meth:`get_uv_check` taken
+                before.
+            uv_set: UV set name, of both. Each mesh's current set when omitted.
+            tolerance: The farthest a UV may move and still be the same;
+                ``ptk.UvCheck.TOLERANCE`` when ``None``.
+
+        Returns:
+            The ``ptk.UvChange``: ``ok``, ``issues``, and the faces that moved or lost their UVs,
+            numbered as :meth:`get_uv_check` numbers *objects*'.
+
+        Raises:
+            ValueError: Either has no such layout to read.
+        """
+        return ptk.UvCheck.between(
+            original, objects, lambda given: UvUtils.get_uv_check(given, uv_set), tolerance
         )
-        base = (np.cumsum(counts) - counts)[faces]
-        return np.stack([base, base + k + 1, base + k + 2], axis=1), faces
 
     @classmethod
     @CoreUtils.undoable
@@ -3348,7 +3333,7 @@ class UvUtils(ptk.HelpMixin):
         else:
             shape = NodeUtils.get_shape(target)
             if cmds.listConnections(f"{shape}.inMesh", source=True, destination=False):
-                cmds.delete(target, constructionHistory=True)
+                NodeUtils.delete_history(target)
                 shape = NodeUtils.get_shape(target)
         with (
             UndoRecorder.record() as recorder,
@@ -3490,7 +3475,10 @@ class UvUtils(ptk.HelpMixin):
             if deformed:
                 cls._bake_uvs_through_deformers(target_name, nodes)
             else:
-                cmds.delete(target_name, ch=True)  # Clean up history on target
+                # All of it, the transfer being a deformer to Maya. Of its shapes: by the transform, that of
+                # what is under it goes too.
+                own = cmds.listRelatives(target_name, shapes=True, noIntermediate=True, fullPath=True)
+                NodeUtils.delete_history(own, preserve_deformers=False)
             transferred.append((source_name, target_name, space))
 
         return transferred
@@ -4047,9 +4035,10 @@ class UvUtils(ptk.HelpMixin):
         Parameters:
             objects (str/obj/list): Meshes / transforms to process.
             uv_set (str): Lightmap set name. Default ``LIGHTMAP_UV_SET``.
-            map_size (int): Target lightmap resolution. The islands' gutter is
+            map_size (int): Target lightmap resolution: a layout that lies on itself
+                by more than one of its texels is replaced. The islands' gutter is
                 :meth:`calculate_uv_padding` normalized -- 1/256 of the layout at
-                any size (a texel at 256 px) -- so it does not change the result.
+                any size (a texel at 256 px).
             planes (int): ``polyAutoProjection`` planes (6 = axis-aligned box).
             force (bool): Regenerate even if a valid lightmap set is present.
             freeze_history (bool): If True, bake the projection and delete
@@ -4114,7 +4103,7 @@ class UvUtils(ptk.HelpMixin):
                 if (
                     existing_lm
                     and not force
-                    and UvDiagnostics.is_bakeable_lightmap(shape, existing_lm)
+                    and UvDiagnostics.is_bakeable_lightmap(shape, existing_lm, map_size)
                 ):
                     sets_now = cmds.polyUVSet(shape, query=True, allUVSets=True) or []
                     order = cls._lightmap_channel_order(sets_now, existing_lm)
@@ -4235,15 +4224,13 @@ class UvUtils(ptk.HelpMixin):
                 # an auto-projection can still overlap (a 9544-face production
                 # door kept 375 overlapping faces, 2026-10-08), and faces
                 # sharing texels mix each other's light. Named loudly, quiet or
-                # not -- it bakes, but its artist should know. Before the
-                # restore below: the check makes the set current.
-                bakeable = UvDiagnostics.is_bakeable_lightmap(shape, target)
-                if not bakeable:
+                # not -- it bakes, but its artist should know.
+                faults = UvDiagnostics._lightmap_faults(shape, target, map_size)
+                if faults:
                     cmds.warning(
-                        f"[lightmap-uv] {shape}: the generated lightmap UVs still "
-                        "overlap or leave the 0-1 square; faces sharing texels mix "
-                        "each other's light. Unwrap it by hand (or with "
-                        "UvUtils.auto_unwrap) for a clean bake."
+                        f"[lightmap-uv] {shape}: the generated lightmap UVs do not "
+                        f"bake cleanly. {' '.join(faults)} Unwrap it by hand (or "
+                        "with UvUtils.auto_unwrap)."
                     )
 
                 # Restore the previously-current set (default to the texture
@@ -4257,7 +4244,7 @@ class UvUtils(ptk.HelpMixin):
                     "uv_set": target,
                     "created": True,
                     "reused": False,
-                    "bakeable": bakeable,
+                    "bakeable": not faults,
                 }
                 if not quiet:
                     import maya.api.OpenMaya as om

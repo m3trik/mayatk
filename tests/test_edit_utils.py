@@ -13,10 +13,20 @@ Tests for EditUtils class functionality including:
 - Curve creation
 """
 
+import itertools
+import math
+import os
 import unittest
-import mayatk as mtk
-from mayatk.edit_utils._edit_utils import EditUtils
+from unittest import mock
 
+import numpy as np
+import mayatk as mtk
+import pythontk as ptk
+from mayatk.core_utils.diagnostics.mesh_diag import MeshDiagnostics
+from mayatk.edit_utils._edit_utils import EditUtils
+from mayatk.edit_utils.duplicate_linear import DuplicateLinear
+
+from mayatk.testing.trial import Trial
 from base_test import MayaTkTestCase
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
@@ -303,6 +313,69 @@ class TestEditUtils(MayaTkTestCase):
             self.assertEqual(len(mirrored), 1)
         self.assertTrue(cmds.objExists(self.cube))
 
+    @staticmethod
+    def _ball_of_its_own_normals(**place):
+        """A ball whose locked normals are not those of its faces, placed (``cmds.xform`` flags)."""
+        ball = cmds.polySphere(subdivisionsX=12, subdivisionsY=8, constructionHistory=False)[0]
+        mesh = mtk.CoreUtils.get_mfn_mesh(ball)
+        counts, vertices = mesh.getVertices()
+        faces = [face for face, count in enumerate(counts) for _ in range(count)]
+        flat = [om.MVector(point.x, point.y, 3 * point.z).normal() for point in map(mesh.getPoint, vertices)]
+        mesh.setFaceVertexNormals(om.MVectorArray(flat), faces, vertices, om.MSpace.kObject)
+        cmds.xform(ball, **place)
+        return ball
+
+    def test_a_mirror_carries_the_normals_a_mesh_was_given(self):
+        """The mirrored half shows the mirror image of them, and the source its own, wherever it stands."""
+        away = {"translation": (4, 0, 0), "rotation": (17, 11, 40)}
+        across = {"axis": "x", "pivot": "world"}
+        for mode in EditUtils.MIRROR_MERGE_MODES:
+            with self.subTest(mergeMode=mode):
+                ball = self._ball_of_its_own_normals(**away)
+                image = EditUtils.mirror_instance(cmds.duplicate(ball)[0], **across)[0]
+                both = [image] if mode == -1 else [image, cmds.duplicate(ball)[0]]
+                made = EditUtils.mirror(ball, mergeMode=mode, **across)
+                made = made[0] if mode == -1 else made
+                self.assertEqual(mtk.Components.compare_surface(made, both).issues, [])
+
+        turned = {"translation": (1, 2, 3), "rotation": (17, 11, 40), "scale": (2, 1, 1.5)}
+        for axis in ("x", "-x"):
+            with self.subTest(cut=axis):
+                cut = {"axis": axis, "axis_frame": "object", "delete": True}
+                whole, half = (self._ball_of_its_own_normals(**turned) for _ in range(2))
+                EditUtils.cut_along_axis(half, **cut)
+                image = EditUtils.mirror_instance(half, axis="x", pivot=turned["translation"], axis_frame="object")[0]
+                EditUtils.cut_along_axis(whole, mirror=True, **cut)
+                self.assertEqual(mtk.Components.compare_surface(whole, [half, image]).issues, [])
+
+    def test_a_merged_mirror_keeps_the_pivot_its_keys_turn_about(self):
+        """The merged result was centered, so an object that turns by keys turned about another point.
+        Fixed: 2026-12-24
+        """
+        for channel, played in (("rotateY", True), ("translateX", False)):
+            box = cmds.polyCube()[0]
+            cmds.xform(box, pivots=(2, 0, 0))
+            for time, value in ((1, 0), (10, 40)):
+                cmds.setKeyframe(box, attribute=channel, time=time, value=value)
+            EditUtils.mirror(box, axis="x", pivot="world", mergeMode=0)
+            with self.subTest(channel):
+                self.assertEqual(cmds.xform(box, q=True, objectSpace=True, rotatePivot=True)[0] == 2, played)
+
+    def test_separate_leaves_a_part_that_a_constraint_shares_with_keys(self):
+        """The constraint plays through a blend with the keys, so it was not seen, and the part jumped.
+        Fixed: 2026-12-24
+        """
+        box = cmds.polyCube()[0]
+        cmds.parent(cmds.polyCube()[0], box)
+        cmds.xform(box, pivots=(2, 1, 0))
+        cmds.setKeyframe(box, attribute="translate", time=1)
+        cmds.pointConstraint(cmds.spaceLocator(position=(0, 0, 0))[0], box, maintainOffset=True)
+        cmds.currentTime(2)
+        was = cmds.xform(f"{box}.vtx[0]", q=True, worldSpace=True, translation=True)
+        kept = EditUtils.separate_objects([box])[0]
+        now = cmds.xform(f"{kept}.vtx[0]", q=True, worldSpace=True, translation=True)
+        self.assertLess(max(abs(a - b) for a, b in zip(was, now)), 1e-5)
+
     def test_mirror_separate_mode(self):
         """Test mirror with custom separate mode (mergeMode=-1).
 
@@ -446,6 +519,12 @@ class TestEditUtils(MayaTkTestCase):
             om.MMatrix(cmds.xform(inst, q=True, m=True, ws=True)).det4x4(), 0
         )
 
+    def test_mirror_instance_is_redone_beneath_a_turned_parent(self):
+        """Maya redoes ``xform -worldSpace -matrix`` as if nothing stood above
+        the node. Fixed: 2026-12-24"""
+        (cube,) = self.beneath_a_turned_parent(self.cube)
+        self.assertRedone(lambda: EditUtils.mirror_instance(cube, axis="x", pivot="world"))
+
     def test_mirror_instance_invalid_axis_raises(self):
         """A bad axis fails loudly rather than silently mirroring across X."""
         with self.assertRaises(ValueError):
@@ -519,20 +598,19 @@ class TestEditUtils(MayaTkTestCase):
         new_rp = cmds.xform(new_half, q=True, ws=True, rp=True)
         self.assertAlmostEqual(new_rp[0], -10.0, places=2)  # on its own center, not +10
 
-    def test_mirror_separate_center_pivot_off_is_legacy(self):
-        """center_pivot=False reproduces the old 'nowhere useful' pivot — the mirrored
-        half's pivot lands over on the other object (x=10) instead of on its own
-        geometry (x=-10)."""
-        cube = cmds.polyCube(name="sep_piv_off", w=10, h=10, d=10)[0]
-        cmds.move(10, 0, 0, cube)
-        EditUtils.mirror(
-            cube, axis="x", pivot="world", mergeMode=-1, center_pivot=False
-        )
-        halves = self._mesh_halves("sep_piv_off")
-        self.assertEqual(len(halves), 2)
-        new_half = halves[0]  # still the -X geometry (identified by bbox, not pivot)
-        new_rp = cmds.xform(new_half, q=True, ws=True, rp=True)
-        self.assertAlmostEqual(new_rp[0], 10.0, places=2)  # floats over the +X original
+    def test_mirror_separate_mirrors_the_pivot_unless_centered(self):
+        """A separate half's pivot is the image of its source's (x=8 gives x=-8): it used to be
+        centered, which moved a hinge to the middle of its door. ``center_pivot=True`` still does."""
+        for center, want in ((None, -8.0), (False, -8.0), (True, -10.0)):
+            with self.subTest(center_pivot=center):
+                cmds.file(new=True, force=True)
+                cube = cmds.polyCube(name="piv", w=10, h=10, d=10)[0]
+                cmds.move(10, 0, 0, cube)
+                cmds.xform(cube, ws=True, piv=(8, 0, 0))
+                new, _ = EditUtils.mirror(
+                    cube, axis="x", pivot="world", mergeMode=-1, center_pivot=center
+                )
+                self.assertAlmostEqual(cmds.xform(new, q=True, ws=True, rp=True)[0], want, places=4)
 
     def test_mirror_symmetrize_centers_pivot(self):
         """The Mirror panel's Bounding Box (center) pivot routes through
@@ -1178,6 +1256,56 @@ class TestEditUtils(MayaTkTestCase):
         nm_verts = EditUtils.find_non_manifold_vertex(self.cube)
         self.assertEqual(len(nm_verts), 0)
 
+    def _two_cubes_on_one_corner(self):
+        """A mesh of two cubes that share one vertex, and that vertex."""
+        first, second = (cmds.polyCube(ch=False)[0] for _ in range(2))
+        cmds.move(1, 1, 1, second)
+        mesh = cmds.polyUnite(first, second, ch=False, name="on_one_corner")[0]
+        cmds.polyMergeVertex(mesh, distance=0.001, ch=False)
+        corner = [
+            v
+            for v in cmds.ls(f"{mesh}.vtx[*]", flatten=True)
+            if np.allclose(cmds.pointPosition(v, world=True), 0.5)
+        ]
+        self.assertEqual((cmds.polyEvaluate(mesh, vertex=True), len(corner)), (15, 1))
+        return mesh, corner[0]
+
+    def test_a_non_manifold_vertex_is_found(self):
+        mesh, corner = self._two_cubes_on_one_corner()
+        found = EditUtils.find_non_manifold_vertex(mesh)
+        self.assertEqual([v.rsplit(".", 1)[-1] for v in found], [corner.rsplit(".", 1)[-1]])
+        self.assertEqual(cmds.ls(selection=True, flatten=True), [corner])
+
+    def test_a_non_manifold_vertex_is_split_one_for_each_cube(self):
+        mesh, corner = self._two_cubes_on_one_corner()
+        self.assertEqual(cmds.polyEvaluate(mesh, shell=True), 1)
+        EditUtils.split_non_manifold_vertex(corner)
+        self.assertEqual(cmds.polyEvaluate(mesh, shell=True), 2)
+        self.assertEqual(cmds.polyEvaluate(mesh, vertex=True), 16)
+        self.assertEqual(EditUtils.find_non_manifold_vertex(mesh), set())
+
+    def test_a_non_manifold_op_that_fails_leaves_no_undo_chunk_open(self):
+        """A chunk left open takes every later edit into it: one undo, and all of them go."""
+        mesh, corner = self._two_cubes_on_one_corner()
+        cmds.undoInfo(state=True, infinity=True)
+        for op, given in (
+            (EditUtils.find_non_manifold_vertex, mesh),
+            (EditUtils.split_non_manifold_vertex, corner),
+        ):
+            with self.subTest(op=op.__name__):
+                with mock.patch.object(
+                    cmds, "polyListComponentConversion", side_effect=RuntimeError("no")
+                ):
+                    with self.assertRaises(RuntimeError):
+                        op(given)
+                first = cmds.createNode("transform", name="made_first")
+                second = cmds.createNode("transform", name="made_second")
+                cmds.undoInfo(closeChunk=True)  # what ends a chunk left open, sooner or later
+                cmds.undo()
+                self.assertFalse(cmds.objExists(second))
+                self.assertTrue(cmds.objExists(first), "one undo took both edits")
+                cmds.delete(first)
+
     # -------------------------------------------------------------------------
     # Selection Utilities
     # -------------------------------------------------------------------------
@@ -1405,6 +1533,362 @@ class TestEditUtils(MayaTkTestCase):
         EditUtils.decimate([sphere], target=25.0)
         self.assertAlmostEqual(self._triangles(sphere), before * 0.25, delta=before * 0.03)
 
+    def test_decimate_held_to_a_deviation_leaves_no_triangle_without_width(self):
+        """The reducer leaves them on flat, gridded walls (three vertices on one line)."""
+        box = cmds.polyCube(sx=12, sy=12, sz=12, width=3, height=1, depth=2, ch=False)[0]
+        check = mtk.Components.get_shape_check(box)
+        EditUtils.decimate([box], target=50.0, deviation=2, preserve_quads=False)
+        report = mtk.Components.compare_shape(box, check)
+        self.assertEqual((report.collapsed, report.lost, report.opened), ([], [], []))
+
+    def _sheet(self, name="sheet"):
+        """A wavy sheet: its "ramp" (RGB) is red by its x, its "zone" (RGBA) two
+        colors that meet at z 0, its "bare" (alpha) set on one side of x 0 alone."""
+        sheet = cmds.polyPlane(name=name, width=10, height=10, sx=40, sy=40, ch=False)[0]
+        mesh = mtk.CoreUtils.get_mfn_mesh(sheet)
+        points = [om.MPoint(p.x, 0.4 * math.sin(p.x * 1.3) * math.cos(p.z), p.z) for p in mesh.getPoints()]
+        mesh.setPoints(points)
+        _counts, corners = mesh.getVertices()
+        middles = [[sum(points[v][axis] for v in corners[i:i + 4]) for axis in range(3)] for i in range(0, len(corners), 4)]
+        for held, kind, shade in (
+            ("ramp", om.MFnMesh.kRGB, lambda point, _middle: (point.x / 10 + 0.5, 0, 0)),
+            ("zone", om.MFnMesh.kRGBA, lambda _point, middle: (1, 0, 0, 0.25) if middle[2] > 0 else (0, 0, 1, 0.75)),
+            ("bare", om.MFnMesh.kAlpha, lambda _point, middle: (0, 0, 0, 0.5) if middle[0] > 0 else None),
+        ):
+            mesh.createColorSet(held, False, rep=kind)
+            shades = [shade(points[v], middles[i // 4]) for i, v in enumerate(corners)]
+            known = sorted(set(filter(None, shades)))
+            mesh.setColors(om.MColorArray(known), held, kind)
+            mesh.assignColors([known.index(each) if each else -1 for each in shades], held)
+        return sheet
+
+    def _colors_off(self, sheet):
+        """How far the colors of a reduced :meth:`_sheet` are off, by set: its ramp from
+        the place of each corner, the others by the side its face is most on."""
+        mesh, off = mtk.CoreUtils.get_mfn_mesh(sheet), {}
+        none = om.MColor((-9.0,) * 4)
+        points, (counts, corners) = mesh.getPoints(), mesh.getVertices()
+        shades = {name: mesh.getFaceVertexColors(name, none) for name in mesh.getColorSetNames()}
+        off["ramp"] = max(abs(shade.r - points[v].x / 10 - 0.5) for shade, v in zip(shades["ramp"], corners))
+        off["zone"] = off["bare"] = at = 0
+        for count in counts:
+            around = [points[v] for v in corners[at:at + count]]
+            if min(p.z for p in around) >= -1e-4 or max(p.z for p in around) <= 1e-4:  # on one side of it
+                red, alpha = (1, 0.25) if max(p.z for p in around) > 1e-4 else (0, 0.75)
+                for shade in shades["zone"][at:at + count]:
+                    off["zone"] = max(off["zone"], abs(shade.r - red), abs(shade.b - 1 + red), abs(shade.a - alpha))
+            if min(p.x for p in around) >= -1e-4 or max(p.x for p in around) <= 1e-4:
+                alpha = 0.5 if max(p.x for p in around) > 1e-4 else none.a
+                off["bare"] = max(off["bare"], *(abs(shade.a - alpha) for shade in shades["bare"][at:at + count]))
+            at += count
+        return off
+
+    def test_decimate_keeps_the_vertex_colors_of_each_place(self):
+        """Bug: the reducer leaves a corner the color of a vertex it took away, up to
+        the next one over off on a ramp, and the wrong side of a border.
+        Fixed: 2026-12-23
+        """
+        for quads in (True, False):
+            for skinned in (False, True):
+                with self.subTest(quads=quads, skinned=skinned):
+                    sheet = self._sheet()
+                    kinds = {name: mtk.CoreUtils.get_mfn_mesh(sheet).getColorRepresentation(name) for name in ("ramp", "zone", "bare")}
+                    if skinned:
+                        cmds.select(clear=True)
+                        joints = [cmds.joint(position=(x, 0, 0)) for x in (-5, 0, 5)]
+                        cmds.skinCluster(joints, sheet)
+                    before = self._triangles(sheet)
+                    EditUtils.decimate([sheet], target=25.0, preserve_quads=quads)
+                    self.assertLess(self._triangles(sheet), before * 0.3)
+                    cmds.dgdirty(allPlugs=True)
+                    for name, off in self._colors_off(sheet).items():
+                        self.assertLess(off, 5e-3, name)  # a vertex kept may stand a little off the sheet
+                    mesh = mtk.CoreUtils.get_mfn_mesh(sheet)
+                    self.assertEqual({name: mesh.getColorRepresentation(name) for name in kinds}, kinds)
+                    if skinned:
+                        self.assertSkinIntact(sheet)
+                    cmds.undo()
+                    self.assertEqual(self._triangles(sheet), before)
+                    self.assertLess(self._colors_off(sheet)["ramp"], 5e-3)
+                    cmds.redo()
+                    self.assertLess(self._colors_off(sheet)["ramp"], 5e-3)
+
+    def _ball_off(self, ball):
+        """How far, in degrees, a corner's normal of a ball about the origin is off at worst."""
+        mesh, worst = mtk.CoreUtils.get_mfn_mesh(ball), 0.0
+        points, normals = mesh.getPoints(), mesh.getNormals()
+        for vertex, normal in zip(mesh.getVertices()[1], mesh.getNormalIds()[1]):
+            worst = max(worst, om.MVector(points[vertex]).angle(om.MVector(normals[normal])))
+        return math.degrees(worst)
+
+    def test_decimate_keeps_the_locked_normals_of_each_place(self):
+        """Bug: the reducer leaves a corner the locked normal of a vertex it took away,
+        up to 76 degrees off on a ball.
+        Fixed: 2026-12-23
+        """
+        for quads in (True, False):
+            for skinned in (False, True):
+                with self.subTest(quads=quads, skinned=skinned):
+                    ball = cmds.polySphere(radius=5, subdivisionsX=40, subdivisionsY=30, ch=False)[0]
+                    mtk.Components.toggle_normal_lock([ball])
+                    if skinned:
+                        cmds.select(clear=True)
+                        cmds.skinCluster([cmds.joint(position=(x, 0, 0)) for x in (-5, 0, 5)], ball)
+                    before = self._ball_off(ball)
+                    EditUtils.decimate([ball], target=10.0, preserve_quads=quads)
+                    cmds.dgdirty(allPlugs=True)
+                    self.assertLess(self._ball_off(ball), 3.0)
+                    self.assertTrue(mtk.Components._normals_locked(ball))
+                    if skinned:
+                        self.assertSkinIntact(ball)
+                    cmds.undo()
+                    self.assertEqual(self._triangles(ball), 2320)
+                    self.assertAlmostEqual(self._ball_off(ball), before, places=3)
+                    cmds.redo()
+                    self.assertLess(self._ball_off(ball), 3.0)
+
+    def _part(self, kind="box"):
+        """A part in a fine grid, hard at its corners alone: a box, or a drum."""
+        if kind == "box":
+            part = cmds.polyCube(w=2, h=2, d=2, sx=16, sy=16, sz=16, ch=False)[0]
+        else:
+            part = cmds.polyCylinder(r=1, h=2, sx=64, sy=14, sz=6, ch=False)[0]
+        cmds.polySoftEdge(part, angle=40, constructionHistory=False)
+        return part
+
+    def _off(self, part, check):
+        """How much of *part* is off what it was (*check*, its ``ptk.SurfaceCheck``), in percent: its hard
+        edges lost, its soft ones made hard, and its surface shaded otherwise."""
+        report = mtk.Components.compare_surface([part], check, ptk.SurfaceLimits(remade_lines=0.0, new=None))
+        (hard,) = report.lines
+        return hard.lost_share, hard.new_share, sum(s.share for s in report.strays if s.kind == "normals")
+
+    def test_decimate_in_triangles_keeps_hard_edges_hard(self):
+        """Bug: the triangle reducer leaves most hard edges soft, and some soft ones hard: a gridded
+        box at a fifth of its triangles was shaded otherwise on 45% of its surface.
+        Fixed: 2026-12-24
+        """
+        for kind, skinned, keep in itertools.product(("box", "drum"), (False, True), (50.0, 20.0)):
+            with self.subTest(kind=kind, skinned=skinned, keep=keep):
+                part = self._part(kind)
+                if skinned:
+                    cmds.select(clear=True)
+                    cmds.skinCluster([cmds.joint(position=(0, y, 0)) for y in (-1, 0, 1)], part)
+                check, before = mtk.Components.get_surface_check([part]), self._triangles(part)
+                EditUtils.decimate([part], target=keep, preserve_quads=False)
+                self.assertAlmostEqual(self._triangles(part), before * keep / 100, delta=before * 0.01)
+                cmds.dgdirty(allPlugs=True)
+                lost, new, shaded = after = self._off(part, check)
+                self.assertLess(lost, 0.5)  # a corner the reducer cut off is off
+                self.assertLess(new, 6.0)
+                self.assertLess(shaded, 4.0)
+                if skinned:
+                    self.assertSkinIntact(part)
+                cmds.undo()
+                self.assertEqual(self._triangles(part), before)
+                self.assertEqual(self._off(part, check), (0, 0, 0))
+                cmds.redo()
+                self.assertEqual(self._off(part, check), after)
+
+    def test_decimate_leaves_soft_what_was_soft(self):
+        """No edge of a smooth ball is hard after, nor any far from a line that was."""
+        ball = cmds.polySphere(sx=48, sy=32, ch=False)[0]
+        cmds.polySoftEdge(ball, angle=180, constructionHistory=False)
+        for line in (False, True):
+            for keep in (50.0, 10.0, 4.0):
+                with self.subTest(line=line, keep=keep):
+                    part = cmds.duplicate(ball)[0]
+                    if line:
+                        around = mtk.CoreUtils.get_mfn_mesh(part)
+                        equator = [
+                            edge
+                            for edge in range(around.numEdges)
+                            if all(abs(around.getPoint(v).y) < 1e-4 for v in around.getEdgeVertices(edge))
+                        ]
+                        self.assertEqual(len(equator), 48)
+                        around.setEdgeSmoothings(equator, [False] * 48)
+                    EditUtils.decimate([part], target=keep, preserve_quads=False)
+                    mesh = mtk.CoreUtils.get_mfn_mesh(part)
+                    hard = [e for e in range(mesh.numEdges) if not mesh.isEdgeSmooth(e)]
+                    for one, two in (map(mesh.getPoint, mesh.getEdgeVertices(e)) for e in hard):
+                        self.assertTrue(line, "no edge of it was hard")
+                        self.assertLess(max(abs(one.y), abs(two.y)), 0.06 * one.distanceTo(two))
+
+    def test_decimate_leaves_hard_edges_to_the_reducer_where_not_asked(self):
+        """With the option off a part has the marks its reducer leaves."""
+        box = self._part()
+        check = mtk.Components.get_surface_check([box])
+        EditUtils.decimate([box], target=20.0, preserve_quads=False, preserve_hard_edges=False)
+        self.assertGreater(self._off(box, check)[0], 30.0)
+
+    def test_decimate_keeps_the_hard_edges_of_locked_normals(self):
+        """Its marks and its normals are put back both: an edge that was hard is, and one where the
+        normals part, and they are as they were on each side of it."""
+        for kind in ("box", "drum"):
+            with self.subTest(kind=kind):
+                part = self._part(kind)
+                mtk.Components.toggle_normal_lock([part])
+                check = mtk.Components.get_surface_check([part])
+                EditUtils.decimate([part], target=50.0, preserve_quads=False)
+                self.assertTrue(mtk.Components._normals_locked(part))
+                after = self._off(part, check)
+                self.assertLess(max(after), 0.1, after)
+                cmds.undo()
+                self.assertEqual(self._off(part, check), (0, 0, 0))
+                cmds.redo()
+                self.assertEqual(self._off(part, check), after)
+
+    def test_decimate_goes_on_where_an_edge_cannot_be_flipped(self):
+        """Bug: Maya refuses to flip a few edges between two triangles, and the whole reduction raised
+        "Maya command error": here on a thin disk cut far down.
+        Fixed: 2026-12-24
+        """
+        for rings, thick in ((8, 0.03), (6, 0.04)):
+            with self.subTest(rings=rings, thick=thick):
+                disk = cmds.polyCylinder(r=1, h=thick, sx=96, sy=1, sz=rings, ch=False)[0]
+                EditUtils.decimate([disk], target=2.5, preserve_quads=False)
+                self.assertLess(self._triangles(disk), 80)
+
+    def test_decimate_where_history_stays_is_undone_and_opens_again(self):
+        """Bug: on a referenced mesh, whose history cannot be deleted, the colors and locked normals were
+        written over the live reduction: one undo left it no face, and the scene did not open without errors.
+        Kept by choice, as the panel's Reduce does, nothing said that some of them were off.
+        Fixed: 2026-12-24
+        """
+
+        def locked_ball():
+            ball = cmds.polySphere(name="ball", radius=5, subdivisionsX=40, subdivisionsY=30, ch=False)[0]
+            mtk.Components.toggle_normal_lock([ball])
+            return ball
+
+        def look(mesh):
+            read = mtk.CoreUtils.get_mfn_mesh(mesh)
+            sets = {name: [tuple(c) for c in read.getFaceVertexColors(name)] for name in read.getColorSetNames()}
+            hard = [edge for edge in range(read.numEdges) if not read.isEdgeSmooth(edge)]
+            return [list(ids) for ids in read.getVertices()], sets, mtk.Components._normals_locked(mesh), hard
+
+        folder = ptk.TempArtifacts.scoped("mtk_look").dir_path()
+        kinds = (("vertex colors", self._sheet), ("locked normals", locked_ball), ("hard edges", self._part))
+        for referenced, quads, (kind, make) in itertools.product((False, True), (True, False), kinds):
+            if quads and kind == "hard edges":
+                continue  # the reducer that keeps quads leaves none off
+            with self.subTest(referenced=referenced, quads=quads, kind=kind):
+                cmds.file(new=True, force=True)
+                mesh, said = make(), []
+                if referenced:
+                    cmds.file(rename=os.path.join(folder, "source.ma"))
+                    source = cmds.file(save=True, type="mayaAscii", force=True)
+                    cmds.file(new=True, force=True)
+                    cmds.file(source, reference=True, namespace="R")
+                    mesh = f"R:{mesh}"
+                before = look(mesh)
+                EditUtils.decimate(
+                    [mesh], target=25.0, preserve_quads=quads, delete_history=referenced, note=said.append
+                )
+                after = look(mesh)
+                self.assertLess(len(after[0][0]), len(before[0][0]) * 0.6)
+                why = "it is referenced" if referenced else "its history was kept"
+                self.assertEqual(len(said), 1, said)
+                self.assertRegex(said[0], f"^{mesh}: its {kind} are as Maya's reducer left them.*{why}")
+                # Nothing that names what the reduction made by number: it can be changed.
+                last = cmds.connectionInfo(f"{cmds.listRelatives(mesh, shapes=True)[0]}.inMesh", sourceFromDestination=True)
+                self.assertIn(cmds.nodeType(last), ("polyReduce", "polyTriangulate"))
+                cmds.undo()
+                self.assertEqual(look(mesh), before)
+                self.assertFalse(cmds.ls(type="polyReduce"))
+                cmds.redo()
+                self.assertEqual(look(mesh), after)
+                cmds.file(rename=os.path.join(folder, "reduced.ma"))
+                cmds.file(save=True, type="mayaAscii", force=True)
+                cmds.file(cmds.file(query=True, sceneName=True), open=True, force=True)  # raises on a line it cannot read
+                self.assertGreater(self._triangles(mesh), 0)
+                self.assertEqual(look(mesh)[1].keys(), after[1].keys())
+
+    def test_decimate_says_nothing_of_a_look_that_is_not_off(self):
+        """One color all over, unlocked normals, hard edges it holds or was not asked for, or a mesh as light as
+        asked: the reducer leaves nothing off."""
+        said, ball = [], cmds.polySphere(ch=False)[0]
+        cmds.polyColorPerVertex(ball, rgb=(1, 0, 0), alpha=1)
+        EditUtils.decimate([ball], target=50.0, delete_history=False, note=said.append)
+        sheet = self._sheet()
+        EditUtils.decimate([sheet], target=100000, unit="triangles", delete_history=False, note=said.append)
+        for options in ({}, {"preserve_quads": False, "preserve_hard_edges": False}):
+            EditUtils.decimate([self._part()], target=50.0, delete_history=False, note=said.append, **options)
+        EditUtils.decimate([ball], target=50.0, preserve_quads=False, delete_history=False, note=said.append)
+        self.assertFalse([line for line in said if "reducer left" in line], said)
+
+    def test_decimate_leaves_no_sliver_on_edge(self):
+        """Bug: along a border it holds, the triangle reducer joins three vertices in
+        a row: a sliver that stands on edge, its normals up to 80 degrees off.
+        Fixed: 2026-12-23
+        """
+        for keep in (50.0, 25.0):
+            with self.subTest(keep=keep):
+                sheet = self._sheet()
+                check = mtk.Components.get_shape_check(sheet)
+                EditUtils.decimate([sheet], target=keep, preserve_quads=False)
+                points, triangles, _faces = mtk.Components.get_world_triangles(sheet)
+                self.assertEqual(check.leaning(points, triangles), [])
+                self.assertAlmostEqual(len(triangles), 3200 * keep / 100, delta=8)
+
+    def test_decimate_a_faceted_mesh_in_triangles(self):
+        """Bug: where every edge is hard, two mends side by side raised a TypeError: the
+        second asked whether an edge is hard that the first had yet to make.
+        Fixed: 2026-12-24
+        """
+        ball = cmds.polySphere(radius=5, subdivisionsX=60, subdivisionsY=60, ch=False)[0]
+        cmds.polySoftEdge(ball, angle=0, constructionHistory=False)
+        for keep in (3540, 1770):
+            EditUtils.decimate([ball], target=keep, unit="triangles", preserve_hard_edges=True, preserve_quads=False)
+            self.assertAlmostEqual(self._triangles(ball), keep, delta=8)
+
+    def test_decimate_folds_nothing_over_on_a_thin_plate(self):
+        """Bug: a triangle turned over on one side of a plate faces as its other side does, close
+        behind it, and was taken for a part of that.
+        Fixed: 2026-12-24
+        """
+        plate = cmds.polyCube(w=4, h=0.05, d=4, sx=20, sy=2, sz=20, ch=False)[0]
+        check = mtk.Components.get_shape_check(plate)
+        EditUtils.decimate([plate], target=60.0, preserve_quads=False)
+        points, triangles, _faces = mtk.Components.get_world_triangles(plate)
+        self.assertEqual(check.leaning(points, triangles, 90.0, play=0.0), [])
+
+    def test_decimate_folds_nothing_over_at_the_pole_of_a_ball(self):
+        """Bug: the triangle reducer moves a ball's pole over the triangles about it and leaves
+        a flap there; the mender held every edge of a pole for a UV seam.
+        Fixed: 2026-12-23
+        """
+        for radius, around, up, keep in ((5, 40, 30, 50.0), (5, 40, 30, 10.0), (1, 60, 40, 60.0), (1, 60, 40, 50.0)):
+            with self.subTest(around=around, up=up, keep=keep):
+                ball = cmds.polySphere(radius=radius, subdivisionsX=around, subdivisionsY=up, ch=False)[0]
+                check = mtk.Components.get_shape_check(ball)
+                EditUtils.decimate([ball], target=keep, preserve_quads=False)
+                points, triangles, _faces = mtk.Components.get_world_triangles(ball)
+                self.assertEqual(check.leaning(points, triangles, 90.0, play=0.0), [])
+                self.assertFalse(cmds.polyInfo(ball, nonManifoldEdges=True))
+                vertices, edges, faces = (cmds.polyEvaluate(ball, **{kind: True}) for kind in ("vertex", "edge", "face"))
+                self.assertEqual(vertices - edges + faces, 2, "it is closed, and no vertex is left over")
+                self.assertLess(self._ball_off(ball), 30.0)
+                mesh = mtk.CoreUtils.get_mfn_mesh(ball)
+                for face in range(mesh.numPolygons):
+                    (au, av), (bu, bv), (cu, cv) = (mesh.getPolygonUV(face, k) for k in range(3))
+                    self.assertGreater((bu - au) * (cv - av) - (cu - au) * (bv - av), 0, f"face {face}'s map is turned")
+
+    def test_decimate_measures_an_instance_where_it_was_named(self):
+        """Bug: an instanced mesh was held to every place it stands at, and raised.
+        Fixed: 2026-12-23
+        """
+        for options in ({"target": 50.0}, {"target": 50.0, "deviation": 5.0}):
+            for quads in (True, False):
+                with self.subTest(quads=quads, **options):
+                    ball = cmds.polySphere(subdivisionsX=40, subdivisionsY=40, ch=False)[0]
+                    twin = cmds.instance(ball)[0]
+                    cmds.move(9, 0, 0, twin)
+                    said = []
+                    EditUtils.decimate([twin], preserve_quads=quads, note=said.append, **options)
+                    self.assertEqual(said, [])
+                    self.assertAlmostEqual(self._triangles(ball), 1520, delta=60)
+
     def test_decimate_target_as_a_triangle_count(self):
         sphere = cmds.polySphere(subdivisionsX=40, subdivisionsY=40, ch=False)[0]
         EditUtils.decimate([sphere], target=400, unit="triangles")
@@ -1467,6 +1951,28 @@ class TestEditUtils(MayaTkTestCase):
         tight = cmds.duplicate(pristine)[0]
         EditUtils.decimate([tight], target=None, deviation=0.1, preserve_quads=False, note=said.append)
         self.assertGreater(self._triangles(tight), after)
+
+    def test_decimate_held_passes_over_a_mesh_with_no_surface(self):
+        """One collapsed to a point has no shape to hold: it is said, and the rest are reduced."""
+        balls = [cmds.polySphere(subdivisionsX=24, subdivisionsY=24, ch=False)[0] for _ in range(3)]
+        cmds.xform(f"{balls[1]}.vtx[*]", worldSpace=True, translation=(0, 0, 0))
+        before, said = [self._triangles(ball) for ball in balls], []
+        EditUtils.decimate(balls, target=None, deviation=2.0, preserve_quads=False, note=said.append)
+        after = [self._triangles(ball) for ball in balls]
+        self.assertLess(after[0], before[0])
+        self.assertEqual(after[1], before[1])
+        self.assertEqual(after[2], after[0])
+        self.assertEqual(len(said), 1, said)
+
+    def test_decimate_held_reads_a_small_mesh_far_from_the_origin(self):
+        """A kilometer out, a centimeter's detail is still in the mesh's own numbers."""
+        counts = []
+        for away in (0, 100000):
+            ball = cmds.polySphere(radius=0.5, subdivisionsX=40, subdivisionsY=40, ch=False)[0]
+            cmds.move(away, 0, 0, ball)
+            EditUtils.decimate([ball], target=None, deviation=1.0, preserve_quads=False, note=lambda sentence: None)
+            counts.append(self._triangles(ball))
+        self.assertAlmostEqual(counts[1], counts[0], delta=counts[0] * 0.1)
 
     def test_decimate_held_leaves_the_scene_as_it_found_it(self):
         """Its trials are gone, the selection stands, and one undo puts the
@@ -1908,6 +2414,538 @@ class TestOriginalAxisFrame(MayaTkTestCase):
         )
 
 
+class TestAxisToolsInAnyUnit(MayaTkTestCase):
+    """What the axis tools make does not depend on the scene's working unit.
+
+    A pivot is read in the working unit, a matrix and a mesh's points in
+    centimeters: mixed, in a scene that works in meters a mirror landed
+    elsewhere and a delete took nothing or everything, silently.
+    """
+
+    PIVOTS = ("object", "original", "baked", "center", "xmin", "world", (3.2, 1.0, 2.1))
+
+    def _points_after(self, unit, tool):
+        """Each mesh's points and, last, its pivot, in centimeters, once *tool*
+        ran on a turned box of one real size in a scene that works in *unit*."""
+        cmds.file(new=True, force=True)
+        cmds.currentUnit(linear=unit)
+        per = 1.0 / mtk.Units.convert(1.0, "working", "cm")
+        box = cmds.polyCube(
+            w=2 * per, h=per, d=3 * per, sx=4, sy=2, sz=3, ch=False
+        )[0]
+        cmds.xform(box, ws=True, t=[v * per for v in (3, 1, 2)], ro=(0, 20, 10))
+        cmds.xform(box, ws=True, rp=[v * per for v in (3.4, 1.1, 2.3)])
+        tool(box, per)
+        self.assertEqual(cmds.currentUnit(query=True, linear=True), unit)
+        found = []
+        # Every path: an instanced mesh is listed once without it.
+        for path in cmds.ls(type="mesh", allPaths=True, noIntermediate=True, long=True):
+            dag = om.MSelectionList().add(path).getDagPath(0)
+            points = np.array(om.MFnMesh(dag).getPoints(om.MSpace.kWorld))
+            dag.pop()
+            pivot = np.array(om.MFnTransform(dag).rotatePivot(om.MSpace.kWorld))
+            found.append(np.vstack([points[np.lexsort(points.round(2).T)], pivot]))
+        return sorted(found, key=lambda p: (len(p), *p.mean(axis=0).round(2)))
+
+    def _assert_same(self, tool):
+        cm, m = self._points_after("cm", tool), self._points_after("m", tool)
+        self.assertEqual([len(p) for p in cm], [len(p) for p in m])
+        for a, b in zip(cm, m):
+            np.testing.assert_allclose(a, b, atol=0.01)
+
+    def _assert_alike(self, call):
+        for pivot in self.PIVOTS:
+            for axis in ("x", "-z"):
+                with self.subTest(pivot=pivot, axis=axis):
+
+                    def tool(box, per):
+                        at = pivot if isinstance(pivot, str) else tuple(v * per for v in pivot)
+                        call([box], axis, at, per)
+
+                    self._assert_same(tool)
+
+    def test_mirror(self):
+        self._assert_alike(lambda o, axis, at, per: mtk.mirror(o, axis=axis, pivot=at))
+        self._assert_alike(
+            lambda o, axis, at, per: mtk.mirror(o, axis=axis, pivot=at, mergeMode=1)
+        )
+
+    def test_mirror_through_mayas_own_node(self):
+        self._assert_alike(
+            lambda o, axis, at, per: mtk.mirror(
+                o, axis=axis, pivot=at, mergeMode=1, mergeThreshold=0.001 * per
+            )
+        )
+
+    def test_mirror_instance(self):
+        self._assert_alike(
+            lambda o, axis, at, per: mtk.mirror_instance(o, axis=axis, pivot=at)
+        )
+
+    def test_delete_along_axis(self):
+        self._assert_alike(
+            lambda o, axis, at, per: mtk.delete_along_axis(o, axis=axis, pivot=at)
+        )
+
+    def test_cut_along_axis(self):
+        self._assert_alike(
+            lambda o, axis, at, per: mtk.cut_along_axis(
+                o, axis=axis, pivot=at, amount=2, offset=0.2 * per, spacing=0.5 * per
+            )
+        )
+        self._assert_alike(
+            lambda o, axis, at, per: mtk.cut_along_axis(
+                o, axis=axis, pivot=at, delete=True, mirror=True
+            )
+        )
+
+    def test_get_all_faces_on_axis(self):
+        self._assert_alike(
+            lambda o, axis, at, per: cmds.delete(
+                mtk.get_all_faces_on_axis(o[0], axis, at) or []
+            )
+        )
+
+    def test_duplicate_linear(self):
+        for pivot in ("object", "center"):
+            self._assert_same(
+                lambda box, per: DuplicateLinear.duplicate_linear(
+                    [box], 3, translate=(4 * per, 0, per), rotate=(0, 30, 0), pivot=pivot
+                )
+            )
+
+    def test_bake_pivot(self):
+        self._assert_same(lambda box, per: mtk.bake_pivot([box], position=True))
+
+    def test_align_using_three_points(self):
+        def tool(box, per):
+            other = cmds.polyCube(w=per, h=4 * per, d=per, ch=False)[0]
+            cmds.xform(other, ws=True, t=(9 * per, 4 * per, -3 * per), ro=(10, 0, 40))
+            mtk.align_using_three_points(
+                [f"{o}.vtx[{i}]" for o in (box, other) for i in (0, 2, 5)]
+            )
+
+        self._assert_same(tool)
+
+    def test_restore_transforms(self):
+        """The points landed 3 cm off in a scene in meters.
+        Fixed: 2026-12-23
+        """
+
+        def tool(box, per):
+            mtk.freeze_transforms([box])
+            mtk.restore_transforms([box])
+
+        self._assert_same(tool)
+
+    def test_restore_transforms_of_a_group_frozen_twice(self):
+        def tool(box, per):
+            group = cmds.group(box)
+            cmds.xform(group, t=(per, 2 * per, 0), ro=(0, 30, 0))
+            mtk.freeze_transforms([group], freeze_children=True)
+            cmds.xform(group, t=(0, 0, 4 * per))
+            mtk.freeze_transforms([group], freeze_children=True)
+            mtk.restore_transforms([group], traverse=True)
+            np.testing.assert_allclose(
+                cmds.getAttr(f"{group}.translate")[0],
+                (per, 2 * per, 4 * per),
+                atol=1e-6 * per,
+            )
+
+        self._assert_same(tool)
+
+    def test_a_stamp_holds_when_the_scene_changes_its_unit(self):
+        def tool(box, per):
+            mtk.freeze_transforms([box])
+            unit = cmds.currentUnit(query=True, linear=True)
+            cmds.currentUnit(linear="in")
+            mtk.restore_transforms([box])
+            cmds.currentUnit(linear=unit)
+            np.testing.assert_allclose(
+                cmds.getAttr(f"{box}.translate")[0], (3 * per, per, 2 * per), rtol=1e-6
+            )
+
+        self._assert_same(tool)
+
+    @staticmethod
+    def _stamp_as_before(box):
+        """Freeze *box* as a scene saved before 2026-12-23 holds it: its
+        translation as plain numbers in the scene's unit, with no word of it."""
+        numbers = cmds.getAttr(f"{box}.translate")[0]
+        mtk.freeze_transforms([box])
+        if cmds.objExists(f"{box}.original_T_cm"):
+            cmds.deleteAttr(f"{box}.original_T_cm")
+        cmds.setAttr(f"{box}.original_T_bake", *numbers, type="double3")
+
+    def test_a_stamp_saved_with_no_unit_is_read_in_the_scenes(self):
+        def tool(box, per):
+            self._stamp_as_before(box)
+            mtk.restore_transforms([box])
+
+        self._assert_same(tool)
+
+        def in_a_tool_that_works_in_centimeters(box, per):
+            self._stamp_as_before(box)
+            mtk.cut_along_axis([box], axis="x", pivot="original", amount=1)
+
+        self._assert_same(in_a_tool_that_works_in_centimeters)
+
+    def test_a_stamps_unit_goes_with_it(self):
+        for take_off in (mtk.restore_transforms, mtk.clear_stored_transforms):
+            box = cmds.polyCube(ch=False)[0]
+            cmds.move(3, 1, 2, box)
+            mtk.freeze_transforms([box])
+            self.assertTrue(cmds.objExists(f"{box}.original_T_cm"))
+            take_off([box])
+            self.assertFalse(cmds.listAttr(box, userDefined=True))
+
+    def test_a_scene_conversion_carries_a_stamps_unit_with_it(self):
+        """A trip to Blender and back kept the stamp and dropped what says it is
+        in centimeters, so in a scene in meters the restore landed 100 times too
+        far; and it dropped the rotation, a matrix. Fixed: 2026-12-23"""
+        cmds.currentUnit(linear="m")
+        box = cmds.polyCube(ch=False)[0]
+        cmds.move(3, 1, 2, box)
+        cmds.rotate(10, 100, -200, box)
+        mtk.freeze_transforms([box])
+        path = os.path.join(ptk.TempArtifacts.scoped("mtk_stamp").dir_path(), "stamp.ma")
+        cmds.file(rename=path)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        text = ptk.MaText.load(path)
+        nodes = ptk.MaNodes(ptk.MaEval(text), text.find(box))
+        carried = nodes.notes(next(iter(nodes.nodes)))
+        self.assertEqual(carried["original_T_bake"], [300.0, 100.0, 200.0])
+        self.assertIn("original_T_cm", carried)
+        self.assertEqual(len(carried["original_R_bake"]), 3)
+
+    def test_a_rotation_stored_as_a_matrix_is_still_read_and_added_to(self):
+        """What a scene saved before 2026-12-23 holds."""
+        box = cmds.polyCube(ch=False)[0]
+        first, second = (10, 100, -200), (30, -20, 45)
+        turned = {}
+        for old in (False, True):
+            cmds.xform(box, ro=first)
+            mtk.freeze_transforms([box])
+            if old:
+                turn = om.MEulerRotation([math.radians(v) for v in first]).asMatrix()
+                cmds.deleteAttr(f"{box}.original_R_bake")
+                cmds.addAttr(box, ln="original_R_bake", at="matrix")
+                cmds.setAttr(f"{box}.original_R_bake", *turn, type="matrix")
+            cmds.xform(box, ro=second)
+            mtk.freeze_transforms([box])
+            self.assertEqual(cmds.getAttr(f"{box}.original_R_bake", type=True), "double3")
+            mtk.restore_transforms([box])
+            turned[old] = cmds.xform(box, q=True, ws=True, matrix=True)
+            cmds.xform(box, ro=(0, 0, 0))
+        np.testing.assert_allclose(turned[True], turned[False], atol=1e-9)
+
+    def test_a_locked_stamp_keeps_its_unit_and_goes_when_taken(self):
+        """A stamp saved with no unit, and locked, was marked as centimeters by a
+        freeze that could not write it. Fixed: 2026-12-23"""
+        cmds.currentUnit(linear="m")
+        box = cmds.polyCube(ch=False)[0]
+        cmds.move(3, 1, 2, box)
+        self._stamp_as_before(box)
+        cmds.setAttr(f"{box}.original_T_bake", lock=True)
+        cmds.move(1, 0, 0, box)
+        with self.assertRaises(RuntimeError):
+            mtk.store_transforms([box])
+        self.assertFalse(cmds.objExists(f"{box}.original_T_cm"))
+
+        cmds.setAttr(f"{box}.original_T_bake", lock=False)
+        mtk.store_transforms([box])
+        for attr in ("original_T_bake", "original_T_cm"):
+            cmds.setAttr(f"{box}.{attr}", lock=True)
+        mtk.clear_stored_transforms([box])
+        self.assertFalse(cmds.listAttr(box, userDefined=True))
+
+    def test_a_cached_manipulator_pivot_is_the_same_point_in_any_unit(self):
+        box = cmds.polyCube(ch=False)[0]
+        cmds.select(box)
+        self.addCleanup(mtk.XformUtils.clear_manip_cache)
+        cmds.currentUnit(linear="m")
+        with mock.patch.object(cmds, "manipPivot", return_value=[(0.03, 0.01, 0.02)]):
+            mtk.XformUtils.snapshot_manip_pivot(box)
+        with mock.patch.object(cmds, "manipPivot", return_value=[(0.0, 0.0, 0.0)]):
+            read = mtk.XformUtils.get_operation_axis_pos
+            np.testing.assert_allclose(read(box, "manip"), (0.03, 0.01, 0.02))
+            with mtk.Units.working_as("cm"):
+                np.testing.assert_allclose(read(box, "manip"), (3.0, 1.0, 2.0))
+
+    def test_one_undo_takes_a_mirror_back_and_leaves_the_unit(self):
+        cmds.currentUnit(linear="m")
+        box = cmds.polyCube(w=0.02, h=0.01, d=0.03)[0]
+        before = cmds.ls(dag=True, long=True)
+        cmds.undoInfo(state=True, infinity=True)
+        mtk.mirror([box], axis="x", pivot="xmin")
+        self.assertNotEqual(cmds.ls(dag=True, long=True), before)
+        cmds.undo()
+        self.assertEqual(cmds.ls(dag=True, long=True), before)
+        self.assertEqual(cmds.currentUnit(query=True, linear=True), "m")
+
+
+class TestAwkwardObjects(MayaTkTestCase):
+    """What a tool is given is not always one plain mesh, and what shares with it is not its own."""
+
+    def _points(self, node):
+        return cmds.xform(f"{node}.vtx[*]", q=True, ws=True, t=True)
+
+    def test_a_twin_survives_what_comes_apart_or_together(self):
+        """Maya's polySeparate and polyUnite take every instance of a mesh with it."""
+        for tool, conditions in (
+            (lambda o: EditUtils.separate_objects(o, by_material=True), {"shading": "per face"}),
+            (EditUtils.combine_objects, {"count": "two"}),
+        ):
+            given = Trial.scene(data="instance", **conditions)
+            before = self._points("twin")
+            tool(given)
+            self.assertTrue(cmds.objExists("twin"), conditions)
+            self.assertEqual(self._points("twin"), before)
+
+    def test_a_twin_keeps_both_halves_when_the_object_is_made_symmetric(self):
+        for tool in (
+            lambda o: EditUtils.delete_along_axis(o, axis="x", mirror=True),
+            lambda o: EditUtils.cut_along_axis(o, axis="x", delete=True, mirror=True),
+        ):
+            given = Trial.scene(data="instance")
+            before = self._points("twin")
+            tool(given)
+            self.assertEqual(self._points("twin"), before)
+
+    def test_every_mesh_of_a_hidden_object_is_cut(self):
+        for shown in ("yes", "hidden"):
+            box = Trial.scene(data="two shapes", shown=shown)[0]
+            shapes = cmds.listRelatives(box, shapes=True, fullPath=True)
+            before = [cmds.polyEvaluate(s, face=True) for s in shapes]
+            EditUtils.cut_along_axis(box, axis="x")
+            after = [cmds.polyEvaluate(s, face=True) for s in shapes]
+            self.assertTrue(all(a > b for a, b in zip(after, before)), (shown, before, after))
+
+    def test_a_twin_survives_what_is_given_as_a_group(self):
+        """Fixed: 2026-12-23"""
+        for tool, conditions in (
+            (lambda o: EditUtils.separate_objects(o, by_material=True), {"shading": "per face"}),
+            (lambda o: EditUtils.combine_objects([*o, "bystander"]), {}),
+        ):
+            given = Trial.scene(given="a group", data="instance", **conditions)
+            before = self._points("twin")
+            tool(given)
+            self.assertTrue(cmds.objExists("twin"), conditions)
+            self.assertEqual(self._points("twin"), before)
+
+    def test_what_does_not_come_apart_keeps_its_instance(self):
+        """Fixed: 2026-12-23"""
+        given = Trial.scene(data="instance")
+        EditUtils.separate_objects(given)
+        shape = cmds.listRelatives(given[0], shapes=True, fullPath=True)[0]
+        self.assertEqual(len(cmds.ls(shape, allPaths=True)), 2)
+
+    def test_a_shape_wholly_on_the_deleted_side_goes_whole(self):
+        """One of its faces stayed: Maya empties no mesh by its faces.
+        Fixed: 2026-12-23
+        """
+        for tool in (
+            lambda o: EditUtils.delete_along_axis(o, axis="x", pivot="world"),
+            lambda o: EditUtils.cut_along_axis(o, axis="x", pivot="world", delete=True),
+        ):
+            box, other = (cmds.polyCube(name=n, ch=False)[0] for n in ("box", "other"))
+            cmds.move(5, 0, 0, f"{other}.vtx[*]", relative=True)
+            cmds.parent(cmds.listRelatives(other, shapes=True)[0], box, shape=True, relative=True)
+            tool([box])
+            self.assertLess(mtk.XformUtils.get_bounding_box(box, "xmax"), 0.51)
+            cmds.file(new=True, force=True)
+
+    def test_what_is_parented_to_a_deleted_mesh_stays(self):
+        """Fixed: 2026-12-23"""
+        box, kid = (cmds.polyCube(name=n, ch=False)[0] for n in ("box", "kid"))
+        cmds.move(5, 0, 0, box)
+        cmds.parent(kid, box)
+        EditUtils.delete_along_axis([box], axis="x", pivot="world")
+        self.assertTrue(cmds.objExists("kid"))
+        self.assertFalse(cmds.listRelatives("box", shapes=True))
+
+    def test_a_deleted_mesh_stays_on_the_instances_not_given(self):
+        """One with something parented to it lost its shape, and with it every instance.
+        Fixed: 2026-12-24
+        """
+        for has_kid, delete in itertools.product(
+            (False, True),
+            (
+                lambda box: EditUtils.delete_along_axis([box], axis="x", pivot="world"),
+                lambda box: EditUtils.cut_along_axis([box], axis="x", pivot="world", delete=True),
+            ),
+        ):
+            cmds.file(new=True, force=True)
+            box = cmds.polyCube(name="box", ch=False)[0]
+            cmds.move(5, 0, 0, box)
+            twin = cmds.instance(box, name="twin")[0]
+            if has_kid:
+                cmds.parent(cmds.spaceLocator(name="kid")[0], box)
+            delete(box)
+            with self.subTest(has_kid=has_kid):
+                self.assertEqual(cmds.objExists("kid"), has_kid)
+                self.assertFalse(cmds.objExists("box") and cmds.listRelatives("box", shapes=True))
+                self.assertEqual(cmds.polyEvaluate(twin, face=True), 6)
+
+    def test_what_has_no_faces_is_left_as_it_was_and_said(self):
+        """Fixed: 2026-12-23"""
+        ball = cmds.sphere(name="ball")[0]
+        group = cmds.group(empty=True, name="grp")
+        history = cmds.listHistory(ball)
+        with mock.patch.object(cmds, "warning") as said:
+            EditUtils.delete_along_axis([ball, group], axis="x")
+        self.assertEqual(cmds.listHistory(ball), history)
+        self.assertEqual(len(said.call_args_list), 2)
+
+    def test_the_pivot_of_a_hidden_object_is_centered_on_what_it_is_now(self):
+        """Maya reads the bounds a hidden mesh was last drawn with.
+        Fixed: 2026-12-23
+        """
+        tools = {
+            "mirror": lambda o: EditUtils.mirror(o, axis="x", pivot="world", mergeMode=0),
+            "mirror apart": lambda o: EditUtils.mirror(o, axis="x", pivot="world"),
+            "delete": lambda o: EditUtils.cut_along_axis(o, axis="x", delete=True, mirror=True),
+            "group": EditUtils.group_objects,
+        }
+        for name, tool in tools.items():
+            pivots = []
+            for shown in ("yes", "hidden"):
+                given = Trial.scene(shown=shown, own="uneven", count="two")
+                known = set(cmds.ls(transforms=True, long=True)) - set(given)
+                tool(given)
+                made = sorted(set(cmds.ls(transforms=True, long=True)) - known)
+                pivots.append([cmds.xform(n, q=True, ws=True, rp=True) for n in made])
+            np.testing.assert_allclose(*pivots, atol=1e-4, err_msg=name)
+
+    def test_every_mesh_of_an_object_is_reduced(self):
+        for shown in ("yes", "hidden"):
+            for options in ({}, {"preserve_quads": False}, {"preserve_quads": False, "deviation": 40}):
+                with self.subTest(shown=shown, **options):
+                    box = Trial.scene(data="two shapes", shown=shown)[0]
+                    shapes = cmds.listRelatives(box, shapes=True, fullPath=True)
+                    before = [cmds.polyEvaluate(s, triangle=True) for s in shapes]
+                    nodes = set(cmds.ls(type="transform"))
+                    self.assertEqual(EditUtils.decimate([box], target=60.0, **options), ["box"])
+                    after = [cmds.polyEvaluate(s, triangle=True) for s in shapes]
+                    self.assertTrue(all(a < b for a, b in zip(after, before)), (before, after))
+                    self.assertEqual(set(cmds.ls(type="transform")), nodes)
+
+    def test_every_mesh_of_an_object_is_mirrored(self):
+        for shown in ("yes", "hidden"):
+            for mode in (0, 1, 2):
+                box = Trial.scene(data="two shapes", mesh="ngon and hole", shown=shown)[0]
+                shapes = cmds.listRelatives(box, shapes=True, fullPath=True)
+                before = [cmds.polyEvaluate(s, face=True) for s in shapes]
+                EditUtils.mirror(box, axis="x", pivot="world", mergeMode=mode)
+                after = [cmds.polyEvaluate(s, face=True) for s in shapes]
+                self.assertTrue(
+                    all(a >= 2 * b for a, b in zip(after, before)), (shown, mode, before, after)
+                )
+
+    def test_mirror_leaves_out_what_holds_no_mesh(self):
+        """As cut_along_axis does: one camera in the selection stops nothing."""
+        box, camera = Trial.scene(given="a camera too")
+        made = EditUtils.mirror([box, camera], axis="x")
+        self.assertEqual(len(made), 2)
+
+
+class TestRedoOfDeletedFaces(MayaTkTestCase):
+    """Maya ends a redo where a tool ran ``cmds.delete`` on faces of a mesh with no history:
+    what that undo step did after it was not done again."""
+
+    @staticmethod
+    def _scene():
+        meshes = cmds.ls(type="mesh", noIntermediate=True, long=True)
+        points = {m: np.round(cmds.xform(f"{m}.vtx[*]", q=True, ws=True, t=True), 4).tolist() for m in meshes}
+        return points, [cmds.polyEvaluate(m, face=True) for m in meshes], cmds.getAttr("persp.translateX")
+
+    @staticmethod
+    def _plane(name, x=0.0):
+        plane = cmds.polyPlane(name=name, sx=4, sy=4, ch=False)[0]
+        cmds.move(x, 0, 0, plane)
+        return plane
+
+    @staticmethod
+    def _truck(part, name):
+        """A body twenty units across, *part* on it."""
+        return cmds.polyUnite(cmds.polyCube(w=20, h=20, d=20)[0], part, name=name, ch=False)[0]
+
+    def _half_deleted(self):
+        plane = self._plane("half")
+        return lambda: EditUtils.delete_along_axis(plane, axis="x", mirror=True)
+
+    def _selected(self):
+        """Faces of two meshes, a UV (Maya deletes none) and a whole object."""
+        a, b, whole = self._plane("a"), self._plane("b", 3), self._plane("whole", 6)
+        cmds.select([f"{a}.f[2:5]", f"{b}.f[1]", f"{b}.f[7]", f"{a}.map[0]", whole])
+        return EditUtils.delete_selected
+
+    def _overlapping(self):
+        plane = cmds.polyUnite(self._plane("one"), self._plane("two"), name="double", ch=False)[0]
+        cmds.select(plane)
+        return lambda: MeshDiagnostics.cleanup_meshes(
+            scope="selected", repair=True, checks=(), overlapping_faces=True, merge_vertices=True
+        )
+
+    def _broken_part(self):
+        knob = cmds.polyCube(w=1.6, h=1.6, d=1.6)[0]
+        cmds.move(0, 10.8, 0, knob)
+        sliver = cmds.polyCreateFacet(point=[(-0.8, 10, 0), (0.8, 10, 0), (0, 11.6, 0.05)], ch=False)[0]
+        lod0, level = self._truck(knob, "truck"), self._truck(sliver, "truck_low")
+        return lambda: self.assertEqual(mtk.LodUtils.drop_broken_parts(level, lod0), (1, 1))
+
+    def _strayed_part(self):
+        rails = [cmds.polyCube(w=10)[0] for _ in range(2)]
+        for rail in rails:
+            cmds.move(0, 10.5, 0, rail)
+        cmds.move(0, 1, 0, [f"{rails[1]}.vtx[{i}]" for i in (1, 3, 5, 7)], relative=True)
+        lod0, level = self._truck(rails[0], "truck"), self._truck(rails[1], "truck_low")
+        keep = {"borders": True, "hard_edges": False, "uv_borders": False}
+        return lambda: self.assertEqual(mtk.LodUtils._mend_parts(level, lod0, 2.0, keep), (1, 0))
+
+    def test_each_tool_that_deletes_faces_redoes_whole(self):
+        for scene in (
+            self._half_deleted, self._selected, self._overlapping, self._broken_part, self._strayed_part,
+        ):
+            with self.subTest(scene.__name__):
+                cmds.file(new=True, force=True)
+                cmds.undoInfo(state=True, infinity=True)
+                run = scene()
+                was = self._scene()
+                cmds.undoInfo(openChunk=True)
+                run()
+                cmds.setAttr("persp.translateX", 3)
+                cmds.undoInfo(closeChunk=True)
+                made = self._scene()
+                self.assertNotEqual(made[:2], was[:2])
+                cmds.undo()
+                self.assertEqual(self._scene(), was)
+                cmds.redo()
+                self.assertEqual(self._scene(), made)
+
+    def test_the_same_faces_go_as_by_mayas_own_delete(self):
+        """Of several meshes, by an instance's two paths, of a hidden one, and all but one of all."""
+
+        def scene():
+            cmds.file(new=True, force=True)
+            a, b, bare = self._plane("a"), self._plane("b", 3), self._plane("bare", 6)
+            twin = cmds.instance(a, name="twin")[0]
+            cmds.hide(b)
+            return [f"{a}.f[2:5]", f"{twin}.f[9]", f"{a}.f[4]", f"{b}.f[1]", f"{b}.f[7]", f"{bare}.f[*]"]
+
+        cmds.delete(scene())
+        expected = self._scene()
+        self.assertEqual(expected[1], [11, 14, 1])
+        mtk.Components._delete_faces(scene())
+        self.assertEqual(self._scene(), expected)
+
+    def test_no_face_deletes_nothing(self):
+        plane = self._plane("a")
+        cmds.select(f"{plane}.f[0:3]")
+        mtk.Components._delete_faces([])
+        self.assertEqual(cmds.polyEvaluate(plane, face=True), 16)
+
+
 class TestSymmetry(MayaTkTestCase):
     """get_symmetry / set_symmetry: Maya's modeling symmetry as tentacle's
     composed symmetry panel reads and sets it (blendertk's twins: mesh flags)."""
@@ -2047,6 +3085,18 @@ class TestPolygonsPanelOperations(MayaTkTestCase):
     def test_wedge_with_nothing_selected_is_an_empty_list(self):
         cmds.select(clear=True)
         self.assertEqual(EditUtils.wedge(None), [])
+
+    def test_separate_leaves_a_constrained_one_in_place(self):
+        """Bug: a constraint places the pivot, so one centered on what is under it took the mesh along.
+        Fixed: 2026-12-23"""
+        cube, kid = cmds.polyCube()[0], cmds.polyCube()[0]
+        cmds.move(5, 0, 0, kid)
+        cmds.parent(kid, cube)
+        cmds.pointConstraint(cmds.spaceLocator()[0], cube)
+        whole = mtk.Components.get_shape_check(cube)
+        mtk.EditUtils.separate_objects([cube])
+        report = mtk.Components.compare_shape(cube, whole)
+        self.assertTrue(report.ok, str(report))
 
     def test_separate_selects_its_results(self):
         both = self._touching_cubes()

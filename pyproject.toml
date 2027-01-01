@@ -25,11 +25,11 @@ dependencies = [
     # 0.9.25 floor: task_manager.py reads MapOptimizer.SIZE_CLAMP_TEMPLATE in a
     # CLASS BODY, so an older pythontk is an AttributeError at import, not at
     # first use. Also AppSpec.path/.available and the HandoffBridge scratch trio.
-    "pythontk>=0.32.0",
+    "pythontk>=0.33.0",
     # 1.5.3 floor: every panel's Reset attaches ResetGesture(button) with no
     # state= (older uitk requires it); the Marmoset panel's require_output_dir(mode)
     # has needed >=1.3.85 since before.
-    "uitk>=1.15.0",
+    "uitk>=1.16.0",
     # The shader and attribute templates are YAML, and Maya ships no reader.
     "PyYAML>=6.0",
 ]
@@ -49,6 +49,10 @@ mayatk = "mayatk.operations"
 
 [project.entry-points."pythontk.operation_hosts"]
 maya = "mayatk:MayaSceneFiles.operation_host"
+
+# What this toolkit adds to a file converter: .blend to .ma.
+[project.entry-points."pythontk.file_conversions"]
+mayatk = "mayatk:BlenderSceneImport.file_conversions"
 
 [tool.setuptools.dynamic]
 version = {attr = "mayatk.__version__"}
@@ -96,15 +100,30 @@ ignore = ["E402"]  # house pattern: try-guarded DCC imports precede the other im
 # part or any part below it; "a | b" makes peers of one rank. Checked by
 # m3trik/scripts/check_layers.py against a frozen baseline of today's exceptions.
 order = [
-    # Texture Combine composes TextureTransfer, the lightmap re-pack and the
-    # UV diagnostics: a tool above every domain it reads, imported by none.
+    # By role, top first (CODE_STANDARD section 0: a folder is a domain, a rank
+    # a role). What tries the tools out is imported by none of them.
+    "testing",
+    # The composition root wires every part into the UI: above all.
+    "ui_utils/maya_marking_menu_host",
+    "ui_utils/maya_ui_handler",
+    # Tools: each composes the domains it reads, imported by none.
     "uv_utils/texture_combine",
     "core_utils/diagnostics",
     "core_utils/auto_instancer",
-    # The Scene Exporter composes the animation bake, the edit checks and
-    # the LOD tools: above every domain it reads (blendertk ranks its
-    # env_utils above edit_utils for the same reason).
     "env_utils/scene_exporter",
+    # Reference: what opens, syncs and sandboxes scenes, over the bridges.
+    "env_utils/hierarchy_sync | env_utils/reference_manager",
+    "env_utils/namespace_sandbox",
+    "env_utils/_reference_file",
+    "env_utils/_scene_text",
+    # Bridges: each hands a scene to another app, composing what it sends
+    # (the animation bake, the shots, the materials) from the libraries below.
+    "env_utils/blender_bridge | env_utils/unity_bridge | env_utils/webxr_preview | mat_utils/marmoset_bridge | mat_utils/substance_bridge | uv_utils/rizom_bridge",
+    # The hand-off export every bridge writes through.
+    "env_utils/handoff_export",
+    # The census a trip is held to: it counts the shots too.
+    "env_utils/scene_census",
+    # Libraries: the domains.
     "anim_utils",
     "rig_utils",
     "nurbs_utils",

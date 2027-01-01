@@ -244,6 +244,17 @@ class TestChannelsAndAudioTransfer(_TransferCase):
         # (ShotTransfer.merge, _same_shot), never a numbered second copy.
         self.assertEqual([s.name for s in ShotStore.active().shots], ["Intro"])
 
+    def test_several_clips_of_one_name_are_one_tracks_spans(self):
+        """A sound a scene plays twice landed once, and an apply again doubles neither.
+        Added: 2026-12-22"""
+        from mayatk.anim_utils.shots._shots import _MayaShotTransfer
+        from mayatk.audio_utils._audio_utils import AudioUtils
+
+        clips = [{"name": "footstep", "file": self.wav, "start": at, "end": at + 10.0} for at in (10.0, 40.0)]
+        self.assertEqual([_MayaShotTransfer.write_audio(clips) for _ in range(2)], [2, 0])
+        self.assertEqual(AudioUtils.list_tracks(), ["footstep"])
+        self.assertEqual([(e.start, e.stop) for e in AudioUtils.read_events("footstep")], [(10.0, 20.0), (40.0, 50.0)])
+
 
 class TestApplyTransfer(_TransferCase):
     def test_rebuilds_the_store_and_persists_it(self):

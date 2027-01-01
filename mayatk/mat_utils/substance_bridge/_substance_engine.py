@@ -51,7 +51,6 @@ siblings (relatively) only -- never a DCC, never its host package by name.
 """
 
 import ast
-import json
 import logging
 import os
 from pathlib import Path
@@ -589,15 +588,10 @@ class SubstanceEngine(ptk.HandoffBridge):
                 merged_options.update(request.get("fbx_options"))
 
             carrier = os.path.splitext(fbx_path)[1].lstrip(".").upper()
-            self.logger.info(f"Exporting {carrier} ...")
-            try:
-                self._export_model(fbx_path, objects, request, merged_options)
-            except Exception as e:
-                self.logger.error(f"{carrier} export failed: {e}")
+            if not self._write_model(
+                carrier, fbx_path, lambda: self._export_model(fbx_path, objects, request, merged_options)
+            ):
                 return None
-            self.logger.info(
-                f'{carrier} written: <a href="action://open?path={fbx_path}">{fbx_path}</a>'
-            )
             # Remember where this scene's mesh went so a later reimport --
             # even from a fresh host session -- overwrites the same file.
             # Never a temp mesh (no project to cache it in): the scene would
@@ -663,12 +657,7 @@ class SubstanceEngine(ptk.HandoffBridge):
             )
             if mesh_maps:
                 manifest["mesh_maps"] = mesh_maps
-            with open(manifest_path, "w", encoding="utf-8") as fh:
-                json.dump(manifest, fh, indent=2)
-            self.logger.info(
-                f"Manifest written: "
-                f'<a href="action://open?path={manifest_path}">{manifest_path}</a>'
-            )
+            self._write_sidecar("Manifest", manifest_path, manifest)
             if mesh_maps:
                 self.logger.info(
                     "Mesh-map wiring for %d material(s): %s",

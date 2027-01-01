@@ -6,6 +6,7 @@ Covers FbxUtils — plugin loading, preset application, option setting,
 and the ``export`` driver.
 """
 
+import json
 import os
 import re
 import logging
@@ -21,6 +22,7 @@ import maya.mel as mel
 import numpy as np
 
 import pythontk as ptk
+from mayatk.anim_utils._anim_utils import AnimUtils
 from mayatk.env_utils.fbx_utils import FbxUtils
 
 from base_test import MayaTkTestCase, QuickTestCase
@@ -63,7 +65,8 @@ class TestKnownProducers(MayaTkTestCase):
         import importlib
 
         entries = {spec.key: row for spec, row in FbxUtils.PRODUCERS.items()}
-        entries.update(FbxUtils.STAGERS)
+        # Its fifth column is the record its result rides.
+        entries.update((name, row[:4]) for name, row in FbxUtils.STAGERS.items())
         for name, (module_path, class_name, *methods) in entries.items():
             cls = getattr(importlib.import_module(module_path), class_name)
             # An empty column is declared, not misspelt: a one-way stager.
@@ -75,6 +78,14 @@ class TestKnownProducers(MayaTkTestCase):
                         "is not callable",
                     )
 
+    def test_every_stager_puts_the_scene_back(self):
+        """An export leaves the scene as it was: the one row with nothing to put
+        back moves old data to its new home, once. Added: 2026-12-24"""
+        for name, (prepare, finish) in FbxUtils.stagers().items():
+            with self.subTest(stager=name):
+                self.assertTrue(callable(prepare))
+                self.assertEqual(finish is None, name == "lightmap_folder_hints")
+
     def test_a_misspelt_method_warns_rather_than_vanishing(self):
         """``stagers()`` used to resolve a misspelt ``finish`` to None with no
         word, so the stager staged and never finished.
@@ -82,10 +93,10 @@ class TestKnownProducers(MayaTkTestCase):
         """
         from unittest import mock
 
-        row = ("mayatk.rig_utils.shadow_rig._shadow_rig", "ShadowRig")
+        row = ("mayatk.rig_utils.shadow_rig.shadow_preview", "ShadowPreview")
         with mock.patch.dict(
             FbxUtils.STAGERS,
-            {"probe": (*row, "stage_v2_fade", "finsh_export")},
+            {"probe": (*row, "hold_previews", "finsh_export")},
             clear=True,
         ):
             with self.assertLogs("mayatk.env_utils.fbx_utils", "WARNING") as logs:
@@ -95,9 +106,8 @@ class TestKnownProducers(MayaTkTestCase):
         self.assertIn("finsh_export", "\n".join(logs.output))
 
     def test_a_one_way_stager_declares_its_empty_finish_quietly(self):
-        """A ``None`` finish is DECLARED, not misspelt -- the lightmap folder
-        lift has nothing to undo -- so it resolves to None without the
-        misspelling warning, and its prepare still resolves.
+        """A ``None`` finish is DECLARED, not misspelt, so it resolves to None
+        without the misspelling warning, and its prepare still resolves.
         Added: 2026-09-23
         """
         from unittest import mock
@@ -1074,6 +1084,322 @@ class TestFbxUtilsSetOptions(MayaTkTestCase):
         FbxUtils.set_fbx_options({"FBXExportScaleFactor": 1.0})
 
 
+class TestAWritesOptionsAreItsOwn(MayaTkTestCase):
+    """The plug-in's options outlive the call that sets them. Bug: Export Scene
+    with *Skins* off left them off, so the next export of the session that did not
+    state them, a person's own included, shipped no skin and said nothing.
+    Fixed: 2026-12-26"""
+
+    def setUp(self):
+        super().setUp()
+        FbxUtils.reset_export()
+        self.addCleanup(FbxUtils.reset_export)
+        store = ptk.TempArtifacts("mtk_fbx_own_options", policy="scoped")
+        self.addCleanup(store.cleanup)
+        self.path = os.path.join(store.dir_path(), "own.fbx")
+        self.cube = cmds.polyCube(name="own_cube")[0]
+        FbxUtils.set_fbx_options({"FBXExportCameras": True, "FBXExportInstances": False})
+        self.before = self._session()
+
+    NAMES = (
+        *("Skins", "Cameras", "Instances", "Shapes", "Tangents", "EmbeddedTextures", "ReferencedAssetsContent"),
+        *("BakeComplexAnimation", "BakeComplexStart", "BakeComplexEnd", "BakeComplexStep", "BakeResampleAnimation"),
+        *("UpAxis", "Quaternion", "InAscii", "FileVersion", "ScaleFactor"),
+    )
+    UNITS = "Export|AdvOptGrp|UnitsGrp|"
+
+    @classmethod
+    def _session(cls):
+        import maya.mel as mel
+
+        asked = {n: f"FBXExport{n} -q" for n in cls.NAMES}
+        asked.update((n, f'FBXProperty "{cls.UNITS}{n}" -q') for n in ("DynamicScaleConversion", "UnitsSelector"))
+        return {n: mel.eval(command) for n, command in asked.items()} | {
+            "Animation": FbxUtils.animation_export_enabled()
+        }
+
+    def _a_persons(self):
+        """Every kind of option off its factory value, as a person leaves them."""
+        import maya.mel as mel
+
+        for command in (
+            *("FBXExportSkins -v 0", "FBXExportTangents -v 1", "FBXExportQuaternion -v resample", "FBXExportUpAxis z"),
+            *("FBXExportBakeComplexAnimation -v 1", "FBXExportBakeComplexStart -v 7", "FBXExportBakeComplexEnd -v 33"),
+            *("FBXExportBakeComplexStep -v 2", "FBXExportFileVersion -v FBX201400", "FBXExportScaleFactor 2.5"),
+            f'FBXProperty "{self.UNITS}DynamicScaleConversion" -v 0',
+            f'FBXProperty "{self.UNITS}UnitsSelector" -v "Meters"',
+            "FBXExportConvertUnitString m",
+            f"FBXProperty {FbxUtils.ANIMATION_INCLUDE_PROPERTY} -v 0",
+        ):
+            mel.eval(command)
+        return self._session()
+
+    def _routes(self):
+        from mayatk.env_utils._env_utils import EnvUtils
+        from mayatk.env_utils.handoff_export import MayaExportMixin
+        from mayatk.env_utils.scene_exporter._scene_exporter import SceneExporter
+
+        class Bridge(MayaExportMixin, ptk.HandoffBridge):
+            pass
+
+        folder, cube = os.path.dirname(self.path), f"|{self.cube}"
+        tasks = {"output_format": "fbx", "export_data_node": True}
+        return {
+            "export": lambda: FbxUtils.export(self.path, objects=[cube], reset=True),
+            "Export Scene": lambda: EnvUtils.export_scene(self.path, "fbx"),
+            "hand-off": lambda: Bridge()._export_payload([cube], self.path, {"INCLUDE_ANIMATION": True}),
+            "Scene Exporter": lambda: SceneExporter(log_level="ERROR").perform_export(
+                export_dir=folder, objects=[cube], output_name="own", tasks=tasks
+            ),
+        }
+
+    def test_every_route_leaves_each_option_as_it_was(self):
+        """Bug: a hand-off and the Scene Exporter left theirs to the session. The unit is
+        in no option that can be read, so a file of the person's own says it."""
+        for name, route in self._routes().items():
+            with self.subTest(name):
+                FbxUtils.reset_export()
+                before = self._a_persons()
+                route()
+                self.assertEqual(self._session(), before)
+                cmds.select(self.cube)
+                cmds.file(self.path, force=True, options="v=0;", type="FBX export", exportSelected=True)
+                self.assertEqual(ptk.FbxFile.load(self.path).meters_per_unit(), 1.0)
+
+    def test_a_write_keeps_them_in_no_file(self):
+        """Bug: the plug-in's own push and pop go through one file every Maya of the
+        account shares, so two that wrote at once took each other's options, and the
+        person's next export could ship without animation. Fixed: 2026-12-27"""
+        folder = os.path.join(cmds.internalVar(userAppDir=True), "FBX", "Presets", "PushPop")
+
+        def written():
+            names = os.listdir(folder) if os.path.isdir(folder) else ()
+            return {name: os.stat(os.path.join(folder, name)).st_mtime_ns for name in names}
+
+        for name, route in self._routes().items():
+            with self.subTest(name):
+                before = written()
+                route()
+                self.assertEqual(written(), before)
+
+    def test_a_write_puts_the_sessions_options_back(self):
+        options = {"FBXExportSkins": False, "FBXExportCameras": False, "FBXExportInstances": True}
+        for given in ({"options": options}, {"reset": True}, {"reset": True, "options": options}):
+            with self.subTest(sorted(given)):
+                FbxUtils.export(self.path, objects=[self.cube], **given)
+                self.assertEqual(self._session(), self.before)
+
+    def test_a_write_that_fails_does_too(self):
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        with patch.object(CoreUtils, "export_selected", side_effect=RuntimeError("full")):
+            with self.assertRaises(RuntimeError):
+                FbxUtils.export(self.path, objects=[self.cube], options={"FBXExportSkins": False})
+        self.assertEqual(self._session(), self.before)
+
+    def test_the_first_write_after_a_file_was_read(self):
+        """Bug: the plug-in's list of its options ended Maya, in most sessions, while its
+        import take was "the file's last" (-1), as every read of ours leaves it: one import,
+        then the session's first export. Fixed: 2026-12-27"""
+        import maya.mel as mel
+
+        evaluate, asked = mel.eval, []
+        cmds.setKeyframe(self.cube, attribute="translateX", time=1, value=0)
+        cmds.setKeyframe(self.cube, attribute="translateX", time=30, value=5)
+        moving = os.path.join(os.path.dirname(self.path), "moving.fbx")
+        cmds.file(moving, force=True, options="v=0;", type="FBX export", exportAll=True)
+        for name, route in self._routes().items():
+            with self.subTest(name), patch.object(FbxUtils, "_option_commands", ()):  # as in a new session
+                cmds.file(new=True, force=True)
+                FbxUtils.import_scene(moving)
+                with patch.object(mel, "eval", lambda line, *a, **k: (asked.append(line), evaluate(line, *a, **k))[1]):
+                    route()
+                at = asked.index("FBXProperties")
+                self.assertEqual(asked[at - 1:at + 2:2], ["FBXImportSetTake -ti 0", "FBXImportSetTake -ti -1"])
+                asked.clear()
+                cmds.file(new=True, force=True)
+                FbxUtils.import_scene(moving)
+                self.assertEqual(cmds.keyframe(self.cube, query=True, valueChange=True)[-1], 5, "its take plays")
+
+    def test_export_scene_does_too(self):
+        from mayatk.env_utils._env_utils import EnvUtils
+
+        for file_format in ("fbx", "glb"):
+            with self.subTest(file_format):
+                path = f"{os.path.splitext(self.path)[0]}.{file_format}"
+                EnvUtils.export_scene(path, file_format, include_animation=False)
+                self.assertEqual(self._session(), self.before)
+
+
+class TestAReferencedAssetsObjectsShip(MayaTkTestCase):
+    """Bug: with Maya's "Referenced Asset Content" off, a write leaves the objects of a
+    referenced asset out, and the session's next selection write of a referenced node
+    crashes Maya: Export Scene and a send to Painter turned it off for each write, and a
+    person's own File > Export can. No FBX is written with it off. A crash here ends the
+    run. Fixed: 2026-12-26, 2026-12-27"""
+
+    FLAG = "FBXExportReferencedAssetsContent"
+    OBJECTS = ("|REF:Loose", "|REF:Part")
+
+    def setUp(self):
+        super().setUp()
+        FbxUtils.reset_export()
+        self.addCleanup(FbxUtils.reset_export)
+        store = ptk.TempArtifacts.scoped("mtk_fbx_asset_content")
+        self.addCleanup(store.cleanup)
+        self.addCleanup(cmds.file, new=True, force=True)
+        self.folder = store.dir_path()
+        self.path, self.own, module, self.other = (
+            os.path.join(self.folder, name) for name in ("out.fbx", "own.fbx", "module.ma", "other.fbx")
+        )
+        cmds.file(new=True, force=True)
+        cmds.polyCube(name="Loose"), cmds.polyCube(name="Part")
+        cmds.file(self.other, force=True, options="v=0;", type="FBX export", exportAll=True)
+        cmds.container(name="Asset", addNode=["Part"], includeHierarchyBelow=True)
+        cmds.file(rename=module)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        cmds.file(new=True, force=True)
+        cmds.file(module, reference=True, namespace="REF")
+
+    def _routes(self):
+        from mayatk.env_utils._env_utils import EnvUtils
+        from mayatk.env_utils.handoff_export import MayaExportMixin
+        from mayatk.env_utils.scene_exporter._scene_exporter import SceneExporter
+
+        class Bridge(MayaExportMixin, ptk.HandoffBridge):
+            pass
+
+        objects = list(self.OBJECTS)
+        return {
+            "export": lambda: FbxUtils.export(self.path, objects=objects),
+            "Export Scene": lambda: EnvUtils.export_scene(self.path, "fbx"),
+            "hand-off": lambda: Bridge()._export_payload(objects, self.path, {"INCLUDE_ANIMATION": True}),
+            "Scene Exporter": lambda: SceneExporter(log_level="ERROR").perform_export(
+                export_dir=self.folder, objects=objects, output_name="out", tasks={"output_format": "fbx"}
+            ),
+        }
+
+    def _ships_both(self, write, path=None):
+        write()
+        self.assertLessEqual({"REF:Loose", "REF:Part"}, set(ptk.FbxFile.load(path or self.path).object_names("Model")))
+
+    def _persons_own(self):
+        cmds.file(self.own, force=True, options="v=0;", type="FBX export", exportAll=True)
+
+    def test_in_a_scene_exported(self):
+        self._ships_both(self._routes()["Export Scene"])
+
+    def test_in_a_send_to_painter(self):
+        from mayatk.mat_utils.substance_bridge._substance_bridge import SubstanceBridge
+
+        given = {"objects": list(self.OBJECTS), "options": SubstanceBridge.DEFAULT_FBX_OPTIONS}
+        self._ships_both(lambda: FbxUtils.export(self.path, **given))
+
+    def test_whatever_the_session_says_and_that_is_put_back(self):
+        for name, route in self._routes().items():
+            with self.subTest(name):
+                FbxUtils.set_fbx_options({self.FLAG: False})
+                self._ships_both(route)
+                self.assertFalse(FbxUtils.export_flag(self.FLAG))
+
+    def test_a_persons_own_write_and_every_one_after_it(self):
+        """No tool's export hook is in, the option is off, or was, and the scene holds a
+        referenced FBX, whose plug-in must stay the one that read it: a new load of it,
+        the cure before this one, crashed the next save."""
+        self.assertFalse(FbxUtils.is_auto_takes_enabled())
+        cmds.file(self.other, reference=True, namespace="F", type="FBX")
+        cmds.file(rename=os.path.join(self.folder, "scene.ma"))
+        for name, route in self._routes().items():
+            for stays_off in (True, False):
+                with self.subTest(name, stays_off=stays_off):
+                    FbxUtils.set_fbx_options({self.FLAG: False})
+                    self._ships_both(self._persons_own, self.own)
+                    self.assertTrue(FbxUtils.export_flag(self.FLAG), "it stays on")
+                    FbxUtils.set_fbx_options({self.FLAG: not stays_off})
+                    self._ships_both(route)
+                    self._ships_both(route)
+                    self.assertEqual(FbxUtils.export_flag(self.FLAG), not stays_off)
+                    cmds.file(save=True, type="mayaAscii", force=True)
+        reference = cmds.referenceQuery("F:Loose", referenceNode=True)
+        cmds.file(unloadReference=reference)
+        cmds.file(loadReference=reference)
+        self.assertTrue(cmds.objExists("F:Loose"))
+
+    def test_in_a_scene_opened_from_an_fbx(self):
+        """Bug: after the new load Maya ended at the first question for the scene's type,
+        which Edit > Copy asks."""
+        cmds.file(self.other, open=True, force=True)
+        FbxUtils.set_fbx_options({self.FLAG: False})
+        FbxUtils.export(self.path, objects=["|Loose"])
+        self.assertEqual(cmds.file(query=True, type=True), ["FBX"])
+
+    def test_under_a_name_without_the_extension(self):
+        """Maya adds it to the file, after the check before the export."""
+        FbxUtils.set_fbx_options({self.FLAG: False})
+        bare = {"force": True, "options": "v=0;", "type": "FBX export", "exportAll": True}
+        self._ships_both(lambda: cmds.file(os.path.splitext(self.own)[0], **bare), self.own)
+
+    def test_a_write_another_check_refuses(self):
+        import maya.api.OpenMaya as om
+
+        FbxUtils.set_fbx_options({self.FLAG: False})
+        refusing = om.MSceneMessage.addCheckFileCallback(om.MSceneMessage.kBeforeExportCheck, lambda *_: False)
+        try:
+            with self.assertRaises(RuntimeError):
+                FbxUtils.export(self.path, objects=list(self.OBJECTS))
+            self.assertFalse(FbxUtils.export_flag(self.FLAG))
+            self._persons_own()
+        finally:
+            om.MMessage.removeCallback(refusing)
+        self.assertFalse(os.path.exists(self.own))
+
+    def test_where_another_check_exports_a_file_of_its_own(self):
+        """Bug: that file's end put the option back before the person's own was written."""
+        import maya.api.OpenMaya as om
+
+        inside = []
+
+        def exports(*_):
+            if not inside:
+                inside.append(True)
+                cmds.file(self.path, force=True, options="v=0;", type="FBX export", exportAll=True)
+                inside.pop()
+            return True
+
+        FbxUtils.set_fbx_options({self.FLAG: False})
+        message = om.MSceneMessage
+        heard = message.addCheckFileCallback(message.kBeforeExportCheck, exports)
+        try:
+            self._ships_both(self._persons_own, self.own)
+        finally:
+            om.MMessage.removeCallback(heard)
+
+    def test_the_log_says_so_once(self):
+        FbxUtils._bracket_state().pop("asset_content_said", None)  # as in a new session
+        FbxUtils.set_fbx_options({self.FLAG: False})
+        with self.assertLogs("mayatk.env_utils.fbx_utils", level="WARNING") as said:
+            self._persons_own()
+            self._persons_own()
+        self.assertEqual(len([line for line in said.output if "Referenced Asset Content" in line]), 1, said.output)
+
+    def test_whatever_the_scene_exporters_preset_says(self):
+        from mayatk.env_utils.scene_exporter._scene_exporter import SceneExporter
+
+        def preset(*_args, **_kwargs):
+            FbxUtils.set_fbx_options({self.FLAG: False})
+
+        with patch.object(SceneExporter, "load_fbx_export_preset", preset):
+            self._ships_both(self._routes()["Scene Exporter"])
+
+    def test_from_the_start_of_a_session(self):
+        """A person's own export may come before any tool of ours writes one."""
+        from mayatk.ui_utils.maya_ui_handler import MayaUiHandler
+
+        with patch.object(FbxUtils, "install_asset_content") as install:
+            MayaUiHandler._install_asset_content()
+        install.assert_called_once_with()
+
+
 class TestFbxUtilsExportWithOptions(MayaTkTestCase):
     """Combined preset/options/objects export path."""
 
@@ -1828,9 +2154,7 @@ class TestSessionHookWarnsOfAnAsciiCarrier(MayaTkTestCase):
     """A File > Export writes in the format its dialog chose; the Scene
     Exporter's binary pin (``SceneExporter._pin_carrier_requirements``) never
     reaches it. Unity's ASCII FBX reader loses a carrier channel past ~6 KB,
-    so a write in ASCII from a scene holding ``data_export`` -- the carrier
-    the hook publishes -- is warned about (not overruled: the hook cannot tell
-    whether this write ships the carrier at all)."""
+    so a write in ASCII that states records is warned about, not overruled."""
 
     LOGGER = "mayatk.env_utils.fbx_utils"
 
@@ -1848,10 +2172,13 @@ class TestSessionHookWarnsOfAnAsciiCarrier(MayaTkTestCase):
 
     def _before_export(self, ascii_):
         mel.eval(f"FBXExportInAscii -v {'true' if ascii_ else 'false'}")
-        FbxUtils._on_before_export()
+        # Called alone, the hook reads the scope of whatever export ran last.
+        with patch.object(FbxUtils, "_raw_export_scope", return_value=None):
+            FbxUtils._on_before_export()
+        self.addCleanup(FbxUtils._unstage_raw_export)
 
-    def test_an_ascii_write_of_a_scene_with_the_carrier_is_warned(self):
-        self.data_nodes.get_export_node(create=True)
+    def test_an_ascii_write_that_states_records_is_warned(self):
+        ptk.SceneRecords.AUDIO.save(self.data_nodes, {"cues": []})
         with self.assertLogs(self.LOGGER, "WARNING") as logs:
             self._before_export(ascii_=True)
         said = " ".join(logs.output)
@@ -1859,7 +2186,7 @@ class TestSessionHookWarnsOfAnAsciiCarrier(MayaTkTestCase):
             self.assertIn(word, said)
 
     def test_a_binary_write_says_nothing(self):
-        self.data_nodes.get_export_node(create=True)
+        ptk.SceneRecords.AUDIO.save(self.data_nodes, {"cues": []})
         with self.assertNoLogs(self.LOGGER, "WARNING"):
             self._before_export(ascii_=False)
 
@@ -2952,14 +3279,6 @@ class TestNonInheritingWrite(MayaTkTestCase):
                 cmds.setAttr(f"{node}.{attr}", lock=True)
         return cmds.ls(root, long=True)[0], cube, tube
 
-    def _worlds(self, node):
-        out = []
-        for frame in self.FRAMES:
-            cmds.currentTime(frame)
-            out.append(cmds.getAttr(f"{node}.worldMatrix[0]"))
-        cmds.currentTime(1)
-        return out
-
     def _points(self, node):
         out = []
         for frame in self.FRAMES:
@@ -2971,12 +3290,6 @@ class TestNonInheritingWrite(MayaTkTestCase):
             )
         cmds.currentTime(1)
         return out
-
-    @staticmethod
-    def _matrix_miss(source, shipped):
-        return max(
-            max(abs(a - b) for a, b in zip(m, n)) for m, n in zip(source, shipped)
-        )
 
     def _point_miss(self, source, shipped):
         worst = 0.0
@@ -3031,14 +3344,15 @@ class TestNonInheritingWrite(MayaTkTestCase):
             with self.subTest(bakes=bakes):
                 cmds.file(new=True, force=True)
                 root, cube, tube = self._pinned(skinned=True)
-                worlds, points = self._worlds(cube), self._points(tube)
+                motion = AnimUtils.get_motion_check(cube, frames=self.FRAMES)
+                points = self._points(tube)
                 state = self._state([cube, tube])
 
                 path, _ = self._write(root, f"pinned_{int(bakes)}", bakes)
 
                 self.assertEqual(self._state([cube, tube]), state)
                 cube, tube = self._reimport(path, "PIN_CUBE", "LOOM")
-                self.assertLess(self._matrix_miss(worlds, self._worlds(cube)), 1e-3)
+                self.assertMoves(motion, cube)
                 self.assertLess(self._point_miss(points, self._points(tube)), 1e-3)
 
     def test_a_static_pinned_node_ships_static(self):
@@ -3082,7 +3396,7 @@ class TestNonInheritingWrite(MayaTkTestCase):
             with self.subTest(bakes=bakes):
                 cmds.file(new=True, force=True)
                 root, cube, tube = self._pinned(animated=False, skinned=True)
-                worlds = self._worlds(tube)
+                motion = AnimUtils.get_motion_check(tube, frames=self.FRAMES)
                 state = self._state([cube, tube])
                 seen = {}
                 real = cmds.file
@@ -3099,7 +3413,7 @@ class TestNonInheritingWrite(MayaTkTestCase):
 
                 self.assertEqual(self._state([cube, tube]), state)
                 (tube,) = self._reimport(path, "LOOM")
-                self.assertLess(self._matrix_miss(worlds, self._worlds(tube)), 1e-3)
+                self.assertMoves(motion, tube)
                 self.assertEqual(seen, {"keys": 9}, "one key per channel")
 
     def test_the_re_anchor_is_undone_when_the_write_raises(self):
@@ -3211,7 +3525,8 @@ class TestAnAuthoringPublishNeverRaises(MayaTkTestCase):
             with self.subTest(tool=tool.__name__):
                 stored = json.dumps({"version": spec.version})
                 spec.write_text(DataNodes, stored)
-                nan = ptk.Record(spec, {"version": spec.version, "value": float("nan")})
+                empty = {spec.nodes[0]: []} if spec.nodes else {}
+                nan = ptk.Record(spec, {"version": spec.version, **empty, "value": float("nan")})
                 try:
                     with (
                         patch.object(tool, producer, classmethod(lambda cls, *a, _r=nan, **k: _r)),
@@ -3258,12 +3573,11 @@ class TestApplyTakesFromANodeNeedsItsAttr(MayaTkTestCase):
 
 
 class TestAHandOffLeavesNothingToUndo(MayaTkTestCase):
-    """A hand-off's records are bookkeeping, not an edit: its commit and the
-    restore after the write recorded their ``addAttr`` / ``setAttr`` on the
-    carrier, then ``DataNodes.discard_if_empty`` deleted that carrier outside
-    the queue -- and Ctrl+Z on the send replayed them onto the dead node and
-    crashed Maya (``TsetAttrCmd::undoIt``, measured 2026-10-24, mayapy 2025).
-    The Scene Exporter was spared only because its run is undo-disabled.
+    """A hand-off's records are no edit of the scene. They were stored on its
+    carrier and taken back after the write, their ``addAttr`` / ``setAttr`` in
+    the undo queue and the carrier's deletion out of it: Ctrl+Z on the send
+    replayed them onto the dead node and crashed Maya
+    (``TsetAttrCmd::undoIt``, measured 2026-10-24, mayapy 2025).
     Added: 2026-10-24"""
 
     def setUp(self):
@@ -3280,21 +3594,253 @@ class TestAHandOffLeavesNothingToUndo(MayaTkTestCase):
         cmds.connectAttr(f"{mat}.outColor", f"{sg}.surfaceShader", force=True)
         cmds.sets(self.cube, edit=True, forceElement=sg)
 
-    def test_undoing_a_send_never_replays_onto_the_carrier_it_removed(self):
+    def test_undoing_a_send_never_replays_onto_a_carrier(self):
+        """The send makes none: its records are written into the file."""
         from mayatk.node_utils.data_nodes import DataNodes
 
         cmds.undoInfo(openChunk=True, chunkName="Probe Send")
         try:
-            ctx = FbxUtils.export_context(mode=ptk.ExportContext.HANDOFF)
+            ctx = FbxUtils.export_context()
             with FbxUtils.export_prepared(ctx, only=[ptk.SceneRecords.MATERIALS]):
-                FbxUtils.export(self.path, objects=[self.cube, DataNodes.EXPORT])
+                FbxUtils.export(self.path, objects=[self.cube])
         finally:
             cmds.undoInfo(closeChunk=True)
-        self.assertFalse(cmds.objExists(DataNodes.EXPORT), "fixture: carrier kept")
+        self.assertFalse(cmds.objExists(DataNodes.EXPORT), "a carrier was made")
         self.assertTrue(ptk.FbxMedia.record(self.path, "materials"), "fixture")
         cmds.undo()  # crashed Maya before the fix
         self.assertFalse(cmds.objExists(DataNodes.EXPORT))
         self.assertTrue(cmds.objExists(self.cube))
+
+
+class TestNoPrivateRecordShips(MayaTkTestCase):
+    """The private carrier is a ``network`` node, which no FBX holds; an import
+    of a file another host left its own in makes a transform of that name, whose
+    every record -- the folders of the machine it came from -- then rode each
+    FBX and GLB written from the scene. Added: 2026-12-25"""
+
+    FOLDER = "C:/a/private/folder"
+
+    def setUp(self):
+        super().setUp()
+        store = ptk.TempArtifacts("mtk_fbx_private", policy="scoped")
+        self.addCleanup(store.cleanup)
+        self.dir = store.dir_path()
+
+    def _hold(self, node):
+        for spec in ptk.SceneRecords.private():
+            cmds.addAttr(node, longName=spec.key, dataType="string")
+            cmds.setAttr(f"{node}.{spec.key}", self.FOLDER, type="string")
+
+    def test_no_private_record_is_in_an_fbx_or_a_glb(self):
+        from mayatk.env_utils._env_utils import EnvUtils
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        cube = cmds.polyCube(name="pv_box")[0]
+        # A bake's marker from before its map's folder moved to the private
+        # record; no write edits a referenced object's.
+        marker = {"map": "pv_box.exr", "uv_set": "map1", "dir": self.FOLDER}
+        cmds.addAttr(cube, longName="lightmapInfo", dataType="string")
+        cmds.setAttr(f"{cube}.lightmapInfo", json.dumps(marker), type="string", lock=True)
+        FbxUtils.enable_auto_takes()  # File > Export's hook
+        self.addCleanup(FbxUtils.disable_auto_takes)
+        self._hold(DataNodes.ensure_internal())
+        landed = [
+            cmds.createNode("transform", name="pv_module"),
+            cmds.createNode("transform", name=f"{DataNodes.INTERNAL}1"),
+        ]
+        landed.append(cmds.createNode("transform", name=DataNodes.INTERNAL, parent=landed[0]))
+        for node in landed[1:]:
+            self._hold(cmds.ls(node, long=True)[0])
+        for name, write in (
+            ("whole.fbx", lambda p: FbxUtils.export(p, selection_only=False)),
+            ("named.fbx", lambda p: FbxUtils.export(p, objects=[cube, *landed])),
+            ("scene.fbx", lambda p: EnvUtils.export_scene(p, "fbx")),
+            ("scene.glb", lambda p: EnvUtils.export_scene(p, "glb")),
+            ("file.fbx", lambda p: cmds.file(p, force=True, type="FBX export", exportAll=True)),
+        ):
+            with self.subTest(file=name):
+                path = os.path.join(self.dir, name)
+                write(path)
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                self.assertIn(b"pv_box", data)
+                self.assertNotIn(self.FOLDER.encode(), data)
+                held = [s.key for s in ptk.SceneRecords.private() if s.key.encode() in data]
+                self.assertEqual(held, [])
+        for node in landed[1:]:
+            plug = f"{cmds.ls(node, long=True)[0]}.shot_store"
+            self.assertEqual(cmds.getAttr(plug), self.FOLDER, "the scene keeps it")
+        self.assertEqual(json.loads(cmds.getAttr(f"{cube}.lightmapInfo")), marker)
+
+
+class TestARigsMapsAreFoundInItsOwnProject(MayaTkTestCase):
+    """A referenced shadow rig's images stay in its own file's project. Bug: an
+    export looked in the open scene's project alone, so the file shipped without
+    the rigs' own silhouettes and their horizon atlas -- or, with no word said,
+    with other images of those names found there. Fixed: 2026-12-25"""
+
+    def setUp(self):
+        super().setUp()
+        from PIL import Image
+
+        from mayatk.rig_utils.shadow_rig import ShadowRig
+
+        store = ptk.TempArtifacts("mtk_fbx_shadow_projects", policy="scoped")
+        previous = cmds.workspace(query=True, rootDirectory=True)
+        self.addCleanup(store.cleanup)
+        self.addCleanup(FbxUtils.reset_export)  # Export Scene leaves its options standing
+        self.addCleanup(cmds.workspace, previous, openWorkspace=True)
+        self.addCleanup(cmds.file, new=True, force=True)
+        self.dir = store.dir_path()
+        first, second = (f"{self.dir}/{n}".replace("\\", "/") for n in ("First", "Second"))
+        for root in (first, second):
+            os.makedirs(f"{root}/scenes")
+            os.makedirs(f"{root}/sourceimages")
+            ptk.Workspace.create(root)
+        cmds.workspace(first, openWorkspace=True)
+        source = f"{first}/scenes/source.ma"
+        cmds.file(rename=source)
+        for x, name in enumerate(("Box", "Tall")):
+            cube = cmds.polyCube(name=name, width=2, height=2 + x, depth=2)[0]
+            cmds.move(6 * x, 1 + x / 2.0, 0, cube)
+            ShadowRig.create(
+                cube, texture_res=32, rig_type="horizon", horizon_size=16, horizon_spans=2
+            )
+        ShadowRig.pack_atlas()
+        cmds.file(save=True, type="mayaAscii", force=True)
+        cmds.file(new=True, force=True)
+        cmds.workspace(second, openWorkspace=True)
+        cmds.file(rename=f"{second}/scenes/shot.ma")
+        cmds.file(source, reference=True, namespace="ref")
+        self.images, self.stale = f"{first}/sourceimages", f"{second}/sourceimages"
+        self.maps = {}
+        #: What each plane's record names: its silhouette and both atlases.
+        for name in os.listdir(self.images):
+            if name.endswith("_shadow.png") or "atlas" in name:
+                with open(f"{self.images}/{name}", "rb") as fh:
+                    self.maps[name] = fh.read()
+        self.assertEqual(len(self.maps), 4, sorted(os.listdir(self.images)))
+        self._other = Image.new("RGBA", (8, 8), (255, 0, 0, 255))
+
+    def _routes(self):
+        from mayatk.env_utils.scene_exporter._scene_exporter import SceneExporter
+
+        def finished(folder):
+            path = f"{folder}/x.fbx"
+            with FbxUtils.export_prepared(FbxUtils.export_context()):
+                FbxUtils.export(path, selection_only=False)
+            FbxUtils.finish_deliverable(path)
+            return path
+
+        def panel(folder):
+            SceneExporter().perform_export(
+                folder,
+                lambda: cmds.ls(assemblies=True, long=True),
+                output_name="x",
+                tasks={"output_format": "fbx", "export_data_node": True},
+                log_level="ERROR",
+            )
+            return f"{folder}/x.fbx"
+
+        return {"finished": finished, "panel": panel}
+
+    def test_a_file_holds_the_images_the_referenced_rig_reads(self):
+        for others in (False, True):
+            for name in self.maps if others else ():
+                self._other.save(f"{self.stale}/{name}")
+            for route, write in self._routes().items():
+                with self.subTest(route, others_of_those_names_here=others):
+                    folder = f"{self.dir}/{route}_{others}"
+                    os.makedirs(folder)
+                    with open(write(folder), "rb") as fh:
+                        data = fh.read()
+                    lost = [name for name, held in self.maps.items() if held not in data]
+                    self.assertEqual(lost, [])
+                    self.assertEqual(os.listdir(folder), ["x.fbx"], "nothing ships beside it")
+
+    def test_a_map_made_for_the_write_is_the_one_a_file_holds(self):
+        """The shot changed a target of a referenced rig, so each write bakes its map
+        for the file alone. Bug: it was put in the shot's project and joined by its
+        name, so a file held the map another shot had left under that name in the
+        rig's own project. Fixed: 2026-12-26"""
+        from mayatk.rig_utils.shadow_rig import ShadowRig
+
+        cmds.setAttr("ref:Box.scaleX", 3)
+        planes = ShadowRig.export_record(ptk.ExportContext()).payload["planes"]
+        (name,) = [p["horizon"]["texture"] for p in planes if "Box" in p["name"]]
+        (box,) = [p for p in ShadowRig.find_shadow_planes() if "Box" in p]
+        fresh, _key = ShadowRig.from_plane(box)._baked_map(16, 2, False)
+        self._other.save(f"{self.images}/{name}")
+        folders = (self.images, self.stale)
+        here = [sorted(os.listdir(each)) for each in folders]
+        for route, write in self._routes().items():
+            with self.subTest(route):
+                folder = f"{self.dir}/{route}"
+                os.makedirs(folder)
+                held = ptk.FbxMedia.extract(write(folder), self.dir, [name])[name]
+                shown = ShadowRig.HOST.read_png(held)
+                self.assertEqual(shown.shape, fresh.to_rgba().shape)
+                self.assertTrue((shown == fresh.to_rgba()).all())
+                self.assertEqual([sorted(os.listdir(each)) for each in folders], here)
+
+    def test_export_scene_states_a_rig_another_file_holds_as_it_is_now(self):
+        """Bug: Export Scene's GLB published the materials alone, so it held the
+        shadow the rig's own file last stored, or none where the scene's data node
+        had none, beside geometry the shot had changed. Fixed: 2026-12-26"""
+        from mayatk.env_utils._env_utils import EnvUtils
+        from mayatk.node_utils.data_nodes import DataNodes
+        from mayatk.rig_utils.shadow_rig import ShadowRig
+
+        cmds.setAttr("ref:Box.scaleX", 3)
+        now = ShadowRig.export_record(ptk.ExportContext()).payload["planes"]
+        stored = json.loads(cmds.getAttr("ref:data_export.shadows"))["planes"]
+        self.assertNotEqual([p["horizon"] for p in stored], [p["horizon"] for p in now], "fixture")
+        path = f"{self.dir}/x.glb"
+        for node in ("none", "empty", "cleared"):
+            if node != "none":
+                DataNodes.get_export_node(create=True)
+            if node == "cleared":  # what an earlier write put back
+                with FbxUtils.export_prepared(FbxUtils.export_context()):
+                    pass
+            for selection_only in (False, True):
+                with self.subTest(own_data_node=node, selection_only=selection_only):
+                    cmds.select("ref:Box", "ref:Box_shadow_grp", "ref:Tall", "ref:Tall_shadow_grp")
+                    picked = cmds.ls(selection=True)
+                    before = cmds.ls("*data_export*", "ref:data_export*")
+                    EnvUtils.export_scene(path, "glb", selection_only=selection_only)
+                    self.assertEqual(cmds.ls(selection=True), picked)
+                    self.assertEqual(cmds.ls("*data_export*", "ref:data_export*"), before)
+                    with ptk.MeshConvert.open_glb(path) as edit:
+                        planes = edit.gltf["extras"]["shadows"]["planes"]
+                        self.assertEqual([p["name"] for p in planes], [p["name"] for p in now])
+                        for plane, live in zip(planes, now):
+                            self.assertEqual(plane["horizon"]["texture"], live["horizon"]["texture"])
+                            for got, want in zip(plane["horizon"]["bounds"], live["horizon"]["bounds"]):
+                                self.assertAlmostEqual(got, want, places=5)
+                            media = ptk.SceneRecords.GLB_MEDIA
+                            self.assertTrue(media.views(edit.gltf, plane["horizon"]["texture"]))
+
+    def test_every_route_looks_there_first(self):
+        """The GLB conversion and a hand-off join names to these folders."""
+        from mayatk.env_utils.handoff_export import MayaExportMixin
+        from mayatk.env_utils.scene_exporter.task_manager import TaskManager
+
+        for name in self.maps:
+            self._other.save(f"{self.stale}/{name}")
+        for route, dirs in {
+            "a hand-off": MayaExportMixin().lightmap_search_dirs(),
+            "the Scene Exporter": TaskManager(logging.getLogger())._lightmap_search_dirs(),
+            "its two rigs named": FbxUtils.dependency_dirs(cmds.ls("ref:*_shadow_grp")),
+            "the scene": FbxUtils.dependency_dirs(),
+        }.items():
+            with self.subTest(route):
+                spelled = [os.path.normcase(os.path.abspath(d)) for d in dirs]
+                want = [os.path.normcase(os.path.abspath(d)) for d in (self.images, self.stale)]
+                self.assertEqual(spelled[:1], want[:1])
+                self.assertIn(want[1], spelled)
+        box = cmds.polyCube(name="Own")[0]
+        only = [os.path.normcase(os.path.abspath(d)) for d in FbxUtils.dependency_dirs([box])]
+        self.assertNotIn(want[0], only, "a write without the rig does not look there")
 
 
 if __name__ == "__main__":

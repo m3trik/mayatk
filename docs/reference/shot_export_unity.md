@@ -69,8 +69,8 @@ reads the record for its clip picker; `MeshConvert.verify_glb` reports the count
 
 ## In Maya
 
-Every Scene Exporter run publishes the record and adds `data_export` to the export set; so does every hand-off (the
-Unity bridge, the WebXR preview), since the record is derived and republished before each write. For any other FBX
+Every Scene Exporter run states the record on the file's `data_export`, one the scene lacks included; so does every
+hand-off (the Unity bridge, the WebXR preview), since every write states the scene's records anew. For any other FBX
 export:
 
 ```python

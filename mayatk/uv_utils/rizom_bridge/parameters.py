@@ -26,6 +26,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+import pythontk as ptk
 from uitk.bridge import (
     AttributeSpec,
     Formatters,
@@ -673,6 +674,62 @@ class Parameters(ParamRegistry):
                 out_lines.append(line)
         return "".join(out_lines)
 
+    @classmethod
+    def build_script(
+        cls, script: str, payload: str, version: "tuple[int, ...]", values: "dict[str, Any] | None" = None
+    ) -> str:
+        """*script* as RizomUV runs it on *payload*: its includes expanded, what
+        *version* cannot run dropped, a value in every slot, and the load, save and
+        quit around it (``templates/wrapper.lua``).
+
+        A script that loads and saves by itself is not wrapped; the rest still
+        applies, so a custom one can use the registered ``__KEY__`` slots and stays
+        safe on an older RizomUV.
+
+        Parameters:
+            script: The Lua body: a preset's, or a person's own.
+            payload: The FBX the run loads, edits and saves over.
+            version: The installed RizomUV (``RizomUVBridge.rizom_version``).
+            values: Settings by key, over the registered defaults.
+
+        Raises:
+            ValueError: A slot no setting provides, named beside the ones that
+                exist. Lua reads one as a global nobody set, nil: a field given it
+                silently vanishes and an ``if`` on it is false, so a misspelled
+                one ran with that setting dropped and said nothing.
+        """
+        # Expanded first, so an include's lines are gated and filled like any other.
+        script = cls.strip_unsupported(cls.expand_includes(script), version)
+        context = cls.render_context({**cls.defaults(), **(values or {})})
+        # Filled before the wrapper goes around it, which sees it as one block.
+        script = ptk.StrUtils.replace_delimited(script, context)
+        unknown = ptk.ScriptTemplate.unresolved(script, "--")
+        if unknown:
+            raise ValueError(
+                f"The script uses {', '.join(f'__{key}__' for key in unknown)}, which no setting "
+                "provides (RizomUV would read each as nil). Known: "
+                f"{', '.join(f'__{key}__' for key in sorted(context))}."
+            )
+        if "ZomLoad" in script and "ZomSave" in script:
+            return script
+
+        # RizomUV 2020.1 reads the UTF-8 bytes of a Lua path as ANSI, so any
+        # non-ASCII component (even an "e-acute" cp1252 holds) makes ZomLoad /
+        # ZomSave hang to the timeout: name the payload by its 8.3 form.
+        path = str(ptk.AppLauncher.ansi_safe_path(payload, ascii_only=True))
+        # The nested table keeps the UV set's name across the round trip; the bare
+        # ``FBX=true`` is silently dropped, leaving a generic name the UV transfer
+        # cannot find. Older versions go by the file's extension.
+        named = version >= FBX_USE_UV_SET_NAMES_MIN_VERSION
+        return ptk.ScriptTemplate.render_template(
+            _TEMPLATE_DIR / "wrapper.lua",
+            {
+                "EXPORT_PATH": path.replace("\\", "/"),
+                "FBX_FLAG": ", FBX={UseUVSetNames=true}" if named else "",
+                "USER_SCRIPT": script,
+            },
+        )
+
 
 # ---------------------------------------------------------------------------
 # Version gating
@@ -733,6 +790,6 @@ MIN_VERSIONS: "dict[str, tuple[int, ...]]" = {
 # Minimum Rizom version that accepts the nested ``FBX={UseUVSetNames=true}``
 # load/save flag. Below this, the bridge emits an empty FBX block (Rizom
 # auto-detects format from the file extension). Kept here (rather than
-# inline in ``_construct_full_script``) so the gate threshold lives next
+# inline in ``Parameters.build_script``) so the gate threshold lives next
 # to its peers and stays in sync if ``MIN_VERSIONS`` shifts.
 FBX_USE_UV_SET_NAMES_MIN_VERSION: "tuple[int, ...]" = (2022, 0)

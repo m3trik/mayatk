@@ -15,6 +15,7 @@ import pythontk as ptk
 from mayatk.core_utils.plugins._plugins import Plugins
 from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.node_utils._node_utils import NodeUtils
+from mayatk.xform_utils._xform_utils import XformUtils
 
 
 class _LightUtilsInternal:
@@ -836,11 +837,7 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
         """
         x_axis = plate.tangent
         z_axis = tuple(-c for c in plate.normal)
-        y_axis = (
-            z_axis[1] * x_axis[2] - z_axis[2] * x_axis[1],
-            z_axis[2] * x_axis[0] - z_axis[0] * x_axis[2],
-            z_axis[0] * x_axis[1] - z_axis[1] * x_axis[0],
-        )
+        y_axis = ptk.MathUtils.cross_product(z_axis, x_axis)
         scale_x = plate.size[0] / cls.AREA_LOCAL_SIZE
         scale_y = plate.size[1] / cls.AREA_LOCAL_SIZE
         matrix = (
@@ -853,7 +850,7 @@ class LightUtils(_LightUtilsInternal, ptk.HelpMixin):
             + list(plate.position)
             + [1.0]
         )
-        cmds.xform(transform, matrix=matrix, worldSpace=True)
+        XformUtils.set_object_matrix(transform, matrix, world=True)
 
     @classmethod
     def generated_lights(cls) -> List[str]:

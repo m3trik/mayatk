@@ -220,7 +220,7 @@ out["shown"] = {name: list(by.values())[0] for name, by in shown.items() if len(
 import numpy as np
 
 for o in d.objects:
-    for fc in curves[o.name]:
+    for fc in [*curves[o.name], *(o.animation_data.drivers if o.animation_data else ())]:
         fc.mute = fc.mute or fc.data_path.startswith("hide_")
     o.hide_viewport = False
     try:
@@ -533,11 +533,18 @@ cmds.setKeyframe(peg, attribute="rotateZ", t=30, v=70)
 for node in (pin, tip):
     cmds.sets(node, edit=True, forceElement=sg)
 
-# A part whose construction history comes before the mesh it draws, and one that holds
-# the format's own rotation order as an attribute, as an older import left them.
+# A part that lists the hidden shape it was made from before the mesh it draws, and one that
+# holds the format's own rotation order as an attribute, as an older import left them. (Steps
+# still live in the history are no part of a closed file: `MaUnread` names their mesh.)
 knob = cmds.polyCube(name="rt_knob", constructionHistory=False)[0]
 cmds.polyExtrudeFacet(knob + ".f[0]", localTranslateZ=3)
-cmds.reorder(knob + "|" + cmds.listRelatives(knob, shapes=True, noIntermediate=True)[0], back=True)
+cmds.delete(knob, constructionHistory=True)
+drawn = cmds.listRelatives(knob, shapes=True, fullPath=True)[0]
+older = cmds.polyCube(name="rt_knob_older", constructionHistory=False)[0]
+hidden = cmds.parent(cmds.listRelatives(older, shapes=True, fullPath=True)[0], knob, shape=True, relative=True)[0]
+cmds.delete(older)
+cmds.setAttr(hidden + ".intermediateObject", True)
+cmds.reorder(drawn, back=True)
 cmds.setAttr(knob + ".translate", 6, 7, -30)
 tag = cmds.polyCube(name="rt_tag", width=9)[0]
 cmds.setAttr(tag + ".rotateOrder", 2)

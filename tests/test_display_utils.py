@@ -148,6 +148,12 @@ class TestIsVisibleMatchesTheRenderer(MayaTkTestCase):
         cmds.setAttr(f"{self.cube}.lodVisibility", False)
         self.assertFalse(mtk.DisplayUtils.is_visible(self.shape, consider_lod_visible=True))
 
+    def test_what_names_no_dag_object_is_refused(self):
+        """Never a guess: a material or a deleted node raises. Added: 2026-12-22"""
+        for name in ("gone_geo", "lambert1"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                mtk.DisplayUtils.is_visible(name)
+
     def test_visible_geometry_keeps_every_level_when_asked(self):
         _group, _shapes = self._lod_group_showing_its_last_level()
         names = lambda result: sorted(n.rsplit("|", 1)[-1] for n in result)  # noqa: E731
@@ -1024,6 +1030,49 @@ class TestIsolationSet(MayaTkTestCase):
         new = cmds.polySphere(name="iso_empty")[0]
         self.assertEqual(mtk.DisplayUtils.add_to_isolation_set(new), [panel])
         self.assertIn("iso_empty", self._members(panel))
+
+    def test_nothing_is_isolated_in_batch(self):
+        """None, not an empty list: "not isolated" shows everything."""
+        if cmds.about(batch=True):
+            self.assertIsNone(mtk.DisplayUtils.get_isolated_objects())
+
+    @skipIfBatch("isolateSelect needs a real model panel")
+    def test_what_a_viewport_isolates(self):
+        """Full paths, a component as its object; None once isolation is off.
+        Added: 2026-12-22 (the Materials panel's Visible scope ignored it)."""
+        read = mtk.DisplayUtils.get_isolated_objects
+        panel = mtk.UiUtils.get_model_panel()
+        self.assertIsNone(read())
+        cmds.select(clear=True)
+        cmds.isolateSelect(panel, state=1)
+        self.addCleanup(cmds.isolateSelect, panel, state=0)
+        self.assertEqual(read(), [], "isolated on nothing")
+        ball = cmds.polySphere(name="iso_ball")[0]
+        cube = cmds.ls(self.cube, long=True)[0]
+        cmds.isolateSelect(panel, addDagObject=cube)
+        self.assertEqual(read(), [cube])
+        self.assertEqual(read(panel), [cube])
+        cmds.select(f"{ball}.f[0:3]")
+        cmds.isolateSelect(panel, addSelected=1)
+        self.assertEqual(
+            {path.split("|")[1] for path in read()}, {cube.strip("|"), "iso_ball"}
+        )
+        cmds.isolateSelect(panel, state=0)
+        self.assertIsNone(read())
+
+    @skipIfBatch("isolateSelect needs a real model panel")
+    def test_the_viewport_in_use_is_found_from_another_panel(self):
+        """Focus in the Outliner, or a click in a Qt panel, leaves the last
+        viewport used the one in use. Added: 2026-12-22"""
+        on_screen = mtk.UiUtils.get_model_panel(with_focus=False)
+        self.addCleanup(cmds.setFocus, on_screen)
+        last = next(
+            view for view in cmds.getPanel(type="modelPanel") if view != on_screen
+        )
+        cmds.setFocus(last)
+        cmds.setFocus("outlinerPanel1")
+        self.assertEqual(cmds.getPanel(withFocus=True), "outlinerPanel1", "premise")
+        self.assertEqual(mtk.UiUtils.get_model_panel(), last)
 
     @staticmethod
     def _members(panel):

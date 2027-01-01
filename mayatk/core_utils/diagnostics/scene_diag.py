@@ -701,11 +701,7 @@ class SceneDiagnostics(_SceneDiagnosticsInternal):
         restores the original characters so that texture-type detection can
         parse suffixes correctly.
         """
-        return re.sub(
-            r"FBXASC(\d{3})",
-            lambda m: chr(int(m.group(1))),
-            name,
-        )
+        return ptk.FbxFile.decoded(name)
 
     @classmethod
     def _detect_color_space_for_node_cmds(

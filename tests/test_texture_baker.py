@@ -692,6 +692,39 @@ class TestPinnedRenderSettings(MayaTkTestCase):
             self.assertEqual(cmds.getAttr(f"{node}.GIDiffuseDepth"), 4)
         self.assertEqual(cmds.getAttr(f"{node}.GIDiffuseDepth"), 1)  # restored
 
+    def test_the_scenes_imagers_never_reach_a_map(self):
+        """MtoA 5.4.5 runs the scene's imagers on a render to texture (5.5 does
+        not): an exposure of 3 baked every map 8 times too bright, and the
+        denoiser it gives each scene rang along every island's border, a dip of
+        1% down both sides of a joint. Added: 2026-12-26"""
+        from mtoa.core import createOptions
+
+        createOptions()
+        node = "defaultArnoldRenderOptions"
+        with TextureBaker()._pinned_render_settings("arnold"):
+            self.assertEqual(cmds.getAttr(f"{node}.ignoreImagers"), 1)
+        self.assertEqual(cmds.getAttr(f"{node}.ignoreImagers"), 0)
+
+        plane = cmds.polyPlane(name="imagerPlane", sx=1, sy=1, w=10, h=10)[0]
+        light = cmds.directionalLight(rotation=(-90, 0, 0), intensity=1.0)
+        self.assertTrue(light)
+
+        def level():
+            tmp = tempfile.mkdtemp(prefix="bake_imagers_")
+            self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+            made = TextureBaker(resolution=16, samples=1, file_format="exr").bake(
+                [plane], output_dir=tmp
+            )
+            return float(TextureBaker._read_exr(list(made.values())[0])[8, 8, :3].mean())
+
+        plain = level()
+        self.assertGreater(plain, 0.0)
+        imager = cmds.createNode("aiImagerExposure")
+        cmds.setAttr(imager + ".exposure", 3.0)
+        taken = cmds.getAttr(f"{node}.imagers", multiIndices=True)
+        cmds.connectAttr(imager + ".message", f"{node}.imagers[{max(taken or [-1]) + 1}]")
+        self.assertAlmostEqual(level() / plain, 1.0, delta=0.02)
+
     def test_unknown_attr_is_skipped_not_fatal(self):
         b = TextureBaker(render_settings={"NoSuchArnoldAttr": 7, "GIDiffuseDepth": 2})
         with b._pinned_render_settings("arnold"):
@@ -1113,8 +1146,13 @@ class TestBakeDetectionSurvivesStrayOutputs(MayaTkTestCase):
         )
         self.assertEqual(len(result), 1, "the overwritten output went undetected")
         out = next(iter(result.values()))
-        self.assertGreater(
-            os.path.getsize(out), 1000, "fresh render, not the stale stray"
+        # The picture, not the file's size: a plain map packs to a few hundred
+        # bytes, and the stray does not open at all.
+        self.assertAlmostEqual(
+            float(TextureBaker._read_exr(out)[8, 8, :3].mean()),
+            1.0,
+            delta=0.02,
+            msg="fresh render, not the stale stray",
         )
 
 
@@ -3022,7 +3060,7 @@ class TestRenderPanorama(MayaTkTestCase):
         self.assertEqual(cmds.getAttr(dome + ".camera"), 0.0)
 
     def test_the_scenes_imagers_never_reach_the_probe(self):
-        """RTT applies no imager, so the maps carry none; a batch render runs
+        """A bake runs no imager, so the maps carry none; a batch render runs
         the scene's chain, and an exposure there moved the probe off its maps'
         level (2026-10-04 review). Added: 2026-10-04"""
         from mtoa.core import createOptions

@@ -4,7 +4,7 @@ import math
 import random
 from collections import defaultdict
 from contextlib import contextmanager
-from typing import Union, List, Dict, Sequence, Set, Tuple, Optional
+from typing import Union, List, Dict, Set, Tuple, Optional
 
 try:
     import maya.cmds as cmds
@@ -343,6 +343,300 @@ class _ComponentsInternal(object):
         return dag
 
     @staticmethod
+    def _has_locked_normals(edges: List[str]) -> bool:
+        """True when a vertex of *edges* holds a locked normal."""
+        vertices = cmds.polyListComponentConversion(edges, toVertex=True)
+        return any(
+            cmds.polyNormalPerVertex(vertices, q=True, freezeNormal=True) or []
+        )
+
+    @staticmethod
+    def _unlock_edge_normals(edges: List[str]) -> None:
+        """Unlock the vertex normals that shade *edges* (flattened, of one mesh).
+
+        The mesh's other normals stay locked and its other edges keep their look.
+        A locked normal hides its edges' hard/soft flags (an FBX import can hold
+        every edge hard under normals that look smooth) and unlocking shows them,
+        so each other edge at an unlocked vertex first takes the flag its normals
+        show.
+        """
+        split = _ComponentsInternal._split_component
+        dag = _ComponentsInternal._mesh_dag_path(split(edges[0])[0])
+        mesh, edge_it = om.MFnMesh(dag), om.MItMeshEdge(dag)
+
+        def corner(face, vertex):
+            """The normal of *vertex* in *face*, and whether it is locked."""
+            at = list(mesh.getPolygonVertices(face)).index(vertex)
+            return (
+                mesh.getFaceVertexNormal(face, vertex),
+                mesh.isNormalLocked(mesh.getFaceNormalIds(face)[at]),
+            )
+
+        vertices = cmds.polyListComponentConversion(edges, toVertex=True)
+        unlocked = {split(v)[2] for v in cmds.ls(vertices, flatten=True)}
+        given = {split(e)[2] for e in edges}
+        reflagged = {True: [], False: []}  # by the soft flag each edge takes
+        around = cmds.polyListComponentConversion(vertices, toEdge=True)
+        for name in cmds.ls(around, flatten=True):
+            index = split(name)[2]
+            if index in given:
+                continue
+            edge_it.setIndex(index)
+            faces = edge_it.getConnectedFaces()
+            if len(faces) != 2:
+                continue
+            soft, hidden = True, False
+            for vertex in (edge_it.vertexId(0), edge_it.vertexId(1)):
+                (first, a_locked), (second, b_locked) = (
+                    corner(face, vertex) for face in faces
+                )
+                soft = soft and first.isEquivalent(second, 1e-3)
+                hidden = hidden or (vertex in unlocked and (a_locked or b_locked))
+            if hidden and soft != edge_it.isSmooth:
+                reflagged[soft].append(name)
+
+        cmds.polyNormalPerVertex(vertices, unFreezeNormal=True)
+        for soft, names in reflagged.items():
+            if names:
+                cmds.polySoftEdge(names, angle=180 if soft else 0, ch=True)
+
+    @staticmethod
+    def _lock_normals(vertices: List[str], corner_by_corner: bool) -> None:
+        """Lock the normals at *vertices* (of one mesh) as they are.
+
+        *corner_by_corner* where one of them is locked already: given such a
+        vertex, Maya turns some of its corners. It also marks the edges there
+        hard, which shows as soon as the normals are unlocked, so the soft ones
+        are softened again.
+        """
+        shape = cmds.ls(vertices[0], objectsOnly=True, long=True)[0]
+        fn = om.MFnMesh(_ComponentsInternal._mesh_dag_path(shape))
+        smooth = [fn.isEdgeSmooth(edge) for edge in range(fn.numEdges)]
+        # Maya locks what it last worked out, which after an edit is anything (it
+        # has crashed on it) until the normals are read again.
+        fn.getNormals()
+        given = vertices
+        if corner_by_corner:  # exact for any mesh, but several times as slow
+            given = cmds.polyListComponentConversion(vertices, toVertexFace=True)
+        cmds.polyNormalPerVertex(given, freezeNormal=True)
+        fn = om.MFnMesh(_ComponentsInternal._mesh_dag_path(shape))  # as it now is
+        soft = [
+            f"{shape}.e[{edge}]"
+            for edge, was in enumerate(smooth)
+            if was and not fn.isEdgeSmooth(edge)
+        ]
+        if soft:
+            cmds.polySoftEdge(soft, angle=180)
+
+    @staticmethod
+    def _read_corners(node: str, in_world: bool = False) -> tuple:
+        """The mesh of *node* (``ptk.MeshCorners``) and its corners' normals, in the
+        world or in its own space (``SurfaceRead.corners``)."""
+        import numpy as np
+
+        from mayatk.core_utils._surface_read import SurfaceRead
+
+        path = _ComponentsInternal._mesh_dag_path(node)
+        opposite = cmds.getAttr(f"{path.fullPathName()}.opposite")
+        corners, normals = SurfaceRead.corners(om.MFnMesh(path), opposite)
+        if in_world:
+            matrix = np.array(path.inclusiveMatrix()).reshape(4, 4).T
+            return corners.placed(matrix), corners.turned(normals, matrix)
+        return corners, normals
+
+    @staticmethod
+    def _stored_normals(node: str):
+        """The normals of the mesh of *node* by corner, as it stores them, which
+        is what :meth:`_write_normals` takes."""
+        from mayatk.core_utils._surface_read import SurfaceRead
+
+        return SurfaceRead.corners(om.MFnMesh(_ComponentsInternal._mesh_dag_path(node)), False)[1]
+
+    @staticmethod
+    def _normals_locked(mesh: str) -> bool:
+        """Whether any of *mesh*'s normals is locked: all of an imported mesh's,
+        or those alone where its shading parts from its edges' (weighted normals)."""
+        return any(cmds.polyNormalPerVertex(f"{mesh}.vtxFace[*][*]", query=True, freezeNormal=True) or [])
+
+    @staticmethod
+    def _shared_mesh(node: str) -> str:
+        """The mesh of *node* by one name, whichever instance of it *node* is."""
+        return om.MDagPath.getAPathTo(_ComponentsInternal._mesh_dag_path(node).node()).fullPathName()
+
+    @staticmethod
+    def _write_normals(node: str, mesh: "ptk.MeshCorners", own, normals, drawn: Optional[str] = None) -> None:
+        """Lock *normals* (as stored, by corner of *mesh*, *node* as read) on the
+        mesh of *node*, undoable; *own* are those it has, in any space. With
+        *drawn*, the shape its deformers make of it, they are those to be seen there.
+
+        An edge where they part turns hard, one where only its *own* did turns soft,
+        and the others keep their mark (writing a normal marks every edge hard). The
+        mesh has no history: over one, no undo takes the write back, and no scene
+        file brings it back.
+        """
+        import numpy as np
+
+        from mayatk.core_utils.undo_recorder import UndoRecorder
+
+        fn = om.MFnMesh(_ComponentsInternal._mesh_dag_path(node))
+        parted, was_parted = mesh.parted(normals), mesh.parted(own)
+        edges, smooth = om.MIntArray(range(fn.numEdges)), []
+        for edge in edges:
+            ends = tuple(sorted(fn.getEdgeVertices(edge)))
+            soft = fn.isEdgeSmooth(edge) or ends in was_parted
+            smooth.append(soft and ends not in parted)
+        faces = np.repeat(np.arange(len(mesh.counts)), mesh.counts).tolist()
+        vertices = mesh.vertices.tolist()
+        with UndoRecorder.record() as recorder, recorder.normals(fn):
+
+            def write(rows):
+                fn.setFaceVertexNormals(om.MVectorArray(rows.tolist()), faces, vertices, om.MSpace.kObject)
+
+            def shown(rows):
+                write(rows)
+                recorder._deform_anew(fn)
+                return _ComponentsInternal._stored_normals(drawn)
+
+            write(ptk.MeshCorners.turned_from(normals, shown) if drawn else normals)
+            fn.setEdgeSmoothings(edges, smooth)
+            fn.updateSurface()
+
+    @staticmethod
+    def _hard_edges(node: str):
+        """The edges of the mesh of *node* between two faces that are marked hard: ``(k, 2)``
+        vertex numbers, the lower first."""
+        import numpy as np
+
+        edge, hard = om.MItMeshEdge(_ComponentsInternal._mesh_dag_path(node)), []
+        while not edge.isDone():
+            if not (edge.isSmooth or edge.onBoundary()):
+                hard.append((edge.vertexId(0), edge.vertexId(1)))
+            edge.next()
+        return np.sort(np.array(hard, dtype=np.int64).reshape(-1, 2), axis=1)
+
+    @staticmethod
+    def _write_hard_edges(node: str, hard) -> None:
+        """Mark the edges *hard* of the mesh of *node*, as :meth:`_hard_edges` reads them, and no
+        other between two faces, undoable. The mesh has no history, as for :meth:`_write_normals`."""
+        from mayatk.core_utils.undo_recorder import UndoRecorder
+
+        path, hard = _ComponentsInternal._mesh_dag_path(node), set(map(tuple, hard.tolist()))
+        fn, edge, edges, smooth = om.MFnMesh(path), om.MItMeshEdge(path), om.MIntArray(), []
+        while not edge.isDone():
+            soft = tuple(sorted((edge.vertexId(0), edge.vertexId(1)))) not in hard
+            if soft != edge.isSmooth and not edge.onBoundary():
+                edges.append(edge.index())
+                smooth.append(soft)
+            edge.next()
+        if not smooth:
+            return
+
+        with UndoRecorder.record() as recorder:
+
+            def put(smooth):
+                fn.setEdgeSmoothings(edges, smooth)
+                fn.updateSurface()
+                recorder._deform_anew(fn)
+
+            with recorder.state(lambda: [fn.isEdgeSmooth(each) for each in edges], put):
+                put(smooth)
+
+    @staticmethod
+    def _seams(node: str):
+        """The edges of the mesh of *node* that its look is parted along: where the UVs of any set, or
+        the materials, of the faces on either side are not the same. ``(k, 2)`` vertex numbers, the lower
+        first; an edge of one face is none. Twin of blendertk's."""
+        import numpy as np
+
+        from mayatk.core_utils._surface_read import SurfaceRead
+
+        path = _ComponentsInternal._mesh_dag_path(node)
+        fn = om.MFnMesh(path)
+        corners = SurfaceRead.corners(fn, False)[0]
+        _names, worn = np.unique(SurfaceRead._materials(fn, path.instanceNumber()), return_inverse=True)
+        found = corners.parted(np.repeat(worn.reshape(-1).astype(float), corners.counts)[:, None], 0.5)
+        for values in _ComponentsInternal._read_uvs(node).values():
+            found |= corners.parted(values, 1e-5)
+        return np.array(sorted(found), dtype=np.int64).reshape(-1, 2)
+
+    @staticmethod
+    def _read_uvs(node: str) -> dict:
+        """Each UV set of the mesh of *node*, by corner: ``nan`` at one it does not map, of a set that maps none of
+        it too. A part cut off a mesh has every set of it, and is read against it set by set."""
+        import numpy as np
+
+        fn, sets = om.MFnMesh(_ComponentsInternal._mesh_dag_path(node)), {}
+        counts = np.array(fn.getVertices()[0], dtype=np.int64)
+        for uv_set in fn.getUVSetNames():
+            mapped, ids = (np.array(row, dtype=np.int64) for row in fn.getAssignedUVs(uv_set))
+            sets[uv_set] = np.full((int(counts.sum()), 2), np.nan)
+            if len(ids):
+                own = np.stack([np.array(row) for row in fn.getUVs(uv_set)], 1)[ids]
+                sets[uv_set][np.repeat(mapped > 0, counts)] = own
+        return sets
+
+    @staticmethod
+    def _drawn_on(node: str, triangles) -> dict:
+        """What is drawn on the mesh of *node*, by the corners of its *triangles* as
+        :meth:`Components.get_world_triangles` names them: its ``uvs`` and its ``colors``, each set
+        ``(m, 3, channels)``, as ``ptk.PartReduction`` takes them. Twin of blendertk's."""
+        import numpy as np
+
+        from mayatk.core_utils._surface_read import SurfaceRead
+
+        held = SurfaceRead.corners(om.MFnMesh(_ComponentsInternal._mesh_dag_path(node)), False)[0]
+        corners = held.triangles
+        if not np.array_equal(held.vertices[corners], triangles):
+            corners = corners[:, ::-1]  # drawn the other way round
+        read = {"uvs": _ComponentsInternal._read_uvs(node), "colors": _ComponentsInternal._read_colors(node)}
+        return {kind: [values[corners] for values in sets.values()] for kind, sets in read.items()}
+
+    @staticmethod
+    def _edge_numbers(node: str, ends):
+        """The number of each edge of the mesh of *node* named by its two vertices, in any order; one the
+        mesh does not have is left out."""
+        import numpy as np
+
+        fn = om.MFnMesh(_ComponentsInternal._mesh_dag_path(node))
+        if not len(ends):
+            return np.zeros(0, dtype=np.int64)
+        asked, wide = np.sort(np.asarray(ends, dtype=np.int64).reshape(-1, 2), axis=1), fn.numVertices
+        have = np.sort(np.array([fn.getEdgeVertices(edge) for edge in range(fn.numEdges)], dtype=np.int64), axis=1)
+        return np.flatnonzero(np.isin(have @ [wide, 1], asked @ [wide, 1]))
+
+    @staticmethod
+    def _read_colors(node: str) -> dict:
+        """Each color set of the mesh of *node*, by corner (``SurfaceRead.colors``)."""
+        from mayatk.core_utils._surface_read import SurfaceRead
+
+        return SurfaceRead.colors(om.MFnMesh(_ComponentsInternal._mesh_dag_path(node)))
+
+    @staticmethod
+    def _write_colors(node: str, colors: dict) -> None:
+        """Give the color sets of the mesh of *node* new *colors*, as
+        :meth:`_read_colors` reads them, undoable. The mesh has no history, as for
+        :meth:`_write_normals`."""
+        import numpy as np
+
+        from mayatk.core_utils._surface_read import SurfaceRead
+        from mayatk.core_utils.undo_recorder import UndoRecorder
+
+        fn = om.MFnMesh(_ComponentsInternal._mesh_dag_path(node))
+
+        def put(colors):
+            for name, value in colors.items():
+                bare = np.isnan(value).any(axis=1)
+                shades, which = np.unique(np.where(bare[:, None], 0.0, value), axis=0, return_inverse=True)
+                kind = fn.getColorRepresentation(name)
+                fn.clearColors(name)
+                fn.setColors(om.MColorArray(shades.tolist()), name, kind)
+                fn.assignColors(om.MIntArray(np.where(bare, -1, which.reshape(-1)).tolist()), name)
+            fn.updateSurface()
+
+        with UndoRecorder.record() as recorder, recorder.state(lambda: SurfaceRead.colors(fn), put):
+            put(colors)
+
+    @staticmethod
     def _mesh_fn(shape: str):
         """``MFnMesh`` for *shape*, or None when it carries no geometry.
 
@@ -462,6 +756,35 @@ class _ComponentsInternal(object):
                 pairs.append((xform, shapes[0]))
         return pairs
 
+    @staticmethod
+    def _delete_faces(faces) -> None:
+        """Delete *faces*, of any number of meshes, as ``cmds.delete`` does (a mesh keeps its last
+        one), but so that it can be done again: on a mesh with no history a redo of Maya's own ends
+        there, and leaves out what the undo step did after it."""
+        by_node, by_mesh = {}, {}
+        for face in CoreUtils.as_strings(faces):
+            node, _, part = face.partition(".")
+            by_node.setdefault(node, []).append(part)
+        for node, parts in by_node.items():  # an instance names the same faces by another path
+            mesh = om.MGlobal.getSelectionListByName(f"{node}.{parts[0]}").getComponent(0)[0].node()
+            by_mesh.setdefault(om.MDagPath.getAPathTo(mesh).fullPathName(), (node, []))[1].extend(parts)
+        for node, parts in by_mesh.values():
+            cmds.polyDelFacet([f"{node}.{part}" for part in parts], constructionHistory=False)
+
+    @staticmethod
+    def _drawn_shapes(objects) -> List[str]:
+        """The mesh shapes drawn in *objects*, descendants included, a full path each: every one under a
+        transform that has several, and a shape named, or a part of it, alone."""
+        names = CoreUtils.as_strings(objects)
+        named = set(cmds.ls(names, objectsOnly=True, long=True) or []) if names else set()
+        alone = {path.rpartition("|")[2] for path in cmds.ls(list(named), type="mesh")} if named else set()
+        drawn = []
+        for xform, _ in _ComponentsInternal._mesh_transform_shapes(objects):
+            shapes = cmds.listRelatives(xform, shapes=True, type="mesh", noIntermediate=True, fullPath=True)
+            whole = _ComponentsInternal._path_at_or_below(xform, named)
+            asked = shapes if whole else [shape for shape in shapes if shape.rpartition("|")[2] in alone]
+            drawn += asked or shapes[:1]  # named by one that is not drawn: what is
+        return drawn
 
     @staticmethod
     def _polygon_components(components, mask):
@@ -569,22 +892,28 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
             ``(points, triangles, faces)`` as numpy arrays: every vertex in
             world space ``(n, 3)``, each triangle's three vertices ``(m, 3)``
             (in the order ``MFnMesh.getTriangles`` gives them, the one
-            :meth:`get_surface_distances` names a triangle by) and the face
-            each triangle is of ``(m,)``. A later mesh's vertices and faces
+            :meth:`get_surface_distances` names a triangle by; wound to
+            face as it is drawn, under a mirrored transform or the mesh's
+            Opposite too) and the face each triangle is of ``(m,)``. A later mesh's vertices and faces
             are numbered on from the one before. Empty arrays for no mesh.
         """
         import numpy as np
+        from mayatk.core_utils._surface_read import SurfaceRead
 
         points, triangles, faces, vertex_offset, face_offset = [], [], [], 0, 0
-        for _, shape in _ComponentsInternal._mesh_transform_shapes(objects):
+        for shape in _ComponentsInternal._drawn_shapes(objects):
             fn = _ComponentsInternal._mesh_fn(shape)
             if fn is None:
                 continue
-            world = np.array(fn.getPoints(om.MSpace.kWorld), dtype=float).reshape(-1, 4)[:, :3]
+            world = SurfaceRead.rows(fn.getPoints(om.MSpace.kWorld), 4)[:, :3]
             counts, corners = fn.getTriangles()
             counts = np.array(counts, dtype=np.int64)
+            corners = np.array(corners, dtype=np.int64).reshape(-1, 3)
+            mirrored = _ComponentsInternal._mesh_dag_path(shape).inclusiveMatrix().det3x3() < 0
+            if mirrored != cmds.getAttr(f"{shape}.opposite"):
+                corners = corners[:, ::-1]
             points.append(world)
-            triangles.append(np.array(corners, dtype=np.int64).reshape(-1, 3) + vertex_offset)
+            triangles.append(corners + vertex_offset)
             faces.append(np.repeat(np.arange(len(counts), dtype=np.int64), counts) + face_offset)
             vertex_offset += len(world)
             face_offset += len(counts)
@@ -618,7 +947,7 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
         import numpy as np
 
         finders, first = [], 0
-        for _, shape in _ComponentsInternal._mesh_transform_shapes(target):
+        for shape in _ComponentsInternal._drawn_shapes(target):
             fn = _ComponentsInternal._mesh_fn(shape)
             if fn is None:  # a placeholder mesh node: no geometry to stand off
                 continue
@@ -665,40 +994,148 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
         return (nearest.tolist(), named.tolist()) if triangles else nearest.tolist()
 
     @staticmethod
-    def get_surface_deviation(
-        mesh: str,
-        reference: str,
-        *,
-        reference_points: Optional[Sequence[Sequence[float]]] = None,
-        samples: Optional[int] = None,
-    ) -> Optional[float]:
-        """How far *mesh*'s surface strays from *reference*'s, as a percent
-        of *reference*'s size (``ptk.MeshReduction.deviation``: the "max
-        deviation" a reduction is held to): points spread over each surface,
-        measured to the other, in the world. None when *reference* has no
-        size. Twin of blendertk's.
+    def get_shape_check(objects) -> Optional["ptk.ShapeCheck"]:
+        """The shape of the meshes in *objects* (descendants included), read once where they stand,
+        to hold any number of changed ones to (:meth:`compare_shape`,
+        :meth:`get_surface_deviation`). Twin of blendertk's.
+
+        Parameters:
+            objects: The original's meshes / groups. A transform is read with what it holds; name
+                its shape to read the mesh alone (an instanced one, at each place it stands).
+
+        Returns:
+            The ``ptk.ShapeCheck``; ``None`` when they hold no surface (no face, or all of it scaled
+            to nothing), so one such mesh stops no batch.
+        """
+        try:
+            return ptk.ShapeCheck(*Components.get_world_triangles(objects))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def compare_shape(
+        objects,
+        original,
+        limits: Optional["ptk.ShapeLimits"] = None,
+        precision: Optional[float] = None,
+    ) -> "ptk.ShapeReport":
+        """Whether the meshes in *objects* still have the shape of those in *original*
+        (``ptk.ShapeCheck``): how far either surface strays from the other and where, faces turned
+        over or left with no width, parts lost, holes opened. The two need no vertex or face in
+        common, and are compared where they stand in the world. Changes nothing. Twin of
+        blendertk's.
+
+        Parameters:
+            objects: The changed meshes / groups.
+            original: What they were made from: meshes / groups, or their
+                :meth:`get_shape_check`, for a caller that compares many with it.
+            limits: The most of each fault that passes; ``ptk.ShapeLimits()`` when ``None``.
+            precision: How closely the stray is known, in percent of the original's size;
+                ``ptk.ShapeCheck.PRECISION`` when ``None``.
+
+        Returns:
+            The ``ptk.ShapeReport``: ``ok``, ``issues`` (each a sentence), and what was read. Its
+            faces are numbered as :meth:`get_world_triangles` numbers them: a mesh's own, where
+            there is one.
+
+        Raises:
+            ValueError: *original* holds no surface.
+
+        Example:
+            report = Components.compare_shape("wheel_LOD1", "wheel", ptk.ShapeLimits(stray=0.5))
+            bad = [f"wheel_LOD1.f[{face}]" for face in report.turned + report.outward.faces]
+        """
+        check = original
+        if original is not None and not isinstance(original, ptk.ShapeCheck):
+            check = Components.get_shape_check(original)
+        if check is None:
+            raise ValueError("The original holds no surface to compare with.")
+        return check.compare(
+            *Components.get_world_triangles(objects), limits=limits or ptk.ShapeLimits(), precision=precision
+        )
+
+    @staticmethod
+    def get_surface_deviation(mesh, reference, *, limit: Optional[float] = None) -> Optional[float]:
+        """How far *mesh*'s surface strays from *reference*'s at the farthest, either way, as a
+        percent of *reference*'s size: the "max deviation" a reduction is held to
+        (``ptk.ShapeCheck.stray``), measured in the world. Twin of blendertk's.
 
         Parameters:
             mesh: The mesh measured (a reduction of *reference*).
-            reference: The mesh it is held to. A transform is read with what
-                it holds; name its shape to read the mesh alone.
-            reference_points: *reference*'s spread of points
-                (:meth:`get_surface_points` of *samples*), from a caller
-                that measures many meshes against it; spread here when
-                ``None``.
-            samples: Points spread over each surface;
-                ``ptk.MeshReduction.DEVIATION_SAMPLES`` when ``None``.
+            reference: The mesh it is held to, or what :meth:`get_shape_check` read of it, for a
+                caller that measures many against it. A transform is read with what it holds; name its shape
+                to read the mesh alone.
+            limit: The percent it is held to, where whether it holds is what is asked: one that
+                surely stays within it is measured no closer, which is many times as fast.
+
+        Returns:
+            The percent; ``math.inf`` for a *mesh* with no surface, or blown up. ``None`` when
+            *reference* has none to measure against.
         """
-        count = samples or ptk.MeshReduction.DEVIATION_SAMPLES
-        spread = Components.get_surface_points([mesh], count)
-        # A mesh with no surface to spread points over holds no shape: it is
-        # not measured to (a vertex that is no number is no mesh to search).
-        outward = Components.get_surface_distances(spread, [reference]) if spread else []
-        if spread and reference_points is None:
-            reference_points = Components.get_surface_points([reference], count)
-        inward = Components.get_surface_distances(reference_points, [mesh]) if spread else []
-        box = cmds.exactWorldBoundingBox(reference)
-        return ptk.MeshReduction.deviation(outward, inward, (box[:3], box[3:]))
+        check = reference
+        if reference is not None and not isinstance(reference, ptk.ShapeCheck):
+            check = Components.get_shape_check(reference)
+        if check is None:
+            return None
+        return check.stray(*Components.get_world_triangles(mesh), limit=limit)
+
+    @staticmethod
+    def get_surface_check(objects) -> Optional["ptk.SurfaceCheck"]:
+        """What the meshes in *objects* (descendants included) carry besides their shape, read once where
+        they stand, to hold any number of changed ones to (:meth:`compare_surface`): normals, hard edges,
+        every color set and the material of each face. Several are read as one. Twin of blendertk's.
+
+        Parameters:
+            objects: The original's meshes / groups. A transform is read with what it holds; name its
+                shape to read the mesh alone.
+
+        Returns:
+            The ``ptk.SurfaceCheck``; ``None`` when they hold no surface (no face, or all of it scaled to
+            nothing), so one such mesh stops no batch.
+        """
+        from mayatk.core_utils._surface_read import SurfaceRead
+
+        try:
+            return ptk.SurfaceCheck(SurfaceRead.meshes(_ComponentsInternal._drawn_shapes(objects)))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def compare_surface(objects, original, limits: Optional["ptk.SurfaceLimits"] = None) -> "ptk.SurfaceReport":
+        """Whether the meshes in *objects* still carry what those in *original* do besides their shape
+        (``ptk.SurfaceCheck``): how far a normal leans and a color is off at each face's corner, which
+        edges are hard no more, which color sets are gone, which faces wear another material, by its name.
+        By face and vertex where the two have the same, else by the place each corner stands at in the
+        world, so after a reduction, a cut or a trip through a file too. Changes nothing. Twin of
+        blendertk's.
+
+        Parameters:
+            objects: The changed meshes / groups.
+            original: What they were made from: meshes / groups, or their :meth:`get_surface_check`, for a
+                caller that compares many with it, or that changes the original itself.
+            limits: The most of each fault that passes; ``ptk.SurfaceLimits()`` when ``None``. For a trip
+                through a file that writes its own hard edges, ``ptk.SurfaceLimits(lines=None)``.
+
+        Returns:
+            The ``ptk.SurfaceReport``: ``ok``, ``issues`` (each a sentence), and what was read, its faces
+            numbered as :meth:`get_world_triangles` numbers them.
+
+        Raises:
+            ValueError: *original* holds no surface.
+
+        Example:
+            before = Components.get_surface_check("wheel")
+            cmds.polyTriangulate("wheel")
+            print(Components.compare_surface("wheel", before))
+        """
+        from mayatk.core_utils._surface_read import SurfaceRead
+
+        check = original
+        if original is not None and not isinstance(original, ptk.SurfaceCheck):
+            check = Components.get_surface_check(original)
+        if check is None:
+            raise ValueError("The original holds no surface to compare with.")
+        return check.compare(SurfaceRead.meshes(_ComponentsInternal._drawn_shapes(objects)), limits)
 
     @classmethod
     def get_standoff_distances(
@@ -738,7 +1175,8 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
             if not count:
                 continue
             step = 1 if limit <= 0 or count <= limit else -(-count // limit)
-            sampled[source] = [points[i] for i in range(0, count, step)]
+            # Copies: an item of an MPointArray is a view of it, and this one goes with the loop.
+            sampled[source] = [om.MPoint(points[i]) for i in range(0, count, step)]
         # One pass over every source's points: the target is prepared once.
         reach = cls.get_surface_distances([p for points in sampled.values() for p in points], target)
         if not reach:  # no source point, or no target mesh
@@ -773,9 +1211,27 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
             result[node].append(component)
         return dict(result)
 
+    @classmethod
+    def _by_mesh(cls, objects) -> List[List[str]]:
+        """What a polygon command takes at a time: the components given of one mesh, or a mesh whole,
+        by its shape; a group's meshes one by one. A transform with two is refused while it is hidden, and what holds no mesh always
+        is: that is left out."""
+        from mayatk.node_utils._node_utils import NodeUtils
+
+        found = []
+        for node, given in cls.map_components_to_objects(objects).items():
+            if given != [node]:  # components
+                found.append(given)
+                continue
+            shapes = NodeUtils.get_shapes(node, descend=True, type="mesh")
+            if not shapes:
+                cmds.warning(f"Skipping {node}: it holds no polygon mesh.")
+            found += [[shape] for shape in shapes]
+        return found
+
     @staticmethod
     def _group_by_shared_keys(items):
-        """Union-find grouping: items sharing any key merge transitively.
+        """Names that share a key, directly or through others, as sets.
 
         Parameters:
             items (list): ``(name, keys)`` pairs where ``keys`` is an iterable
@@ -784,30 +1240,8 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
         Returns:
             list: Sets of names, ordered by first appearance.
         """
-        parent = {}
-
-        def find(x):
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]  # path halving
-                x = parent[x]
-            return x
-
-        key_owner = {}
-        for name, keys in items:
-            parent.setdefault(name, name)
-            for key in keys:
-                owner = key_owner.setdefault(key, name)
-                if owner != name:
-                    parent[find(owner)] = find(name)
-
-        groups, order = {}, []
-        for name, _ in items:
-            root = find(name)
-            if root not in groups:
-                groups[root] = set()
-                order.append(root)
-            groups[root].add(name)
-        return [groups[r] for r in order]
+        groups = ptk.IterUtils.group_by_shared(items, lambda item: item[1])
+        return [{name for name, _keys in group} for group in groups]
 
     @classmethod
     def get_contiguous_edges(cls, components):
@@ -1549,23 +1983,24 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
     ) -> List[str]:
         """Set edge hardness based on normal angle thresholds.
 
-        When ``unlock_normals`` is True, each affected mesh is reset to a
-        clean shading baseline before re-applying hardness:
+        Only the edges given (a component selection's edges, else every edge of
+        the objects) are set: the others keep their flag and their look.
 
-        1. ``polyNormalPerVertex -unFreezeNormal`` releases the lock on
-           imported (FBX/Marmoset) vertex normals.
-        2. ``polySetToFaceNormal`` resets per-vertex normals to face-aligned
-           values so Maya treats them as recomputable; without this, Maya
-           keeps the previously-baked values as "user-tweaked" and
-           polySoftEdge only flips the edge flag without changing shading.
-        3. ``polySoftEdge`` then drives the final shading.
+        Locked vertex normals (FBX/Marmoset imports) silently block
+        ``polySoftEdge`` from updating shading. ``unlock_normals`` releases those
+        at the vertices of the edges being set, and no others. When it is False
+        and one of those vertices is locked, the operation is aborted before any
+        edits: a console warning is emitted and the offending object paths are
+        returned so the caller can surface a user-facing message.
 
-        When ``unlock_normals`` is False the meshes are pre-flighted for
-        locked vertex normals. Locked normals silently block ``polySoftEdge``
-        from updating shading, so rather than no-op invisibly the operation is
-        aborted before any edits: a console warning is emitted and the
-        offending object paths are returned so the caller can surface a
-        user-facing message.
+        Parameters:
+            objects: Meshes or their components; ``None`` takes the selection.
+            angle_threshold (float): Edges at or above this angle (degrees) take
+                *upper_hardness*, the others *lower_hardness*.
+            upper_hardness (float, optional): 0 (hard) to 180 (soft); ``None``
+                leaves those edges as they are.
+            lower_hardness (float, optional): As *upper_hardness*.
+            unlock_normals (bool): Release the locked normals in the way.
 
         Returns:
             list: Unambiguous object paths skipped because their vertex
@@ -1579,80 +2014,61 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
             objects, 0, 180, return_angles=True
         )
 
-        object_to_edges = cls.map_components_to_objects(all_edges)
-
-        # Resolve each group's unambiguous LONG path(s) up front for the
-        # locked-normals guard/report (keys are cmds-safe node strings, one
-        # per real object, but not necessarily long-form).
-        object_to_paths = {}
-        for obj, edges in object_to_edges.items():
-            nodes = {e.split(".")[0] for e in edges} or {obj}
-            object_to_paths[obj] = [
-                path
-                for node in nodes
-                for path in (cmds.ls(node, long=True, objectsOnly=True) or [node])
-            ]
-
-        # Guard: locked vertex normals (FBX/Marmoset imports) silently block
-        # polySoftEdge from updating shading. When the caller opts out of
-        # unlocking, abort before any edits and report every offending object.
-        if not unlock_normals:
-            locked_objects = [
-                path
-                for paths in object_to_paths.values()
-                for path in paths
-                if any(
-                    cmds.polyNormalPerVertex(
-                        f"{path}.vtx[*]", q=True, freezeNormal=True
-                    )
-                    or []
-                )
-            ]
-            if locked_objects:
-                cmds.warning(
-                    "set_edge_hardness: aborted — locked vertex normals on "
-                    f"{', '.join(CoreUtils.short_name(o) for o in locked_objects)}. "
-                    "Enable 'Unlock Normals' to release them before applying "
-                    "hardness."
-                )
-                return locked_objects
-
-        saved_selection = cmds.ls(sl=True, long=True) or []
-
         # Split at a boundary nudged below the threshold so an edge whose *true*
         # angle equals it (e.g. a cube's 90° edges) still classifies as "upper".
         # See _ANGLE_MATCH_EPS for why the raw threshold is unreliable.
         boundary = angle_threshold - cls._ANGLE_MATCH_EPS
 
-        for obj, edges in object_to_edges.items():
-            if unlock_normals:
-                for obj_path in object_to_paths[obj]:
-                    cmds.polyNormalPerVertex(f"{obj_path}.vtx[*]", unFreezeNormal=True)
-                    # polySetToFaceNormal acts on the active selection.
-                    cmds.select(obj_path, replace=True)
-                    cmds.polySetToFaceNormal()
-            upper_edges = (
-                [e for e in edges if edge_angles[str(e)] >= boundary]
-                if upper_hardness is not None
-                else []
-            )
-            lower_edges = (
-                [e for e in edges if edge_angles[str(e)] < boundary]
-                if lower_hardness is not None
-                else []
-            )
+        # {object: [(edges, hardness), ...]}: only the buckets that are set.
+        object_to_buckets = {}
+        for obj, edges in cls.map_components_to_objects(all_edges).items():
+            upper = [e for e in edges if edge_angles[str(e)] >= boundary]
+            lower = [e for e in edges if edge_angles[str(e)] < boundary]
+            object_to_buckets[obj] = [
+                (bucket, hardness)
+                for bucket, hardness in (
+                    (upper, upper_hardness),
+                    (lower, lower_hardness),
+                )
+                if bucket and hardness is not None
+            ]
 
-            if upper_edges:
-                cmds.polySoftEdge(upper_edges, angle=upper_hardness, ch=True)
-            if lower_edges:
-                cmds.polySoftEdge(lower_edges, angle=lower_hardness, ch=True)
+        # Resolve each object's unambiguous LONG path up front for the report
+        # (keys are cmds-safe node strings, one per real object, but not
+        # necessarily long-form).
+        object_to_paths = {
+            obj: cmds.ls(obj, long=True, objectsOnly=True) or [obj]
+            for obj in object_to_buckets
+        }
+        locked = {
+            obj: [e for bucket, _ in buckets for e in bucket]
+            for obj, buckets in object_to_buckets.items()
+            if any(cls._has_locked_normals(bucket) for bucket, _ in buckets)
+        }
+        if locked and not unlock_normals:
+            locked_objects = [path for obj in locked for path in object_to_paths[obj]]
+            cmds.warning(
+                "set_edge_hardness: aborted — locked vertex normals on "
+                f"{', '.join(CoreUtils.short_name(o) for o in locked_objects)}. "
+                "Enable 'Unlock Normals' to release them before applying "
+                "hardness."
+            )
+            return locked_objects
+
+        saved_selection = cmds.ls(sl=True, long=True) or []
+
+        for obj, buckets in object_to_buckets.items():
+            if obj in locked:
+                cls._unlock_edge_normals(locked[obj])
+            for bucket, hardness in buckets:
+                cmds.polySoftEdge(bucket, angle=hardness, ch=True)
 
         # Soft edges display dotted, so the new hardness reads in the viewport.
         shown = [path for paths in object_to_paths.values() for path in paths]
         if shown:
             cmds.polyOptions(shown, se=True)
 
-        # polySoftEdge / polySetToFaceNormal mutate the active selection.
+        # polySoftEdge mutates the active selection.
         # Restore the caller's selection so downstream UI (HUD counts, etc.)
         # don't see thousands of accidentally-selected edges.
         if saved_selection:
@@ -1738,18 +2154,25 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
         """Average the normals of the given objects (``None``: the selection)."""
         from mayatk.uv_utils._uv_utils import UvUtils
 
-        components_dict = cls.map_components_to_objects(objects)
-
-        for obj, components in components_dict.items():
+        for components in cls._by_mesh(objects):
             if by_uv_shell:
-                uv_shell_sets = UvUtils.get_uv_shell_sets(components)
-                for uv_set in uv_shell_sets:
-                    cmds.polySoftEdge(uv_set, a=180)
+                # The sets are faces: given edges, only those of them are softened.
+                split = _ComponentsInternal._split_component
+                given = {i for _, kind, i in map(split, components) if kind == "e"}
+                for uv_set in UvUtils.get_uv_shell_sets(components):
+                    if given:
+                        inner = cmds.polyListComponentConversion(
+                            uv_set, toEdge=True, internal=True
+                        )
+                        uv_set = [
+                            e
+                            for e in cmds.ls(inner, flatten=True) or []
+                            if inner and split(e)[2] in given
+                        ]
+                    if uv_set:
+                        cmds.polySoftEdge(uv_set, a=180)
             else:
-                if components:
-                    cmds.polySoftEdge(components, a=180)
-                else:
-                    cmds.polySoftEdge(obj, a=180)
+                cmds.polySoftEdge(components, a=180)
 
     @classmethod
     @CoreUtils.undoable
@@ -1762,7 +2185,7 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
         viewport, and the selection is left as it was.
         """
         saved = cmds.ls(sl=True, long=True) or []
-        for components in cls.map_components_to_objects(objects).values():
+        for components in cls._by_mesh(objects):
             cmds.polySoftEdge(components, angle=180 if soft else 0)
             shapes = cmds.ls(components, objectsOnly=True, long=True) or []
             if shapes:
@@ -1793,98 +2216,130 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
         3 Reverse and Extract, 4 Reverse and Propagate. ``None`` takes the
         selection.
         """
-        for components in cls.map_components_to_objects(objects).values():
+        for components in cls._by_mesh(objects):
             cmds.polyNormal(components, normalMode=mode, userNormalMode=1)
 
-    @staticmethod
+    @classmethod
     @CoreUtils.undoable
     @CoreUtils.selected
-    def toggle_normal_lock(objects) -> Optional[bool]:
-        """Lock the vertex normals of *objects*, or unlock them when every one
-        is locked already.
+    def toggle_normal_lock(cls, objects) -> Optional[bool]:
+        """Lock the vertex normals of *objects* as they are, or unlock them when
+        every one is locked already.
 
-        Objects take all their vertices, components their own (as vertices);
-        ``None`` takes the selection.
+        Objects take all their vertices (a group, its meshes'), components their
+        own (as vertices); ``None`` takes the selection, which is left as it was.
+        Locking changes no normal and no hard edge; unlocked, the normals follow
+        the hard edges again.
 
         Returns:
             True when the normals are now locked, False when unlocked, None when
             *objects* hold no vertices.
         """
-        vertices = cmds.polyListComponentConversion(
-            CoreUtils.as_strings(objects), toVertex=True
-        )
-        if not vertices:
+        meshes = [
+            cmds.polyListComponentConversion(given, toVertex=True)
+            for given in cls._by_mesh(objects)
+        ]
+        meshes = [vertices for vertices in meshes if vertices]
+        if not meshes:
             return None
-        if all(cmds.polyNormalPerVertex(vertices, q=True, freezeNormal=True) or []):
-            cmds.polyNormalPerVertex(vertices, unFreezeNormal=True)
-            return False
-        cmds.polyNormalPerVertex(vertices, freezeNormal=True)
-        return True
+        locked = [
+            cmds.polyNormalPerVertex(vertices, q=True, freezeNormal=True) or []
+            for vertices in meshes
+        ]
+        lock = not all(all(corners) for corners in locked)
+        with CoreUtils.preserved_selection():
+            for vertices, corners in zip(meshes, locked):
+                if lock:
+                    cls._lock_normals(vertices, corner_by_corner=any(corners))
+                else:
+                    cmds.polyNormalPerVertex(vertices, unFreezeNormal=True)
+        return lock
 
-    @staticmethod
+    @classmethod
     @CoreUtils.undoable
     @CoreUtils.selected
-    def transfer_normals(objects, space: str = "world"):
+    def transfer_normals(cls, objects, space: str = "world"):
         """Transfer vertex normals from the first mesh of *objects* to the rest
         (``None``: the selection, in selection order).
 
+        ``space`` says how the meshes are matched. ``"world"`` and ``"local"`` go by
+        where they stand (in the world, or each in its own space): corner to
+        corner where the same mesh stands in the same place, else each corner
+        from the nearest surface that looks its way (``ptk.MeshCorners.carry``), so
+        hard edges stay hard. ``"component"`` and ``"topology"`` go by number,
+        wherever the meshes stand, and need the same faces. In the world a normal
+        keeps its direction in the world, else its direction on the object. Not
+        Maya's ``transferAttributes``: by place it bleeds over hard edges, and it
+        copies directions on the object in every space, wrong on a turned target
+        (measured).
+
         A target carrying deformers keeps them: the normals are baked into its
         input shape rather than the transfer being flattened with a Delete
-        History (which would unbind a rigged mesh). That write is recorded (see
-        ``_bake_normals_through_deformers``), so one undo reverts the transfer
-        there too.
+        History (which would unbind a rigged mesh). In a pose it shows them as it
+        stands there; matched by number with a mesh shaped as it is at rest, at
+        rest. That write is recorded (see ``_bake_normals_through_deformers``), so
+        one undo reverts the transfer there too.
+
+        Objects can share a mesh: it takes the normals once, as the first of them
+        stands, and the source's own takes none. A referenced mesh with history is
+        left as it is, with a warning: that history cannot be deleted.
+
+        Raises:
+            ValueError: Before anything changes: an unknown ``space``, fewer than two
+                meshes, or by number without the same faces.
         """
+        import numpy as np
+
         from mayatk.node_utils._node_utils import NodeUtils
 
-        space_map = {"world": 0, "local": 1, "component": 4, "topology": 5}
-        if space not in space_map:
-            valid_spaces = ", ".join(space_map.keys())
-            raise ValueError(f"space parameter must be one of: {valid_spaces}")
+        spaces = ("world", "local", "component", "topology")
+        if space not in spaces:
+            raise ValueError(f"space parameter must be one of: {', '.join(spaces)}")
 
         objs: List[str] = []
-        for obj in cmds.ls(CoreUtils.as_strings(objects)) or []:
+        for obj in cmds.ls(CoreUtils.as_strings(objects), long=True) or []:
             ntype = cmds.objectType(obj)
             if ntype == "mesh":
                 parents = cmds.listRelatives(obj, parent=True, fullPath=True) or []
                 if parents:
                     objs.append(parents[0])
             elif ntype == "transform":
-                shapes = cmds.listRelatives(obj, shapes=True, noIntermediate=True) or []
+                shapes = cmds.listRelatives(obj, shapes=True, noIntermediate=True, fullPath=True) or []
                 if shapes and cmds.objectType(shapes[0]) == "mesh":
                     objs.append(obj)
         if len(objs) < 2:
             raise ValueError("Transfer needs a source mesh and one or more target meshes.")
 
         source_mesh, *target_meshes = objs
-        sample_space_value = space_map[space]
+        in_world, by_place = space == "world", space in ("world", "local")
 
-        source_vertices = cmds.polyEvaluate(source_mesh, vertex=True)
-        for target_mesh in target_meshes:
-            target_vertices = cmds.polyEvaluate(target_mesh, vertex=True)
-
-            if source_vertices != target_vertices:
-                raise ValueError(
-                    "Source and target meshes do not have the same topology"
-                )
+        source, given = cls._read_corners(source_mesh, in_world)
+        targets = {cls._shared_mesh(mesh): mesh for mesh in reversed(target_meshes)}
+        targets.pop(cls._shared_mesh(source_mesh), None)
+        asked = []
+        for target_mesh in reversed(targets.values()):  # as named
+            target, own = cls._read_corners(target_mesh, in_world)
+            asked.append((target_mesh, target, own, source.carry_normals(given, target, own, by_place)))
+        for target_mesh, target, own, normals in asked:
+            if in_world:
+                matrix = np.array(cls._mesh_dag_path(target_mesh).inclusiveMatrix())
+                normals = target.turned(normals, matrix.reshape(4, 4).T, back=True)
+            if cmds.getAttr(f"{cls._mesh_dag_path(target_mesh).fullPathName()}.opposite"):
+                normals = -normals  # as they are stored
 
             # A rigged target must keep its deformers: an unconditional
             # `delete(constructionHistory=True)` here is Maya's Delete
             # History, which takes the skinCluster (and the orig shape) with
             # it — the same bug class as UvUtils.transfer_uvs carried.
-            deformed = bool(NodeUtils.get_deformers(target_mesh))
-            nodes = cmds.transferAttributes(
-                source_mesh,
-                target_mesh,
-                transferNormals=1,
-                sampleSpace=sample_space_value,
-                searchMethod=3,
-                colorBorders=1,
-            )
-
-            if deformed:
-                Components._bake_normals_through_deformers(target_mesh, nodes)
-            else:
-                cmds.delete(target_mesh, constructionHistory=True)
+            if NodeUtils.get_deformers(target_mesh):
+                cls._bake_normals_through_deformers(target_mesh, target, own, normals, None if by_place else source)
+                continue
+            NodeUtils.delete_history(target_mesh)
+            shape = cls._mesh_dag_path(target_mesh).fullPathName()
+            if cmds.connectionInfo(f"{shape}.inMesh", isDestination=True):
+                cls._warn_of_history(target_mesh)
+                continue
+            cls._write_normals(target_mesh, target, own, normals)
 
     #: The Transfer menu (:meth:`get_transfer_types` / :meth:`transfer`): Maya's
     #: Transfer items -- label -> (MEL, the fewest source + target surfaces it
@@ -1964,51 +2419,39 @@ class Components(GetComponentsMixin, ptk.HelpMixin, _ComponentsInternal):
         mel.eval(command)
         return None if interactive else surfaces
 
-    @staticmethod
-    def _bake_normals_through_deformers(target: str, transfer_nodes) -> None:
-        """Move just-transferred normals onto *target*'s input shape, then drop
-        the transfer node — leaving the deformer stack standing.
-
-        The capture/apply pair for :meth:`NodeUtils.bake_onto_input_shape`;
-        see it for why neither ``delete -ch`` nor a plain write to the visible
-        shape will do. The write is recorded, so one undo reverts the transfer.
+    @classmethod
+    def _bake_normals_through_deformers(
+        cls, target: str, mesh: "ptk.MeshCorners", own, normals, source: Optional["ptk.MeshCorners"] = None
+    ) -> None:
+        """:meth:`_write_normals` onto *target*'s input shape, leaving the deformer
+        stack standing; see :meth:`NodeUtils.bake_onto_input_shape` for why neither
+        ``delete -ch`` nor a plain write to the visible shape will do. The normals
+        are those to be seen on it as it is drawn, or at rest where *source*, the
+        mesh they are of, is shaped more like that.
         """
-        from mayatk.core_utils.undo_recorder import UndoRecorder
+        import numpy as np
+
         from mayatk.node_utils._node_utils import NodeUtils
 
-        def capture(live_shape: str):
-            live_fn = CoreUtils.get_mfn_mesh(live_shape)
-            # Object space: both shapes sit under the same transform, so this
-            # is the frame that survives the round trip wherever the object
-            # sits. NOTE: getFaceVertexNormals() takes a FACE ID -- called
-            # with only a space it quietly answers for face 0 alone. The
-            # whole-mesh read is the normal TABLE plus its per-face-vertex
-            # index list.
-            table = live_fn.getNormals(om.MSpace.kObject)
-            _normal_counts, normal_ids = live_fn.getNormalIds()
-            vertex_counts, vertex_ids = live_fn.getVertices()
-            faces: List[int] = []
-            for face_index, count in enumerate(vertex_counts):
-                faces.extend([face_index] * count)
-            normals = om.MVectorArray([om.MVector(table[i]) for i in normal_ids])
-            return normals, faces, list(vertex_ids)
+        def write(input_shape, live):
+            rest, posed = (cls._read_corners(shape)[0] for shape in (input_shape, live))
+            if not rest.same_faces(posed):
+                cls._warn_of_history(target)
+                return
+            size = float(np.ptp(rest.points, axis=0).max(initial=0.0))
+            bent = bool(np.abs(posed.points - rest.points).max(initial=0.0) > 1e-6 * size)
+            if bent and source is not None:
+                bent = source.most_like(rest, posed) == 1
+            cls._write_normals(input_shape, mesh, own, normals, live if bent else None)
 
-        def apply(input_shape: str, captured) -> None:
-            normals, faces, vertex_ids = captured
-            target_fn = CoreUtils.get_mfn_mesh(input_shape)
-            # Recorded: an undo puts back the input shape's own normals, locks
-            # included, and a redo lands the transfer again.
-            with UndoRecorder.record() as recorder, recorder.normals(target_fn):
-                target_fn.setFaceVertexNormals(
-                    normals,
-                    om.MIntArray(faces),
-                    om.MIntArray(vertex_ids),
-                    om.MSpace.kObject,
-                )
-                target_fn.updateSurface()
+        NodeUtils.bake_onto_input_shape(target, None, lambda live: live, write, label="transfer_normals")
 
-        NodeUtils.bake_onto_input_shape(
-            target, transfer_nodes, capture, apply, label="transfer_normals"
+    @staticmethod
+    def _warn_of_history(target: str) -> None:
+        """Say that *target* is left as it is (:meth:`transfer_normals`)."""
+        cmds.warning(
+            f"transfer_normals: {CoreUtils.leaf_name(target)} is left as it is: it has history that cannot be "
+            "deleted, as on a referenced mesh."
         )
 
     @classmethod

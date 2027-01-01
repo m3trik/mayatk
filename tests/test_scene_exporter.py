@@ -21,6 +21,7 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 import maya.cmds as cmds
+import numpy as np
 import pythontk as ptk
 
 # --- pymel migration shims (auto-injected by _convert_pm_to_cmds.py) ---
@@ -51,6 +52,7 @@ def _pm_undo_chunk():
 
 
 # --- end shims ---
+from mayatk.anim_utils._anim_utils import AnimUtils
 from mayatk.env_utils.scene_exporter._scene_exporter import SceneExporter
 from base_test import MayaTkTestCase, QuickTestCase
 
@@ -1127,6 +1129,14 @@ class TestSceneExporter(MayaTkTestCase):
             self.assertNotIn(
                 name, defs, f"{name} should be removed from task_definitions"
             )
+
+    def test_every_row_of_the_panel_fits_the_shared_tables(self):
+        """The panel still opens when a row no longer fits pythontk's (it is left out, or
+        its tooltip is blank), so this is where that shows. Added: 2026-12-23"""
+        manager = self.exporter.task_manager
+        self.assertEqual(
+            ptk.ExportRows.mismatches(manager._task_part(), manager._check_part()), []
+        )
 
     def test_the_glb_rows_are_the_ones_the_preview_mirrors(self):
         """The WebXR preview offers these rows by the label and table pythontk
@@ -3766,6 +3776,7 @@ class TestSceneExporter(MayaTkTestCase):
             time_range=(1, 10),
             optimized=[],
             object_time_ranges={},
+            declined={},
         )
         with patch("mayatk.anim_utils.smart_bake._smart_bake.SmartBake") as Baker:
             Baker.return_value.analyze.return_value = {
@@ -3800,6 +3811,23 @@ class TestSceneExporter(MayaTkTestCase):
             Baker.restore.assert_not_called()
             Baker.restore_matrix_wiring.assert_called_once_with("bake_s1")
         tm.run = tm.run.replace(animation_write_back=False)
+
+    def test_a_restore_that_is_refused_says_why(self):
+        """The log named the session to retry, and not what refused it.
+        Fixed: 2026-12-27
+        """
+        from types import SimpleNamespace
+
+        tm = self.exporter.task_manager
+        tm._bake_session_id = "bake_s1"
+        refused = SimpleNamespace(success=False, warnings=["'lid' is locked."])
+        with patch("mayatk.anim_utils.smart_bake._smart_bake.SmartBake") as Baker:
+            Baker.restore.return_value = refused
+            with patch.object(tm.logger, "warning") as said:
+                tm._restore_bake_session()
+        told = " ".join(str(call.args[0]) for call in said.call_args_list)
+        self.assertIn("'lid' is locked.", told)
+        self.assertIn("bake_s1", told)
 
     # ------------------------------------------------------------------
     # Hierarchy manifest & diff check
@@ -4720,21 +4748,21 @@ class TestExportDataNodeOption(MayaTkTestCase):
         self.assertEqual(defs["export_data_node"]["widget_type"], "QCheckBox")
         self.assertTrue(defs["export_data_node"]["setChecked"])
 
-    def test_folding_the_carrier_in_claims_the_takes_range(self):
-        """The split folds the carrier in once takes were realized, and claims
-        their union for the bake range (``_require_range_coverage``).
+    def test_the_take_split_ships_the_data_node_and_claims_the_takes_range(self):
+        """The split puts the data node in the file once takes were realized, and
+        claims their union for the bake range (``_require_range_coverage``).
         Added: 2026-09-13; one form since 2026-11-05.
         """
         from mayatk.env_utils.fbx_utils import FbxUtils
-        from mayatk.node_utils.data_nodes import DataNodes
 
         with (
             patch.object(FbxUtils, "apply_takes_from_node", return_value=2) as split,
             patch.object(FbxUtils, "bake_range", return_value=(1, 50)),
-            patch.object(DataNodes, "get_export_nodes", return_value=["|phantom"]),
         ):
+            self.tm.ensure_scene_records_published()
+            self.assertEqual(self.tm.shipped_records, {}, "no task put the node in the file yet")
             self.tm.apply_declared_takes()
-        self.assertIn("|phantom", self.tm.objects, "the carrier joined the set")
+        self.assertIn("handoff", self.tm.shipped_records)
         self.assertEqual(self.tm._required_range_coverage, (1, 50))
         split.assert_called_once_with(resample=True)
 
@@ -5082,9 +5110,8 @@ class TestExportDataNodeOption(MayaTkTestCase):
                     (round(first / tick), round(last / tick)), (start, end), key
                 )
 
-    def test_includes_carrier_and_publishes_with_shots(self):
+    def test_states_the_shots(self):
         from mayatk.anim_utils.shots._shots import ShotStore
-        from mayatk.node_utils.data_nodes import DataNodes
 
         store = ShotStore()
         ShotStore.set_active(store)
@@ -5092,34 +5119,26 @@ class TestExportDataNodeOption(MayaTkTestCase):
 
         self.tm.export_data_node()
 
-        self.assertNodeExists(DataNodes.EXPORT)
-        self.assertTrue(any(o.endswith(DataNodes.EXPORT) for o in self.tm.objects))
-        self.assertIn(
-            "opening", DataNodes.read(ptk.Scope.DELIVERABLE, ptk.SceneRecords.SHOTS.key)
-        )
+        self.assertIn("opening", self.tm.shipped_records[ptk.SceneRecords.SHOTS.key])
 
-    def test_includes_carrier_with_audio_and_no_shots(self):
+    def test_states_audio_with_no_shots(self):
         # Audio but NO shots — the old shots-gated takes task skipped this case
         # entirely, so the audio manifest never shipped.
         from mayatk.audio_utils._audio_utils import AudioUtils
-        from mayatk.node_utils.data_nodes import DataNodes
 
         AudioUtils.write_key("footstep", frame=10, value=1)
         AudioUtils.write_key("footstep", frame=15, value=0)
 
         self.tm.export_data_node()
 
-        self.assertNodeExists(DataNodes.EXPORT)
-        self.assertTrue(any(o.endswith(DataNodes.EXPORT) for o in self.tm.objects))
-        attrs = cmds.listAttr(DataNodes.EXPORT, userDefined=True) or []
-        self.assertIn("audio", attrs)
-        self.assertIn("footstep", cmds.getAttr(f"{DataNodes.EXPORT}.audio"))
+        self.assertIn("footstep", self.tm.shipped_records["audio"])
 
-    def test_a_leftover_carrier_the_publish_removes_leaves_the_export_set(self):
-        """A plain import's ``data_export1`` holding nothing a reader takes goes
-        at the commit (``ptk.SceneStoreBase.migrate``) and leaves the export
-        set with it: left there, the write warned it "no longer exists".
-        Added: 2026-10-28
+    def test_a_run_leaves_a_leftover_carrier_where_it_stands(self):
+        """A plain import's ``data_export1`` is folded into the scene's own by the
+        next authoring publish (``ptk.SceneStoreBase.migrate``), never by a write,
+        which changes no node: it stays in the scene and in the export set, and
+        the file states the records once (``FbxMedia.state_records``).
+        Added: 2026-10-28; the write's migration went 2026-12-26
         """
         from mayatk.node_utils.data_nodes import DataNodes
 
@@ -5135,10 +5154,10 @@ class TestExportDataNodeOption(MayaTkTestCase):
 
         self.tm.export_data_node()
 
-        self.assertFalse(cmds.objExists("data_export1"))
-        self.assertNotIn("|data_export1", self.tm.objects)
+        self.assertEqual(cmds.getAttr("data_export1.handoff"), '{"version": 1}')
+        self.assertIn("|data_export1", self.tm.objects)
         self.assertEqual(sorted(self.tm._live_objects()), sorted(self.tm.objects))
-        self.assertIn("|data_export", self.tm.objects)
+        self.assertIn("handoff", self.tm.shipped_records)
 
     def test_a_run_stopped_after_the_publish_unstages_the_write(self):
         """``export_data_node`` stages the write (a preview stands down) so
@@ -5204,6 +5223,7 @@ class TestExportDataNodeOption(MayaTkTestCase):
         def _takes_then_fail(tasks):
             tm.apply_declared_takes()
             self.assertTrue(prepared, "precondition: the publish staged the write")
+            self.assertFalse(finished, "staged for the checks and the write to come")
             tm._last_failed_checks = ["check_path_length"]
             return False
 
@@ -5218,20 +5238,16 @@ class TestExportDataNodeOption(MayaTkTestCase):
         )
         self.assertTrue(finished, "the session stager never finished")
 
-    def test_a_scene_with_nothing_else_to_say_keeps_no_carrier(self):
+    def test_a_scene_with_nothing_else_to_say_gets_no_carrier(self):
         """Every export states its materials (a transient record), its note
         and its lighting (the ``rendering`` record, its renderer section
-        always), so the task makes the carrier for the write -- and the
-        restore that ends the run takes it away again when nothing else is on
-        it: the scene is left as the export found it (2026-10-20; before the
-        materials record, no carrier was made at all)."""
+        always), so the file is given the carrier -- and the scene, which
+        holds none, is never given one."""
         from mayatk.node_utils.data_nodes import DataNodes
 
         self.tm.export_data_node()
-        self.assertEqual(
-            set(DataNodes.channels(ptk.Scope.DELIVERABLE)),
-            {"materials", "handoff", "rendering"},
-        )
+        self.assertEqual(set(self.tm.shipped_records), {"materials", "handoff", "rendering"})
+        self.assertFalse(cmds.objExists(DataNodes.EXPORT))
         self.tm.run_deferred_restores()
         self.assertFalse(cmds.objExists(DataNodes.EXPORT))
 
@@ -5266,7 +5282,6 @@ class TestExportDataNodeOption(MayaTkTestCase):
         scene's, and a failed build forgets the last build's report.
         Added: 2026-09-15; the build's report replaced the GLB read 2026-10-20
         """
-        import json
         import tempfile
 
         from mayatk.node_utils.data_nodes import DataNodes
@@ -5274,19 +5289,12 @@ class TestExportDataNodeOption(MayaTkTestCase):
             SceneDataSidecar,
         )
 
+        spec = ptk.SceneRecords.LIGHTMAPS
         entry = {"name": "dnCube", "map": "room_Lightmap.exr", "intensity": 1.0}
-        scene_copy = {"version": 1, "objects": [entry]}
-        shipped = {
-            "version": 1,
-            "objects": [dict(entry, map="room_Lightmap.png", intensity=0.5)],
-        }
-        DataNodes.write(
-            ptk.Scope.DELIVERABLE, "lightmaps", json.dumps(scene_copy)
-        )
-        self.tm.export_data_node()  # folds the carrier in (and refreshes it)
-        DataNodes.write(
-            ptk.Scope.DELIVERABLE, "lightmaps", json.dumps(scene_copy)
-        )
+        scene_copy = spec.make({"objects": [entry]}).payload
+        shipped = {**scene_copy, "objects": [dict(entry, map="room_Lightmap.png", intensity=0.5)]}
+        spec.save(DataNodes, scene_copy)
+        self.tm.export_data_node()
         with tempfile.TemporaryDirectory() as d:
             fbx = os.path.join(d, "dn.fbx")
             glb = os.path.join(d, "dn.glb")
@@ -5547,6 +5555,7 @@ class TestLodsOption(MayaTkTestCase):
         fbx = self._export("record", export_data_node=True)
         (stored,) = [v for v in fbx.user_properties(ptk.SceneRecords.LODS.key) if v]
         payload = json.loads(stored.decode() if isinstance(stored, bytes) else stored)
+        payload = ptk.SceneRecords.LODS.without_ids(payload)
         self.assertEqual(payload["version"], ptk.SceneRecords.LODS.version)
         self.assertEqual(
             payload["groups"],
@@ -5762,7 +5771,8 @@ class TestLodsOption(MayaTkTestCase):
 
         fbx = ptk.FbxFile.load(os.path.join(self.temp_dir, f"{name}.fbx"), raw_payloads=False)
         stored = [v for v in fbx.user_properties(ptk.SceneRecords.LODS.key) if v]
-        return [json.loads(v.decode() if isinstance(v, bytes) else v) for v in stored]
+        stored = [json.loads(v.decode() if isinstance(v, bytes) else v) for v in stored]
+        return [ptk.SceneRecords.LODS.without_ids(record) for record in stored]
 
     def test_levels_exported_without_their_group_are_recorded_with_it(self):
         """The write carries a node's ancestors, so a group whose levels alone
@@ -5851,8 +5861,6 @@ class TestLodsOption(MayaTkTestCase):
         """The ``lods`` record states what the file holds: a group shipped at
         LOD0 alone is no group (2026-11-10 review: it named the dropped
         levels)."""
-        import json
-
         cmds.select("chair", replace=True)
         self.assertTrue(
             self.exporter.perform_export(
@@ -5862,11 +5870,9 @@ class TestLodsOption(MayaTkTestCase):
                 tasks={"lods": "lod0", "export_data_node": True},
             )
         )
-        fbx = ptk.FbxFile.load(os.path.join(self.temp_dir, "selected_record.fbx"), raw_payloads=False)
-        stored = [v for v in fbx.user_properties(ptk.SceneRecords.LODS.key) if v]
-        for value in stored:
-            payload = json.loads(value.decode() if isinstance(value, bytes) else value)
-            self.assertEqual(payload.get("groups"), [], payload)
+        fbx, key = os.path.join(self.temp_dir, "selected_record.fbx"), ptk.SceneRecords.LODS.key
+        self.assertTrue(ptk.FbxMedia.records(fbx), "the file states its records")
+        self.assertFalse((ptk.FbxMedia.records(fbx, [key]).get(key) or {}).get("groups"))
 
     def test_most_detailed_only_holds_in_a_usd_write(self):
         try:
@@ -6122,6 +6128,24 @@ class TestExcludeRigHelpersOption(MayaTkTestCase):
         self.assertFalse(helpers & held["dropped"], sorted(helpers & held["dropped"]))
         self.assertLessEqual({"skel_root", "body", "artist_null", "marker_loc"}, held["dropped"])
 
+    def test_a_usd_keeps_the_helper_its_records_name(self):
+        """A shadow's record names the locator the shadow falls from, which its reader looks for: the cleanup ran before
+        the layer held any record and took it. Added: 2026-12-26"""
+        from pxr import Usd
+
+        from mayatk.env_utils.fbx_utils import FbxUtils
+        from mayatk.env_utils.usd import UsdUtils
+
+        planes = {"planes": [{"name": "body", "source": "up_loc"}]}
+        path = os.path.join(self.temp_dir, "named.usdc")
+        roots = cmds.ls(["skel_root", "body", "rig"], long=True)
+        layer = UsdUtils.export(file_path=path, objects=roots)
+        FbxUtils.drop_rig_apparatus(layer, roots, records={"shadows": planes})
+        stage = Usd.Stage.Open(layer)  # held: its prims expire with it
+        held = {p.GetName() for p in stage.TraverseAll()}
+        self.assertIn("up_loc", held)
+        self.assertFalse({"ctrl", "driver_jnt", "ik_curve"} & held, sorted(held))
+
     def test_the_preview_payload_drops_what_the_row_drops(self):
         """The row is on by default, so the WebXR preview's payload drops the
         same helpers: the page shows the nodes the deliverable ships. Opt-in on
@@ -6364,6 +6388,7 @@ class TestMangledNameGuards(MayaTkTestCase):
         from mayatk.anim_utils.shots._shots import ShotStore
         from mayatk.node_utils.data_nodes import DataNodes
 
+        spec = ptk.SceneRecords.SHOTS
         handle = cmds.polyCube(name="door___handle")[0]
         group = cmds.group(handle, name="DoorGroup")
         ShotStore.clear_active()
@@ -6377,13 +6402,14 @@ class TestMangledNameGuards(MayaTkTestCase):
 
         self.tm.conform_shape_names()
         self.tm.export_data_node()
+        meta = spec.decode(self.tm.shipped_records[spec.key])
         self.tm.run_deferred_restores()
 
         self.assertEqual(store.shots[0].objects, ["|DoorGroup|door_handle"])
         # The pin follows its member: one left on the old path keeps nothing.
         self.assertEqual(store.pinned_objects, {"|DoorGroup|door_handle"})
-        meta = ptk.SceneRecords.SHOTS.load(DataNodes) or {}
         self.assertEqual([s["clip"] for s in meta.get("shots", [])], ["Hold"])
+        self.assertIsNone(DataNodes.get_export_node(create=False))
 
     def test_conform_task_is_registered(self):
         self.assertIn("conform_shape_names", self.tm.task_definitions)
@@ -6647,7 +6673,7 @@ class TestExportSetStalePaths(MayaTkTestCase):
         self.exporter.logger.setLevel(logging.INFO)
         budget = "Over delivery budget: 4096x4096 exceeds the profile's advisory max_size of 2048"
         sources = {
-            f"k{i}": {"path": f"/maps/ITA_{i:02d}.png", "users": [], "tiled": False}
+            f"k{i}": {"path": f"/maps/tex_{i:02d}.png", "users": [], "tiled": False}
             for i in range(12)
         }
         verdict = {"needed": False, "reasons": [], "warnings": [budget]}
@@ -6660,7 +6686,7 @@ class TestExportSetStalePaths(MayaTkTestCase):
         self.assertTrue(ok, messages)
         text = "\n".join(cm.output)
         self.assertEqual(text.count(budget), 1, text)
-        self.assertIn("12 texture(s): ITA_00.png", text)
+        self.assertIn("12 texture(s): tex_00.png", text)
         self.assertIn("(+4 more)", text)
         self.assertIn("Texture optimization notes (1)", text)
 
@@ -7686,6 +7712,9 @@ class TestTexturePathPipeline(MayaTkTestCase):
             self.skipTest("FBX plugin not available")
         from mayatk.env_utils.webxr_preview import WebXrPreview
         from mayatk.ui_utils._ui_utils import UiUtils
+        from mayatk.ui_utils.maya_ui_handler import MayaUiHandler
+
+        MayaUiHandler.wire_log_links()  # as the UI wires the panel's links
 
         def fake_glb(fbx_path, **_kw):
             glb = os.path.splitext(fbx_path)[0] + ".glb"
@@ -7846,19 +7875,22 @@ class TestTexturePathPipeline(MayaTkTestCase):
             "every mesh keeps its material through the reference",
         )
 
-    def test_a_carrier_under_a_selected_group_is_stated_as_the_fbx_ships_it(self):
+    def test_a_usd_states_a_modules_records_as_the_fbx_does(self):
         """An FBX ships a selected group's whole subtree, a module's own
         ``data_export`` under it included; the USD stated only the carriers
         selected by path, so that module's records were in the FBX alone
-        (review of the USD delivery, 2026-12-05)."""
+        (review of the USD delivery, 2026-12-05). Both state them once, with the
+        scene's own."""
         try:
             cmds.loadPlugin("mayaUsdPlugin", quiet=True)
         except Exception:
             self.skipTest("mayaUsdPlugin not available")
+        spec = ptk.SceneRecords.LIGHTMAPS
         group = cmds.group(self.cube, name="Module")
         carrier = cmds.createNode("transform", name="data_export", parent=group)
-        cmds.addAttr(carrier, longName="probe", dataType="string")
-        cmds.setAttr(f"{carrier}.probe", '{"held": 1}', type="string")
+        cmds.addAttr(carrier, longName=spec.key, dataType="string")
+        entry = {"name": self.cube.rsplit("|", 1)[-1], "map": "room.exr"}
+        cmds.setAttr(f"{carrier}.{spec.key}", spec.make({"objects": [entry]}).text, type="string")
         result = self.exporter.perform_export(
             export_dir=self.temp_dir,
             objects=[group],
@@ -7866,10 +7898,8 @@ class TestTexturePathPipeline(MayaTkTestCase):
             tasks={"output_format": "usd"},
         )
         self.assertTrue(result)
-        self.assertEqual(
-            ptk.UsdDelivery.records(self.exporter.export_path, keys=["probe"]),
-            {"probe": {"held": 1}},
-        )
+        stated = ptk.UsdDelivery.records(self.exporter.export_path, keys=[spec.key])[spec.key]
+        self.assertEqual([o["map"] for o in stated["objects"]], ["room.exr"])
 
     def test_a_usd_states_each_shots_range_where_an_fbx_holds_its_take(self):
         """A USD holds one timeline and no takes (OpenUSD has none yet: the
@@ -9252,9 +9282,16 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
             mel.eval("FBXExportEmbeddedTextures -v false")
             mel.eval("FBXExportCameras -v true")
 
+        seen = {}
+
+        def _read(*_args, **_kwargs):  # in the run: it puts the session's own back at its end
+            for flag in ("FBXExportTangents", "FBXExportEmbeddedTextures", "FBXExportCameras"):
+                seen[flag] = bool(mel.eval(f"{flag} -q"))
+            return False
+
         with (
             patch.object(SceneExporter, "load_fbx_export_preset", side_effect=_load),
-            patch.object(TaskManager, "run_tasks", return_value=False),
+            patch.object(TaskManager, "run_tasks", side_effect=_read),
         ):
             self.exporter.perform_export(
                 export_dir=self.out,
@@ -9262,17 +9299,26 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
                 preset_file=preset,
                 tasks={"output_format": "glb", "smart_bake": False},
             )
-        self.assertTrue(mel.eval("FBXExportTangents -q"), "the GLB lost its tangents")
-        self.assertTrue(mel.eval("FBXExportEmbeddedTextures -q"))
-        self.assertTrue(
-            mel.eval("FBXExportCameras -q"), "a content choice was overridden"
-        )
+        self.assertTrue(seen["FBXExportTangents"], "the GLB lost its tangents")
+        self.assertTrue(seen["FBXExportEmbeddedTextures"])
+        self.assertTrue(seen["FBXExportCameras"], "a content choice was overridden")
+
+    @_contextmanager
+    def _run_up_to_its_tasks(self, *flags):
+        """A run stops where its tasks begin; what each of *flags* is there: the run
+        leaves none behind."""
+        import maya.mel as mel
+        from mayatk.env_utils.scene_exporter.task_manager import TaskManager
+
+        seen = {}
+        stop = lambda *_a, **_k: seen.update({flag: mel.eval(f"{flag} -q") for flag in flags})
+        with patch.object(TaskManager, "run_tasks", side_effect=stop):
+            yield seen
 
     def test_a_preset_on_an_fbx_run_keeps_its_tangent_choice(self):
         """Only a GLB deliverable has requirements to enforce; an FBX run is the
         preset's to shape, tangents included."""
         import maya.mel as mel
-        from mayatk.env_utils.scene_exporter.task_manager import TaskManager
 
         cube = cmds.polyCube(name="preset_fbx_probe")[0]
         preset = os.path.join(self.out, "p.fbxexportpreset")
@@ -9284,7 +9330,7 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
 
         with (
             patch.object(SceneExporter, "load_fbx_export_preset", side_effect=_load),
-            patch.object(TaskManager, "run_tasks", return_value=False),
+            self._run_up_to_its_tasks("FBXExportTangents") as seen,
         ):
             self.exporter.perform_export(
                 export_dir=self.out,
@@ -9292,14 +9338,13 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
                 preset_file=preset,
                 tasks={"output_format": "fbx", "smart_bake": False},
             )
-        self.assertFalse(mel.eval("FBXExportTangents -q"))
+        self.assertFalse(seen["FBXExportTangents"])
 
     def test_exclude_audio_turns_a_presets_audio_include_off(self):
         """Exclude Audio over a preset that writes the Time Editor's audio
         clips: the include goes off, and the log says so; the preset's content
         choices stand. Added: 2026-11-26"""
         import maya.mel as mel
-        from mayatk.env_utils.scene_exporter.task_manager import TaskManager
 
         cube = cmds.polyCube(name="preset_audio_probe")[0]
         preset = os.path.join(self.out, "p.fbxexportpreset")
@@ -9312,8 +9357,8 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
 
         with (
             patch.object(SceneExporter, "load_fbx_export_preset", side_effect=_load),
-            patch.object(TaskManager, "run_tasks", return_value=False),
             self.assertLogs(self.exporter.logger, level="INFO") as said,
+            self._run_up_to_its_tasks("FBXExportAudio", "FBXExportCameras") as seen,
         ):
             self.exporter.perform_export(
                 export_dir=self.out,
@@ -9321,8 +9366,8 @@ class TestUnconfiguredFbxWrite(MayaTkTestCase):
                 preset_file=preset,
                 tasks={"output_format": "fbx", "smart_bake": False, "exclude_audio": True},
             )
-        self.assertFalse(mel.eval("FBXExportAudio -q"), "the include is off")
-        self.assertTrue(mel.eval("FBXExportCameras -q"), "a content choice stands")
+        self.assertFalse(seen["FBXExportAudio"], "the include is off")
+        self.assertTrue(seen["FBXExportCameras"], "a content choice stands")
         self.assertTrue(
             any("FBXExportAudio turned off" in m for m in said.output), said.output
         )
@@ -9479,12 +9524,8 @@ class TestOffsetParentMatrixWrite(MayaTkTestCase):
 
     # -- reads --------------------------------------------------------------
 
-    def _worlds(self, node):
-        worlds = []
-        for frame in self.FRAMES:
-            cmds.currentTime(frame)
-            worlds.append(cmds.getAttr(f"{node}.worldMatrix[0]"))
-        return worlds
+    def _motion(self, node):
+        return AnimUtils.get_motion_check(node, frames=self.FRAMES)
 
     def _state(self, node):
         """The node to the bit: offset, local matrix, channel values, keys
@@ -9527,17 +9568,15 @@ class TestOffsetParentMatrixWrite(MayaTkTestCase):
         return os.path.join(self.out, f"{name}.fbx"), seen.get("bakes")
 
     def _shipped(self, path, leaf):
-        """The shipped node's worlds at :attr:`FRAMES` and its key count."""
+        """How the shipped node moves over :attr:`FRAMES`, and its key count."""
         cmds.file(new=True, force=True)
         cmds.file(path, i=True, type="FBX", ignoreVersion=True)
         (node,) = cmds.ls(leaf, long=True, type="transform")
-        return self._worlds(node), cmds.keyframe(node, query=True, keyframeCount=True)
+        return self._motion(node), cmds.keyframe(node, query=True, keyframeCount=True)
 
     def _assert_exact(self, expected, shipped, label):
-        drift = max(
-            abs(a - b) for ma, mb in zip(expected, shipped) for a, b in zip(ma, mb)
-        )
-        self.assertLess(drift, 1e-3, f"{label} ships {drift:.4f} off")
+        report = expected.compare(shipped.tracks, ptk.MotionLimits(stray=1e-3))
+        self.assertTrue(report.ok, f"{label}: {report}")
 
     def _stand_in_preset(self, bakes):
         """A preset file, and the loader for what it leaves in the plugin."""
@@ -9575,7 +9614,7 @@ class TestOffsetParentMatrixWrite(MayaTkTestCase):
                     cmds.file(new=True, force=True)
                     cmds.playbackOptions(min=1, max=100, ast=1, aet=100)
                     root, node = build()
-                    expected = self._worlds(node)
+                    expected = self._motion(node)
                     cmds.currentTime(7)
                     before = self._state(node)
 
@@ -9589,11 +9628,11 @@ class TestOffsetParentMatrixWrite(MayaTkTestCase):
                         "a shotless write bakes its one take when the export animates",
                     )
                     self.assertEqual(self._state(node), before)
-                    worlds, keys = self._shipped(path, node.rsplit("|", 1)[-1])
-                    self._assert_exact(expected, worlds, label)
+                    shipped, keys = self._shipped(path, node.rsplit("|", 1)[-1])
+                    self._assert_exact(expected, shipped, label)
                     if label == "frozen":
                         self.assertFalse(keys, "a static node shipped keyed")
-                    shipped_by[smart_bake] = worlds
+                    shipped_by[smart_bake] = shipped
             if len(shipped_by) == 2:
                 with self.subTest(fixture=label, compare="smart_bake"):
                     self._assert_exact(shipped_by[True], shipped_by[False], label)
@@ -9601,7 +9640,7 @@ class TestOffsetParentMatrixWrite(MayaTkTestCase):
     def test_a_preset_that_bakes_is_left_to_bake(self):
         """The plug-in folds the offset itself: nothing is folded for it."""
         root, prop = self._rigged_prop()
-        expected = self._worlds(prop)
+        expected = self._motion(prop)
         preset, load = self._stand_in_preset(bakes=True)
 
         with (
@@ -9614,33 +9653,33 @@ class TestOffsetParentMatrixWrite(MayaTkTestCase):
 
         self.assertTrue(bakes)
         fold.assert_not_called()
-        worlds, _ = self._shipped(path, prop.rsplit("|", 1)[-1])
-        self._assert_exact(expected, worlds, "baked prop")
+        shipped, _ = self._shipped(path, prop.rsplit("|", 1)[-1])
+        self._assert_exact(expected, shipped, "baked prop")
 
     def test_a_preset_that_will_not_bake_is_respected_and_still_exact(self):
         """A preset that chose no bake keeps its choice -- the write does not
         bake -- and the offsets still ship, folded."""
         root, node = self._frozen()
-        expected = self._worlds(node)
+        expected = self._motion(node)
         preset, load = self._stand_in_preset(bakes=False)
 
         with patch.object(SceneExporter, "load_fbx_export_preset", side_effect=load):
             path, bakes = self._export(root, "preset_no_bake", preset=preset)
 
         self.assertFalse(bakes, "a preset's choice not to bake was overruled")
-        worlds, keys = self._shipped(path, node.rsplit("|", 1)[-1])
-        self._assert_exact(expected, worlds, "frozen cube")
+        shipped, keys = self._shipped(path, node.rsplit("|", 1)[-1])
+        self._assert_exact(expected, shipped, "frozen cube")
         self.assertFalse(keys)
 
     def test_an_already_baked_node_still_ships_exactly(self):
         """Per-frame keys on the channels do not carry the offset either."""
         root, prop = self._prebaked()
-        expected = self._worlds(prop)
+        expected = self._motion(prop)
 
         path, _ = self._export(root, "prebaked")
 
-        worlds, _ = self._shipped(path, prop.rsplit("|", 1)[-1])
-        self._assert_exact(expected, worlds, "prebaked prop")
+        shipped, _ = self._shipped(path, prop.rsplit("|", 1)[-1])
+        self._assert_exact(expected, shipped, "prebaked prop")
 
     def test_the_scene_comes_back_when_the_write_fails(self):
         """The fold is undone on the way out of a failed write too (a static
@@ -9678,7 +9717,7 @@ class TestOffsetParentMatrixWrite(MayaTkTestCase):
         except Exception:  # noqa: BLE001
             self.skipTest("mayaUsdPlugin not available")
         root, prop = self._rigged_prop()
-        expected = self._worlds(prop)
+        expected = self._motion(prop)
 
         with patch(
             "mayatk.anim_utils.smart_bake._smart_bake.SmartBake.fold_offsets"
@@ -9696,13 +9735,13 @@ class TestOffsetParentMatrixWrite(MayaTkTestCase):
         stage = Usd.Stage.Open(os.path.join(self.out, "usd_offset.usdz"))
         leaf = prop.rsplit("|", 1)[-1]
         prim = next(p for p in stage.Traverse() if p.GetName() == leaf)
-        worlds = []
-        for frame in self.FRAMES:
-            m = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(
-                Usd.TimeCode(frame)
-            )
-            worlds.append([m[r][c] for r in range(4) for c in range(4)])
-        self._assert_exact(expected, worlds, "USD prop")
+        place = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform
+        worlds = [np.array(place(Usd.TimeCode(frame))).T for frame in self.FRAMES]
+        seen = UsdGeom.Imageable(prim).ComputeVisibility
+        shown = [seen(Usd.TimeCode(frame)) != UsdGeom.Tokens.invisible for frame in self.FRAMES]
+        track = ptk.MotionTrack(leaf, worlds, values={"visibility": shown})
+        shipped = ptk.MotionCheck(self.FRAMES, [track])
+        self._assert_exact(expected, shipped, "USD prop")
 
     def test_the_predictors_read_the_plan_not_the_live_flags(self):
         """The run's write plan is decided from the settings as the preset
@@ -11281,7 +11320,7 @@ class TestCheckValidPathsLightmaps(MayaTkTestCase):
         the post-write embed ships every map the record names, so a hidden
         group of stale copies shipped five outdated lightmaps and failed the
         verifier on two it could not find (2026-10-09). The scene keeps its
-        whole record once the run unwinds. Added: 2026-10-09"""
+        whole record throughout. Added: 2026-10-09"""
         import json
 
         from mayatk.node_utils.data_nodes import DataNodes
@@ -11290,14 +11329,15 @@ class TestCheckValidPathsLightmaps(MayaTkTestCase):
         self._commit(self.cube, self._touch("bake", "LitCube_LightMap.exr"))
         self._commit(other, self._gone("NotShipping_LightMap.exr"))
 
-        def stored():
-            raw = ptk.SceneRecords.LIGHTMAPS.read_text(DataNodes)
-            return sorted(o["name"] for o in json.loads(raw)["objects"])
+        def named(text):
+            return sorted(o["name"] for o in json.loads(text)["objects"])
 
-        self.tm._publish_scene_records()
-        self.assertEqual(stored(), ["LitCube"], "the write ships the export set's")
-        self.tm.run_deferred_restores()
-        self.assertEqual(stored(), ["LitCube", "NotShipping"], "the scene keeps all")
+        spec = ptk.SceneRecords.LIGHTMAPS
+        shipped = self.tm._publish_scene_records().written[spec.key]
+        self.assertEqual(named(shipped), ["LitCube"], "the write ships the export set's")
+        self.assertEqual(
+            named(spec.read_text(DataNodes)), ["LitCube", "NotShipping"], "the scene keeps all"
+        )
 
     def test_the_resolve_task_heals_a_stale_hint(self):
         import json
@@ -11338,16 +11378,138 @@ class TestCheckValidPathsLightmaps(MayaTkTestCase):
         self.assertFalse(any("recorded folder" in m for m in messages), messages)
 
 
+class TestUnpublishedRecordsStopTheExport(MayaTkTestCase):
+    """Bug: a run whose scene records could not be published only warned, and
+    delivered a file with the records of an earlier publish, though a hand-off
+    stops there. It stops in the same words now, whichever publish fails: the
+    data node task's, or the write's own where no task named it. Added:
+    2026-12-24"""
+
+    def setUp(self):
+        super().setUp()
+        if not cmds.pluginInfo("fbxmaya", q=True, loaded=True):
+            cmds.loadPlugin("fbxmaya")
+        store = ptk.TempArtifacts.scoped("test_unpublished_records")
+        self.addCleanup(store.cleanup)
+        self.out = store.dir_path()
+        self.cube = cmds.ls(cmds.polyCube(name="KeyedBox")[0], long=True)[0]
+        for time, value in ((1.5, 0.0), (8.0, 5.0)):
+            cmds.setKeyframe(self.cube, attribute="translateX", time=time, value=value)
+        self.other = cmds.polyCube(name="OtherBox")[0]
+
+    def _scene(self):
+        """What a stopped run must leave: the keys, the selection, the records,
+        and no bracket or stager open."""
+        from mayatk.env_utils.fbx_utils import FbxUtils
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        return (
+            cmds.keyframe(f"{self.cube}.translateX", q=True, timeChange=True),
+            cmds.ls(selection=True),
+            DataNodes.values(ptk.Scope.DELIVERABLE),
+            int(FbxUtils._export_depth),
+            set(FbxUtils._bracket_state()["standing"]),
+        )
+
+    def _export(self, name="asset", **tasks):
+        return SceneExporter(log_level="ERROR").perform_export(
+            export_dir=self.out,
+            objects=[self.cube],
+            output_name=name,
+            tasks={"snap_keys_to_frame": True, **tasks},
+        )
+
+    @staticmethod
+    def _refused():
+        return patch.object(
+            ptk.ExportSnapshot, "compose", side_effect=ValueError("the store refused")
+        )
+
+    def test_the_run_stops_says_why_and_leaves_file_and_scene_as_they_were(self):
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        DataNodes.write(ptk.Scope.DELIVERABLE, "probe", '"held"')
+        cmds.select(self.other)
+        before = self._scene()
+        for output, named in (("fbx", True), ("fbx", None), ("usd", True), ("fbx_glb", True)):
+            tasks = {"output_format": output}
+            if named is not None:
+                tasks["export_data_node"] = named
+            last = os.path.join(self.out, f"asset.{'usdz' if output == 'usd' else 'fbx'}")
+            with open(last, "w") as fh:
+                fh.write("the last delivery")
+            held = sorted(os.listdir(self.out))
+            with self.subTest(output=output, data_node=named), self._refused():
+                with self.assertRaises(RuntimeError) as stopped:
+                    self._export(**tasks)
+                said = str(stopped.exception)
+                self.assertIn(
+                    "The scene's records could not be published, so nothing was "
+                    "written: ValueError: the store refused",
+                    said,
+                )
+                with open(last) as fh:
+                    self.assertEqual(fh.read(), "the last delivery")
+                self.assertEqual(sorted(os.listdir(self.out)), held)
+                self.assertEqual(self._scene(), before)
+
+    def test_a_run_with_the_data_node_off_goes_on(self):
+        """Its file holds no record, so none ships stale."""
+        with self._refused():
+            self.assertTrue(self._export(export_data_node=False))
+        self.assertTrue(os.path.isfile(os.path.join(self.out, "asset.fbx")))
+
+    def test_a_run_that_lost_a_record_names_it_and_leaves_the_scene(self):
+        """Bug: "EXPORT SUCCESSFUL" over a file that held the copy an earlier
+        publish stored of a record this run could not state. Added: 2026-12-25"""
+        from mayatk.env_utils.fbx_utils import FbxUtils
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        def broken(ctx):
+            raise ValueError("producer broke")
+
+        spec = ptk.SceneRecords.SHOTS
+        DataNodes.write(ptk.Scope.DELIVERABLE, spec.key, '{"old": 1}')
+        real = FbxUtils.producers
+        for tasks in ({"export_data_node": True}, {}):
+            exporter = SceneExporter(log_level="INFO")
+            with (
+                self.subTest(**tasks),
+                patch.object(FbxUtils, "producers", lambda only=None: {**real(only), spec: broken}),
+            ):
+                with self.assertLogs(exporter.logger, level="INFO") as logs:
+                    ran = exporter.perform_export(
+                        export_dir=self.out,
+                        objects=[self.cube],
+                        output_name="asset",
+                        tasks=tasks,
+                    )
+                said = "\n".join(logs.output)
+                self.assertTrue(ran)
+                self.assertEqual(exporter.lost_records, [spec.key])
+                self.assertIn(f"Records Left Out: {spec.key}", said)
+                self.assertNotIn("EXPORT SUCCESSFUL", said)
+                self.assertNotIn(
+                    spec.key, ptk.FbxMedia.records(os.path.join(self.out, "asset.fbx"), [spec.key])
+                )
+                self.assertEqual(DataNodes.read(ptk.Scope.DELIVERABLE, spec.key), '{"old": 1}')
+
+    def test_a_scene_with_no_records_exports(self):
+        from mayatk.node_utils.data_nodes import DataNodes
+
+        self.assertEqual(DataNodes.values(ptk.Scope.DELIVERABLE), {})
+        self.assertTrue(self._export(export_data_node=True))
+        self.assertTrue(os.path.isfile(os.path.join(self.out, "asset.fbx")))
+
+
 class TestReferencedModuleCarrierScope(MayaTkTestCase):
-    """A referenced module's own ``MOD:data_export`` ships beside the scene's,
-    holding the module's records as it was last exported alone -- every
-    object it baked, whatever the export set. The scene's own lightmap record
-    is narrowed to the export set (2026-10-09); the module's is stored data on
-    a referenced node, so the export never edits it. What a reader of the
-    file binds is what it ships: an assembly export that left the module's
-    objects out embedded their maps, or failed ``fbx_dependencies`` on maps
-    the host's folders could not find (BACKLOG 2026-10-09, measured in a
-    fresh mayapy: 2 of 2 named files missing). Added: 2026-10-17
+    """A file states each record once, on the scene's own carrier, a referenced
+    module's stored entries among it, narrowed to the objects the file holds; the
+    module's own ``MOD:data_export`` never ships whole. It did, holding every
+    object the module baked, so an assembly export that left the module's objects
+    out embedded their maps, or failed ``fbx_dependencies`` on maps the host's
+    folders could not find (measured in a fresh mayapy: 2 of 2 named files
+    missing). Added: 2026-10-17
     """
 
     def setUp(self):
@@ -11390,7 +11552,7 @@ class TestReferencedModuleCarrierScope(MayaTkTestCase):
             fh.write(name.encode() * 8)
         return path
 
-    def _export(self, name, objects):
+    def _export(self, name, objects, stated):
         out = os.path.join(self.root, "out")
         os.makedirs(out, exist_ok=True)
         result = SceneExporter(log_level="ERROR").perform_export(
@@ -11404,7 +11566,7 @@ class TestReferencedModuleCarrierScope(MayaTkTestCase):
         carriers = ptk.FbxFile.load(fbx).user_properties(
             ptk.SceneRecords.LIGHTMAPS.key, named=True
         )
-        self.assertIn("MOD:data_export", [owner for owner, _v in carriers])
+        self.assertEqual([owner for owner, _v in carriers], stated)
         return fbx
 
     def _gate(self, fbx):
@@ -11412,7 +11574,7 @@ class TestReferencedModuleCarrierScope(MayaTkTestCase):
         return rows.rows[0]
 
     def test_a_module_left_out_names_and_ships_none_of_its_maps(self):
-        fbx = self._export("left_out", [self.host])
+        fbx = self._export("left_out", [self.host], [])
 
         self.assertEqual(ptk.FbxMedia.dependencies(fbx), [])
         self.assertEqual(ptk.FbxMedia.embedded(fbx), [])
@@ -11421,7 +11583,7 @@ class TestReferencedModuleCarrierScope(MayaTkTestCase):
 
     def test_a_module_partly_exported_ships_only_its_exported_objects_maps(self):
         mod_a = cmds.ls("MOD:ModA", long=True)[0]
-        fbx = self._export("partial", [self.host, mod_a])
+        fbx = self._export("partial", [self.host, mod_a], ["data_export"])
 
         self.assertEqual(ptk.FbxMedia.dependencies(fbx), ["ModA_LM.exr"])
         self.assertEqual(
@@ -11432,16 +11594,18 @@ class TestReferencedModuleCarrierScope(MayaTkTestCase):
 
 
 class TestDataExportSnapshotScope(MayaTkTestCase):
-    """The sidecar's data snapshot (``TaskManager._data_export_snapshot``) is
-    the scene's own carrier -- the root-level ``data_export`` -- and only when
-    the export set ships it: a grouped module's own ``data_export`` is never
-    the scene's (``ptk.SceneStoreBase.is_scene_carrier``), and an empty export
-    set ships no carrier (``cmds.ls([])`` lists every node). Added: 2026-11-08
+    """The sidecar's data snapshot (``SceneTasksBase._data_export_snapshot``) is
+    what the file's one ``data_export`` states, and only when the export set
+    ships it: what a tool of a person's own keeps on a grouped module's carrier
+    is never the scene's (``ptk.SceneStoreBase.is_scene_carrier``), and an empty
+    export set ships no carrier (``cmds.ls([])`` lists every node). Added: 2026-11-08
     """
 
     def _snapshot(self, objects):
         manager = SceneExporter(log_level="ERROR").task_manager
         manager.objects = objects
+        manager.ensure_scene_records_published()
+        self.addCleanup(manager.run_deferred_restores)
         return manager._data_export_snapshot()
 
     def _scene_carrier(self):
@@ -11458,19 +11622,20 @@ class TestDataExportSnapshotScope(MayaTkTestCase):
         cmds.setAttr(f"{carrier}.probe", '"module"', type="string")
         cube = cmds.polyCube(name="Cube")[0]
 
-        self.assertEqual(self._snapshot([group, carrier, cube]), {})
+        self.assertNotIn("probe", self._snapshot([group, carrier, cube]))
         root = self._scene_carrier()
-        self.assertEqual(self._snapshot([cube, carrier]), {})
         self.assertEqual(self._snapshot([cube, root]).get("probe"), "scene")
 
-    def test_an_empty_export_set_ships_no_carrier(self):
+    def test_a_set_without_a_carrier_ships_none(self):
         self._scene_carrier()
+        cube = cmds.ls(cmds.polyCube(name="Cube")[0], long=True)
 
-        self.assertEqual(self._snapshot([]), {})
-        self.assertEqual(self._snapshot(None), {})
+        for objects in (cube, [], None):
+            with self.subTest(objects=objects):
+                self.assertEqual(self._snapshot(objects), {})
 
 
-class TestFlattenShearedChains(unittest.TestCase):
+class TestFlattenShearedChains(MayaTkTestCase):
     """The auto-fix for what ``check_sheared_local_transforms`` detects.
 
     Flattens each flagged node under its nearest similarity ancestor with the
@@ -11478,27 +11643,6 @@ class TestFlattenShearedChains(unittest.TestCase):
     parent-relative matrices become exactly TRS-representable, and the staged
     deferred restore puts the hierarchy and wiring back after the write.
     """
-
-    @classmethod
-    def setUpClass(cls):
-        try:
-            from maya import standalone
-
-            try:
-                standalone.initialize(name="python")
-            except (RuntimeError, TypeError):
-                pass
-            cls.maya_available = True
-        except ImportError:
-            cls.maya_available = False
-
-    def setUp(self):
-        if not self.maya_available:
-            self.skipTest("Maya not available")
-        cmds.file(new=True, force=True)
-
-    def tearDown(self):
-        cmds.file(new=True, force=True)
 
     def _manager(self, objects):
         import logging
@@ -11552,19 +11696,6 @@ class TestFlattenShearedChains(unittest.TestCase):
         cmds.select(clear=True)
         return top, rig, joints
 
-    def _worlds(self, nodes, frames=(1, 15, 30)):
-        out = {}
-        for t in frames:
-            cmds.currentTime(t)
-            for n in nodes:
-                out[(n, t)] = cmds.xform(
-                    cmds.ls(n, long=True)[0],
-                    query=True,
-                    worldSpace=True,
-                    matrix=True,
-                )
-        return out
-
     def test_flatten_fixes_what_the_check_flags(self):
         top, rig, joints = self._chain()
         tm = self._manager([top])
@@ -11572,14 +11703,11 @@ class TestFlattenShearedChains(unittest.TestCase):
         status, _ = tm.check_sheared_local_transforms()
         self.assertFalse(status, "fixture failed to trip the check")
 
-        before = self._worlds(joints)
+        before = AnimUtils.get_motion_check(joints, frames=(1, 15, 30))
         ok, messages = tm.flatten_sheared_chains()
         self.assertTrue(ok, messages)
 
-        after = self._worlds(joints)
-        for key, m in before.items():
-            dev = max(abs(a - b) for a, b in zip(m, after[key]))
-            self.assertLess(dev, 1e-4, f"{key} drifted by {dev}")
+        self.assertMoves(before, stray=1e-4)
 
         status, messages = tm.check_sheared_local_transforms()
         self.assertTrue(status, f"check still fails after flatten: {messages}")
@@ -11696,7 +11824,7 @@ class TestFlattenShearedChains(unittest.TestCase):
     def test_deferred_restore_puts_the_scene_back(self):
         top, rig, joints = self._chain()
         tm = self._manager([top])
-        before = self._worlds(joints)
+        before = AnimUtils.get_motion_check(joints, frames=(1, 15, 30))
 
         tm.flatten_sheared_chains()
         tm.run_deferred_restores()
@@ -11708,10 +11836,7 @@ class TestFlattenShearedChains(unittest.TestCase):
                 expected,
                 f"{j} not reparented back",
             )
-        after = self._worlds(joints)
-        for key, m in before.items():
-            dev = max(abs(a - b) for a, b in zip(m, after[key]))
-            self.assertLess(dev, 1e-4, f"{key} drifted after restore by {dev}")
+        self.assertMoves(before, stray=1e-4)
         self.assertFalse(
             cmds.ls("*_flattenRewrap_MMX"),
             "restore left rewrap multMatrix nodes behind",
@@ -11793,18 +11918,11 @@ class TestFlattenShearedChains(unittest.TestCase):
         status, _ = tm.check_sheared_local_transforms()
         self.assertFalse(status, "IK fixture failed to trip the shear check")
 
-        before = self._worlds(joints, frames=(1, 15, 30))
+        before = AnimUtils.get_motion_check(joints, frames=(1, 15, 30))
         ok, messages = tm.flatten_sheared_chains()
         self.assertTrue(ok, messages)
 
-        after = self._worlds(joints, frames=(1, 15, 30))
-        for key, m in before.items():
-            dev = max(abs(a - b) for a, b in zip(m, after[key]))
-            self.assertLess(
-                dev,
-                1e-3,
-                f"{key} changed by {dev} -- the flatten altered the IK solve",
-            )
+        self.assertMoves(before)
         status, messages = tm.check_sheared_local_transforms()
         self.assertTrue(status, f"check still fails after flatten: {messages}")
 
@@ -11827,10 +11945,7 @@ class TestFlattenShearedChains(unittest.TestCase):
                 expected_parent,
                 f"{j} not reparented back",
             )
-        restored = self._worlds(joints, frames=(1, 15, 30))
-        for key, m in before.items():
-            dev = max(abs(a - b) for a, b in zip(m, restored[key]))
-            self.assertLess(dev, 1e-3, f"{key} wrong after restore by {dev}")
+        self.assertMoves(before)
 
     def test_opm_nonsimilar_chain_is_flagged_and_flattened(self):
         """A connected offsetParentMatrix carrying NON-UNIFORM scale must
@@ -11908,27 +12023,16 @@ class TestFlattenShearedChains(unittest.TestCase):
             "cannot see the cumulative fold loss",
         )
 
-        def positions(frames=(1, 15, 30)):
-            out = {}
-            for t in frames:
-                cmds.currentTime(t)
-                for n in joints:
-                    p = cmds.ls(n, long=True)[0]
-                    out[(n, t)] = cmds.getAttr(p + ".worldMatrix[0]")[12:15]
-            return out
-
-        before = positions()
+        before = AnimUtils.get_motion_check(joints, frames=(1, 15, 30))
         ok, messages = tm.flatten_sheared_chains()
         self.assertTrue(ok, messages)
-        after = positions()
         # World POSITIONS are the deliverable metric and the refit keeps
-        # them exact (measured 0.00000 on this fixture). The world-matrix
-        # AXIS elements are deliberately NOT compared: they shed the
-        # worlds' own accumulated non-representable shear -- that IS the
-        # repair, and it grows with chain length by construction.
-        for key, m in before.items():
-            dev = max(abs(a - b) for a, b in zip(m, after[key]))
-            self.assertLess(dev, 1e-3, f"{key} position changed by {dev}")
+        # them exact (measured 0.00000 on this fixture): reach=0 holds the
+        # origins alone. The world-matrix AXIS elements are deliberately NOT
+        # compared: they shed the worlds' own accumulated non-representable
+        # shear -- that IS the repair, and it grows with chain length by
+        # construction.
+        self.assertMoves(before, reach=0)
         for j in cmds.ls("opm_jnt_*", type="joint"):
             self.assertFalse(
                 cmds.listConnections(
@@ -12008,13 +12112,10 @@ class TestFlattenShearedChains(unittest.TestCase):
             "compounding",
         )
 
-        before = self._worlds(joints, frames=(1, 15, 30))
+        before = AnimUtils.get_motion_check(joints, frames=(1, 15, 30))
         ok, messages = tm.flatten_sheared_chains()
         self.assertTrue(ok, messages)
-        after = self._worlds(joints, frames=(1, 15, 30))
-        for key, m in before.items():
-            dev = max(abs(a - b) for a, b in zip(m, after[key]))
-            self.assertLess(dev, 1e-3, f"{key} changed by {dev}")
+        self.assertMoves(before)
         for j in cmds.ls("ssc_jnt_*", type="joint"):
             self.assertFalse(
                 cmds.getAttr(f"{j}.segmentScaleCompensate"),
@@ -12050,10 +12151,12 @@ class TestFlattenShearedChains(unittest.TestCase):
         cmds.connectAttr(f"{driver}.translateX", f"{md}.input1X")
         cmds.connectAttr(f"{md}.outputX", f"{joints[1]}.scaleY")
         cmds.currentTime(1, edit=True)  # driven value exactly 1.0 here
+        cmds.setAttr(f"{driver}.translateX", 0.97)  # set by hand and not keyed
         cmds.select(clear=True)
         tm = self._manager([rig])
 
         offenders = tm._ssc_offenders(0.05)
+        self.assertEqual(cmds.getAttr(f"{driver}.translateX"), 0.97, "as it was set")
         self.assertTrue(
             any(p.endswith("sscd_jnt_3") for p in offenders),
             f"dense evaluation missed the driven parent scale: {offenders}",
@@ -12081,7 +12184,7 @@ class TestFlattenShearedChains(unittest.TestCase):
         ok, _ = tm.flatten_sheared_chains()
         self.assertTrue(ok)
 
-        before = self._worlds(joints)
+        before = AnimUtils.get_motion_check(joints, frames=(1, 15, 30))
         SmartBake(objects=joints, use_override_layer=True).execute()
 
         residue = TransformDiagnostics.get_non_orthogonal_local(
@@ -12093,10 +12196,7 @@ class TestFlattenShearedChains(unittest.TestCase):
             "matrix bake re-sheared flattened locals (static shear channel): "
             f"{residue}",
         )
-        after = self._worlds(joints)
-        for key, m in before.items():
-            dev = max(abs(a - b) for a, b in zip(m, after[key]))
-            self.assertLess(dev, 1e-3, f"{key} drifted through the bake by {dev}")
+        self.assertMoves(before)
 
     def test_shear_between_coarse_samples_is_detected(self):
         """A stretch spike BETWEEN the 5-frame scan grid must still be caught.
@@ -12134,14 +12234,11 @@ class TestFlattenShearedChains(unittest.TestCase):
             "not detected -- the scan is blind between its sample frames",
         )
 
-        before = self._worlds(joints, frames=(1, 37, 100))
+        before = AnimUtils.get_motion_check(joints, frames=(1, 37, 100))
         ok, messages = tm.flatten_sheared_chains()
         self.assertTrue(ok, messages)
         self.assertTrue(messages, "flatten found nothing to fix at f37")
-        after = self._worlds(joints, frames=(1, 37, 100))
-        for key, m in before.items():
-            dev = max(abs(a - b) for a, b in zip(m, after[key]))
-            self.assertLess(dev, 1e-4, f"{key} drifted by {dev}")
+        self.assertMoves(before, stray=1e-4)
 
         status, messages = tm.check_sheared_local_transforms()
         self.assertTrue(status, f"check still fails after flatten: {messages}")
@@ -12169,7 +12266,7 @@ class TestFlattenShearedChains(unittest.TestCase):
         cmds.select(clear=True)
         tm = self._manager([rig])
 
-        before = self._worlds(joints, frames=(1,))
+        before = AnimUtils.get_motion_check(joints, frames=(1,))
         ok, messages = tm.flatten_sheared_chains()
         self.assertTrue(ok, messages)
 
@@ -12180,10 +12277,7 @@ class TestFlattenShearedChains(unittest.TestCase):
                 f"{j} was left chained -- a flagged chain must flatten "
                 "in full, sub-tolerance members included",
             )
-        after = self._worlds(joints, frames=(1,))
-        for key, m in before.items():
-            dev = max(abs(a - b) for a, b in zip(m, after[key]))
-            self.assertLess(dev, 1e-4, f"{key} drifted by {dev}")
+        self.assertMoves(before, stray=1e-4)
 
 
 class TestNonInheritingNodeExport(MayaTkTestCase):
@@ -12855,7 +12949,7 @@ class TestBakeRangeModes(MayaTkTestCase):
     def test_the_combo_defaults_to_auto_and_keeps_off_at_index_zero(self):
         """Templates persist combos by INDEX, so row 0 is a contract."""
         spec = self.tm.task_definitions["set_bake_animation_range"]
-        rows = list(self.tm._bake_range_options.items())
+        rows = list(ptk.ExportProfile.BAKE_RANGE_OPTIONS.items())
 
         self.assertEqual(spec["widget_type"], "ComboBox")
         self.assertEqual(rows[0], ("OFF", None))
@@ -12870,7 +12964,7 @@ class TestBakeRangeModes(MayaTkTestCase):
         self.assertEqual(spec["object_name"], "bake_range")
 
     def test_every_offered_mode_is_one_the_task_accepts(self):
-        offered = [v for v in self.tm._bake_range_options.values() if v]
+        offered = [v for v in ptk.ExportProfile.BAKE_RANGE_OPTIONS.values() if v]
         self.assertEqual(sorted(offered), sorted(self.tm.BAKE_RANGE_MODES))
 
 
@@ -12934,7 +13028,7 @@ class TestOptimizeKeysLevels(MayaTkTestCase):
 
     def test_the_combo_defaults_to_the_old_checkbox_behavior(self):
         spec = self.tm.task_definitions["optimize_keys"]
-        rows = list(self.tm._optimize_keys_options.items())
+        rows = list(ptk.ExportProfile.OPTIMIZE_KEYS_OPTIONS.items())
 
         self.assertEqual(spec["widget_type"], "ComboBox")
         self.assertEqual(spec["object_name"], "optimize_level")
@@ -12944,7 +13038,7 @@ class TestOptimizeKeysLevels(MayaTkTestCase):
     def test_every_offered_level_is_one_AnimUtils_knows(self):
         from mayatk.anim_utils._anim_utils import AnimUtils
 
-        offered = [v for v in self.tm._optimize_keys_options.values() if v]
+        offered = [v for v in ptk.ExportProfile.OPTIMIZE_KEYS_OPTIONS.values() if v]
         self.assertEqual(sorted(offered), sorted(AnimUtils.OPTIMIZE_LEVELS))
 
 

@@ -33,6 +33,7 @@ from mayatk.mat_utils.marmoset_bridge._marmoset_bridge import (
     ROUND_TRIP,
 )
 from mayatk.mat_utils.marmoset_bridge import parameters as _params
+from mayatk.mat_utils.marmoset_bridge.marmoset_bake import MarmosetBake
 
 from base_test import MayaTkTestCase
 
@@ -432,7 +433,7 @@ class TestMarmosetBridgeExport(MayaTkTestCase):
             )
 
         self.assertIsNotNone(result, "Roundtrip returned None unexpectedly")
-        expected = Path(root) / "sourceimages" / MarmosetBridge.BAKED_TEXTURE_SUBDIR
+        expected = Path(root) / "sourceimages" / MarmosetBake.HOST.TEXTURE_SUBDIR
         self.assertEqual(
             Path(result["texture_dir"]).resolve(),
             expected.resolve(),
@@ -486,7 +487,7 @@ class TestMarmosetBridgeExport(MayaTkTestCase):
             )
 
         self.assertIsNotNone(result, "Roundtrip returned None unexpectedly")
-        baked = Path(root) / "sourceimages" / MarmosetBridge.BAKED_TEXTURE_SUBDIR
+        baked = Path(root) / "sourceimages" / MarmosetBake.HOST.TEXTURE_SUBDIR
         landed = sorted(p.name for p in baked.iterdir())
         self.assertEqual(
             landed,
@@ -683,7 +684,7 @@ class TestMarmosetBridgeExport(MayaTkTestCase):
         os.makedirs(os.path.join(other, "scenes"))
         cmds.file(rename=os.path.join(other, "scenes", "shot.ma"))
         self.assertEqual(
-            os.path.normcase(os.path.normpath(MarmosetBridge.baked_texture_dir())),
+            os.path.normcase(os.path.normpath(MarmosetBake.HOST.texture_dir())),
             os.path.normcase(os.path.join(other, "sourceimages", "baked")),
         )
 
@@ -715,7 +716,7 @@ class TestMarmosetBridgeExport(MayaTkTestCase):
         # No project texture folder -> the engine keeps the maps in the run's
         # own output dir, which here IS the scratch.
         no_project = unittest.mock.patch.object(
-            MarmosetBridge, "baked_texture_dir", classmethod(lambda cls: "")
+            MarmosetBake.HOST, "texture_dir", lambda: ""
         )
         no_project.start()
         self.addCleanup(no_project.stop)
@@ -837,10 +838,15 @@ class TestBakeClassification(MayaTkTestCase):
         cmds.rename(cube, cube_name)
         return cmds.ls(grp, long=True)[0]
 
+    @staticmethod
+    def _pairs(objects, high, low, **kwargs):
+        """The sides of the meshes the model of *objects* holds."""
+        return MarmosetBake.pairs([names for _, names in MarmosetBake.HOST.meshes(objects)], high, low, **kwargs)
+
     def test_pairs_manifest_drops_colliding_leaf_names(self):
         src = self._grouped_cube("pairs_src_high", "pairs_part")
         tgt = self._grouped_cube("pairs_tgt_low", "pairs_part")
-        pairs = MarmosetBridge.build_bake_pairs_manifest([src, tgt], "_high", "_low")
+        pairs = self._pairs([src, tgt], "_high", "_low")
         self.assertEqual(
             pairs,
             {},
@@ -851,7 +857,7 @@ class TestBakeClassification(MayaTkTestCase):
     def test_pairs_manifest_classifies_distinct_names(self):
         src = self._grouped_cube("pairs2_src_high", "pairs2_a")
         tgt = self._grouped_cube("pairs2_tgt_low", "pairs2_b")
-        pairs = MarmosetBridge.build_bake_pairs_manifest([src, tgt], "_high", "_low")
+        pairs = self._pairs([src, tgt], "_high", "_low")
         self.assertEqual(pairs, {"pairs2_a": "source", "pairs2_b": "target"})
 
     def test_pairs_manifest_tags_group_children_by_default(self):
@@ -863,7 +869,7 @@ class TestBakeClassification(MayaTkTestCase):
         """
         src = self._grouped_cube("pairs3_src_source", "pairs3_a")
         tgt = self._grouped_cube("pairs3_tgt", "pairs3_b")
-        pairs = MarmosetBridge.build_bake_pairs_manifest([src, tgt], "_source", "")
+        pairs = self._pairs([src, tgt], "_source", "")
         self.assertEqual(pairs, {"pairs3_a": "source"})
 
     def test_the_suffix_fallback_and_bake_source_rows_are_registered(self):
@@ -888,22 +894,29 @@ class TestBakeClassification(MayaTkTestCase):
         """With the flag off, a suffixed group no longer adopts its meshes."""
         src = self._grouped_cube("pairs4_src_source", "pairs4_a")
         own = self._grouped_cube("pairs4_plain", "pairs4_b_source")
-        pairs = MarmosetBridge.build_bake_pairs_manifest(
+        pairs = self._pairs(
             [src, own], "_source", "", include_children=False
         )
         self.assertEqual(pairs, {"pairs4_b_source": "source"})
 
-    def test_split_bake_objects_routes_high_set_members(self):
+    def test_the_split_sends_the_sets_members_to_the_source(self):
         from mayatk.mat_utils.bake_sets import BakeSourceSet
 
         src = self._grouped_cube("split_src", "split_src_mesh")
         tgt = self._grouped_cube("split_tgt", "split_tgt_mesh")
         BakeSourceSet.define([src])
 
-        bridge = MarmosetBridge(toolbag_path="not-used.exe")
-        lows, highs = bridge._split_bake_objects([tgt, src])
-        self.assertEqual(lows, [tgt])
-        self.assertEqual(highs, [src])
+        log = unittest.mock.MagicMock()
+        targets, sources = MarmosetBake.HOST.split([tgt, src], {}, log)
+        self.assertEqual(targets, [tgt])
+        self.assertEqual(sources, [src])
+        log.warning.assert_not_called()
+
+        # A group above a source would carry it into the targets' file.
+        above = cmds.ls(cmds.group(src, name="split_above"), long=True)[0]
+        targets, sources = MarmosetBake.HOST.split([tgt, above], {}, log)
+        self.assertEqual((targets, sources), ([tgt], [f"{above}|split_src"]))
+        self.assertIn("contains Bake Source set members", log.warning.call_args[0][0])
 
     def test_cage_measurement_warns_when_source_is_the_target_surface(self):
         """A UV re-layout send (source == target geometry) is not a high->low
@@ -915,7 +928,7 @@ class TestBakeClassification(MayaTkTestCase):
         tgt = self._grouped_cube("coinc_tgt", "coinc_mesh")  # identical cube
         bridge = MarmosetBridge(toolbag_path="not-used.exe")
         with self.assertLogs(bridge.logger, level=logging.WARNING) as logs:
-            measured = bridge._cage_measurements([src], [tgt])
+            measured = MarmosetBake(bridge)._cage([src], [tgt])
         self.assertIn("CAGE_STANDOFFS", measured)
         self.assertTrue(any("COINCIDENT" in m for m in logs.output))
         self.assertTrue(any("Transfer Textures" in m for m in logs.output))
@@ -928,7 +941,7 @@ class TestBakeClassification(MayaTkTestCase):
         cmds.scale(2.0, 2.0, 2.0, src)  # source stands 0.5 off the target cube
         bridge = MarmosetBridge(toolbag_path="not-used.exe")
         with self.assertNoLogs(bridge.logger, level=logging.WARNING):
-            measured = bridge._cage_measurements([src], [tgt])
+            measured = MarmosetBake(bridge)._cage([src], [tgt])
         self.assertGreater(max(measured["CAGE_STANDOFFS"].values()), 0.4)
 
     def test_bake_produce_exports_high_companion(self):
@@ -1000,38 +1013,9 @@ class TestBakeClassification(MayaTkTestCase):
             "direct shapes only; build must expand the hierarchy).",
         )
 
-    def test_group_baked_outputs_buckets_by_set_name(self):
-        outputs = [
-            r"X:\out\scene_matA_Base_Color.png",
-            r"X:\out\scene_matA_metal_Base_Color.png",
-            r"X:\out\scene_matA_metal_AO.png",
-            r"X:\out\scene_unrelated_AO.png",
-        ]
-        buckets = MarmosetBridge._group_baked_outputs(
-            outputs, ["matA", "matA_metal"], strip_prefix="scene"
-        )
-        self.assertEqual(
-            [os.path.basename(p) for p in buckets["matA"]],
-            ["scene_matA_Base_Color.png"],
-        )
-        self.assertEqual(len(buckets["matA_metal"]), 2)
-
-    def test_group_baked_outputs_single_material_takes_all(self):
-        outputs = [r"X:\out\scene_Base_Color.png", r"X:\out\scene_AO.png"]
-        buckets = MarmosetBridge._group_baked_outputs(outputs, ["only_mat"])
-        self.assertEqual(buckets, {"only_mat": outputs})
-
-    def test_group_baked_outputs_strip_prefix_guards_scene_name(self):
-        """A scene name containing a material name must not swallow files."""
-        outputs = [r"X:\out\matA_scene_matB_AO.png"]
-        buckets = MarmosetBridge._group_baked_outputs(
-            outputs, ["matA", "matB"], strip_prefix="matA_scene"
-        )
-        self.assertEqual(list(buckets), ["matB"])
-
 
 class TestBakedMaterialAssignment(MayaTkTestCase):
-    """``_assign_baked_materials`` against real shading groups (Toolbag stubbed).
+    """The way back of the bake tool against real shading groups (Toolbag stubbed).
 
     The mock suite's stand-ins answered what the code expected: a reclaim that
     renames nothing, a shading group with no members left, a whole-mesh
@@ -1065,6 +1049,15 @@ class TestBakedMaterialAssignment(MayaTkTestCase):
             str(msg) % a if a else str(msg)
         )
 
+    def _landed(self, maps, worn, aliases=None):
+        """``{material: the one made of its maps}`` once a bake has brought *maps* back."""
+        import pythontk as ptk
+
+        extras = {"bake_assignments": worn, "texture_set_aliases": aliases or {}}
+        request = ptk.HandoffRequest(template="bake", mode=ROUND_TRIP, extras=extras)
+        result = {"outputs": maps, "texture_dir": self.maps}
+        return self.bridge._tool(request).land(result, [], None, request).get("materials", {})
+
     def _png(self, name, rgb):
         from PIL import Image
 
@@ -1096,11 +1089,10 @@ class TestBakedMaterialAssignment(MayaTkTestCase):
         cube = cmds.ls(cmds.polyCube(name="rebake_cube")[0], long=True)[0]
         _, sg = self._material("N_BAKED")
         cmds.sets(cube, edit=True, forceElement=sg)
-        created = self.bridge._assign_baked_materials(
+        created = self._landed(
             [self._png("N_Base_Color.png", (40, 40, 200))],
             {"N_BAKED": [cube]},
             aliases={"N_BAKED": "N"},
-            output_dir=self.maps,
         )
         self.assertEqual(created, {"N_BAKED": "N_BAKED"})
         self.assertEqual(self._shaders_on(cube), {"N_BAKED": None})
@@ -1111,11 +1103,10 @@ class TestBakedMaterialAssignment(MayaTkTestCase):
         other = cmds.ls(cmds.polyCube(name="partial_other")[0], long=True)[0]
         _, sg = self._material("M_BAKED")
         cmds.sets([baked, other], edit=True, forceElement=sg)
-        created = self.bridge._assign_baked_materials(
+        created = self._landed(
             [self._png("M_Base_Color.png", (200, 40, 40))],
             {"M_BAKED": [baked]},
             aliases={"M_BAKED": "M"},
-            output_dir=self.maps,
         )
         self.assertEqual(self._shaders_on(other), {"M_BAKED": None})
         self.assertTrue(created.get("M_BAKED"))
@@ -1129,18 +1120,271 @@ class TestBakedMaterialAssignment(MayaTkTestCase):
         _, sg_b = self._material("MB")
         cmds.sets(f"{cube}.f[0:2]", edit=True, forceElement=sg_a)
         cmds.sets(f"{cube}.f[3:5]", edit=True, forceElement=sg_b)
-        created = self.bridge._assign_baked_materials(
+        created = self._landed(
             [
                 self._png("MA_Base_Color.png", (200, 40, 40)),
                 self._png("MB_Base_Color.png", (40, 200, 40)),
             ],
             {"MA": [cube], "MB": [cube]},
-            output_dir=self.maps,
         )
         self.assertEqual(created, {"MA": "MA_BAKED", "MB": "MB_BAKED"})
         self.assertEqual(
             self._shaders_on(cube), {"MA_BAKED": [0, 1, 2], "MB_BAKED": [3, 4, 5]}
         )
+
+
+class TestWhatABakeSends(MayaTkTestCase):
+    """A whole bake send, as a person sees it: the files staged and what they
+    hold, the lines the panel shows and the maps wired back. Toolbag alone is
+    stood in for. Read through ``send`` only, so the pins hold wherever the
+    bake's steps are kept."""
+
+    def setUp(self):
+        import logging
+        import shutil
+
+        super().setUp()
+        cmds.file(new=True, force=True)
+        previous = cmds.workspace(query=True, rootDirectory=True)
+        self.root = tempfile.mkdtemp(prefix="marmoset_pin_")
+        cmds.workspace(self.root, openWorkspace=True)
+
+        def restore():
+            if previous and os.path.isdir(previous):
+                cmds.workspace(previous, openWorkspace=True)
+            shutil.rmtree(self.root, ignore_errors=True)
+
+        self.addCleanup(restore)
+        self.out = os.path.join(self.root, "out")
+        self.staged = {}
+        self.script = ""
+        self.lines = []
+        self.bridge = MarmosetBridge(toolbag_path="fake_toolbag.exe")
+        test = self
+
+        class Said(logging.Handler):
+            def emit(self, record):
+                test.lines.append(f"{record.levelname}: {record.getMessage()}")
+
+        handler, level = Said(level=logging.INFO), self.bridge.logger.level
+        self.bridge.logger.addHandler(handler)
+        self.bridge.logger.setLevel("INFO")
+        self.addCleanup(self.bridge.logger.setLevel, level)
+        self.addCleanup(self.bridge.logger.removeHandler, handler)
+
+    # -- the scene
+    def _png(self, name, size=4):
+        from PIL import Image
+
+        path = os.path.join(self.root, name).replace("\\", "/")
+        Image.new("RGB", (size, size), (255, 128, 0)).save(path)
+        return path
+
+    def _cube(self, name, material, scale=1.0, parent=None):
+        cube = cmds.polyCube(name=name)[0]
+        cmds.scale(scale, scale, scale, cube)
+        if parent:
+            if not cmds.objExists(parent):
+                cmds.group(empty=True, name=parent)
+            cube = cmds.parent(cube, parent)[0]
+        if not cmds.objExists(material):
+            cmds.shadingNode("standardSurface", asShader=True, name=material)
+            cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=f"{material}SG")
+            cmds.connectAttr(f"{material}.outColor", f"{material}SG.surfaceShader", force=True)
+        cmds.sets(cube, edit=True, forceElement=f"{material}SG")
+        return cmds.ls(cube, long=True)[0]
+
+    def _packed(self, material):
+        """*material* reading its roughness out of a packed ORM."""
+        node = cmds.shadingNode("file", asTexture=True, name=f"{material}_file")
+        cmds.setAttr(f"{node}.fileTextureName", self._png("PinSrc_ORM.png"), type="string")
+        cmds.connectAttr(f"{node}.outColorG", f"{material}.specularRoughness", force=True)
+
+    # -- the send
+    def _send(self, objects, *maps, **kwargs):
+        def toolbag(exe, args=None, **_):
+            import re
+
+            self.script = Path(args[-1]).read_text(encoding="utf-8")
+            manifest = Path(self._stated("MANIFEST_FILE")).read_text(encoding="utf-8")
+            for slots in json.loads(manifest)["materials"].values():
+                for path in slots.values():
+                    self.assertTrue(os.path.isfile(path), path)
+                    folder = os.path.dirname(path.replace("\\", "/"))
+                    if folder != self.root.replace("\\", "/"):
+                        self.staged[re.sub(r".*/", "", folder)] = sorted(os.listdir(folder))
+            for name in maps:
+                os.replace(self._png(name), os.path.join(self._stated("OUTPUT_DIR"), name))
+            return unittest.mock.MagicMock(returncode=0, stdout="", stderr="")
+
+        with unittest.mock.patch(
+            "mayatk.mat_utils.marmoset_bridge._marmoset_engine.AppLauncher.run", side_effect=toolbag
+        ):
+            return self.bridge.send(
+                objects=objects, output_dir=self.out, output_name="scene", mode=ROUND_TRIP, **kwargs
+            )
+
+    def _stated(self, name):
+        """What the script Toolbag was handed states *name* as."""
+        line = next(ln for ln in self.script.splitlines() if ln.startswith(f"{name} = "))
+        return ast.literal_eval(line.split(" = ", 1)[1])
+
+    def _json(self, name):
+        with open(os.path.join(self.out, name), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def _said(self):
+        """The lines of the log as a person reads them: no markup, and the run's
+        folders by what they are."""
+        import re
+
+        lines = [re.sub(r"<[^>]+>", "", line).replace("\\", "/") for line in self.lines]
+        lines = [line.replace(self.root.replace("\\", "/"), "PROJECT") for line in lines]
+        return [re.sub(r"\S+/maya_marmoset_bridge_\w+", "SCRATCH", line) for line in lines]
+
+    def _bake_with_a_source_set(self, template="bake"):
+        """A bake of a target worn by an earlier bake, from a source set whose
+        roughness is packed, with *template*; the result."""
+        from mayatk.mat_utils.bake_sets import BakeSourceSet
+
+        self._cube("pin_src_mesh", "PIN_SRC", scale=2.0, parent="pin_src")
+        self._packed("PIN_SRC")
+        target = self._cube("pin_tgt", "PIN_BAKED")
+        BakeSourceSet.define(["pin_src"])
+        self.addCleanup(BakeSourceSet.clear)
+        cmds.select(target)
+        return self._send([target], "bake_PIN_BAKED_Base_Color.png", template=template)
+
+    def _assert_the_bake_went_whole(self, result, template="bake"):
+        """What :meth:`_bake_with_a_source_set` sends and brings back."""
+        self.assertIsNotNone(result, self.lines)
+        self.assertEqual(
+            sorted(os.listdir(self.out)),
+            sorted(["scene.fbx", "scene.materials.json", "scene_source.fbx", f"scene_{template}_round_trip.py"]),
+        )
+        materials = self._json("scene.materials.json")["materials"]
+        self.assertEqual(list(materials), ["PIN_SRC"])
+        self.assertTrue(materials["PIN_SRC"]["roughness"].endswith("/scene_staging/0/PinSrc_Roughness.png"), materials)
+        self.assertEqual(
+            self.staged, {"0": ["PinSrc_AO.png", "PinSrc_Metallic.png", "PinSrc_Roughness.png"]}
+        )
+        self.assertTrue(self._stated("SOURCE_MODEL_FILE").endswith("/out/scene_source.fbx"))
+        self.assertEqual(self._stated("PAIRS_FILE"), "")
+        self.assertEqual(list(self._stated("CAGE_STANDOFFS")), ["pin_src_mesh"])
+        self.assertAlmostEqual(self._stated("CAGE_STANDOFFS")["pin_src_mesh"], 0.75**0.5)
+        self.assertAlmostEqual(self._stated("CAGE_HOST_DIAGONAL"), 3**0.5)
+        self.assertEqual(result["materials"], {"PIN_BAKED": "PIN_BAKED"})
+        self.assertEqual(
+            [os.path.relpath(path, self.root).replace("\\", "/") for path in result["outputs"]],
+            ["sourceimages/baked/PIN_Base_Color.png"],
+        )
+        self.assertEqual(
+            self._said(),
+            [
+                "INFO: Exporting FBX ...",
+                "INFO: FBX written: PROJECT/out/scene.fbx",
+                "INFO: Exporting bake source (1 object(s)) ...",
+                "INFO: Bake source written: PROJECT/out/scene_source.fbx",
+                "INFO: Building material manifest ...",
+                "INFO: Unpacked packed maps: 1 material slot(s) now point at single-channel components.",
+                "INFO: Manifest written: PROJECT/out/scene.materials.json",
+                "INFO: Cage measured over 1 source mesh(es): the furthest stands 0.866 off the bake target (pin_src_mesh).",
+                "INFO: Auto Maps: baking AO, Normal_OpenGL, Roughness, from the source materials' wired textures; "
+                "the per-map toggles are not read (pass AUTO_MAPS=False to choose the roster by hand).",
+                f"INFO: Toolbag script written: PROJECT/out/scene_{template}_round_trip.py",
+                "INFO: Running Toolbag hidden (timeout 1800s) ...",
+                "INFO: \nRoundtrip generated 1 map file(s): PROJECT/sourceimages/baked\n\u258e PIN_Base_Color.png",
+                "INFO: Restoring source texture template 'ORM' for 'PIN_BAKED' (baked components repack on wire).",
+                "INFO: Building standard_surface 'PIN_BAKED' from 1 baked map(s) ...",
+                "INFO: Replaced the previous bake's 'PIN_BAKED' (re-bakes overwrite rather than accumulate).",
+                "INFO: Assigned 'PIN_BAKED' to 1 mesh(es) (was 'PIN_BAKED').",
+                "INFO: Staged hand-off artifacts cleaned up: SCRATCH",
+            ],
+        )
+
+    def test_a_bake_with_a_source_set(self):
+        self._assert_the_bake_went_whole(self._bake_with_a_source_set())
+
+    def test_a_bake_paired_by_name(self):
+        self._cube("pin_part", "PIN_SRC", scale=2.0, parent="pin_source")
+        self._cube("pin_low_target", "PIN_LOW", parent="pin_low")
+        result = self._send(
+            ["|pin_source", "|pin_low"], "bake_PIN_LOW_Base_Color.png", template="bake", params={"LOW_SUFFIX": "_target"}
+        )
+        self.assertIsNotNone(result, self.lines)
+        self.assertEqual(
+            sorted(os.listdir(self.out)),
+            ["scene.bake_pairs.json", "scene.fbx", "scene.materials.json", "scene_bake_round_trip.py"],
+        )
+        self.assertEqual(self._json("scene.bake_pairs.json"), {"pin_part": "source", "pin_low_target": "target"})
+        self.assertEqual(list(self._stated("CAGE_STANDOFFS")), ["pin_part"])
+        self.assertAlmostEqual(self._stated("CAGE_HOST_DIAGONAL"), 3**0.5)
+        self.assertEqual(result["materials"], {"PIN_LOW": "PIN_LOW_BAKED"})
+        self.assertEqual(
+            self._said()[2:6],
+            [
+                "INFO: Building material manifest ...",
+                "INFO: Manifest written: PROJECT/out/scene.materials.json",
+                "INFO: Bake-pairs sidecar (2 mesh(es) pre-classified) written: PROJECT/out/scene.bake_pairs.json",
+                "INFO: Cage measured over 1 source mesh(es): the furthest stands 0.866 off the bake target (pin_part).",
+            ],
+        )
+
+    def test_a_bake_of_nothing_but_the_source_is_refused(self):
+        from mayatk.mat_utils.bake_sets import BakeSourceSet
+
+        self._cube("pin_src_mesh", "PIN_SRC", parent="pin_src")
+        BakeSourceSet.define(["pin_src"])
+        self.addCleanup(BakeSourceSet.clear)
+        self.assertIsNone(self._send(["|pin_src"], template="bake"))
+        self.assertEqual(
+            self._said(),
+            [
+                "ERROR: The export scope resolved to Bake Source set members only -- there is no bake target. "
+                "Select the target geometry (the source set rides along automatically)."
+            ],
+        )
+        self.assertFalse(os.path.exists(self.out) and os.listdir(self.out))
+
+    def _own_script(self, name, header=""):
+        """A person's own script called *name*: the bundled bake's text, its header's
+        own ``Tool`` line replaced by *header*."""
+        from mayatk.mat_utils.marmoset_bridge._marmoset_bridge import _TEMPLATE_DIR
+
+        folder = os.path.join(self.root, "scripts")
+        os.makedirs(folder)
+        text = (Path(_TEMPLATE_DIR) / "bake.py").read_text(encoding="utf-8")
+        text = "\n".join(line for line in text.splitlines() if not line.startswith("# Tool:"))
+        (Path(folder) / f"{name}.py").write_text(f"{header}\n{text}\n", encoding="utf-8")
+        dirs = (Path(folder), Path(_TEMPLATE_DIR))
+        patched = unittest.mock.patch.object(MarmosetEngine, "template_dirs", staticmethod(lambda: dirs))
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def test_a_persons_own_copy_of_the_bake_from_before_it_named_its_tool(self):
+        self._own_script("bake")
+        self._assert_the_bake_went_whole(self._bake_with_a_source_set())
+
+    def test_a_persons_own_script_names_the_same_tool(self):
+        self._own_script("my_bake", "# Tool: bake")
+        self._assert_the_bake_went_whole(self._bake_with_a_source_set("my_bake"), "my_bake")
+
+    def test_a_script_that_names_no_tool_sends_the_model_and_its_materials(self):
+        from mayatk.mat_utils.bake_sets import BakeSourceSet
+
+        source = self._cube("pin_src_mesh", "PIN_SRC")
+        self._packed("PIN_SRC")
+        BakeSourceSet.define([source])
+        self.addCleanup(BakeSourceSet.clear)
+        self._own_script("plain")
+        self.assertIsNotNone(self._send([source], template="plain"), self.lines)
+        self.assertEqual(
+            sorted(os.listdir(self.out)), ["scene.fbx", "scene.materials.json", "scene_plain_round_trip.py"]
+        )
+        sent = self._json("scene.materials.json")["materials"]["PIN_SRC"]["roughness"]
+        self.assertEqual(os.path.basename(sent), "PinSrc_ORM.png")
+        self.assertEqual(self.staged, {})
+        self.assertEqual(self._stated("CAGE_STANDOFFS"), {})
 
 
 if __name__ == "__main__":

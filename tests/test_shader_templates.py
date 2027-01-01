@@ -629,22 +629,10 @@ class TestShaderTemplates(MayaTkTestCase):
         }
 
         texture_paths = []
-        try:
-            from PIL import Image
-        except ImportError:
-            Image = None
-
         for map_type, name in tex_names.items():
             path = os.path.join(self.temp_dir, name).replace("\\", "/")
-            # Create dummy image content
-            if Image:
-                img = Image.new("RGB", (32, 32), color="red")
-                img.save(path)
-            else:
-                with open(path, "wb") as f:
-                    f.write(
-                        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
-                    )
+            with open(path, "wb") as f:
+                f.write(ptk.ImgUtils.encode_png(bytes((255, 0, 0)) * 1024, 32, 32, channels=3))
             texture_paths.append(path)
 
         # 2. Create Initial Network (Simulation of Generation)
@@ -782,21 +770,10 @@ class TestShaderTemplates(MayaTkTestCase):
             "Roughness": "Test_Roughness.png",
         }
         texture_paths = []
-        try:
-            from PIL import Image
-        except ImportError:
-            Image = None
-
         for name in tex_names.values():
             path = os.path.join(self.temp_dir, name).replace("\\", "/")
-            if Image:
-                img = Image.new("RGB", (32, 32), color="red")
-                img.save(path)
-            else:
-                with open(path, "wb") as f:
-                    f.write(
-                        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
-                    )
+            with open(path, "wb") as f:
+                f.write(ptk.ImgUtils.encode_png(bytes((255, 0, 0)) * 1024, 32, 32, channels=3))
             texture_paths.append(path)
 
         # 2. Generate and Save Template
@@ -990,7 +967,7 @@ class TestGraphRoundTrip(MayaTkTestCase):
         os.makedirs(folder, exist_ok=True)
         path = f"{folder}/{name}"
         with open(path, "wb") as handle:
-            handle.write(ptk.MaterialCorpus._png(bytes((200, 100, 50, 255)), 4))
+            handle.write(ptk.ImgUtils.encode_png(bytes((200, 100, 50, 255)) * 16, 4, 4))
         return path
 
     def file_node(self, name, image, space=None):

@@ -54,25 +54,28 @@ class TestBlenderTemplates(unittest.TestCase):
         cls.trees = _parsed(sorted(_TEMPLATES.glob("*.py")))
 
     def test_the_sections_a_template_reads_are_declared(self):
-        """Each section a template reads off the manifest its payload carries is
-        one of ``HandoffManifest``'s. Added: 2026-12-04"""
-        manifest = ptk.HandoffManifest
-        read = self._sections_read()
-        self.assertTrue(read, "no template reads a section off its payload's manifest any more")
-        # The bake's own section, declared as the bake's on the manifest.
-        self.assertLessEqual(read, set(manifest.SECTIONS))
-        self.assertIn(manifest.LIGHTMAP, read)
-        self.assertEqual(manifest.SPEC.section(manifest.LIGHTMAP).owner, "bake")
+        """Each section a template reads off the transfer's document of its payload is
+        one of ``HandoffManifest``'s, and each field it reads off the bake's request one
+        of ``LightmapRequest``'s: a tool's own data rides its own document. Added:
+        2026-12-04"""
+        from pythontk.core_utils.engines.scene_export.lightmap_return import LightmapRequest
 
-    def _sections_read(self):
-        """Each ``.get("<key>")`` on a ``payload_manifest()`` in the templates."""
+        self.assertLessEqual(self._read("payload_manifest"), set(ptk.HandoffManifest.SECTIONS))
+        asked = self._read("bake_request", "section")
+        self.assertTrue(asked, "the bake reads nothing of its request any more")
+        self.assertLessEqual(asked, set(LightmapRequest._specs()))
+
+    def _read(self, *sources):
+        """Each ``.get("<key>")`` in the templates on a call of one of *sources*, or on a
+        name one of them was put in."""
         read = set()
         for tree in self.trees.values():
             for call, key in _calls(tree, "get"):
                 loaded = call.func.value
                 if isinstance(loaded, ast.BoolOp):
                     loaded = loaded.values[0]
-                if isinstance(loaded, ast.Call) and getattr(loaded.func, "id", None) == "payload_manifest":
+                called = isinstance(loaded, ast.Call) and getattr(loaded.func, "id", None) in sources
+                if called or getattr(loaded, "id", None) in sources[1:]:
                     read.add(key)
         return read
 
@@ -81,38 +84,12 @@ class TestClassConstants(unittest.TestCase):
     """A class constant read off a heavy pythontk class in its class body loads
     that class with every import of its module: ``ptk.MeshConvert`` brings the
     mesh converter and numpy (0.2 s and more). Such a constant reads its
-    contract's lighter home, or restates the literal, held here."""
+    contract's lighter home (``ptk.LightmapRecord.MARKER``)."""
 
-    _RESTATED = {
-        (
-            "light_utils/lightmap_baker/lightmap_records.py",
-            "LightmapRecords",
-            "LIGHTMAP_INFO_ATTR",
-        ): lambda: ptk.MeshConvert.LIGHTMAP_INFO_KEY,
-    }
     _LIGHT = (
         "mayatk.light_utils.lightmap_baker.lightmap_records",
         "mayatk.mat_utils.render_opacity.render_effects",
     )
-
-    def test_each_restated_constant_is_its_declarations_literal(self):
-        """Added: 2026-12-05"""
-        for (rel, owner, attr), declared in self._RESTATED.items():
-            tree = ast.parse((_PKG / rel).read_text(encoding="utf-8"))
-            found = [
-                _text(node.value)
-                for cls in ast.walk(tree)
-                if isinstance(cls, ast.ClassDef) and cls.name == owner
-                for node in cls.body
-                if isinstance(node, (ast.Assign, ast.AnnAssign))
-                and attr
-                in {
-                    getattr(t, "id", None)
-                    for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
-                }
-            ]
-            with self.subTest(constant=f"{owner}.{attr}"):
-                self.assertEqual(found, [declared()])
 
     def test_importing_their_modules_loads_no_mesh_converter(self):
         """REGRESSION (2026-12-05 review): ``LightmapRecords`` and

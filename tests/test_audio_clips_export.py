@@ -5,6 +5,7 @@
 import os
 import json
 import unittest
+from unittest import mock
 
 import maya.cmds as cmds
 import maya.mel as mel
@@ -617,8 +618,9 @@ class TestAudioClipsRealExport(MayaTkTestCase):
         """Exclude Audio (a Settings mode, off by default): the FBX carries no
         ``audio`` record and embeds no sound, the GLB built from it carries no
         ``data_export.audio``, the FBX plug-in's own Audio include is off for the
-        write (a reset turns it on), and the scene keeps its tracks and the
-        record it stored. Added: 2026-11-25"""
+        write (a reset turns it on) and after it as the person left it, and the
+        scene keeps its tracks and what its data node held. Added: 2026-11-25"""
+        from mayatk.core_utils._core_utils import CoreUtils
         from mayatk.env_utils.fbx_utils import FbxUtils
         from mayatk.env_utils.scene_exporter._scene_exporter import SceneExporter
         from mayatk.node_utils.data_nodes import DataNodes
@@ -639,17 +641,29 @@ class TestAudioClipsRealExport(MayaTkTestCase):
         with open(os.path.join(self.out, "with_audio.fbx"), "rb") as fh:
             self.assertGreater(fh.read().count(b"RIFF"), 0)
         self.assertTrue(FbxUtils.export_flag("FBXExportAudio"), "the reset's default")
+        self.assertIsNone(
+            ptk.SceneRecords.AUDIO.read_text(DataNodes), "a scene that held no record is left with none"
+        )
+
+        AudioClips.prepare_for_export()
         stored = ptk.SceneRecords.AUDIO.read_text(DataNodes)
-        self.assertTrue(stored, "the export left the scene its record")
+        self.assertTrue(stored, "the scene holds its record now")
 
         exporter = SceneExporter(log_level="WARNING")
         exporter.confirm = lambda question: False
-        written = exporter.perform_export(
-            export_dir=self.out,
-            objects=[box],
-            output_name="no_audio",
-            tasks={"output_format": "fbx_glb", "export_data_node": True, "exclude_audio": True},
-        )
+        write, included = CoreUtils.export_selected, []
+
+        def seen(*args, **kwargs):
+            included.append(FbxUtils.export_flag("FBXExportAudio"))
+            return write(*args, **kwargs)
+
+        with mock.patch.object(CoreUtils, "export_selected", seen):
+            written = exporter.perform_export(
+                export_dir=self.out,
+                objects=[box],
+                output_name="no_audio",
+                tasks={"output_format": "fbx_glb", "export_data_node": True, "exclude_audio": True},
+            )
         self.assertTrue(written)
         fbx = os.path.join(self.out, "no_audio.fbx")
         self.assertIsNone(ptk.FbxMedia.record(fbx, ptk.SceneRecords.AUDIO.key))
@@ -657,7 +671,8 @@ class TestAudioClipsRealExport(MayaTkTestCase):
             self.assertEqual(fh.read().count(b"RIFF"), 0, "no sound is embedded")
         with ptk.MeshConvert.open_glb(os.path.join(self.out, "no_audio.glb")) as edit:
             self.assertNotIn(ptk.SceneRecords.AUDIO.key, edit.gltf.get("extras") or {})
-        self.assertFalse(FbxUtils.export_flag("FBXExportAudio"), "the include is off")
+        self.assertEqual(included, [False], "the include is off for the write")
+        self.assertTrue(FbxUtils.export_flag("FBXExportAudio"), "and as it was after it")
         self.assertEqual(
             ptk.SceneRecords.AUDIO.read_text(DataNodes), stored, "the scene keeps it"
         )

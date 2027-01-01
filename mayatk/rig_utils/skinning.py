@@ -37,10 +37,13 @@ try:
 except ImportError:
     pass
 
+import numpy as np
 import pythontk as ptk
 
 # From this package:
 from mayatk.core_utils._core_utils import CoreUtils
+from mayatk.node_utils._node_utils import NodeUtils
+from mayatk.node_utils._skin_record import SkinRecord
 from mayatk.nurbs_utils._nurbs_utils import NurbsUtils
 
 # DCC-agnostic (name/callable -> f(t) falloff curve); lives upstream so the
@@ -319,8 +322,7 @@ class CurveWeights(ptk.HelpMixin):
 
 
 class _BindPoses:
-    """dagPose bookkeeping around ``cmds.skinCluster``: package-internal,
-    shared by ``SkinUtils.bind`` and ``RigUtils.rebind_skin_clusters``.
+    """dagPose bookkeeping around ``cmds.skinCluster``: package-internal, for ``SkinUtils.bind``.
 
     A skinCluster deforms from its ``bindPreMatrix``; its dagPose
     (``bindPose`` plug) records the same bind for Go to Bind Pose and the FBX
@@ -338,10 +340,10 @@ class _BindPoses:
 
     @staticmethod
     @contextmanager
-    def kept(joints, also: Sequence[str] = ()):
+    def kept(joints):
         """Around a ``cmds.skinCluster`` on *joints*: keep every bind pose
-        another skin uses on them (and the poses in *also*) exactly as it
-        is, and let the new cluster record its own at the pose it binds at.
+        another skin uses on them exactly as it is, and let the new cluster
+        record its own at the pose it binds at.
 
         Left alone, Maya decides from the joints' LOCAL transforms whether
         they still stand at an existing bind pose; when they do, it deletes
@@ -363,9 +365,6 @@ class _BindPoses:
 
         Parameters:
             joints (list): The influences the bind is about to use.
-            also (list): Poses to keep although no skin reads them now (a
-                rebind's own pose, between deleting its cluster and making
-                the new one).
         """
 
         def _plug(plug):
@@ -385,7 +384,7 @@ class _BindPoses:
             )
             return list(zip(links[::2], links[1::2]))
 
-        kept = {pose for pose in also if pose and cmds.objExists(pose)}
+        kept = set()
         for joint in joints:
             for pose in cmds.dagPose(joint, query=True, bindPose=True) or []:
                 if cmds.listConnections(
@@ -416,28 +415,6 @@ class _BindPoses:
             for plug, matrix in bind_matrices.items():
                 cmds.setAttr(plug, matrix, type="matrix")
 
-    @classmethod
-    def reattach(cls, skin_cluster, pose: Optional[str]) -> None:
-        """Make *pose* the dagPose *skin_cluster* records its bind in (None:
-        none); the pose it holds now is deleted unless another cluster reads
-        it.
-
-        For a cluster whose ``bindPreMatrix`` was written back from an older
-        bind (a rebind): ``cmds.skinCluster`` recorded the CURRENT pose, the
-        older bind's own pose is the one that agrees.
-        """
-        fresh = cls.of(skin_cluster)
-        if fresh == pose:
-            return
-        if fresh:
-            cmds.disconnectAttr(f"{fresh}.message", f"{skin_cluster}.bindPose")
-            if not cmds.listConnections(
-                f"{fresh}.message", type="skinCluster", source=False
-            ):
-                cmds.delete(fresh)
-        if pose and cmds.objExists(pose):
-            cmds.connectAttr(f"{pose}.message", f"{skin_cluster}.bindPose")
-
 
 class SkinUtils(ptk.HelpMixin):
     """Skinning: binding, batch weight I/O, transfer, falloffs, delta mush."""
@@ -450,15 +427,11 @@ class SkinUtils(ptk.HelpMixin):
         "dual_quaternion": 1,
         "blended": 2,
     }
-    #: The deformation settings a cluster rebuilt on the same influences
-    #: carries over (``_bind_like``, ``RigUtils.rebind_skin_clusters``).
-    _CLUSTER_SETTINGS = (
-        "skinningMethod",
-        "maxInfluences",
-        "maintainMaxInfluences",
-        "normalizeWeights",
-        "dqsSupportNonRigid",
-    )
+    #: How ``cmds.deformerWeights`` writes a file that gives back the weights it was given: Maya's own three
+    #: decimals put a person's vertices up to 0.01% of the size off, and it leaves out what is under a
+    #: thousandth. A weight is read back in single precision, so nine digits are all of it; the file is a
+    #: twelfth larger.
+    _WEIGHT_FILE = {"weightPrecision": 9, "weightTolerance": 0.0}
 
     # ------------------------------------------------------------------
     # Resolution
@@ -804,6 +777,18 @@ class SkinUtils(ptk.HelpMixin):
         return old_weights
 
     @classmethod
+    def _write_exact(cls, skin_cluster, weights, influences=None) -> None:
+        """:meth:`set_weights` with rows that sum to 1 already, kept as they are: an INTERACTIVE cluster
+        re-normalizes every write whatever its flag, warning "Specified weights required modification for
+        normalization", so its mode is off meanwhile."""
+        mode = cmds.getAttr(f"{skin_cluster}.normalizeWeights")
+        cmds.setAttr(f"{skin_cluster}.normalizeWeights", 0)
+        try:
+            cls.set_weights(skin_cluster, weights, influences, normalize=False)
+        finally:
+            cmds.setAttr(f"{skin_cluster}.normalizeWeights", mode)
+
+    @classmethod
     def set_vertex_weights(
         cls,
         skin_cluster,
@@ -991,32 +976,167 @@ class SkinUtils(ptk.HelpMixin):
     ) -> str:
         """Copy skin weights between meshes; binds the target first if needed.
 
+        The two are compared as they stand now, whatever their topology or size. An unbound target stays
+        where it stands and joins the source's own bind: the same influences under the same bind pose, so
+        the rig may stand at any. Its construction history is baked where the rig stands off its bind.
+
+        Parameters:
+            surface_association (str): "closestPoint" gives each vertex the weights of the place nearest
+                it, and keeps a part of the target on the side of the surface it was made from: a lip that
+                a reduction left nearer the other one (``ptk.SurfacePins.pin_mesh``). "rayCast" and
+                "closestComponent" are ``cmds.copySkinWeights``'s own.
+            influence_association (list): Which influence of a bound target each of the source's becomes
+                where it has not the same ones, as ``cmds.copySkinWeights`` takes it.
+            bind_target_if_needed (bool): False raises for an unbound target.
+
         Returns:
             (str) The target skinCluster.
+
+        Raises:
+            ValueError: The source has no skinCluster, or the target none and it may not be bound.
         """
         source_sc = cls.get_skin_cluster(source_mesh)
         if not source_sc:
             raise ValueError(f"No skinCluster on source mesh: {source_mesh}")
         target_sc = cls.get_skin_cluster(target_mesh)
+        if not target_sc and not bind_target_if_needed:
+            raise ValueError(f"No skinCluster on target mesh: {target_mesh}")
+        meshes = all(
+            CurveWeights._geometry_dag(node).hasFn(om.MFn.kMesh)
+            for node in (source_mesh, target_mesh)
+        )
+        by_maya = dict(association=influence_association, surfaceAssociation=surface_association)
+        if meshes and surface_association == "closestPoint":
+            rows, blend = cls._surface_weights(source_sc, target_mesh, target_sc or source_sc)
+        elif target_sc or not meshes:
+            target_sc = target_sc or cls._bind_as_it_stands(source_sc, target_mesh)
+            cls._copy_by_maya(source_sc, target_sc, **by_maya)
+            return target_sc
+        else:  # Maya writes to a skin only: one at the pose the rig stands in, for as long as that takes
+            passing = cls._bind_as_it_stands(source_sc, target_mesh)
+            cls._copy_by_maya(source_sc, passing, **by_maya)
+            given = SkinRecord(passing)
+            rows, blend = given.weights, given.blend
+            cls.unbind(target_mesh)
         if not target_sc:
-            if not bind_target_if_needed:
-                raise ValueError(f"No skinCluster on target mesh: {target_mesh}")
-            method_idx = cmds.getAttr(f"{source_sc}.skinningMethod")
-            method = {0: "classic", 1: "dqs", 2: "blended"}.get(method_idx, "classic")
-            target_sc = cls.bind(
-                target_mesh,
-                cls.get_influences(source_sc),
-                skinning_method=method,
-                max_influences=cmds.getAttr(f"{source_sc}.maxInfluences"),
-            )
+            return cls._bind_copy(source_sc, target_mesh, rows, blend)
+        into = cls._influence_map(source_sc, target_sc, influence_association)
+        cls._write_exact(target_sc, (rows @ into).ravel())
+        if blend is not None:
+            from mayatk.core_utils.undo_recorder import UndoRecorder
+
+            with UndoRecorder.record() as recorder, recorder.state(
+                lambda: SkinRecord.read_blend(target_sc),
+                lambda values: SkinRecord.write_blend(target_sc, values),
+            ):
+                SkinRecord.write_blend(target_sc, blend)
+        return target_sc
+
+    @classmethod
+    def _copy_by_maya(cls, source_sc, target_sc, association, **how) -> None:
+        """``cmds.copySkinWeights``, "oneToOne" left out between skins of unlike numbers of influences: it
+        gives every weight to the target's first one there."""
+        many = {len(cls.get_influences(cluster)) for cluster in (source_sc, target_sc)}
+        fit = [way for way in association if way != "oneToOne" or len(many) == 1]
         cmds.copySkinWeights(
             sourceSkin=source_sc,
             destinationSkin=target_sc,
             noMirror=True,
-            surfaceAssociation=surface_association,
-            influenceAssociation=list(influence_association),
+            influenceAssociation=fit or list(association),
+            **how,
         )
-        return target_sc
+
+    @classmethod
+    def _bind_as_it_stands(cls, source_sc, target) -> str:
+        """Bind *target* to *source_sc*'s influences at the pose they stand in now."""
+        method = cmds.getAttr(f"{source_sc}.skinningMethod")
+        return cls.bind(
+            target,
+            cls.get_influences(source_sc),
+            skinning_method={0: "classic", 1: "dqs", 2: "blended"}.get(method, "classic"),
+            max_influences=cmds.getAttr(f"{source_sc}.maxInfluences"),
+        )
+
+    @classmethod
+    def _bind_copy(cls, source_sc, target, rows, blend) -> str:
+        """Bind *target* with the weights *rows* (and *blend*, ``SkinRecord.blend``) as *source_sc*'s mesh
+        is bound, where it stands."""
+        target, points = cls._mesh_transform(target), cls._world_points(target)
+        record = SkinRecord(source_sc)
+        if record.at_bind():
+            return record.bind(target, rows, blend)
+        held = NodeUtils.get_deformers(target)
+        if held:  # what they are given would have to be taken back to the bind pose first
+            cmds.warning(
+                f"copy_weights: {CoreUtils.leaf_name(target)} is bound at the pose the rig stands in, not at "
+                f"its bind pose, for what deforms it already: {', '.join(held)}."
+            )
+            cluster = cls._bind_as_it_stands(source_sc, target)
+            cls._write_exact(cluster, np.ravel(rows))
+            if blend is not None:
+                SkinRecord.write_blend(cluster, blend)
+            return cluster
+        NodeUtils.delete_history(target)
+        cluster = record.bind(target, rows, blend)
+        cls._solve_bind_points(cluster, list(range(len(points))), points, rows, 1e-4, 10)
+        return cluster
+
+    @classmethod
+    def _surface_weights(cls, skin_cluster, mesh, limited_by) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        """*skin_cluster*'s weights at the place of its surface each vertex of *mesh* stands on, as both
+        stand now, ``(vertices, influences)``, no more influences a vertex than *limited_by* keeps to; and
+        its ``SkinRecord.blend`` there."""
+        record = SkinRecord(skin_cluster)
+        (surface, corners), (points, faces) = record.surface(), cls._world_triangles(mesh)
+        held = record.weights
+        if record.blend is not None:
+            held = np.column_stack([held, record.blend])
+        pins = ptk.SurfacePins(surface[corners])
+        found = pins.pin_mesh(points, faces)
+        if (found.triangles < 0).any():
+            raise ValueError(f"{cls._resolve_geometry(skin_cluster)} has no surface to copy weights from.")
+        rows = sum(
+            found.shares[:, corner, None] * held[corners[found.triangles, corner]]
+            for corner in range(3)
+        )
+        # A vertex that stands on its own namesake is that one: of two in one place, only its number tells.
+        both = min(len(points), len(surface))
+        same = np.flatnonzero(np.linalg.norm(points[:both] - surface[:both], axis=1) <= pins.near)
+        rows[same] = held[same]
+        rows, blend = np.split(rows, [record.weights.shape[1]], axis=1)
+        return SkinRecord.within_limit(limited_by, rows), blend.ravel() if blend.size else None
+
+    @staticmethod
+    def _world_triangles(mesh) -> Tuple[np.ndarray, np.ndarray]:
+        """The visible shape's vertices in the world, and its triangles as vertex indices."""
+        fn = om.MFnMesh(CurveWeights._geometry_dag(mesh))
+        points = np.array(fn.getPoints(om.MSpace.kWorld), dtype=float)[:, :3]
+        return points, np.array(fn.getTriangles()[1], dtype=np.int64).reshape(-1, 3)
+
+    @classmethod
+    def _influence_map(cls, source_sc, target_sc, association) -> np.ndarray:
+        """How much of each influence of *source_sc* each of *target_sc*'s takes, ``(source, target)``:
+        its own where the target has them all, else what ``cmds.copySkinWeights`` makes of them."""
+        theirs, ours = (cls.get_influences(cluster, long_names=True) for cluster in (source_sc, target_sc))
+        if set(theirs) <= set(ours):
+            return np.array([[float(name == other) for other in ours] for name in theirs])
+        # Asked of two meshes with a vertex for each influence, matched by their UVs wherever the rig is.
+        count = max(len(theirs), 2)
+        stand_ins, clusters = [], []
+        for cluster, wide in ((source_sc, len(theirs)), (target_sc, len(ours))):
+            stand_ins.append(cmds.polyPlane(sx=count - 1, sy=1, constructionHistory=False)[0])
+            rows = np.zeros((2 * count, wide))
+            rows[np.arange(2 * count), np.minimum(np.arange(2 * count), wide - 1)] = 1.0
+            clusters.append(SkinRecord(cluster).bind(stand_ins[-1], rows))
+        try:
+            # Without surfaceAssociation it takes no notice of the UVs.
+            cls._copy_by_maya(
+                *clusters, association, surfaceAssociation="closestPoint", uvSpace=("map1", "map1")
+            )
+            flat, _ = cls.get_weights(clusters[1])
+        finally:
+            cmds.delete(stand_ins)
+        return np.array(flat).reshape(-1, len(ours))[: len(theirs)]
 
     @classmethod
     @CoreUtils.undoable
@@ -1040,6 +1160,67 @@ class SkinUtils(ptk.HelpMixin):
             surfaceAssociation=surface_association,
             influenceAssociation=list(influence_association),
         )
+
+    # ------------------------------------------------------------------
+    # Whether it still deforms as it did
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def get_deform_check(cls, objects, poses=None) -> "ptk.DeformCheck":
+        """How the meshes in *objects* (descendants included) deform, read once, to hold any number of
+        changed ones to (:meth:`compare_deform`). Twin of blendertk's.
+
+        Parameters:
+            objects: The original's meshes / groups, read as one.
+            poses: What it is posed in beside its weights, which are read without any: ``None`` for as it
+                stands; frames; or ``{name: what poses the rig}``, called one after another once it is
+                read as it stands, the rig left as the last leaves it. The first is where the two are
+                matched, so one where they lie on each other.
+
+        Returns:
+            The ``ptk.DeformCheck``.
+
+        Raises:
+            ValueError: *objects* holds no mesh, or no surface.
+        """
+        from mayatk.rig_utils._deform_check import _DeformCheckInternal
+
+        return ptk.DeformCheck.read_by(_DeformCheckInternal._deform_readings, objects, poses)
+
+    @classmethod
+    def compare_deform(
+        cls, objects, original, limits: Optional["ptk.DeformLimits"] = None, poses=None
+    ) -> "ptk.DeformReport":
+        """Whether the meshes in *objects* still deform as those in *original* (``ptk.DeformCheck``): which
+        vertices no longer go where they did, how far off, and which influence is to blame, whether the
+        faces are the same or not; influences lost or renamed, vertices none holds, weights that do not
+        add up to 1, another skinning method. Changes nothing. Twin of blendertk's.
+
+        Parameters:
+            objects: The changed meshes / groups, read as one.
+            original: What they were made from: meshes / groups, or their :meth:`get_deform_check`, which
+                is what a mesh edited in place is held to.
+            limits: The most of each fault that passes; ``ptk.DeformLimits()`` when ``None``.
+            poses: As :meth:`get_deform_check` takes them; the original's own when ``None``. Others, as
+                many of them, are compared in order: a clip that starts at another frame. Where the
+                original's were called, put the rig back as it stood and give them again.
+
+        Returns:
+            The ``ptk.DeformReport``: ``ok``, ``issues`` (each a sentence), and what was read.
+
+        Raises:
+            ValueError: Either holds no mesh, the original no surface, or the poses are not as many, or
+                are to be given again.
+
+        Example:
+            check = SkinUtils.get_deform_check("body", poses=range(1, 30, 5))
+            ...  # an edit of its weights
+            report = SkinUtils.compare_deform("body", check, ptk.DeformLimits(stray=0.5))
+            bad = [f"body.vtx[{v}]" for v in report.past]
+        """
+        from mayatk.rig_utils._deform_check import _DeformCheckInternal
+
+        return ptk.DeformCheck.compare_by(_DeformCheckInternal._deform_readings, objects, original, limits, poses)
 
     # ------------------------------------------------------------------
     # Adding geometry to a bound mesh
@@ -1088,7 +1269,7 @@ class SkinUtils(ptk.HelpMixin):
         Raises:
             ValueError: *target* is not skinned, a source is not a mesh (or is
                 *target*), or (combine) another deformer sits between the
-                skinCluster and *target*'s original shape.
+                skinCluster and *target*'s original shape (its tweak is none).
         """
         target = cls._mesh_transform(target)
         skin_cluster = cls.get_skin_cluster(target) if target else None
@@ -1222,47 +1403,50 @@ class SkinUtils(ptk.HelpMixin):
 
     @classmethod
     def _skin_orig_shape(cls, skin_cluster, exclusive: bool = False) -> str:
-        """The intermediate shape holding *skin_cluster*'s bind-space input
-        (``originalGeometry[0]``).
+        """The intermediate shape holding *skin_cluster*'s bind-space input.
 
         Parameters:
             exclusive (bool): Also require the skin to be the shape's ONLY
-                deformer: fed straight from it and feeding the output shape.
+                deformer: fed from it and feeding the output shape. The group
+                nodes and the tweak an older bind puts before the skin are
+                none (:meth:`_skin_feeds`).
 
         Raises:
             ValueError: No original mesh shape, or *exclusive* and another
                 node sits between it, the cluster and the output.
         """
-        sources = cmds.listConnections(
-            f"{skin_cluster}.originalGeometry[0]",
-            source=True,
-            destination=False,
-            shapes=True,
-        )
-        orig = cmds.ls(sources or [], type="mesh", long=True)
+        output = cls._resolve_geometry(skin_cluster)
+        plugs = cmds.deformableShape(output, originalGeometry=True) or []
+        shapes = [plug.partition(".")[0] for plug in plugs if plug]
+        orig = cmds.ls(shapes, type="mesh", long=True) if shapes else []
         if not orig:
             raise ValueError(f"{skin_cluster} has no original mesh shape.")
         if exclusive:
-            fed = cmds.ls(
-                cmds.listConnections(
-                    f"{skin_cluster}.input[0].inputGeometry",
-                    source=True,
-                    destination=False,
-                    shapes=True,
-                )
-                or [],
-                long=True,
-            )
-            output = cls._resolve_geometry(skin_cluster)
+            fed = cls._skin_feeds(skin_cluster)[-1:]
             feeds = cmds.listConnections(
                 f"{output}.inMesh", source=True, destination=False
             )
-            if fed != orig or feeds != [skin_cluster]:
+            if cmds.ls(fed, long=True) != orig[:1] or feeds != [skin_cluster]:
                 raise ValueError(
                     f"{skin_cluster} is not the only deformer on {output}; "
                     "use combine=False."
                 )
         return orig[0]
+
+    @staticmethod
+    def _skin_feeds(skin_cluster) -> List[str]:
+        """What feeds *skin_cluster* its mesh, from it back to the first node that is not one of an older
+        bind's own: its ``groupParts``, which list the vertices it deforms, and the ``tweak``."""
+        between = {"groupParts": "inputGeometry", "tweak": "input[0].inputGeometry"}
+        found, plug = [], f"{skin_cluster}.input[0].inputGeometry"
+        while plug:
+            fed = cmds.listConnections(plug, source=True, destination=False, shapes=True)
+            if not fed:
+                break
+            found.append(fed[0])
+            onward = between.get(cmds.nodeType(fed[0]))
+            plug = onward and f"{fed[0]}.{onward}"
+        return found
 
     @classmethod
     def _combine_into_skin(
@@ -1320,6 +1504,11 @@ class SkinUtils(ptk.HelpMixin):
             cmds.delete(stale)
 
         vertex_ids = list(range(base_count, base_count + len(new_points)))
+        for node in cmds.ls(cls._skin_feeds(skin_cluster), type="groupParts"):
+            held = cmds.getAttr(f"{node}.inputComponents") or []
+            if "vtx[*]" not in held:
+                held.append(f"vtx[{vertex_ids[0]}:{vertex_ids[-1]}]")
+                cmds.setAttr(f"{node}.inputComponents", len(held), *held, type="componentList")
         cls.set_weights(
             skin_cluster,
             [w for row in new_rows for w in row],
@@ -1433,8 +1622,8 @@ class SkinUtils(ptk.HelpMixin):
             )
         if error > tolerance:
             om.MGlobal.displayWarning(
-                f"add_to_skin: {skin_cluster} un-pose stopped {error:.4g} from "
-                "the modeled position (raise max_iterations)."
+                f"{output} stands {error:.4g} from where it was: {skin_cluster}'s pose "
+                "could not be taken off it."
             )
         return error
 
@@ -1447,51 +1636,13 @@ class SkinUtils(ptk.HelpMixin):
 
         if cls.get_skin_cluster(source):
             cls.unbind(source)
-        cmds.delete(source, constructionHistory=True)
+        own = cmds.listRelatives(source, shapes=True, noIntermediate=True, fullPath=True)
+        cmds.delete(own, constructionHistory=True)  # by the transform, that of what is under it goes too
         # The skin alone must carry it: a transform that also follows an
         # animated parent would move twice.
         if cmds.listRelatives(source, parent=True):
             Matrices.pin_world_matrix(source)
-        # Wired by hand, not ``cmds.skinCluster`` (``bind``): that records the
-        # bind at the joints' CURRENT pose, while this part joins the
-        # existing skin's bind -- same bindPreMatrix per influence, same
-        # dagPose -- so it is un-posed into that bind's space below.
-        new_cluster = cmds.deformer(
-            source,
-            type="skinCluster",
-            name=f"{CoreUtils.leaf_name(source)}_skinCluster",
-        )[0]
-        src_fn = cls._skin_fn(skin_cluster)
-        for slot, path in enumerate(src_fn.influenceObjects()):
-            joint = path.fullPathName()
-            i = src_fn.indexForInfluenceObject(path)
-            cmds.connectAttr(f"{joint}.worldMatrix[0]", f"{new_cluster}.matrix[{slot}]")
-            cmds.setAttr(
-                f"{new_cluster}.bindPreMatrix[{slot}]",
-                cmds.getAttr(f"{skin_cluster}.bindPreMatrix[{i}]"),
-                type="matrix",
-            )
-            for src_attr, dst_attr in (
-                ("lockInfluenceWeights", "lockWeights"),
-                ("objectColorRGB", "influenceColor"),
-            ):
-                if cmds.attributeQuery(src_attr, node=joint, exists=True):
-                    cmds.connectAttr(
-                        f"{joint}.{src_attr}", f"{new_cluster}.{dst_attr}[{slot}]"
-                    )
-        for attr in cls._CLUSTER_SETTINGS:
-            cmds.setAttr(
-                f"{new_cluster}.{attr}", cmds.getAttr(f"{skin_cluster}.{attr}")
-            )
-        cmds.setAttr(
-            f"{new_cluster}.geomMatrix",
-            cmds.getAttr(f"{source}.worldMatrix[0]"),
-            type="matrix",
-        )
-        shared = _BindPoses.of(skin_cluster)
-        if shared:
-            cmds.connectAttr(f"{shared}.message", f"{new_cluster}.bindPose")
-        cls.set_weights(new_cluster, [w for row in rows for w in row], normalize=False)
+        new_cluster = SkinRecord(skin_cluster).bind(source, rows)
         cls._solve_bind_points(
             new_cluster,
             list(range(len(world_points))),
@@ -1508,14 +1659,12 @@ class SkinUtils(ptk.HelpMixin):
 
     @classmethod
     def export_weights(cls, mesh, file_path: Optional[str] = None) -> str:
-        """Export skin weights to XML (cmds.deformerWeights).
+        """Export skin weights to XML (cmds.deformerWeights), every digit
+        :meth:`import_weights` can give back.
 
         Default path: ``<mesh>.xml`` in a fresh ``ptk.TempArtifacts``
         folder (``skin_weights``; aged out by its sweep, so import it back
         within the week or pass *file_path*). Returns the full file path.
-
-        Note: RigUtils.rebind_skin_clusters uses the same mechanism and should
-        delegate here eventually.
         """
         skin_cluster = cls.get_skin_cluster(mesh)
         if not skin_cluster:
@@ -1531,6 +1680,7 @@ class SkinUtils(ptk.HelpMixin):
             export=True,
             deformer=skin_cluster,
             vertexConnections=True,
+            **cls._WEIGHT_FILE,
         )
         return file_path
 
@@ -1776,23 +1926,8 @@ class SkinUtils(ptk.HelpMixin):
         try:
             # Cluster was created in this same undo chunk: the non-undoable batch
             # write is safe (undoing the chunk deletes the deformer entirely).
-            # The solve pins every row to sum to exactly 1, so the write needs
-            # no normalizing -- yet an INTERACTIVE cluster re-normalizes every
-            # setWeights whatever its flag, warning "Specified weights required
-            # modification for normalization" on rows already exact (every
-            # tube-rig build printed it). Write with the mode off, then restore.
-            mode = cmds.getAttr(f"{skin_cluster}.normalizeWeights")
-            cmds.setAttr(f"{skin_cluster}.normalizeWeights", 0)
-            try:
-                cls.set_weights(
-                    skin_cluster,
-                    weights,
-                    influences=influences,
-                    normalize=False,
-                    undoable=False,
-                )
-            finally:
-                cmds.setAttr(f"{skin_cluster}.normalizeWeights", mode)
+            # The solve pins every row to sum to exactly 1.
+            cls._write_exact(skin_cluster, weights, influences)
         except Exception:
             # This call created the cluster, so it owns the rollback. Left
             # behind, a half-written cluster is worse than none: the geometry

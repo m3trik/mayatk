@@ -30,7 +30,7 @@ from typing import (
     Union,
     TYPE_CHECKING,
 )
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 try:
     from maya import cmds
@@ -1033,10 +1033,27 @@ class _TimeDependency:
                 parts.append(self.lineage(parent[0]))
         return self.combine(parts) if parts else self.STATIC
 
+    @staticmethod
+    def _wired_with(plug: str) -> List[str]:
+        """*plug*, and each plug whose wire feeds it too: the numbers it is made of,
+        and the compound it is a number of. Maya lists a wire only at its own plug,
+        but at a list's those of every number in it."""
+        node, _, attr = plug.partition(".")
+        if "." in attr or "[" in attr:
+            return [plug]
+        try:
+            if cmds.attributeQuery(attr, node=node, multi=True):
+                return [plug]
+            parts = cmds.attributeQuery(attr, node=node, listChildren=True) or []
+            whole = cmds.attributeQuery(attr, node=node, listParent=True) or []
+        except RuntimeError:  # an alias (a blend shape's weight) cannot be asked
+            return [plug]
+        return [plug] + [f"{node}.{name}" for name in parts + whole]
+
     def plug(self, plug: str) -> Tuple[str, List[float]]:
         """State of one attribute: what feeds it, or static when nothing does."""
         if plug not in self._plug_cache:
-            sources = self._sources(plug)
+            sources = [s for p in self._wired_with(plug) for s in self._sources(p)]
             self._plug_cache[plug] = (
                 self.combine(self.source(s) for s in sources)
                 if sources
@@ -3155,15 +3172,34 @@ class SmartBake(_SmartBakeInternal):
         AnimUtils._mark_made_root(had_root)
         return layer
 
-    #: The node that holds expressions through a base-layer bake
+    #: The node that holds expressions and math through a base-layer bake
     #: (:meth:`_hold_expressions`).
     _EXPRESSION_HOLDER: str = "smartBakeExpressionHold"
 
-    @classmethod
-    def _hold_expressions(cls, to_bake: Dict[str, BakeAnalysis]) -> Optional[str]:
-        """Hold each expression driving *to_bake* through a base-layer bake.
+    @staticmethod
+    def _math_output(plug: str) -> str:
+        """The output to hold of the utility node whose *plug* drives a baked channel
+        (a motion path's ``addDoubleLinear``, two driven keys' ``blendWeighted``, a
+        rig's math): *plug*, or the first number of a compound. ``""`` where none is
+        due: a curve, a scene object, an expression (held of itself), and the blend of
+        an animation layer or of keys, which a bake writes through."""
+        node, _, attr = plug.partition(".")
+        kinds = cmds.nodeType(node, inherited=True) or [""]
+        kept = {"animCurve", "dagNode", "expression", "pairBlend"} & set(kinds)
+        if kept or kinds[-1].startswith("animBlend"):
+            return ""
+        name = attr.rpartition(".")[2].partition("[")[0]
+        numbers = cmds.attributeQuery(name, node=node, listChildren=True)
+        return f"{plug}.{numbers[0]}" if numbers else plug
 
-        ``bakeResults`` deletes an expression whose every output it bakes
+    @classmethod
+    def _hold_expressions(
+        cls, to_bake: Dict[str, BakeAnalysis], outputs: Iterable[str] = ()
+    ) -> Optional[str]:
+        """Hold each expression driving *to_bake* through a base-layer bake, and each
+        utility node of which *outputs* holds one (:meth:`_math_output`).
+
+        ``bakeResults`` deletes either once it has baked its every output
         (measured, whatever ``disableImplicitControl`` says), and nothing
         rebuilds it: a restorable bake lost it for good. One output it does
         not bake keeps it, so each is given one more output, into a holder
@@ -3173,7 +3209,7 @@ class SmartBake(_SmartBakeInternal):
         (:meth:`_release_or_warn`), and the refusal is raised.
 
         Returns:
-            The holder node, or ``None`` when no expression drives *to_bake*.
+            The holder node, or ``None`` when neither drives *to_bake*.
         """
         expressions = sorted(
             {
@@ -3183,7 +3219,8 @@ class SmartBake(_SmartBakeInternal):
                 if cmds.objExists(node) and cmds.nodeType(node) == "expression"
             }
         )
-        if not expressions:
+        outputs = list(dict.fromkeys(outputs))
+        if not expressions and not outputs:
             return None
         holder = cmds.createNode(
             "network", name=cls._EXPRESSION_HOLDER, skipSelect=True
@@ -3196,6 +3233,11 @@ class SmartBake(_SmartBakeInternal):
                     f"{node}.output[{max(used) + 1 if used else 0}]",
                     f"{holder}.hold[{i}]",
                 )
+            for i, plug in enumerate(outputs):  # of its own type, so no conversion is made
+                kind = cmds.getAttr(plug, type=True)
+                kind = "long" if kind == "enum" else kind
+                cmds.addAttr(holder, longName=f"math{i}", attributeType=kind)
+                cmds.connectAttr(plug, f"{holder}.math{i}")
         except Exception:
             cls._release_or_warn(holder)
             raise
@@ -3203,9 +3245,9 @@ class SmartBake(_SmartBakeInternal):
 
     @staticmethod
     def _release_expressions(holder: Optional[str]) -> List[str]:
-        """End :meth:`_hold_expressions`: each hold is disconnected and its
-        output removed before the holder goes, since deleting the holder with a
-        hold in place deletes the expression too (measured).
+        """End :meth:`_hold_expressions`: each hold is disconnected and an
+        expression's output removed before the holder goes, since deleting the
+        holder with a hold in place deletes what it holds too (measured).
 
         Returns:
             The expressions released.
@@ -3214,7 +3256,7 @@ class SmartBake(_SmartBakeInternal):
             return []
         pairs = (
             cmds.listConnections(
-                f"{holder}.hold",
+                holder,
                 source=True,
                 destination=False,
                 plugs=True,
@@ -3225,8 +3267,9 @@ class SmartBake(_SmartBakeInternal):
         released: List[str] = []
         for dst, src in zip(pairs[::2], pairs[1::2]):
             cmds.disconnectAttr(src, dst)
-            cmds.removeMultiInstance(src, b=True)
-            released.append(src.partition(".")[0])
+            if ".hold[" in dst:
+                cmds.removeMultiInstance(src, b=True)
+                released.append(src.partition(".")[0])
         cmds.delete(holder)
         return released
 
@@ -3243,7 +3286,7 @@ class SmartBake(_SmartBakeInternal):
             return cls._release_expressions(holder)
         except Exception as error:  # noqa: BLE001 -- never masks the outcome in flight
             cmds.warning(
-                f"SmartBake: the expressions held through the bake could not be "
+                f"SmartBake: the drivers held through the bake could not be "
                 f"released ({error}); '{holder}' still holds them, so disconnect "
                 f"its hold inputs before deleting it, or it deletes them."
             )
@@ -3539,6 +3582,7 @@ class SmartBake(_SmartBakeInternal):
                 "baked_plugs": [],
                 "layer_conversions": [],
                 "connections": [],
+                "whole_wires": [],
                 "stashed_curves": [],
                 "visibility": [],
                 "matrix": [],
@@ -3580,6 +3624,15 @@ class SmartBake(_SmartBakeInternal):
         # from `session` (bake's rollback), which every phase below writes
         # BEFORE it changes the scene.
         self._in_flight = (result, session)
+
+        # No key can take the place of a wire into a whole translate: its numbers
+        # get their own for the bake, joined again by the restore.
+        whole_wires = session["whole_wires"] if session is not None else []
+        numbered = {
+            obj: self._split_whole_wires(data, whole_wires, result)
+            for obj, data in to_bake.items()
+        }
+        to_bake = {obj: data for obj, data in numbered.items() if data.requires_bake}
 
         # Split inherited-visibility objects from standard driven channels.
         # These get their own dedicated layer and frame-by-frame sampling.
@@ -3739,7 +3792,10 @@ class SmartBake(_SmartBakeInternal):
                 for kind in ("translate", "rotate", "scale")
                 for axis in ("", "X", "Y", "Z")
             }
-            moving_paths = (flatten or {}).get("paths") or set()
+            moving_paths = set((flatten or {}).get("paths") or ())
+            if not self.use_override_layer:  # what it keyed is on this layer already
+                folded = [obj for obj in matrix_objects if trs & set(result.baked.get(obj, ()))]
+                moving_paths.update(cmds.ls(folded, long=True) if folded else ())
             for obj in list(remaining_to_bake) if moving_paths else []:
                 if (cmds.ls(obj, long=True) or [obj])[0] not in moving_paths:
                     continue
@@ -3811,6 +3867,7 @@ class SmartBake(_SmartBakeInternal):
                     )
                 )
 
+        math_outputs: List[str] = []
         if (
             session is not None
             and session["restorable"]
@@ -3829,9 +3886,12 @@ class SmartBake(_SmartBakeInternal):
                 )
                 for channel in channels:
                     plug = f"{obj}.{channel}"
-                    session["connections"].extend(
-                        bake_session.BakeSessionStore.snapshot_connections(plug)
-                    )
+                    wires = bake_session.BakeSessionStore.snapshot_connections(plug)
+                    session["connections"].extend(wires)
+                    held = [self._math_output(f"{src['name']}.{src['attr']}") for src, _ in wires]
+                    math_outputs.extend(filter(None, held))
+                    if any(held):  # what feeds it is left as it is, its curves too
+                        continue
                     for curve in bake_session.BakeSessionStore.collect_upstream_curves(
                         plug, self.PASSTHROUGH_TYPES
                     ):
@@ -3852,12 +3912,12 @@ class SmartBake(_SmartBakeInternal):
                 grouped_by_channels, solved
             )
 
-        # bakeResults deletes an expression whose every output it bakes: on
-        # the base layer each is held through it (_hold_expressions).
+        # bakeResults deletes an expression or a math node whose every output it
+        # bakes: on the base layer each is held through it (_hold_expressions).
         holder, held = None, []
         try:
             if not self.use_override_layer:
-                holder = self._hold_expressions(remaining_to_bake)
+                holder = self._hold_expressions(remaining_to_bake, math_outputs)
             batches = list(grouped_by_channels.items())
             for k, ((channels, obj_range, simulate), objects) in enumerate(batches):
                 self._step(k, len(batches), f"Baking {len(objects)} object(s)")
@@ -4075,6 +4135,9 @@ class SmartBake(_SmartBakeInternal):
                 session or {}, layer=override_layer
             )
             result.override_layer = None
+        if not baked_anything:  # after the layer goes: that wires the numbers again
+            for wire in whole_wires:
+                bake_session.BakeSessionStore.join_whole_wire(*wire)
 
         # An object can be skipped by more than one phase — report it once.
         self._account_for_unbaked(
@@ -4083,6 +4146,35 @@ class SmartBake(_SmartBakeInternal):
         result.skipped = ptk.remove_duplicates(result.skipped)
 
         return result
+
+    @staticmethod
+    def _split_whole_wires(
+        data: BakeAnalysis, wires: List[list], result: BakeResult
+    ) -> BakeAnalysis:
+        """*data* with each channel wired as a whole (``t``) given as its numbers
+        (``tx``, ``ty``, ``tz``), each with a wire of its own now; *wires* gets what
+        was cut (:meth:`BakeSessionStore.split_whole_wire`). One that cannot be cut
+        is left out, and *result* told: the object's other channels still bake."""
+        from mayatk.anim_utils.smart_bake.bake_session import BakeSessionStore
+
+        split = {
+            channel: BakeSessionStore.split_whole_wire(f"{data.object}.{channel}", wires)
+            for channel in data.all_driven_channels
+        }
+        stuck = sorted(channel for channel, names in split.items() if names is None)
+        if stuck:
+            result.skip(
+                data.object,
+                f"{', '.join(stuck)} wired as a whole and cannot be split "
+                "(is a number of it locked, or the object referenced?)",
+            )
+        if not stuck and not any(split.values()):
+            return data
+        driven = {
+            kind: [name for ch in channels if ch not in stuck for name in split[ch] or [ch]]
+            for kind, channels in data.driven_channels.items()
+        }
+        return replace(data, driven_channels={k: names for k, names in driven.items() if names})
 
     @staticmethod
     def _account_for_unbaked(

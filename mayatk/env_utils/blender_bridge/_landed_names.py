@@ -8,7 +8,7 @@ What :class:`~mayatk.env_utils.blender_bridge._scene_import.BlenderSceneImport` 
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 
 class _LandedNames:
@@ -56,8 +56,25 @@ class _LandedNames:
         return all(is_step(held, want) for held, want in zip(steps[len(steps) - len(wanted) :], wanted))
 
     @classmethod
-    def resolver(cls, nodes):
-        """``resolve(name) -> node``: the one transform of *nodes* (what an import
+    def finder(cls, nodes):
+        """``find(ref) -> node``: the one of *nodes* (what an import made, of any type) that a
+        reference kept in the file's records names, ``{"name", "uuid"}``: by the id it came
+        with, else, where the scene held that id already (the file is here a second time), by
+        what its name landed as (:meth:`resolver`)"""
+        import maya.cmds as cmds
+
+        made, by_name = set(cmds.ls(nodes, long=True) or []), cls.resolver(nodes, None)
+
+        def find(ref: Optional[Mapping[str, Any]]) -> Optional[str]:
+            uuid, name = (ref or {}).get("uuid"), (ref or {}).get("name")
+            held = [node for node in cmds.ls(uuid, long=True) or [] if node in made] if uuid else []
+            return held[0] if held else by_name(name) if name else None
+
+        return find
+
+    @classmethod
+    def resolver(cls, nodes, node_type: Optional[str] = "transform"):
+        """``resolve(name) -> node``: the one node of *node_type* (``None``: any) in *nodes* (what an import
         made) that a manifest's *name* landed as -- an import namespace aside, or Maya's
         clash rename of it where a node from before the import holds the name
         (:meth:`landed_as`) -- or ``None`` where none or several did, so a node from
@@ -68,13 +85,13 @@ class _LandedNames:
         import maya.cmds as cmds
 
         by_leaf: Dict[str, List[str]] = {}
-        for node in cmds.ls(nodes, long=True, type="transform") or []:
+        for node in cmds.ls(nodes, long=True, **({"type": node_type} if node_type else {})) or []:
             leaf = node.rsplit("|", 1)[-1]
             by_leaf.setdefault(leaf, []).append(node)
             short = leaf.rsplit(":", 1)[-1]  # an import namespace never travels
             if short != leaf:
                 by_leaf.setdefault(short, []).append(node)
-        taken = cls.taken_before(nodes)
+        taken = cls.taken_before(nodes, node_type)
 
         def resolve(want: str) -> Optional[str]:
             *above, want = want.split("|")

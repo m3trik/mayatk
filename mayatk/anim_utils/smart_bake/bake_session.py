@@ -382,6 +382,31 @@ class _BakeSessionStoreInternal(object):
                 cmds.disconnectAttr(f"{node}.message", dst)
 
     @staticmethod
+    def _numbers(plug: str) -> List[str]:
+        """The plugs of the numbers a compound *plug* is made of, in their order
+        (``b.t.translateX``...); none for a single number."""
+        node, _, attr = plug.partition(".")
+        leaf = attr.rpartition(".")[2].partition("[")[0]
+        try:
+            numbers = cmds.attributeQuery(leaf, node=node, listChildren=True) or []
+        except RuntimeError:  # an alias (a blend shape's weight) cannot be asked
+            numbers = []
+        return [f"{plug}.{number}" for number in numbers]
+
+    @staticmethod
+    def _drop_unread(conversions: Iterable[str]) -> None:
+        """Delete each of *conversions* (``unitConversion`` nodes) nothing reads; one
+        of a referenced file, or locked, stays."""
+        for node in filter(None, conversions):
+            if (
+                cmds.objExists(node)
+                and not cmds.referenceQuery(node, isNodeReferenced=True)
+                and not cmds.lockNode(node, query=True, lock=True)[0]
+                and not cmds.listConnections(f"{node}.output", source=False, destination=True)
+            ):
+                cmds.delete(node)
+
+    @staticmethod
     def _delete_plug_curves(plug: str) -> int:
         """Delete animCurves directly connected to *plug*. Returns count."""
         curves = (
@@ -757,6 +782,91 @@ class BakeSessionStore(_BakeSessionStoreInternal):
         _BakeSessionStoreInternal._reconnect(src, dst, factor)
 
     @staticmethod
+    def split_whole_wire(plug: str, wires: List[List[dict]]) -> Optional[List[str]]:
+        """Wire the numbers of a compound one by one, where one wire drives it whole.
+
+        An animation layer and ``bakeResults`` key a number's own plug, and leave
+        one whose compound (``translate``) is wired as a whole alone. A number that
+        has a wire of its own beside the whole's (a key, a layer) plays that one, and
+        keeps it.
+
+        Parameters:
+            plug: The compound's plug (``b.t``).
+            wires: Gets the wire's ``[src plug_ref, dst plug_ref]`` before the scene
+                changes, for :meth:`join_whole_wire`.
+
+        Returns:
+            The numbers' short names, each with its own wire now. Empty where *plug*
+            is a single number, or no wire drives it whole. ``None`` where that wire
+            cannot be split (a locked number, a source of another shape, a referenced
+            node: Maya then writes the bake into the reference's edits): it is left as
+            it was.
+        """
+        into = _BakeSessionStoreInternal._numbers(plug)
+        source, factor = BakeSessionStore.trace_source(plug) if into else (None, None)
+        if not source:
+            return []
+        out = _BakeSessionStoreInternal._numbers(source)
+        node = plug.partition(".")[0]
+        if (
+            len(into) != len(out)
+            or cmds.referenceQuery(node, isNodeReferenced=True)
+            or any(cmds.getAttr(number, lock=True) for number in into)
+        ):
+            return None
+        conversion = _BakeSessionStoreInternal._feeding_conversion(plug)
+        wire = [BakeSessionStore.plug_ref(source), BakeSessionStore.plug_ref(plug)]
+        wire[1].update(conv=factor, split=[])  # which numbers it wires
+        wires.append(wire)
+        try:
+            cmds.disconnectAttr(f"{conversion}.output" if conversion else source, plug)
+            for i, number in enumerate(into):
+                if not cmds.listConnections(number, source=True, destination=False):
+                    _BakeSessionStoreInternal._reconnect(out[i], number, factor)
+                    wire[1]["split"].append(i)
+        except RuntimeError:  # a locked wire
+            BakeSessionStore.join_whole_wire(*wire)
+            wires.remove(wire)
+            return None
+        _BakeSessionStoreInternal._drop_unread([conversion])
+        return [
+            cmds.attributeQuery(number.rpartition(".")[2], node=node, shortName=True)
+            for number in into
+        ]
+
+    @staticmethod
+    def join_whole_wire(src_ref: dict, dst_ref: dict) -> str:
+        """Wire a compound whole again (:meth:`split_whole_wire`'s record), in place of
+        the wires the split gave its numbers. Returns what it joined, ``"src -> dst"``.
+
+        Raises:
+            RuntimeError: Maya refused the wire, an end of it is gone, or one of those
+                numbers is driven otherwise since (keyed, on a layer): all is left so.
+        """
+        source = BakeSessionStore.resolve_plug(src_ref)
+        plug = BakeSessionStore.resolve_plug(dst_ref)
+        if not source or not plug:
+            gone = src_ref if not source else dst_ref
+            raise RuntimeError(f"'{gone.get('name')}.{gone.get('attr')}' no longer exists")
+        out, into = map(_BakeSessionStoreInternal._numbers, (source, plug))
+        singles = []
+        for i in dst_ref["split"]:
+            if not cmds.isConnected(out[i], into[i], ignoreUnitConversion=True):
+                raise RuntimeError(f"'{into[i]}' is driven otherwise since the bake")
+            wired = cmds.listConnections(into[i], source=True, destination=False, plugs=True)
+            singles.append((wired[0], into[i]))
+        # The numbers first: Maya cannot undo a wire onto a compound whose numbers were
+        # wired by it. Their conversions go last, so the source always has a reader.
+        for wired, number in singles:
+            cmds.disconnectAttr(wired, number)
+        _BakeSessionStoreInternal._reconnect(source, plug, dst_ref.get("conv"))
+        nodes = {wired.partition(".")[0] for wired, _ in singles}
+        _BakeSessionStoreInternal._drop_unread(
+            node for node in nodes if cmds.nodeType(node) == "unitConversion"
+        )
+        return f"{source} -> {plug}"
+
+    @staticmethod
     def snapshot_connections(plug: str) -> List[List[dict]]:
         """Record incoming connection pairs for *plug* (and its parent compound).
 
@@ -1029,6 +1139,20 @@ class BakeSessionStore(_BakeSessionStoreInternal):
                 result.reconnected.append(f"{src} -> {dst}")
             except RuntimeError as e:
                 result.warnings.append(f"Could not reconnect '{src}' -> '{dst}': {e}")
+
+        # 3b. The compounds the bake wired number by number: whole again. Additive:
+        # a reader that does not know the bucket leaves the numbers' own wires, which
+        # carry the same motion.
+        for src_ref, dst_ref in session.get("whole_wires", []):
+            try:
+                result.reconnected.append(
+                    BakeSessionStore.join_whole_wire(src_ref, dst_ref)
+                )
+            except RuntimeError as e:
+                result.warnings.append(
+                    f"Could not wire '{dst_ref.get('name')}.{dst_ref.get('attr')}' "
+                    f"whole again: {e}"
+                )
 
         # 4. Unstash curves (SDKs, pairBlend-fed key curves).
         for record in session.get("stashed_curves", []):

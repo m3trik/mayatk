@@ -705,6 +705,39 @@ class TestNamingToolApi(MayaTkTestCase):
         self.assertLessEqual({"scopeA", "scopeB"}, names)
         cmds.select(clear=True)
         self.assertEqual(Naming.scope_objects(), [])
+        self.assertEqual(Naming.scope_objects(children=True), [])
+
+    def test_scope_objects_takes_the_children_along(self):
+        """Each selected node, then all under it, parents first and once each:
+        joints and constraints too, never a shape, nor what a selected set or
+        layer holds."""
+        rig = cmds.group(em=True, n="rig")
+        arm = cmds.group(em=True, n="arm", parent=rig)
+        box = cmds.parent(cmds.polyCube(n="box")[0], arm)[0]
+        aim = cmds.spaceLocator(n="aim")[0]
+        con = cmds.pointConstraint(aim, arm, n="con")[0]
+        cmds.select(clear=True)
+        bone = cmds.parent(cmds.joint(n="bone"), rig)[0]
+        apart = cmds.group(em=True, n="apart")
+        held = cmds.sets(apart, n="held")
+        mat = cmds.shadingNode("lambert", asShader=True, n="paint")
+
+        def scope(*nodes):
+            cmds.select(nodes, noExpand=True)
+            return Naming.scope_objects(children=True)
+
+        under = [_uuid(n) for n in (rig, arm, box, con, bone)]
+        self.assertEqual(scope(rig), under)
+        self.assertEqual(scope(rig, box), under)  # one under another: once
+        self.assertEqual(
+            scope(held, mat, rig), [_uuid(held), _uuid(mat), *under]
+        )
+        cmds.select(rig)
+        self.assertEqual(Naming.scope_objects(), [_uuid(rig)])  # never by itself
+        # A plan over a parent and its child holds: neither path goes stale.
+        Naming.rename(Naming.scope_objects(children=True), "**_v2")
+        self.assertTrue(cmds.objExists("|rig_v2|arm_v2|box_v2"))
+        self.assertTrue(cmds.objExists("apart"))
 
     def test_select_by_name_selects_the_matches(self):
         cube = cmds.polyCube(n="findMe")[0]

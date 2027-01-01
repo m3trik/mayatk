@@ -142,7 +142,7 @@ class TestRead(_LightCase):
         q, _ = self.stated(quad)
         self.assertEqual(d["type"], "DiskLight")
         self.assertClose(d["radius"], 0.25)  # 1 cm by the world X scale (measured)
-        self.assertNotIn("attrs", d)
+        self.assertEqual(d["attrs"], {"maya": {"nodeType": "aiAreaLight"}})  # not Maya's own plate, marked a disk
         self.assertEqual(q["type"], "RectLight")
         self.assertClose((q["width"], q["height"]), (0.06, 0.04))
         self.assertEqual(q["attrs"]["maya"]["nodeType"], "aiAreaLight")
@@ -257,15 +257,37 @@ class TestBuild(_LightCase):
     def test_a_locator_becomes_the_light(self):
         loc = cmds.spaceLocator(name="marker")[0]
         sun = {"type": "DistantLight", "intensity": 2.0, "angle": 1.0}
-        # UsdLux's normalize is off unless stated, and the table has no Maya
-        # directional with it off: named, and nothing built.
-        _, notices = self.LS.build(loc, sun)
-        self.assertEqual([cmds.nodeType(s) for s in self.shape_of(loc)], ["locator"])
-        self.assertTrue(any("normalize off" in n for n in notices), notices)
-        node, notices = self.LS.build(loc, dict(sun, normalize=True))
+        for normalize in (False, True):  # UsdLux's is off unless stated
+            node, notices = self.LS.build(loc, dict(sun, normalize=normalize))
+            self.assertEqual(notices, [])
+            shape, *others = self.shape_of(node)
+            self.assertEqual((cmds.nodeType(shape), others), ("directionalLight", []))
+            self.assertClose(cmds.getAttr(shape + ".intensity"), 2.0)
+            self.assertEqual(cmds.getAttr(shape + ".aiNormalize"), normalize)
+
+    def test_the_open_scene_answers_all_a_light_is_read_by(self):
+        """In the shared reader's own words: what feeds a plug is a node and its attribute."""
+        from mayatk.light_utils.light_statements import _OpenScene
+
+        self.assertIsInstance(_OpenScene(), ptk.MaLightScene)
+        shape = cmds.listRelatives(self.light("pointLight", name="lamp"), shapes=True, fullPath=True)[0]
+        self.assertIsNone(_OpenScene.source(shape, "intensity"))
+        driver = cmds.createNode("multDoubleLinear", name="dimmer")
+        cmds.connectAttr(driver + ".output", shape + ".intensity")
+        self.assertEqual(_OpenScene.source(shape, "intensity"), (driver, "output"))
+
+    def test_mayas_own_plate_marked_a_disk_is_one(self):
+        """What a file of another application's disk light holds without Arnold
+        (``ptk.MaLightTable.OUTLINES``). Added: 2026-12-21"""
+        plate = self.light("areaLight", name="plate", scale=(25, 25, 25))
+        cmds.addAttr(cmds.listRelatives(plate, shapes=True, fullPath=True)[0], longName="shape", dataType="string")
+        cmds.setAttr(cmds.listRelatives(plate, shapes=True, fullPath=True)[0] + ".shape", "DISK", type="string")
+        stated, _ = self.stated(plate)
+        self.assertEqual((stated["type"], stated["attrs"]), ("DiskLight", {"maya": {"nodeType": "areaLight"}}))
+        node, notices = self.LS.build(cmds.createNode("transform", name="again"), stated)
         self.assertEqual(notices, [])
-        self.assertEqual([cmds.nodeType(s) for s in self.shape_of(node)], ["directionalLight"])
-        self.assertClose(cmds.getAttr(self.shape_of(node)[0] + ".intensity"), 2.0)
+        shape = self.shape_of(node)[0]
+        self.assertEqual((cmds.nodeType(shape), cmds.getAttr(shape + ".shape")), ("areaLight", "DISK"))
 
     def test_a_light_of_another_type_is_replaced(self):
         tf = self.light("pointLight", name="swap")

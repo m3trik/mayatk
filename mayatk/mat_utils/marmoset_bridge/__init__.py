@@ -17,8 +17,10 @@ Toolbag SDK glue, not a generic utility, so it lives with its consumer
   (launch + templated automation). Identical in shape to the copy extapps'
   ``marmoset_scripts`` keeps for its standalone Marmoset Scripts panel
   -- extapps cannot import mayatk, so the engine is vendored into each consumer.
-* :mod:`_marmoset_bridge` -- ``MarmosetBridge`` (a :class:`MarmosetEngine`
-  that exports the Maya selection to FBX + sidecars, then delegates).
+* :mod:`_marmoset_bridge` -- ``MarmosetBridge`` (exports the Maya selection
+  with its materials, then hands any script to the engine).
+* :mod:`marmoset_bake` -- ``MarmosetBake``, the tool the bake script names: what
+  a bake is sent, and its maps put back on the scene.
 * :mod:`_toolbag_helpers`, :mod:`toolbag_log`, :mod:`template_params`,
   ``templates/`` -- engine support: Toolbag-side helpers, log handling,
   default token values, and the rendered scripts.

@@ -13,6 +13,7 @@ except ImportError:
 import pythontk as ptk
 
 from mayatk.core_utils.plugins._plugins import Plugins
+from mayatk.core_utils.units import Units
 
 
 class EnvUtils(ptk.HelpMixin):
@@ -734,8 +735,12 @@ class EnvUtils(ptk.HelpMixin):
     #: time setup neither FBX nor USD round-trips whole. Same keys on both sides
     #: (``mtk.scene_settings`` ↔ ``btk.scene_settings``): ``fps`` (float frames per
     #: second), the playback range the timeline plays (``frame_start``/``frame_end`` =
-    #: min/max), the full animation range (``anim_start``/``anim_end`` = ast/aet) and
-    #: ``frame_current``.
+    #: min/max), the full animation range (``anim_start``/``anim_end`` = ast/aet),
+    #: ``frame_current``, the units the scene is worked in, None where nobody chose one
+    #: (``linear_unit``, ``angular_unit``: ``Units.said``, by ``ptk.SceneUnit``), the image it is
+    #: rendered at (``image_size``: ``"1080x1920"``, by ``ptk.SceneImage``), and how its colors are
+    #: managed (``color_management``, by ``ptk.SceneColors``): an import into a scene, unlike a file
+    #: opened, takes neither of the file.
     SCENE_SETTINGS_KEYS: ClassVar[tuple] = (
         "fps",
         "frame_start",
@@ -743,13 +748,15 @@ class EnvUtils(ptk.HelpMixin):
         "anim_start",
         "anim_end",
         "frame_current",
+        "linear_unit",
+        "angular_unit",
+        "image_size",
+        "color_management",
     )
 
     @staticmethod
-    def scene_has_content() -> bool:
-        """True if the open scene holds authored data — any transform beyond Maya's
-        startup cameras (persp/top/front/side). Twin of ``btk.scene_has_content``; the
-        gate for adopting a pulled scene's time setup only into an empty scene."""
+    def _startup_cameras() -> set:
+        """The paths of Maya's startup cameras (persp/top/front/side), renamed or not."""
         startup = set()
         for shape in cmds.ls(cameras=True) or []:
             try:
@@ -759,6 +766,14 @@ class EnvUtils(ptk.HelpMixin):
                     )
             except RuntimeError:
                 continue
+        return startup
+
+    @staticmethod
+    def scene_has_content() -> bool:
+        """True if the open scene holds authored data — any transform beyond Maya's
+        startup cameras (persp/top/front/side). Twin of ``btk.scene_has_content``; the
+        gate for adopting a pulled scene's time setup only into an empty scene."""
+        startup = EnvUtils._startup_cameras()
         return any(t not in startup for t in cmds.ls(type="transform", long=True) or [])
 
     @staticmethod
@@ -807,32 +822,60 @@ class EnvUtils(ptk.HelpMixin):
         }
 
     @staticmethod
-    def scene_settings() -> Dict[str, float]:
-        """The live scene's time setup as the bridges' ``scene`` record (see
-        :attr:`SCENE_SETTINGS_KEYS`). The fps comes from the API, so a custom rate
-        needs no unit-name table. Twin of ``btk.scene_settings``."""
-        import maya.api.OpenMaya as om
+    def scene_settings() -> Dict[str, Any]:
+        """The live scene's time setup and units as the bridges' ``scene`` record (see
+        :attr:`SCENE_SETTINGS_KEYS`). Twin of ``btk.scene_settings``."""
 
         def playback(**flag):
             return cmds.playbackOptions(query=True, **flag)
 
         return {
-            "fps": om.MTime(1.0, om.MTime.kSeconds).asUnits(om.MTime.uiUnit()),
+            "fps": EnvUtils._rate(),
             "frame_start": playback(minTime=True),
             "frame_end": playback(maxTime=True),
             "anim_start": playback(animationStartTime=True),
             "anim_end": playback(animationEndTime=True),
             "frame_current": cmds.currentTime(query=True),
+            **Units.said(),
+            "image_size": EnvUtils._image_size(),
+            "color_management": EnvUtils._color_management(),
         }
+
+    @staticmethod
+    def _rate() -> float:
+        """The frames a second the scene plays, by the API, so a custom rate needs no table of
+        unit names; the one the scene was given where Maya has no unit for it
+        (:meth:`apply_scene_settings`) and it still plays at the nearest."""
+        import maya.api.OpenMaya as om
+
+        kept = cmds.fileInfo(ptk.SceneUnit.KEPT_RATE, query=True)
+        if kept and ptk.MaEval.rate(float(kept[0]))[0] == cmds.currentUnit(query=True, time=True):
+            return float(kept[0])
+        return om.MTime(1.0, om.MTime.kSeconds).asUnits(om.MTime.uiUnit())
+
+    @staticmethod
+    def _image_size() -> Optional[str]:
+        """The size the scene is rendered at (``ptk.SceneImage``), ``None`` where nobody chose
+        one. Maya frames a camera by the shape of the image, whatever its pixel says."""
+        wide, high, shape = (cmds.getAttr(f"defaultResolution.{word}") for word in ("width", "height", "deviceAspectRatio"))
+        kept = cmds.fileInfo(ptk.SceneImage.KEPT, query=True)
+        return ptk.MaTextScene.IMAGE.says(ptk.SceneImage.word(wide, high, shape * high / wide), kept[0] if kept else None)
+
+    @staticmethod
+    def _color_management() -> Optional[Dict[str, Any]]:
+        """How the scene has its colors managed (``ptk.SceneColors``), ``None`` where it does as a
+        new scene of Maya's."""
+        node, managed = ptk.MaTextScene.MANAGES[0], ptk.MaTextScene.managed()
+        own = {name: cmds.getAttr(f"{node}.{name}") for name in managed.default if cmds.attributeQuery(name, node=node, exists=True)}
+        return managed.says({name: value for name, value in own.items() if value not in (None, "")})
 
     @staticmethod
     def apply_scene_settings(settings: Dict[str, Any]) -> list:
         """Apply a ``scene`` record (any subset of :attr:`SCENE_SETTINGS_KEYS`) to the
         live scene; returns the keys applied. Twin of ``btk.apply_scene_settings``.
 
-        ``fps`` becomes the time unit through ``ptk.VidUtils.get_frame_rate`` (30 →
-        ``ntsc``, 29.97 → ``29.97fps``, an unnamed rate → ``<n>fps``); a unit Maya
-        rejects is logged and skipped, never raised. The unit change REMAPS keys to
+        ``fps`` becomes the time unit Maya has for it, or the nearest (``ptk.MaEval.rate``:
+        30 is ``ntsc``, 17 plays at ``16fps``), and the log says where it is another. The unit change REMAPS keys to
         keep their real time (``updateAnimation``, Maya's default): every importer
         (FBX, mayaUsd) has already placed keys seconds-correct in the unit the scene
         had, so a key at 0.333 s must read frame 10 at ntsc, not stay at film's 8 —
@@ -848,14 +891,13 @@ class EnvUtils(ptk.HelpMixin):
         applied = []
         fps = settings.get("fps")
         if fps and float(fps) > 0:
-            unit = ptk.VidUtils.get_frame_rate(float(fps))
-            try:
-                cmds.currentUnit(time=unit, updateAnimation=True)
-                applied.append("fps")
-            except (RuntimeError, ValueError) as e:
-                logging.getLogger(__name__).warning(
-                    f"Time unit {unit!r} ({fps} fps) rejected by Maya: {e}"
-                )
+            unit, plays = ptk.MaEval.rate(float(fps))
+            cmds.currentUnit(time=unit, updateAnimation=True)
+            applied.append("fps")
+            cmds.fileInfo(remove=ptk.SceneUnit.KEPT_RATE)
+            if abs(plays - float(fps)) > 1e-3:
+                cmds.fileInfo(ptk.SceneUnit.KEPT_RATE, f"{float(fps):.9g}")
+                logging.getLogger(__name__).warning(f"Maya has no unit for {float(fps):g} frames a second: the scene plays at {plays:g}.")
 
         def _frames(start_key, end_key):
             start, end = settings.get(start_key), settings.get(end_key)
@@ -877,7 +919,24 @@ class EnvUtils(ptk.HelpMixin):
         if current is not None:
             cmds.currentTime(float(current), edit=True)
             applied.append("frame_current")
-        return applied
+        size = settings.get("image_size")
+        if size:
+            wide, high, pixel = ptk.SceneImage.sizes(size)
+            for word, value in (("width", wide), ("height", high), ("deviceAspectRatio", wide * pixel / high)):
+                cmds.setAttr(f"defaultResolution.{word}", value)
+            applied.append("image_size")
+        if "image_size" in settings:
+            cmds.fileInfo(remove=ptk.SceneImage.KEPT)
+            if ptk.MaTextScene.IMAGE.rides(size):
+                cmds.fileInfo(ptk.SceneImage.KEPT, size)
+        managed = settings.get("color_management")
+        if managed:
+            node = ptk.MaTextScene.MANAGES[0]
+            for name, value in managed.items():
+                if cmds.attributeQuery(name, node=node, exists=True):
+                    cmds.setAttr(f"{node}.{name}", value, **({"type": "string"} if isinstance(value, str) else {}))
+            applied.append("color_management")
+        return applied + Units.give(settings)
 
     @classmethod
     def find_workspace_using_path(
@@ -1013,17 +1072,11 @@ class EnvUtils(ptk.HelpMixin):
         # first candidate) documents *path* as either a file or a folder, and a
         # blind dirname on a folder yields its PARENT.
         scene = path or EnvUtils.saved_scene_path()
-        candidates = [
+        folders = (
             EnvUtils.source_images_dir(path),
             scene if os.path.isdir(scene) else os.path.dirname(scene),
-        ]
-        seen, dirs = set(), []
-        for candidate in candidates:
-            resolved = os.path.abspath(candidate) if candidate else ""
-            if resolved and resolved not in seen and os.path.isdir(resolved):
-                seen.add(resolved)
-                dirs.append(resolved)
-        return dirs
+        )
+        return ptk.FileDependencies.search_dirs((), then=[os.path.abspath(f) for f in folders if f])
 
     @staticmethod
     def list_workspace_templates() -> list:
@@ -1096,7 +1149,9 @@ class EnvUtils(ptk.HelpMixin):
 
         A USD layer reads through mayaUsd's translator, named, and only once the stage
         is proven safe to read live (:meth:`UsdUtils.live_read_options`): left to pick
-        the translator by extension, Maya reads it with animation off. An FBX reads
+        the translator by extension, Maya reads it with animation off. One in another
+        unit or up axis goes under a ``<file>_conform`` group that brings it into this
+        scene's (:meth:`UsdUtils.conform_reference`). An FBX reads
         through the plugin under the per-file take selector (the last take); a file
         that take does not read whole -- its takes merged on import, one parked --
         is warned about (``ReferenceManager.add_reference`` references a baked
@@ -1134,6 +1189,12 @@ class EnvUtils(ptk.HelpMixin):
             else:  # a scene that references an FBX reads it under the selector too
                 FbxUtils._default_import_take(if_loaded=True)
         cmds.file(file_path, reference=True, **read)
+        if read:
+            UsdUtils.conform_reference(
+                cmds.file(file_path, query=True, referenceNode=True),
+                file_path,
+                f"{UsdUtils.sanitize_prim_name(os.path.splitext(os.path.basename(file_path))[0])}_conform",
+            )
 
     @staticmethod
     def remove_reference(file_path):
@@ -1296,6 +1357,7 @@ class EnvUtils(ptk.HelpMixin):
         file_path: str = None,
         *,
         selection_only: bool = False,
+        takes: bool = False,
         **fbx_options: Any,
     ) -> None:
         """Export the Maya scene as an FBX file with flexible MEL command options.
@@ -1308,6 +1370,8 @@ class EnvUtils(ptk.HelpMixin):
             file_path (str): The path where the FBX file will be saved. If None, uses the current scene name.
             selection_only (bool): If True, only the current selection is exported.
                 Defaults to False (entire scene).
+            takes (bool): Split the file by the takes the scene's shots declare
+                (``FbxUtils.export``).
             **fbx_options: Additional FBX export options as MEL commands (e.g., FBXExportIncludeChildren=True).
         """
         # Set comprehensive default FBX export options
@@ -1330,7 +1394,6 @@ class EnvUtils(ptk.HelpMixin):
             "FBXExportHardEdges": False,
             "FBXExportTangents": True,  # Export tangent information
             "FBXExportInstances": True,  # Export instance information
-            "FBXExportReferencedAssetsContent": False,  # Export referenced assets
             "FBXExportInputConnections": True,  # Export input connections
             "FBXExportUseSceneName": True,  # Use scene name for export
             "FBXExportUpAxis": "y",  # Set up axis
@@ -1367,7 +1430,8 @@ class EnvUtils(ptk.HelpMixin):
 
         from mayatk.env_utils.fbx_utils import FbxUtils
 
-        FbxUtils.export(file_path, options=default_options, selection_only=selection_only)
+        with FbxUtils.export_hooked():
+            FbxUtils.export(file_path, options=default_options, selection_only=selection_only, takes=takes)
 
     @staticmethod
     def export_scene_as_obj(
@@ -1459,45 +1523,18 @@ class EnvUtils(ptk.HelpMixin):
             cmds.file(path, open=True, force=True, **options)
         except RuntimeError as error:
             opened = cmds.file(query=True, sceneName=True) or ""
-            if os.path.normcase(os.path.abspath(opened)) != os.path.normcase(os.path.abspath(path)):
+            if not ptk.FileUtils.is_same_file(opened, path):
                 cmds.warning(f"EnvUtils.open_scene: could not open {path}: {error}")
                 return False
             cmds.warning(f"EnvUtils.open_scene: {path} opened with errors: {error}")
         return True
 
     @staticmethod
-    def foreign_scene_bridge():
-        """The hand-off bridge CLASS that writes the other DCC's native scene:
-        ``BlenderBridge`` here. Twin of blendertk's (its ``MayaBridge``).
-
-        A class, not an instance: its ``spec.app.name`` ("Blender") and
-        ``save_extensions`` name the target without resolving its executable;
-        build one to ``save_as``.
-        """
-        from mayatk.env_utils.blender_bridge._blender_bridge import BlenderBridge
-
-        return BlenderBridge
-
-    @staticmethod
-    def foreign_scene_import():
-        """The engine CLASS that pulls a file into this scene through the other DCC:
-        ``BlenderSceneImport`` here. Twin of blendertk's (its ``MayaSceneImport``).
-
-        Its ``import_scene(src)`` reads a .blend through Blender's Python (an installed
-        Blender with no window, else the ``bpy`` module) as a ``.ma``, an .fbx and a USD as
-        they are, and converts a glTF to a ``.ma`` (``ptk.MeshConvert.gltf_to_ma``, no Blender);
-        ``SCENE_EXTENSIONS`` are the scene files it converts.
-        """
-        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
-
-        return BlenderSceneImport
-
-    @staticmethod
     def scene_import():
         """The engine CLASS that reads a file Maya reads itself, an ``.fbx`` or a USD:
         ``SceneImport``. Twin of blendertk's, which reads a glTF too: its
         ``reads(path)`` says whether a file is its own or
-        :meth:`foreign_scene_import`'s."""
+        ``ForeignSceneBridge.importer()``'s."""
         from mayatk.env_utils.scene_import import SceneImport
 
         return SceneImport
@@ -1518,6 +1555,7 @@ class EnvUtils(ptk.HelpMixin):
             RuntimeError: Maya read nothing of it.
         """
         from mayatk.core_utils._core_utils import CoreUtils
+        from mayatk.node_utils.data_nodes import DataNodes
 
         file_type = cls._scene_file_type(path)
         if not os.path.isfile(path):
@@ -1547,7 +1585,9 @@ class EnvUtils(ptk.HelpMixin):
             ]
             if config:
                 cmds.delete(config)
-        return cmds.ls([n for n in new if n not in config], type="transform") or []
+        new = cmds.ls([n for n in new if n not in config], type="transform") or []
+        DataNodes.note_nodes(brought=new)
+        return new
 
     #: Maya's own import / export commands by the name a panel lists them under:
     #: the MEL each runs, the plug-in it loads first (its failure an error unless
@@ -1735,12 +1775,8 @@ class EnvUtils(ptk.HelpMixin):
             ValueError: An unknown *file_format*, or a scene file written over the
                 open scene; the writer's own errors otherwise.
         """
-        writer = cls.SCENE_WRITERS.get(file_format)
-        if writer is None:
-            raise ValueError(
-                f"Unknown export format {file_format!r}: expected one of "
-                f"{sorted(cls.SCENE_WRITERS)}."
-            )
+        from mayatk.xform_utils._xform_utils import XformUtils
+
         options = {
             "selection_only": selection_only,
             "include_cameras": include_cameras,
@@ -1751,11 +1787,9 @@ class EnvUtils(ptk.HelpMixin):
             "include_materials": include_materials,
             "embed_textures": embed_textures,
         }
-        os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
-        getattr(cls, writer)(
-            file_path, options, progress or (lambda *args, **kwargs: None)
+        return ptk.ExportProfile.write_scene(
+            cls, file_path, file_format, options, progress, at_rest=XformUtils.at_rest
         )
-        return file_path
 
     @staticmethod
     def _moving_range(options):
@@ -1775,8 +1809,8 @@ class EnvUtils(ptk.HelpMixin):
         each light it writes then its statement (``FbxUtils.state_lights``),
         as the Scene Exporter's FBX states it. Twin of blendertk's.
 
-        The animation is the plug-in's Include switch, put back after the write: it
-        outlives the call, and off it would empty the session's next export."""
+        The animation is the plug-in's Include switch, which no option of the write
+        states: set here, and put back with the rest."""
         from mayatk.env_utils.fbx_utils import FbxUtils
 
         scope = cmds.ls(selection=True, long=True) if options["selection_only"] else None
@@ -1786,12 +1820,12 @@ class EnvUtils(ptk.HelpMixin):
             bake.update(
                 FBXExportBakeComplexStart=int(moving[0]), FBXExportBakeComplexEnd=int(moving[1])
             )
-        animated = FbxUtils.animation_export_enabled()
-        FbxUtils.set_animation_export(options["include_animation"])
-        try:
+        with FbxUtils.session_options_kept():
+            FbxUtils.set_animation_export(options["include_animation"])
             cls.export_scene_as_fbx(
                 file_path=file_path,
                 selection_only=options["selection_only"],
+                takes=options["include_animation"],
                 FBXExportCameras=options["include_cameras"],
                 FBXExportLights=options["include_lights"],
                 FBXExportSkins=options["include_skins"],
@@ -1800,8 +1834,6 @@ class EnvUtils(ptk.HelpMixin):
                 FBXExportEmbeddedTextures=options["embed_textures"],
                 **bake,
             )
-        finally:
-            FbxUtils.set_animation_export(animated)
         if options["include_lights"]:
             FbxUtils.state_lights(file_path, scope)
 
@@ -1909,33 +1941,28 @@ class EnvUtils(ptk.HelpMixin):
         overwrite whatever .fbx the user keeps there); the dir is scoped -- removed
         once the GLB is delivered, kept for a look on a failure, swept by age if the
         process dies mid-convert -- the rule ``SceneExporter`` follows for its own
-        GLB. The deliverable is touched only on success. The intermediate states its
-        materials and handoff as every deliverable FBX does, and a selection carries
-        the export carriers for the write only: the user's selection comes back.
+        GLB. The deliverable is touched only on success. The intermediate states what
+        the scene says now, as every deliverable FBX does (its records put in the
+        file: ``FbxUtils.finish_write``), and what a delivery opened again has nothing
+        left to compute from as it holds it (``ptk.ExportContext.stored``).
         """
         import shutil
 
         from mayatk.env_utils.fbx_utils import FbxUtils
-        from mayatk.node_utils.data_nodes import DataNodes
 
         with ptk.TempArtifacts.scoped("scene_export_glb") as tmp:
             write_path = os.path.join(
                 tmp.dir_path(),
                 os.path.splitext(os.path.basename(file_path))[0] + ".fbx",
             )
-            with FbxUtils.export_prepared(only=[ptk.SceneRecords.MATERIALS]):
-                prior = cmds.ls(selection=True, long=True) or []
-                try:
-                    if options["selection_only"]:
-                        carriers = DataNodes.get_export_nodes()
-                        if carriers:
-                            cmds.select(carriers, add=True)
-                    cls._write_scene_fbx(write_path, options, progress)
-                finally:
-                    if prior:  # noExpand: a selected set stays the set
-                        cmds.select(prior, replace=True, noExpand=True)
-                    else:
-                        cmds.select(clear=True)
+            prior = cmds.ls(selection=True, long=True) or []
+            ctx = FbxUtils.export_context(
+                scope=tuple(prior) if options["selection_only"] else None,
+                animated=options["include_animation"],
+                stored=True,
+            )
+            with FbxUtils.export_prepared(ctx):
+                cls._write_scene_fbx(write_path, options, progress)
             progress(text="Converting to GLB…")
             # Where the maps the records name are, and the lights the probe
             # draws as highlights, as the Scene Exporter hands its build them.
@@ -1949,7 +1976,7 @@ class EnvUtils(ptk.HelpMixin):
                 overwrite=True,
                 auto_install=True,
                 prompt=False,
-                lightmap_dirs=LightmapRecords.search_dirs(scope),
+                lightmap_dirs=FbxUtils.dependency_dirs(scope),
                 lights=LightmapRecords.highlight_lights(scope),
             )
             if not (glb_path and os.path.isfile(glb_path)):
@@ -2166,9 +2193,7 @@ class EnvUtils(ptk.HelpMixin):
 
         # 1) fileInfo stamp on currently open scene (strongest signal)
         current = cmds.file(query=True, sceneName=True) or ""
-        if current and os.path.normcase(os.path.abspath(current)) == os.path.normcase(
-            os.path.abspath(autosave_path)
-        ):
+        if current and ptk.FileUtils.is_same_file(current, autosave_path):
             stamp = cmds.fileInfo("originalScene", q=True) or []
             stamped = stamp[0] if stamp else ""
             if stamped and os.path.isfile(stamped):

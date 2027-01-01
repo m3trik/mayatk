@@ -19,8 +19,38 @@ except Exception:
         itself mirrors Maya's Script Editor and only runs inside Maya."""
 
 
-from mayatk.env_utils.maya_connection import MayaConnection
 from uitk import ScriptOutput
+
+
+class _TextMirror(QtCore.QObject):
+    """Shows a text widget's text in another one, following what is written.
+
+    A copy takes the whole text, so it waits :attr:`INTERVAL_MS` for more: lines
+    written in one go are one copy, and text that keeps coming is still shown as
+    it comes.
+    """
+
+    INTERVAL_MS = 50
+
+    def __init__(self, source: QtWidgets.QPlainTextEdit, target: QtWidgets.QPlainTextEdit):
+        super().__init__(target)
+        self._source, self._target = source, target
+        self._timer = QtCore.QTimer(self, singleShot=True, interval=self.INTERVAL_MS)
+        self._timer.timeout.connect(self._copy)
+        self._copy()
+        source.textChanged.connect(self._written)
+
+    def _written(self) -> None:
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def _copy(self) -> None:
+        try:
+            text = self._source.toPlainText()
+        except RuntimeError:  # the Script Editor was closed since
+            return
+        self._target.setPlainText(text)
+        self._target.moveCursor(QtGui.QTextCursor.End)
 
 
 class ScriptConsole(MayaQWidgetDockableMixin, QtWidgets.QDialog):
@@ -30,6 +60,8 @@ class ScriptConsole(MayaQWidgetDockableMixin, QtWidgets.QDialog):
     """
 
     WORKSPACE_CONTROL_NAME = "ScriptConsoleWorkspaceControl"
+    #: The Script Editor's own output field, as Maya names it.
+    REPORTER = "cmdScrollFieldReporter1"
     _instance: Optional["ScriptConsole"] = None
 
     def __init__(self, parent=None):
@@ -57,11 +89,12 @@ class ScriptConsole(MayaQWidgetDockableMixin, QtWidgets.QDialog):
     def _clear_reporter(self):
         """Context-menu **Clear**: empty the mirror widget AND Maya's reporter."""
         self.output.clear()
-        conn = MayaConnection.get_instance()
-        if not conn.is_connected:
-            conn.connect(mode="auto")
-        if not conn.clear_script_editor():
-            print("Failed to clear Maya Script Editor")
+        try:
+            if not cmds.control(self.REPORTER, exists=True):
+                mel.eval("ScriptEditor;")
+            cmds.cmdScrollFieldReporter(self.REPORTER, edit=True, clear=True)
+        except RuntimeError as error:
+            print(f"Failed to clear Maya Script Editor: {error}")
 
     def _echo_menu_hook(self, menu: QtWidgets.QMenu):
         """Append Maya's 'Echo All Commands' toggle to the shared context menu."""
@@ -104,9 +137,9 @@ class ScriptConsole(MayaQWidgetDockableMixin, QtWidgets.QDialog):
 
         echo_action.toggled.connect(on_toggled)
 
-    @staticmethod
-    def _get_script_editor_output_widget() -> Optional[QtWidgets.QPlainTextEdit]:
-        ptr = MQtUtil.findControl("cmdScrollFieldReporter1")
+    @classmethod
+    def _get_script_editor_output_widget(cls) -> Optional[QtWidgets.QPlainTextEdit]:
+        ptr = MQtUtil.findControl(cls.REPORTER)
         if ptr:
             return wrapInstance(int(ptr), QtWidgets.QPlainTextEdit)
         panel_ptr = MQtUtil.findControl("scriptEditorPanel1Window")
@@ -114,7 +147,7 @@ class ScriptConsole(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             return None
         panel = wrapInstance(int(panel_ptr), QtWidgets.QWidget)
         for widget in panel.findChildren(QtWidgets.QPlainTextEdit):
-            if widget.objectName() == "cmdScrollFieldReporter1":
+            if widget.objectName() == cls.REPORTER:
                 return widget
         return None
 
@@ -149,12 +182,7 @@ class ScriptConsole(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         except Exception:
             pass
 
-        def sync():
-            self.output.setPlainText(script_output.toPlainText())
-            self.output.moveCursor(QtGui.QTextCursor.End)
-
-        sync()
-        script_output.textChanged.connect(sync)
+        self._mirror = _TextMirror(script_output, self.output)
         # Optionally close the Script Editor if we opened it
         if not was_open:
             self._hide_script_editor()

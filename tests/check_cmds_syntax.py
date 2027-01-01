@@ -92,6 +92,8 @@ PLUGIN_CMDS = frozenset(
         "FBXExportBakeComplexEnd",  # FBX plugin (bake range; fbx_utils)
         "FBXExportEmbeddedTextures",  # FBX plugin (export-option setter; env_utils/bridges)
         "FBXExportInAscii",  # FBX plugin (binary/ASCII switch; scene_exporter's record write)
+        "FBXProperties",  # FBX plugin (prints every option; fbx_utils)
+        "mayaUSDImport",  # mayaUsdPlugin (upstream_patches' probes)
         "FBXGetTakeCount",  # FBX plugin (a file's take count; fbx_utils, the bake template)
         "FBXClose",  # FBX plugin (closes the file FBXRead opened; same readers)
         "FBXExportSplitAnimationIntoTakes",  # FBX plugin (take splitting; fbx_utils)
@@ -142,6 +144,9 @@ INTERACTIVE_MEL_PROCS = frozenset(
         # entry point); sourced explicitly before the call — whatIs only knows
         # it after that source, which the static check never runs.
         "scOpt_performOneCleanup",
+        # hikCharacterControlsUI.mel global proc (HumanIK's Create Character);
+        # sourced explicitly before the call too (env_utils/_humanik_table.py).
+        "hikCreateCharacter",
     }
 )
 
@@ -354,6 +359,12 @@ def _mel_command_names(mel_string: str) -> List[str]:
     return names
 
 
+#: What a probe passes beside its flag (or in its place), where the bare call
+#: would reach out of Maya. A playblast opens its movie in the system's player,
+#: and mayapy then stalls at random: 4 runs of 5, none without the player.
+PROBE_ARGS = {"playblast": {"viewer": False}}
+
+
 def _probe_flag(cmds_mod, cmd_name: str, flag_name: str) -> str:
     """
     Call cmds.cmd_name(flag_name=True) in Maya and classify the outcome.
@@ -374,7 +385,8 @@ def _probe_flag(cmds_mod, cmd_name: str, flag_name: str) -> str:
       "other"      — other runtime condition; flag validity unknown
     """
     try:
-        getattr(cmds_mod, cmd_name)(**{flag_name: True})
+        args = {flag_name: True, **PROBE_ARGS.get(cmd_name, {})}
+        getattr(cmds_mod, cmd_name)(**args)
         return "ok"
     except TypeError as e:
         msg = str(e)

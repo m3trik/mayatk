@@ -12,11 +12,14 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import maya.cmds as cmds
 
 import pythontk as ptk
+from mayatk.env_utils.upstream_patches import LAYER_FRAME
 from mayatk.env_utils.usd import UsdUtils
+from mayatk.rig_utils.skinning import SkinUtils
 
 from base_test import MayaTkTestCase
 
@@ -711,28 +714,14 @@ class TestDualQuaternionImportGuard(MayaTkTestCase):
         cmds.joint(position=(0, 2, 0))
         mesh = cmds.polyCylinder(height=4, subdivisionsY=6)[0]
         cluster = cmds.skinCluster(root, mesh)[0]
-        shape = cmds.listRelatives(mesh, shapes=True, fullPath=True)[0]
-        cmds.setAttr(f"{root}.rotateZ", 35)  # rotation only: rigid
-
-        import maya.api.OpenMaya as om2
-
-        def points():
-            sel = om2.MSelectionList()
-            sel.add(shape)
-            return [
-                (p.x, p.y, p.z)
-                for p in om2.MFnMesh(sel.getDagPath(0)).getPoints(om2.MSpace.kWorld)
-            ]
-
+        turned = {"turned": lambda: cmds.setAttr(f"{root}.rotateZ", 35)}  # rotation only: rigid
         cmds.setAttr(f"{cluster}.skinningMethod", 1)
         cmds.setAttr(f"{cluster}.dqsSupportNonRigid", 0)
-        without = points()
+        check = SkinUtils.get_deform_check(mesh, turned)
+        cmds.setAttr(f"{root}.rotateZ", 0)
         cmds.setAttr(f"{cluster}.dqsSupportNonRigid", 1)
-        worst = max(
-            sum((a - b) ** 2 for a, b in zip(p, q)) ** 0.5
-            for p, q in zip(without, points())
-        )
-        self.assertLess(worst, 1e-6, f"the flag moved a rigid skin by {worst}")
+        report = SkinUtils.compare_deform(mesh, check, ptk.DeformLimits(stray=2e-5), turned)
+        self.assertTrue(report.ok, report)
 
     def test_a_prim_that_matches_no_imported_mesh_changes_nothing(self):
         cmds.file(new=True, force=True)
@@ -829,12 +818,55 @@ class TestUsdLiveRead(MayaTkTestCase):
         stage.GetRootLayer().Save()
         return path
 
+    def _layer(self, name, meters, up):
+        """``<name>.usda`` of one empty prim ``/part`` in that unit and up axis."""
+        from pxr import Usd, UsdGeom
+
+        path = os.path.join(self.tempdir, f"{name}.usda")
+        stage = Usd.Stage.CreateNew(path)
+        UsdGeom.SetStageMetersPerUnit(stage, meters)
+        UsdGeom.SetStageUpAxis(stage, up)
+        UsdGeom.Xform.Define(stage, "/part")
+        stage.GetRootLayer().Save()
+        return path
+
+    def test_a_live_read_states_the_readers_own_conform_off_in_every_version(self):
+        """A scene stores how it references a layer. Saved under mayaUsd 0.30, which
+        converts nothing, one that said nothing was converted twice when opened under
+        0.32, by its reader and by our group. A layer nothing converts says nothing:
+        the older reader prints an error for an option it lacks. Added: 2026-12-26"""
+        off = "upAxis=0;unit=0"
+        for here in ("0.30.0", "0.32.0"):
+            with self.subTest(here), mock.patch.object(LAYER_FRAME, "version", lambda: here):
+                meter = UsdUtils.live_read_options(self._layer(f"meter_{here[2:4]}", 1.0, "Z"))
+                self.assertIn(off, meter["options"])
+                own = UsdUtils.live_read_options(self._layer(f"own_{here[2:4]}", 0.01, "Y"))
+                self.assertEqual("upAxis" in own["options"], here == "0.32.0")
+
+    def test_the_readers_own_conform_is_off_where_it_has_one(self):
+        """Maya 2025.3.1's reader turns and sizes a layer itself, and ours did it
+        again; 2025.3's has no such option and prints an error for one.
+        Added: 2026-12-26"""
+        with mock.patch.object(LAYER_FRAME, "version", lambda: "0.32.0"):
+            self.assertIn("upAxis=0;unit=0", UsdUtils.file_options()["options"])
+            # A caller that wants the reader's own says so.
+            self.assertIn("unit=1", UsdUtils.file_options({"unit": True})["options"])
+        with mock.patch.object(LAYER_FRAME, "version", lambda: "0.30.0"):
+            self.assertNotIn("upAxis", UsdUtils.file_options()["options"])
+
+        cmds.file(self._layer("meter_z", 1.0, "Z"), i=True, **UsdUtils.file_options())
+        self.assertEqual(cmds.getAttr("|part.scale")[0], (1.0, 1.0, 1.0), "sized by the reader")
+        self.assertEqual(cmds.getAttr("|part.rotate")[0], (0.0, 0.0, 0.0), "turned by the reader")
+
     def test_file_options_name_a_registered_reader(self):
+        options = dict(UsdUtils.INTERCHANGE_IMPORT_OPTIONS)
+        if not LAYER_FRAME.needed:
+            options.update(UsdUtils.READER_CONFORM_OFF)
         self.assertEqual(
             UsdUtils.file_options(),
             {
                 "type": UsdUtils.IMPORT_TRANSLATOR,
-                "options": UsdUtils.options_string(UsdUtils.INTERCHANGE_IMPORT_OPTIONS),
+                "options": UsdUtils.options_string(options),
             },
         )
         self.assertTrue(
@@ -937,10 +969,11 @@ class TestSampledExport(MayaTkTestCase):
 
     FRAMES = (1.0, 30.0)
 
-    #: The mayaUsd ``UsdUtils._animated_visibility`` restates, and the only one the
-    #: split export was proven equal to one pass on (these tests, and a production
-    #: pull diffed sample for sample).
-    PROVEN_MAYAUSD = "0.30.0"
+    #: The mayaUsds ``UsdUtils._animated_visibility`` restates, on which the split
+    #: export was proven equal to one pass: 0.30.0 by these tests and a production
+    #: pull diffed sample for sample; 0.32.0 (Maya 2025.3.1) by these tests, its
+    #: ``primWriter.cpp`` being 0.30.0's to the byte.
+    PROVEN_MAYAUSD = ("0.30.0", "0.32.0")
 
     def test_a_pose_never_keyed_is_in_no_frame(self):
         """A value set over a driven channel and never keyed shows until the time
@@ -972,14 +1005,15 @@ class TestSampledExport(MayaTkTestCase):
         equals the fallback would slip through. So a different mayaUsd fails HERE
         rather than exporting a quietly different layer."""
         loaded = cmds.pluginInfo("mayaUsdPlugin", query=True, version=True)
-        self.assertEqual(
+        self.assertIn(
             loaded,
             self.PROVEN_MAYAUSD,
             f"mayaUsd {loaded} is loaded, but UsdUtils._animated_visibility restates "
-            f"mayaUsd {self.PROVEN_MAYAUSD}'s UsdMayaPrimWriter::Write. Re-read its "
-            "visibility code, re-run the split-export equivalence proof "
-            "(TestSampledExport, and a production pull diffed against ONE "
-            "mayaUSDExport pass: 0 differences), then bump PROVEN_MAYAUSD.",
+            f"UsdMayaPrimWriter::Write of mayaUsd {' and '.join(self.PROVEN_MAYAUSD)}. "
+            "Re-read its visibility code (primWriter.cpp), re-run the split-export "
+            "equivalence proof (TestSampledExport, and, where that code changed, a "
+            "production pull diffed against ONE mayaUSDExport pass: 0 differences), "
+            "then add it to PROVEN_MAYAUSD.",
         )
 
     def setUp(self):
@@ -1607,10 +1641,7 @@ class TestForeignLayerImport(_AuthoredLayers):
         os.makedirs(os.path.join(self.tempdir, "crate", "textures"))
         with open(os.path.join(self.tempdir, "crate", "textures", "wood.png"), "wb") as fh:
             fh.write(
-                bytes.fromhex(
-                    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
-                    "0000000d4944415478da63fccfc0f01f0005050202b8bcf3ed0000000049454e44ae426082"
-                )
+                ptk.ImgUtils.encode_png(bytes((255, 255, 255, 255)), 1, 1)
             )
         path, stage = self._new_stage("crate/crate.usdc")
         stage.DefinePrim("/crate", "Xform")
@@ -1927,6 +1958,40 @@ class TestSingleRoot(_AuthoredLayers):
         self.assertEqual(str(stage.GetDefaultPrim().GetPath()), "/wall_kit")
         self.assertTrue(stage.GetPrimAtPath("/wall_kit/left_part"))
 
+    def test_roots_in_a_namespace_are_kept_whole_through_a_reference(self):
+        """mayaUsd states the first root by its node's own name as the layer's
+        default prim (``n:a``), where the root it writes is ``n_a`` (measured
+        on 0.30): no path, so joining the roots raised."""
+        cmds.namespace(add="n")
+        cmds.namespace(add="deep", parent="n")
+        for name in ("n:a", "n:b", "n:deep:a", "n:deep:b", "a"):
+            cmds.polyCube(name=name)
+        source = os.path.join(self.tempdir, "asset.ma")
+        cmds.file(rename=source)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        cmds.file(new=True, force=True)
+        cmds.file(source, reference=True, namespace="held")
+        for name in ("a", "n:a"):
+            cmds.polyCube(name=name)
+        cases = {
+            "referenced": {"|held:a": "held_a", "|held:n:b": "held_n_b"},
+            "nested": {"|held:n:deep:a": "held_n_deep_a", "|held:n:deep:b": "held_n_deep_b"},
+            "beside_a_plain_one": {"|held:a": "held_a", "|a": "a", "|n:a": "n_a"},
+        }
+        from pxr import Usd
+
+        for name, roots in cases.items():
+            for extension in ("usda", "usdz"):
+                with self.subTest(roots=name, extension=extension):
+                    out = UsdUtils.export(
+                        os.path.join(self.tempdir, f"{name}.{extension}"), objects=list(roots), single_root=True
+                    )
+                    stage = Usd.Stage.Open(out)
+                    self.assertEqual(str(stage.GetDefaultPrim().GetPath()), f"/{name}")
+                    for prim in roots.values():
+                        self.assertEqual(stage.GetPrimAtPath(f"/{name}/{prim}").GetTypeName(), "Mesh")
+                    self.assertEqual(self._through_a_reference(out), (len(roots), len(roots)))
+
     def test_an_animated_export_under_one_root_keeps_its_split_passes(self):
         """``rootPrim`` would do this inside mayaUsd, at the cost of the sampled
         export (the flag moves prims, so it takes one slow pass); the re-root
@@ -2146,6 +2211,20 @@ class TestSingleRoot(_AuthoredLayers):
         del stage
         self.assertEqual(UsdUtils.single_root(path), "/only")
         self.assertEqual(Sdf.Layer.FindOrOpen(path).defaultPrim, "only")
+
+    def test_a_lone_root_the_writer_states_by_no_prims_name_becomes_the_default(self):
+        """Bug (2026-12-29): mayaUsd states the first root by its node's name, ``ns:fan``,
+        which was left as the default prim of a layer of that root alone: no path, so the
+        delivery of one namespaced object stopped."""
+        from pxr import Sdf
+
+        path, stage = self._new_stage("spaced.usda")
+        self._quad(stage, "/ns_fan/mesh")
+        stage.GetRootLayer().defaultPrim = "ns:fan"
+        stage.GetRootLayer().Save()
+        del stage
+        self.assertEqual(UsdUtils.single_root(path), "/ns_fan")
+        self.assertEqual(Sdf.Layer.FindOrOpen(path).defaultPrim, "ns_fan")
 
     def test_the_root_s_name_is_spelled_as_a_prim_may_be(self):
         from pxr import Sdf

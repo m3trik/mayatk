@@ -40,6 +40,7 @@ checks, rest frames, record, end-control placement and edits -- is
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -56,6 +57,7 @@ from mayatk.core_utils._core_utils import CoreUtils
 from mayatk.core_utils.units import Units
 from mayatk.node_utils._node_utils import NodeUtils
 from mayatk.node_utils.attributes._attributes import Attributes
+from mayatk.node_utils.data_nodes import DataNodes
 from mayatk.rig_utils.articulated_rig._solver_expression import SolverExpression
 from mayatk.rig_utils.controls import Controls
 from mayatk.xform_utils.matrices import Matrices
@@ -104,10 +106,19 @@ class _ArticulatedRigInternal:
         found = cmds.ls(str(node), uuid=True) if node else []
         return found[0] if found else None
 
-    @staticmethod
-    def _by_uuid(uuid: Optional[str]) -> Optional[str]:
+    @classmethod
+    def _by_uuid(cls, uuid: Optional[str], name: Optional[str] = None) -> Optional[str]:
+        """The node of *uuid*. A file referenced twice has two of each, by one uuid: the
+        one called *name*."""
         found = cmds.ls(uuid, long=True) if uuid else []
-        return found[0] if found else None
+        return max(found, key=lambda node: cls._leaf(node) == name, default=None)
+
+    @staticmethod
+    def _reference(node: str) -> Optional[str]:
+        """The reference node *node* came by; None for one of the scene's own."""
+        if not cmds.referenceQuery(node, isNodeReferenced=True):
+            return None
+        return cmds.referenceQuery(node, referenceNode=True)
 
     @staticmethod
     def _leaf(node: str) -> str:
@@ -145,27 +156,11 @@ class _ArticulatedRigInternal:
             sel.add(shape)
             fn = om.MFnMesh(sel.getDagPath(0))
             points = fn.getPoints(om.MSpace.kWorld)
-            counts, vertices = fn.getVertices()
-            parent = list(range(len(points)))
-
-            def find(v: int) -> int:
-                while parent[v] != v:
-                    parent[v] = parent[parent[v]]
-                    v = parent[v]
-                return v
-
-            offset = 0
-            for count in counts:
-                root = find(vertices[offset])
-                for v in vertices[offset + 1 : offset + count]:
-                    other = find(v)
-                    if other != root:
-                        parent[other] = root
-                offset += count
-            groups: Dict[int, List[Tuple[float, float, float]]] = {}
-            for v, p in enumerate(points):
-                groups.setdefault(find(v), []).append((p.x, p.y, p.z))
-            out.extend(groups.values())
+            counts, vertices = map(list, fn.getVertices())
+            ends = itertools.accumulate(counts)
+            faces = (vertices[end - count : end] for count, end in zip(counts, ends))
+            for ids in ptk.IterUtils.group_linked(range(len(points)), faces):
+                out.append([(points[v].x, points[v].y, points[v].z) for v in ids])
         return out
 
     @classmethod
@@ -321,7 +316,8 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
     #: The plan the rig was built from, JSON on the rig group, in its space.
     DATA_ATTR = ptk.ArticulationPlan.DATA_ATTR
     #: Message links from the rig group to every DG node the build made
-    #: (utility nodes, the solver, controller tags, the controls set):
+    #: (utility nodes, the solver, the controls set; a control's tag is found
+    #: through its control):
     #: ownership by connection, so a teardown deletes exactly those, however
     #: renamed.
     NODES_ATTR = "articulatedRigNodes"
@@ -406,6 +402,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             raise ValueError(f"{group!r} is not an articulated rig group.")
         data = self.scene_data(path) or {}
         self._group_uuid = self._uuid(path)
+        self._home = self._reference(path)
         stamped = data.get("group_uuid")
         if stamped and stamped != self._group_uuid:
             # cmds.duplicate copies the record verbatim, parts' uuids and all:
@@ -427,18 +424,45 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         Raises:
             RuntimeError: The rig is gone (torn down, or deleted).
         """
-        path = self._by_uuid(self._group_uuid)
+        path = self._own_group()
         if not path and self._name:
             rebuilt = next(
                 (r for r in self.scene_rigs() if r.spec.get("name") == self._name),
                 None,
             )
             if rebuilt is not None:
-                self._group_uuid = rebuilt._group_uuid
-                path = self._by_uuid(self._group_uuid)
+                self._group_uuid, self._home = rebuilt._group_uuid, rebuilt._home
+                path = self._own_group()
         if not path:
             raise RuntimeError("The rig group no longer exists.")
         return path
+
+    def _own_group(self) -> Optional[str]:
+        """The node of :attr:`group_uuid`: of two, a rig's file referenced twice, the one
+        by the reference this rig came by."""
+        found = cmds.ls(self._group_uuid, long=True)
+        return max(found, key=lambda node: self._reference(node) == self._home, default=None)
+
+    @property
+    def _namespace(self) -> str:
+        """What a reference or an import put before the names the plan gives the rig's
+        own nodes, its colon with it. A rig built on parts in a namespace has that one in
+        the plan's names."""
+        now, planned = (n[: n.rfind(":") + 1] for n in (self._leaf(self.group), self.name))
+        return now.removesuffix(planned)
+
+    def _node_of(self, member: Dict[str, Any]) -> Optional[str]:
+        """The node of the plan's *member*, a part. A file referenced twice has two of
+        each, by one uuid: the one under this rig, else by the name the plan gives it,
+        else by the rig's own reference."""
+        found = cmds.ls(member["uuid"], long=True)
+        if len(found) < 2:
+            return found[0] if found else None
+        under, name = f"{self.group}|", self._namespace + member["name"]
+        return max(
+            found,
+            key=lambda n: (n.startswith(under), self._leaf(n) == name, self._reference(n) == self._home),
+        )
 
     @property
     def spec(self) -> Dict[str, Any]:
@@ -504,15 +528,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
                 except ValueError:
                     return None
             path = cls._parent(path)
-        uuid = cls._uuid(node)
-        for rig in cls.scene_rigs():
-            if any(
-                m.get("uuid") == uuid
-                for link in rig.spec.get("links", [])
-                for m in link
-            ):
-                return rig
-        return None
+        return next((rig for rig in cls.scene_rigs() if rig.parts_of([node])), None)
 
     # ============================================================= selection
     @staticmethod
@@ -535,10 +551,9 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
 
     def parts_of(self, nodes: Sequence[str]) -> List[str]:
         """The *nodes* that are parts of this rig -- never a control, a joint
-        or a handle: what Split Off Selected splits (the nodes whose UUID the
-        plan names)."""
-        rigged = {m["uuid"] for link in self.spec["links"] for m in link}
-        return [n for n in nodes if self._uuid(n) in rigged]
+        or a handle: what Split Off Selected splits (the nodes the plan names)."""
+        rigged = {self._node_of(m) for link in self.spec["links"] for m in link} - {None}
+        return [n for n in nodes if self._long(n) in rigged]
 
     def _linked(self, attr: str) -> Optional[str]:
         """The node wired into the group's message *attr*, or None."""
@@ -720,13 +735,13 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             m["name"]
             for link in spec["links"]
             for m in link
-            if not cls._by_uuid(m["uuid"])
+            if not cls._by_uuid(m["uuid"], m["name"])
         ]
         if lost:
             raise ValueError(f"Parts no longer in the scene: {lost}.")
         for link in spec["links"]:
             for member in link:
-                driven = cls._driven(cls._by_uuid(member["uuid"]))
+                driven = cls._driven(cls._by_uuid(member["uuid"], member["name"]))
                 if driven:
                     raise ValueError(
                         f"{member['name']} is driven ({', '.join(driven)}): a rigged part "
@@ -768,7 +783,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
     @classmethod
     def _link_nodes(cls, spec: Dict[str, Any], link: int) -> List[str]:
         """The parts of *link* by their paths NOW (a build reparents them)."""
-        return [cls._by_uuid(m["uuid"]) for m in spec["links"][link]]
+        return [cls._by_uuid(m["uuid"], m["name"]) for m in spec["links"][link]]
 
     @classmethod
     def _build(cls, spec: Dict[str, Any], home: Optional[str]) -> "ArticulatedRig":
@@ -880,13 +895,11 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             slots += [(ctrl, c, a) for c, a in zip(channels, adders)]
             if joint["parent"] in controls:
                 cmds.controller(ctrl, controls[joint["parent"]], parent=True)
-            owned += cmds.listConnections(f"{ctrl}.message", type="controller") or []
 
         members = list(controls.values())
         if solved:
             end = cls._build_end(spec, end_index, controls_grp)
             cmds.connectAttr(f"{end}.message", f"{group}.{cls.END_ATTR}")
-            owned += cmds.listConnections(f"{end}.message", type="controller") or []
             members.append(end)
             owned += cls._make_solver(spec, group, end, end_index, slots)
 
@@ -1254,7 +1267,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
     def _owned(self) -> set:
         """The nodes a control's channels feed by the build's own wiring: the
         joints, and the DG nodes the group owns (utility nodes, the solver,
-        controller tags, the controls set) -- long names. A part is not one:
+        the controls set) -- long names. A part is not one:
         a wire from a control into a part is the user's, and is kept."""
         group = self.group
         nodes = (
@@ -1300,24 +1313,28 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         spec = self.spec
         # Parts FIRST: they sit under the joints the group's delete takes.
         for part in reversed(spec.get("parts", [])):
-            node = self._by_uuid(part["uuid"])
+            node = self._node_of(part)
             if not node:
                 self.logger.warning(f"Part {part['name']} is gone; nothing to restore.")
                 continue
             parent = self._by_uuid(part.get("parent"))
             with Attributes.temporarily_unlock(node, list(self.MOVED_ATTRS)):
                 if parent:
-                    cmds.parent(node, parent, relative=True)
+                    moved = cmds.parent(node, parent, relative=True)
                 else:
-                    cmds.parent(node, world=True, relative=True)
-            self._restore(self._by_uuid(part["uuid"]), part["attrs"])
+                    moved = cmds.parent(node, world=True, relative=True)
+            self._restore(self._long(moved[0]) if moved else node, part["attrs"])
         owned = (
             cmds.listConnections(
                 f"{group}.{self.NODES_ATTR}", source=True, destination=False
             )
             or []
         )
-        owned = [n for n in owned if cmds.objExists(n)]
+        # A control's tag is its control's: found through it, and gone with it (Maya
+        # keeps a tag whose control is deleted).
+        held = cmds.listRelatives(group, allDescendents=True, type="transform", fullPath=True) or []
+        owned += (cmds.listConnections(held, source=False, destination=True, type="controller") or []) if held else []
+        owned = [n for n in dict.fromkeys(owned) if cmds.objExists(n)]
         if owned:
             cmds.delete(owned)
         if cmds.objExists(group):
@@ -1353,6 +1370,8 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             for k, v in spec.items()
             if k not in ("parts", "group_uuid")
         }
+        for member in (m for link in plan["links"] for m in link):  # by the name it has now
+            member["name"] = self._leaf(self._node_of(member) or member["name"])
         try:
             self._check(plan)
         except ValueError:
@@ -1506,8 +1525,8 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         parked = self._park()
         try:
             self._to_rest()  # planned at rest
-            keep_nodes = [self._by_uuid(m["uuid"]) for m in keep]
-            split_nodes = [self._by_uuid(m["uuid"]) for m in split]
+            keep_nodes = [self._node_of(m) for m in keep]
+            split_nodes = [self._node_of(m) for m in split]
             proposal = self._propose([keep_nodes, split_nodes], ordered=True)["joints"][
                 0
             ]
@@ -1600,7 +1619,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         parked = self._park()
         try:
             self._to_rest()
-            links = [[self._by_uuid(m["uuid"]) for m in link] for link in spec["links"]]
+            links = [[self._node_of(m) for m in link] for link in spec["links"]]
             end = self._default_end(
                 spec, links, self._matrix(self.group).inverse(), part=part
             )
@@ -1843,8 +1862,9 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         spec = self.spec
         leaf = self._leaf(self._long(node) or str(node))
         affix = ptk.NamingConvention.affix("control")
+        named = f"{self._namespace}{spec['name']}"
         for joint in spec.get("joints", []):
-            base = f"{spec['name']}_{joint['id']}"
+            base = f"{named}_{joint['id']}"
             if leaf in (f"{base}_jnt", f"{base}{affix}"):
                 return joint["id"]
         try:
@@ -1869,13 +1889,14 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         return out + [end] if end else out
 
     def _named(self, leaf: str, kind: str) -> str:
+        name = self._namespace + leaf
         found = [
             n
             for n in cmds.listRelatives(
                 self.group, allDescendents=True, type=kind, fullPath=True
             )
             or []
-            if self._leaf(n) == leaf
+            if self._leaf(n) == name
         ]
         if not found:
             raise KeyError(f"No {kind} {leaf!r} in rig {self.name!r}.")
@@ -2009,7 +2030,16 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             self._key_end(True)
 
     # ================================================================ record
-    def record(self, unit_scale: float = 1.0) -> Dict[str, Any]:
+    def _paths(self, field: str, item: Dict[str, Any]) -> Dict[str, List[str]]:
+        """What :meth:`record` states beside the name in *field*, a joint's or a part's:
+        where it stands (``DataNodes.record_paths``); nothing of one gone from the scene."""
+        try:
+            node = self._node_of(item) if field == "node" else self.joint(item["id"])
+        except KeyError:
+            node = None
+        return DataNodes.record_paths(**{field: node})
+
+    def record(self, unit_scale: float = 1.0, placed: bool = False) -> Dict[str, Any]:
         """This rig's entry in the ``articulation`` record: its joints
         (``ptk.ArticulationPlan.joint_records``, each on the identity anchor)
         and the parts a hand grabs.
@@ -2017,14 +2047,20 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         Parameters:
             unit_scale: Meters per plan unit (the plan is in centimeters);
                 1 keeps the plan's own, the units this rig's solver poses in.
+            placed: Say where each node stands too, for a file (:meth:`_paths`).
         """
         # The part's name NOW (a runtime binds by it): a rename after the
         # build must not leave the record naming a node that is gone.
-        return ptk.ArticulationPlan.record(
+        record = ptk.ArticulationPlan.record(
             self.spec,
-            lambda m: self._leaf(self._by_uuid(m["uuid"]) or m["name"]),
+            lambda m: self._leaf(self._node_of(m) or m["name"]),
             unit_scale,
+            self._paths if placed else None,
         )
+        space = self._namespace  # the plan names a joint as it was built
+        for joint in record["joints"]:
+            joint["name"] = space + joint["name"]
+        return record
 
     def model(self) -> "ptk.ArticulationModel":
         """The runtime model of this rig -- what the engines pose."""
@@ -2048,7 +2084,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
                 frame is the same whatever the write's unit, :meth:`unit_scale`).
         """
         unit = cls.unit_scale(ctx)
-        rigs = [rig.record(unit) for rig in cls.scene_rigs()]
+        rigs = [rig.record(unit, placed=True) for rig in cls.scene_rigs()]
         if not rigs:
             return None
         return ptk.SceneRecords.ARTICULATION.make({"rigs": rigs})
@@ -2080,8 +2116,9 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
     def refresh_export_metadata(cls) -> Optional[str]:
         """Publish the ``articulation`` record now -- the authoring-time half
         of :meth:`export_record` (an export pipeline runs the producer itself)
-        -- and opt it into every FBX export this session. Clears the channel
-        when the scene has no rig."""
+        -- and opt it into every FBX export this session. With no rig it states
+        none; what the scene holds of a rig delivered into it stays, while that
+        rig's nodes do."""
         from mayatk.env_utils.fbx_utils import FbxUtils
 
         record = cls.export_record(ptk.ExportContext(mode=ptk.ExportContext.AUTHORING))

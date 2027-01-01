@@ -102,6 +102,13 @@ class TestSearchPath(_DoorCase):
         self.loaded.add("mtoa")
         self.assertTrue(Plugins.available("mtoa"))
 
+    def test_another_maya_is_told_the_path_then_where_the_loaded_ones_are(self):
+        own, studio = os.path.join(os.sep, "maya", "plug-ins"), os.path.join(os.sep, "studio")
+        self.search = [own]
+        files = {"fbxmaya": os.path.join(own, "fbxmaya.mll"), TOOL: os.path.join(studio, f"{TOOL}.py"), "bare": ""}
+        self.cmds.pluginInfo.side_effect = lambda *name, **how: list(files) if how.get("listPlugins") else files[name[0]]
+        self.assertEqual(Plugins.folders(), [own, studio])
+
 
 class TestImportWithoutMaya(unittest.TestCase):
     def test_the_import_is_silent_and_leaves_cmds_none(self):

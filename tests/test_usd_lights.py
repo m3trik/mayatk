@@ -390,16 +390,16 @@ class TestUsdExportStatesEachLight(_LightScene):
 
 class TestWhatMayaUsdWrites(_LightScene):
     """What mayaUsd itself writes for a light, before the pass: the values the
-    pass replaces (measured 2026-12-04 on mayaUsd 0.30.0, every one off
-    UsdLux's definition). A mayaUsd upgrade that changes one fails here.
+    pass replaces (measured 2026-12-04 on mayaUsd 0.30.0, 2026-12-26 on 0.32.0,
+    every one off UsdLux's definition). A mayaUsd upgrade that changes one fails here.
     Added: 2026-12-05"""
 
     def test_mayausd_writes_mayas_numbers(self):
         from pxr import Usd
 
-        self.assertEqual(
+        self.assertIn(
             cmds.pluginInfo("mayaUsdPlugin", query=True, version=True),
-            "0.30.0",
+            ("0.30.0", "0.32.0"),
             "mayaUsd changed: check what it writes for a light, then the pass's mapping",
         )
         self.build()

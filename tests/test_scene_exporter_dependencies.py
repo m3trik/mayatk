@@ -16,9 +16,7 @@ each sample delivered again by another producer or route).
 
 import json
 import os
-import struct
 import unittest
-import zlib
 from unittest.mock import patch
 
 import maya.cmds as cmds
@@ -27,23 +25,6 @@ import pythontk as ptk
 
 from base_test import MayaTkTestCase
 from mayatk.env_utils.scene_exporter._scene_exporter import SceneExporter
-
-
-def png_bytes(width: int = 4, height: int = 4) -> bytes:
-    """A small RGB PNG, written without an imaging library."""
-
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
-
-    rows = b"".join(b"\x00" + b"\x80\x40\x20" * width for _ in range(height))
-    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", header)
-        + chunk(b"IDAT", zlib.compress(rows))
-        + chunk(b"IEND", b"")
-    )
 
 
 class _DeliveryCase(MayaTkTestCase):
@@ -88,7 +69,7 @@ class _DeliveryCase(MayaTkTestCase):
         """A cube whose lambert reads a PNG from the project's sourceimages."""
         png = f"{self.images}/Crate_Base_color.png"
         with open(png, "wb") as fh:
-            fh.write(png_bytes())
+            fh.write(ptk.ImgUtils.encode_png(bytes((128, 64, 32)) * 16, 4, 4, channels=3))
         cube = cmds.polyCube(name="Crate")[0]
         mat = cmds.shadingNode("lambert", asShader=True, name="Crate_mat")
         sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True)
@@ -290,7 +271,8 @@ class TestSelfContainedFbx(_DeliveryCase):
         its media: what Maya's own ``fbxexport`` preset leaves (Embed Media
         off) is pinned back on, the preset's content choices standing.
 
-        ``run_tasks`` is stubbed to stop the run right after the preset."""
+        ``run_tasks`` is stubbed: it reads the options and stops the run right
+        after the preset, for a run puts the session's own back at its end."""
         from mayatk.env_utils.scene_exporter.task_manager import TaskManager
 
         cube = cmds.polyCube(name="preset_probe")[0]
@@ -302,9 +284,16 @@ class TestSelfContainedFbx(_DeliveryCase):
             mel.eval("FBXExportEmbeddedTextures -v false")
             mel.eval("FBXExportCameras -v true")
 
+        seen = {}
+
+        def _read(*_args, **_kwargs):
+            for flag in ("FBXExportEmbeddedTextures", "FBXExportCameras"):
+                seen[flag] = bool(mel.eval(f"{flag} -q"))
+            return False
+
         with (
             patch.object(SceneExporter, "load_fbx_export_preset", side_effect=_load),
-            patch.object(TaskManager, "run_tasks", return_value=False),
+            patch.object(TaskManager, "run_tasks", side_effect=_read),
         ):
             self.exporter.perform_export(
                 export_dir=self.out,
@@ -312,8 +301,8 @@ class TestSelfContainedFbx(_DeliveryCase):
                 preset_file=preset,
                 tasks={"output_format": "fbx", "smart_bake": False},
             )
-        self.assertTrue(mel.eval("FBXExportEmbeddedTextures -q"))
-        self.assertTrue(mel.eval("FBXExportCameras -q"), "a content choice was lost")
+        self.assertTrue(seen["FBXExportEmbeddedTextures"])
+        self.assertTrue(seen["FBXExportCameras"], "a content choice was lost")
 
     def test_the_shipped_audio_rides_inside_under_its_event_names(self):
         """Unity matches an AudioClip to an ``audio`` cue by its sound, the
@@ -487,8 +476,9 @@ class TestSelfContainedUsd(_DeliveryCase):
         self.assertEqual(sorted(from_usd), sorted(from_fbx))
         own = {ptk.SceneRecords.HANDOFF.key, ptk.SceneRecords.MATERIALS.key}
         for key in sorted(set(from_fbx) - own):
-            with self.subTest(record=key):
-                self.assertEqual(from_usd[key], from_fbx[key])
+            with self.subTest(record=key):  # each file draws its own ids
+                usd, fbx = (ptk.SceneRecords.by_key(key).without_ids(each[key]) for each in (from_usd, from_fbx))
+                self.assertEqual(usd, fbx)
 
     def test_the_probe_holds_the_lights_the_fbxs_does(self):
         """A baked bench, its probe and the light that lit it: the USD shipped
@@ -575,6 +565,7 @@ class TestSelfContainedUsd(_DeliveryCase):
         from pxr import Usd
 
         from mayatk.anim_utils.shots._shots import ShotStore
+        from mayatk.env_utils.fbx_utils import FbxUtils
         from mayatk.node_utils.data_nodes import DataNodes
 
         cube, png, _wav, track = self._scene()
@@ -585,6 +576,9 @@ class TestSelfContainedUsd(_DeliveryCase):
         self.addCleanup(ShotStore.clear_active)
         store.define_shot("Intro", 1, 10, objects=[cube])
         store.define_shot("Outro", 11, 20, objects=[cube])
+        FbxUtils.publish(FbxUtils.export_context(mode=ptk.ExportContext.AUTHORING))
+        own = DataNodes.dump_export_nodes()  # what the scene itself holds
+        self.assertTrue(own)
         stated = {}
         for name, on in (("whole", True), ("plain", False)):
             ok, fbx = self._export([cube], name, output_format="fbx_glb", export_data_node=on)
@@ -627,7 +621,7 @@ class TestSelfContainedUsd(_DeliveryCase):
         self.assertEqual(whole.get("glb", set()) - plain.get("glb", set()), {"data_export"} if "glb" in whole else set())
         self.assertEqual(whole.get("clips"), plain.get("clips"))
         # The scene is as it was, its node with it, and so is the next export's baseline.
-        self.assertTrue(DataNodes.dump_export_nodes())
+        self.assertEqual(DataNodes.dump_export_nodes(), own)
         paths = self.exporter.task_manager._build_full_hierarchy_set()
         self.assertFalse([p for p in paths if ptk.SceneStoreBase.is_carrier(p)], paths)
 

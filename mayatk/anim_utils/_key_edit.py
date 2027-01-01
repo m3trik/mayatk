@@ -458,7 +458,7 @@ class _KeyEditInternal:
         keys_removed = 0
 
         for obj in targets:
-            if cb_attrs:
+            if cb_attrs and not cmds.objectType(obj, isAType="animCurve"):
                 # Narrow to the Channel Box selection.  Normalize the short
                 # names to long names so the ignore filter matches user
                 # input like 'visibility'.  If ignore removes the entire
@@ -810,12 +810,24 @@ class _KeyEditInternal:
                 if any(abs(t - k) <= tolerance for k in existing):
                     continue
                 if holds is None:
+                    if not cmds.getAttr(f"{curve}.keyTimeValue", settable=True):
+                        break  # its keys are locked: it takes none, unsaid
                     holds = cls.hold_segments(curve, existing)
-                if holds[bisect.bisect_right(existing, t) - 1]:
+                i = bisect.bisect_right(existing, t)
+                if holds[i - 1]:
                     continue  # between two keys that play one value: a hold
                 try:
+                    # The insert makes the next key's in half fixed.  Said first:
+                    # Maya's redo loses its angle where the curve goes on straight
+                    # (that key's out half and the in half after it both linear).
+                    cmds.keyTangent(
+                        curve, edit=True, time=(existing[i],) * 2, inTangentType="fixed"
+                    )
                     cmds.setKeyframe(curve, time=(t, t), insert=True)
                 except RuntimeError:
                     continue  # locked or referenced curve — leave it as it was
-                inserted.append((curve, t))
+                # Not every such curve raises: a referenced one takes no key and
+                # does not say so.
+                if cmds.keyframe(curve, query=True, time=(t, t), keyframeCount=True):
+                    inserted.append((curve, t))
         return inserted if report else len(inserted)

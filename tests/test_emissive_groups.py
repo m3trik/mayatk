@@ -263,9 +263,9 @@ class _ExportCase(_GroupsCase):
             store.define_shot(name, start, end)
 
     def _write(self, fbx, nodes, ctx=None):
-        """One bracketed write of *nodes* and the carrier to *fbx*, split into
-        the declared shots' takes, as the WebXR preview and the hand-offs
-        write it: the bracket publishes the records and stages nothing."""
+        """One bracketed write of *nodes* to *fbx*, split into the declared
+        shots' takes, as the WebXR preview and the hand-offs write it: the
+        file states the records, and the bracket stages nothing."""
         from mayatk.env_utils.fbx_utils import FbxUtils
 
         self.addCleanup(mel.eval, "FBXResetExport")
@@ -273,9 +273,7 @@ class _ExportCase(_GroupsCase):
             self.assertEqual(cmds.ls("*__emission", "*__tint_*"), [], "nothing staged")
             FbxUtils.apply_takes_from_node()
             try:
-                cmds.select(list(nodes) + [DataNodes.EXPORT], replace=True)
-                mel.eval("FBXExportInAscii -v false")
-                mel.eval(f'FBXExport -f "{fbx.replace(chr(92), "/")}" -s')
+                FbxUtils.export(fbx, objects=list(nodes), selection_only=True)
             finally:
                 FbxUtils.reset_takes()
         return fbx
@@ -348,7 +346,7 @@ class TestRealExport(_ExportCase):
         fbx = os.path.join(self.out, "glow_past_motion.fbx")
         self.addCleanup(mel.eval, "FBXResetExport")
         with FbxUtils.export_prepared(FbxUtils.export_context()):
-            FbxUtils.export(fbx, objects=[self.hull, DataNodes.EXPORT], selection_only=True)
+            FbxUtils.export(fbx, objects=[self.hull], selection_only=True)
         fps = mel.eval("currentTimeUnitToFPS")
         ((start, end),) = ptk.FbxFile.load(fbx).take_windows().values()
         self.assertEqual((round(start * fps, 3), round(end * fps, 3)), (1.0, 48.0))
@@ -433,7 +431,7 @@ class TestScopedPush(_ExportCase):
         self._two_props()
         self._shots(("ShotA", 1, 24), ("ShotB", 25, 48))
         panel = cmds.ls(self.panel, long=True)[0]
-        ctx = FbxUtils.export_context(mode=ptk.ExportContext.HANDOFF, scope=(panel,))
+        ctx = FbxUtils.export_context(scope=(panel,))
         self.assertOnlyThePanelsCopy(self._write(os.path.join(self.out, "bracket.fbx"), [panel], ctx))
 
     def test_the_scene_exporter_which_stages_before_it_publishes(self):

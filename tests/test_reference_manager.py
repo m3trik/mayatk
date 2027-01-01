@@ -2021,7 +2021,7 @@ class TestRemovalReleasesFosteredNodes(unittest.TestCase):
 
 class TestSelectedReferencePaths(unittest.TestCase):
     """``selected_reference_paths``: the files behind the selected references -- what
-    the Mesh Converter's "From FBX references" toggle reads."""
+    the File Converter's "From FBX references" toggle reads."""
 
     def setUp(self):
         self._store = ptk.TempArtifacts("mtk_rm_selected_refs", policy="scoped")

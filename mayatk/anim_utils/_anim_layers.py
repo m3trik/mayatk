@@ -50,6 +50,34 @@ class _AnimLayerInternal:
         return True
 
     @staticmethod
+    def _layer_of_curve(curve):
+        """The animation layer *curve* is on: the one that weighs the side of the blend it feeds, else the base."""
+        for plug in cmds.listConnections(
+            curve, source=False, plugs=True, skipConversionNodes=True, type="animBlendNodeBase"
+        ) or ():
+            node, side = plug.split(".", 1)
+            if side.startswith("inputB"):
+                return (cmds.listConnections(f"{node}.weightB", type="animLayer") or [""])[0]
+        return cmds.animLayer(query=True, root=True) or ""
+
+    @staticmethod
+    def _locked_layer_curves(curves):
+        """``{curve: its layer}`` of those of *curves* on a locked animation layer. Maya's own edits of a node pass
+        them over; one that names the curve changes it all the same, and says nothing. The base layer lists no curves
+        of its own: it has those of no other layer."""
+        layers = cmds.ls(type="animLayer") or []
+        shut = {layer for layer in layers if cmds.animLayer(layer, query=True, lock=True)}
+        if not shut:
+            return {}
+        root = cmds.animLayer(query=True, root=True)
+        on = {
+            curve: layer
+            for layer in (layers if root in shut else shut)
+            for curve in cmds.animLayer(layer, query=True, animCurves=True) or ()
+        }
+        return {curve: on.get(curve, root) for curve in curves if on.get(curve, root) in shut}
+
+    @staticmethod
     def _create_animation_layer(
         name,
         override,

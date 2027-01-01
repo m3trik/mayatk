@@ -8,6 +8,9 @@ import unittest
 import maya.cmds as cmds
 import pythontk as ptk
 
+from base_test import MayaTkTestCase
+from mayatk.anim_utils._anim_utils import AnimUtils
+
 
 class TestSmartBake(unittest.TestCase):
     """Test SmartBake analysis and baking functionality."""
@@ -2045,6 +2048,71 @@ class TestNondestructiveRestore(unittest.TestCase):
         self.assertEqual(cmds.ls(f"{SmartBake._EXPRESSION_HOLDER}*"), [])
         self._assert_the_expressions_drive(a, b)
 
+    def test_a_base_layer_bake_restores_the_math_between(self):
+        """Bug: ``bakeResults`` deletes a utility node whose every output it bakes, so
+        Restore could not reconnect what one drives: an object on a motion path (its
+        ``addDoubleLinear``) or driven by two set driven keys (their ``blendWeighted``)
+        stood still for good. Fixed: 2026-12-26"""
+        from maya import cmds
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        lead = cmds.spaceLocator(name="lead_LOC")[0]
+        for channel, frame, value in (("tx", 1, 5), ("tx", 10, 9), ("ty", 1, 0), ("ty", 10, 2)):
+            cmds.setKeyframe(lead, attribute=channel, time=frame, value=value)
+        path = cmds.curve(name="ride_CRV", point=[(0, 0, 0), (3, 2, 0), (6, 0, 0), (9, 3, 1)])
+        rider = cmds.spaceLocator(name="rider_LOC")[0]
+        cmds.pathAnimation(rider, curve=path, follow=True, startTimeU=1, endTimeU=10)
+        keyed = cmds.spaceLocator(name="keyed_LOC")[0]
+        for driver, at, value in (("tx", 5, 1), ("tx", 9, 6), ("ty", 0, 0), ("ty", 2, 6)):
+            cmds.setDrivenKeyframe(
+                f"{keyed}.tz", currentDriver=f"{lead}.{driver}", driverValue=at, value=value
+            )
+        summed = cmds.spaceLocator(name="summed_LOC")[0]
+        cmds.setAttr(f"{summed}.r", 10, 20, 30)
+        double, total = (cmds.createNode(kind) for kind in ("multiplyDivide", "plusMinusAverage"))
+        cmds.setAttr(f"{double}.input2", 2, 3, 4)
+        cmds.connectAttr(f"{lead}.translate", f"{double}.input1")
+        cmds.connectAttr(f"{double}.outputX", f"{total}.input1D[0]")
+        cmds.connectAttr(f"{total}.output1D", f"{summed}.rotateY")
+        cmds.connectAttr(f"{double}.output", f"{summed}.translate")
+        moved = [rider, keyed, summed]
+
+        def stands():
+            placed = {}
+            for frame in range(1, 11):
+                cmds.currentTime(frame)
+                for node in moved:
+                    matrix = cmds.xform(node, query=True, worldSpace=True, matrix=True)
+                    placed[node, frame] = [round(value, 4) + 0.0 for value in matrix]
+            cmds.currentTime(1)
+            return placed
+
+        def wired():
+            return {
+                node: sorted(cmds.listConnections(node, source=True, destination=False, plugs=True) or [])
+                for node in moved
+            }
+
+        stood, wires, nodes = stands(), wired(), set(cmds.ls())
+        for turn in ("once", "twice"):
+            for stop in (False, True):
+                with self.subTest(baked=turn, stopped=stop):
+                    bake = SmartBake(objects=moved, use_override_layer=False, optimize_keys="flat")
+                    if stop:
+                        with self.assertRaises(ptk.OperationCancelled):
+                            bake.execute(progress_callback=lambda _at, _of, text: not text.startswith("Optim"))
+                    else:
+                        result = bake.execute()
+                        self.assertEqual(sorted(result.baked), sorted(moved))
+                        self.assertEqual(stands(), stood)
+                        restore = SmartBake.restore(result.session_id)
+                        self.assertEqual(restore.warnings, [])
+                    self.assertEqual(wired(), wires)
+                    self.assertEqual(stands(), stood)
+                    self.assertEqual(
+                        [n for n in set(cmds.ls()) ^ nodes if "data_internal" not in n], []
+                    )
+
     def test_a_release_that_fails_never_hides_the_bakes_own_stop(self):
         """A release that raises (a locked or referenced expression) replaced
         the stop in flight: a cancel arrived as a RuntimeError."""
@@ -2771,7 +2839,7 @@ class TestInheritedVisibilityBake(unittest.TestCase):
         )
 
 
-class TestMatrixDrivenBake(unittest.TestCase):
+class TestMatrixDrivenBake(MayaTkTestCase):
     """offsetParentMatrix-driven objects must be detected and baked.
 
     Regression: a rig that places joints via ``.offsetParentMatrix`` (a
@@ -2784,27 +2852,6 @@ class TestMatrixDrivenBake(unittest.TestCase):
     """
 
     IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
-
-    @classmethod
-    def setUpClass(cls):
-        try:
-            from maya import standalone
-
-            try:
-                standalone.initialize(name="python")
-            except (RuntimeError, TypeError):
-                pass
-            cls.maya_available = True
-        except ImportError:
-            cls.maya_available = False
-
-    def setUp(self):
-        if not self.maya_available:
-            self.skipTest("Maya not available")
-        cmds.file(new=True, force=True)
-
-    def tearDown(self):
-        cmds.file(new=True, force=True)
 
     def _build(self):
         """Joint placed purely by offsetParentMatrix from an animated locator.
@@ -2828,19 +2875,6 @@ class TestMatrixDrivenBake(unittest.TestCase):
         cmds.connectAttr(f"{grp}.worldInverseMatrix[0]", f"{mmx}.matrixIn[1]")
         cmds.connectAttr(f"{mmx}.matrixSum", f"{jnt}.offsetParentMatrix")
         return loc, jnt, mmx
-
-    @staticmethod
-    def _sample(node, frames):
-        out = {}
-        for t in frames:
-            cmds.currentTime(t)
-            out[t] = cmds.xform(node, query=True, worldSpace=True, matrix=True)
-        return out
-
-    def _assert_matches(self, expected, actual, tol=1e-3):
-        for t in expected:
-            for a, b in zip(expected[t], actual[t]):
-                self.assertAlmostEqual(a, b, delta=tol, msg=f"frame {t}")
 
     def test_offset_parent_matrix_is_detected(self):
         """analyze() must report a matrix-driven joint as requiring bake."""
@@ -2873,7 +2907,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
 
         _, jnt, mmx = self._build()
         frames = (1, 3, 5, 7, 10)
-        expected = self._sample(jnt, frames)
+        expected = AnimUtils.get_motion_check(jnt, frames)
 
         SmartBake(objects=[jnt], use_override_layer=False, delete_inputs=True).execute()
 
@@ -2883,7 +2917,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
             ),
             "offsetParentMatrix still connected after a destructive bake",
         )
-        self._assert_matches(expected, self._sample(jnt, frames))
+        self.assertMoves(expected)
 
     def test_matrix_bake_folds_opm_scale_despite_connected_channels(self):
         """An OPM carrying SCALE must fold completely even when a live
@@ -2908,21 +2942,21 @@ class TestMatrixDrivenBake(unittest.TestCase):
         cmds.setAttr(f"{mdv}.input1", 1.05, 0.95, 1.0)
         cmds.connectAttr(f"{mdv}.output", f"{jnt}.scale")
         frames = (1, 3, 5, 7, 10)
-        expected = self._sample(jnt, frames)
+        expected = AnimUtils.get_motion_check(jnt, frames)
 
         result = SmartBake(
             objects=[jnt], use_override_layer=True, restorable=True
         ).execute()
 
         self.assertIn(jnt, result.baked)
-        self._assert_matches(expected, self._sample(jnt, frames))
+        self.assertMoves(expected)
 
         SmartBake.restore(result.session_id)
         self.assertTrue(
             cmds.listConnections(f"{jnt}.scale", source=True, destination=False),
             "restore did not reconnect the severed scale network",
         )
-        self._assert_matches(expected, self._sample(jnt, frames))
+        self.assertMoves(expected)
 
     def test_matrix_bake_survives_joint_orient(self):
         """A matrix-driven JOINT with non-zero jointOrient must keep its worlds.
@@ -2940,14 +2974,14 @@ class TestMatrixDrivenBake(unittest.TestCase):
         cmds.setAttr(f"{jnt}.jointOrient", 10.0, 20.0, 30.0)
         cmds.setAttr(f"{jnt}.rotateAxis", 5.0, -3.0, 2.0)
         frames = (1, 3, 5, 7, 10)
-        expected = self._sample(jnt, frames)
+        expected = AnimUtils.get_motion_check(jnt, frames)
 
         result = SmartBake(
             objects=[jnt], use_override_layer=True, restorable=True
         ).execute()
 
         self.assertIn(jnt, result.baked, "orient-carrying joint left unbaked")
-        self._assert_matches(expected, self._sample(jnt, frames))
+        self.assertMoves(expected)
 
     def test_override_layer_bakes_matrix_objects_directly(self):
         """Layer mode must bake matrix drives DIRECTLY, not leave them live.
@@ -2965,7 +2999,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
 
         _, jnt, mmx = self._build()
         frames = (1, 5, 10)
-        expected = self._sample(jnt, frames)
+        expected = AnimUtils.get_motion_check(jnt, frames)
 
         result = SmartBake(
             objects=[jnt], use_override_layer=True, restorable=True
@@ -2979,7 +3013,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
             ),
             "matrix drive still connected -- FBX would freeze it",
         )
-        self._assert_matches(expected, self._sample(jnt, frames))
+        self.assertMoves(expected)
 
         SmartBake.restore(result.session_id)
         self.assertTrue(
@@ -2988,7 +3022,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
             ),
             "restore did not reconnect offsetParentMatrix",
         )
-        self._assert_matches(expected, self._sample(jnt, frames))
+        self.assertMoves(expected)
 
     def test_restore_matrix_wiring_keeps_layer(self):
         """The keep-bake slice: matrix wiring back, layer and session kept.
@@ -3003,7 +3037,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
 
         _, jnt, mmx = self._build()
         frames = (1, 5, 10)
-        expected = self._sample(jnt, frames)
+        expected = AnimUtils.get_motion_check(jnt, frames)
 
         result = SmartBake(
             objects=[jnt], use_override_layer=True, restorable=True
@@ -3027,7 +3061,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
             cmds.listConnections(f"{jnt}.translateX", type="animCurve", source=True),
             "baked matrix keys survived the slice restore",
         )
-        self._assert_matches(expected, self._sample(jnt, frames))
+        self.assertMoves(expected)
         self.assertIn(
             result.session_id,
             SmartBake.list_sessions(),
@@ -3057,7 +3091,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
         cmds.parentConstraint(loc, cube)
 
         frames = (1, 5, 10)
-        expected = self._sample(jnt, frames)
+        expected = AnimUtils.get_motion_check(jnt, frames)
 
         result = SmartBake(
             objects=[jnt, cube], use_override_layer=True, mute_drivers=True
@@ -3068,7 +3102,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
         )
         self.assertNotIn(mmx, result.muted_drivers)
         self.assertEqual(cmds.getAttr(f"{mmx}.nodeState"), 0)
-        self._assert_matches(expected, self._sample(jnt, frames))
+        self.assertMoves(expected)
 
     def test_matrix_bake_is_restorable(self):
         """restore() must reconnect the matrix network and drop baked keys."""
@@ -3076,7 +3110,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
 
         _, jnt, mmx = self._build()
         frames = (1, 5, 10)
-        expected = self._sample(jnt, frames)
+        expected = AnimUtils.get_motion_check(jnt, frames)
 
         result = SmartBake(
             objects=[jnt], use_override_layer=False, restorable=True
@@ -3091,7 +3125,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
             ),
             "restore did not reconnect offsetParentMatrix",
         )
-        self._assert_matches(expected, self._sample(jnt, frames))
+        self.assertMoves(expected)
 
     def test_a_matrix_bake_is_one_undo_step(self):
         """Its OpenMaya keys and trial plug values undo with its cmds half.
@@ -3107,7 +3141,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
         prior = cmds.polyCube(name="undo_prior")[0]
         channels = ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz")
         frames = (1, 5, 10)
-        expected = self._sample(jnt, frames)
+        expected = AnimUtils.get_motion_check(jnt, frames)
 
         def state():
             return (
@@ -3140,7 +3174,7 @@ class TestMatrixDrivenBake(unittest.TestCase):
         cmds.redo()
         self.assertEqual(state(), after, "one redo re-applies the bake")
         cmds.undo()
-        self._assert_matches(expected, self._sample(jnt, frames))
+        self.assertMoves(expected)
 
     def test_matrix_bake_honors_rotate_order_and_stays_euler_continuous(self):
         """The om2 writer must split in the node's rotate order, factor out
@@ -3162,14 +3196,14 @@ class TestMatrixDrivenBake(unittest.TestCase):
         cmds.setKeyframe(loc, attribute="rotateZ", time=1, value=0)
         cmds.setKeyframe(loc, attribute="rotateZ", time=20, value=400)
         frames = tuple(range(1, 21))
-        expected = self._sample(jnt, frames)
+        expected = AnimUtils.get_motion_check(jnt, frames)
 
         result = SmartBake(
             objects=[jnt], use_override_layer=True, restorable=True
         ).execute()
 
         self.assertIn(jnt, result.baked)
-        self._assert_matches(expected, self._sample(jnt, frames))
+        self.assertMoves(expected)
         for channel in ("rx", "ry", "rz"):
             values = cmds.keyframe(f"{jnt}.{channel}", query=True, valueChange=True)
             self.assertEqual(len(values), len(frames), f"{channel} key count")
@@ -3195,14 +3229,14 @@ class TestMatrixDrivenBake(unittest.TestCase):
         cmds.setAttr(f"{xf}.scalePivot", -1.0, 0.5, 2.0)
         cmds.connectAttr(f"{mmx}.matrixSum", f"{xf}.offsetParentMatrix")
         frames = (1, 3, 5, 7, 10)
-        expected = self._sample(xf, frames)
+        expected = AnimUtils.get_motion_check(xf, frames)
 
         result = SmartBake(
             objects=[xf], use_override_layer=True, restorable=True
         ).execute()
 
         self.assertIn(xf, result.baked)
-        self._assert_matches(expected, self._sample(xf, frames))
+        self.assertMoves(expected)
         self.assertEqual(cmds.getAttr(f"{xf}.rotatePivot")[0], (1.0, 2.0, 3.0))
         self.assertEqual(
             cmds.getAttr(f"{xf}.rotatePivotTranslate")[0],
@@ -3218,17 +3252,17 @@ class TestMatrixDrivenBake(unittest.TestCase):
         loc, jnt, _ = self._build()
         cmds.setAttr(f"{loc}.scaleX", -1.0)
         frames = (1, 3, 5, 7, 10)
-        expected = self._sample(jnt, frames)
+        expected = AnimUtils.get_motion_check(jnt, frames)
 
         result = SmartBake(
             objects=[jnt], use_override_layer=True, restorable=True
         ).execute()
 
         self.assertIn(jnt, result.baked)
-        self._assert_matches(expected, self._sample(jnt, frames))
+        self.assertMoves(expected)
 
 
-class TestShearedMatrixFlatten(unittest.TestCase):
+class TestShearedMatrixFlatten(MayaTkTestCase):
     """A matrix drive whose folded local SHEARS has no TRS form in its own
     hierarchy, but its WORLD is orthogonal -- so relative to a shear-free
     ancestor it is exact TRS. SmartBake world-fits such nodes there AS the
@@ -3239,23 +3273,8 @@ class TestShearedMatrixFlatten(unittest.TestCase):
 
     FRAMES = list(range(1, 31))
 
-    @classmethod
-    def setUpClass(cls):
-        try:
-            from maya import standalone
-
-            try:
-                standalone.initialize(name="python")
-            except (RuntimeError, TypeError):
-                pass
-            cls.maya_available = True
-        except ImportError:
-            cls.maya_available = False
-
     def setUp(self):
-        if not self.maya_available:
-            self.skipTest("Maya not available")
-        cmds.file(new=True, force=True)
+        super().setUp()
         cmds.playbackOptions(
             minTime=1, maxTime=30, animationStartTime=1, animationEndTime=30
         )
@@ -3305,22 +3324,6 @@ class TestShearedMatrixFlatten(unittest.TestCase):
         cmds.select(clear=True)
         return cmds.ls(rig, long=True)[0], joints
 
-    def _worlds(self, uuids):
-        out = {}
-        for frame in self.FRAMES:
-            cmds.currentTime(frame)
-            for uuid in uuids:
-                node = cmds.ls(uuid, long=True)[0]
-                out[(uuid, frame)] = cmds.xform(node, q=True, ws=True, m=True)
-        return out
-
-    @staticmethod
-    def _drift(before, after):
-        return max(
-            max(abs(a - b) for a, b in zip(matrix, after[key]))
-            for key, matrix in before.items()
-        )
-
     def test_a_sheared_chain_is_keyed_exactly_under_a_shear_free_ancestor(self):
         from unittest import mock
 
@@ -3328,7 +3331,7 @@ class TestShearedMatrixFlatten(unittest.TestCase):
 
         rig, joints = self._stretch_chain()
         uuids = cmds.ls(joints, uuid=True)
-        before = self._worlds(uuids)
+        before = AnimUtils.get_motion_check(cmds.ls(uuids), self.FRAMES)
 
         with mock.patch.object(cmds, "warning") as warned:
             result = SmartBake(objects=joints).execute()
@@ -3347,7 +3350,7 @@ class TestShearedMatrixFlatten(unittest.TestCase):
                 )
             )
         self.assertEqual(result.declined, {})
-        self.assertLess(self._drift(before, self._worlds(uuids)), 1e-6)
+        self.assertMoves(before, stray=1e-6)
 
     def test_a_moved_node_is_reported_optimized_once(self):
         """A sheared joint whose visibility an expression drives: the standard
@@ -3371,7 +3374,7 @@ class TestShearedMatrixFlatten(unittest.TestCase):
 
         _, joints = self._stretch_chain()
         uuids = cmds.ls(joints, uuid=True)
-        before = self._worlds(uuids)
+        before = AnimUtils.get_motion_check(cmds.ls(uuids), self.FRAMES)
 
         result = SmartBake(objects=joints).execute()
         self.assertTrue(result.flattened)
@@ -3389,7 +3392,7 @@ class TestShearedMatrixFlatten(unittest.TestCase):
                 f"{joint} lost its drive",
             )
         self.assertFalse(cmds.keyframe(joints, query=True, name=True))
-        self.assertLess(self._drift(before, self._worlds(uuids)), 1e-9)
+        self.assertMoves(before, stray=1e-9)
 
     def test_an_ik_handle_riding_a_moved_node_is_still_parked(self):
         """The IK census must run BEFORE the reparents (a handle whose chain
@@ -3474,13 +3477,13 @@ class TestShearedMatrixFlatten(unittest.TestCase):
 
         _rig, joints = self._stretch_chain(stretch=(True, False, True, True))
         uuids = cmds.ls(joints, uuid=True)
-        before = self._worlds(uuids)
+        before = AnimUtils.get_motion_check(cmds.ls(uuids), self.FRAMES)
 
         result = SmartBake(objects=joints).execute()
 
         self.assertEqual(sorted(result.flattened), sorted(joints[1:]))
         self.assertTrue(result.session_id)
-        self.assertLess(self._drift(before, self._worlds(uuids)), 1e-6)
+        self.assertMoves(before, stray=1e-6)
         restore = SmartBake.restore(result.session_id)
         self.assertTrue(restore.success, restore.warnings)
         self.assertEqual(cmds.ls(uuids, long=True), joints)
@@ -3503,20 +3506,20 @@ class TestShearedMatrixFlatten(unittest.TestCase):
         self.assertTrue(cmds.getAttr(f"{tip}.segmentScaleCompensate"))
         tip_id = cmds.ls(tip, uuid=True)[0]
         uuids = cmds.ls(joints, uuid=True) + [tip_id]
-        before = self._worlds(uuids)
+        before = AnimUtils.get_motion_check(cmds.ls(uuids), self.FRAMES)
 
         result = SmartBake(objects=joints + [tip]).execute()
 
         self.assertNotIn(tip, result.flattened)
         live = cmds.ls(tip_id, long=True)[0]
         self.assertFalse(cmds.getAttr(f"{live}.segmentScaleCompensate"))
-        self.assertLess(self._drift(before, self._worlds(uuids)), 1e-6)
+        self.assertMoves(before, stray=1e-6)
 
         restore = SmartBake.restore(result.session_id)
         self.assertTrue(restore.success, restore.warnings)
         live = cmds.ls(tip_id, long=True)[0]
         self.assertTrue(cmds.getAttr(f"{live}.segmentScaleCompensate"))
-        self.assertLess(self._drift(before, self._worlds(uuids)), 1e-9)
+        self.assertMoves(before, stray=1e-9)
 
     def test_a_drive_through_a_unit_conversion_returns_on_restore(self):
         """A float driving an angle arrives through the unitConversion Maya
@@ -3589,13 +3592,13 @@ class TestShearedMatrixFlatten(unittest.TestCase):
 
         _, joints = self._stretch_chain()
         uuids = cmds.ls(joints, uuid=True)
-        before = self._worlds(uuids)
+        before = AnimUtils.get_motion_check(cmds.ls(uuids), self.FRAMES)
 
         with SmartBake.session(objects=joints) as result:
             self.assertTrue(result.flattened)
-            self.assertLess(self._drift(before, self._worlds(uuids)), 1e-6)
+            self.assertMoves(before, stray=1e-6)
         self.assertEqual(cmds.ls(uuids, long=True), joints)
-        self.assertLess(self._drift(before, self._worlds(uuids)), 1e-9)
+        self.assertMoves(before, stray=1e-9)
 
     def test_a_driven_joint_below_a_flattened_one_moves_with_the_chain(self):
         """The production looms carry more joints below the sheared ones, some
@@ -3621,7 +3624,7 @@ class TestShearedMatrixFlatten(unittest.TestCase):
         cmds.setKeyframe(driver, attribute="translateY", time=30, value=1.5)
         cmds.connectAttr(f"{driver}.translateY", f"{leaf}.scaleY")
         uuids = cmds.ls(joints + [leaf], uuid=True)
-        before = self._worlds(uuids)
+        before = AnimUtils.get_motion_check(cmds.ls(uuids), self.FRAMES)
 
         result = SmartBake(objects=joints + [leaf]).execute()
 
@@ -3631,13 +3634,13 @@ class TestShearedMatrixFlatten(unittest.TestCase):
         self.assertNotEqual(leaf_now, leaf, "the leaf moved with its chain")
         self.assertIn(leaf_now, result.baked)
         self.assertNotIn(leaf, result.baked)
-        self.assertLess(self._drift(before, self._worlds(uuids)), 1e-6)
+        self.assertMoves(before, stray=1e-6)
 
         restore = SmartBake.restore(result.session_id)
         self.assertTrue(restore.success)
         self.assertEqual(restore.warnings, [])
         self.assertEqual(cmds.ls(uuids[-1], long=True)[0], leaf)
-        self.assertLess(self._drift(before, self._worlds(uuids)), 1e-9)
+        self.assertMoves(before, stray=1e-9)
 
     def test_a_fold_whose_world_itself_shears_stays_in_place(self):
         """A reparent helps only an orthogonal WORLD. This node sits under a
@@ -3699,18 +3702,15 @@ class TestShearedMatrixFlatten(unittest.TestCase):
             cmds.setAttr(plug, lock=True)
         pin = cmds.getAttr(f"{cube}.offsetParentMatrix")
         uuid = cmds.ls(cube, uuid=True)[0]
-        before = self._worlds([uuid])
+        before = AnimUtils.get_motion_check(cube, self.FRAMES)
         target = cmds.ls(grp, long=True)[0]
 
         outcome = WorldFitBake.flatten([(cube, uuid, target, False)], self.FRAMES)
 
         self.assertEqual(outcome["failed"], [])
         self.assertTrue(cmds.getAttr(f"{cube}.inheritsTransform"))
-        self.assertLess(
-            self._drift(before, self._worlds([uuid])),
-            1e-6,
-            "the fitted locals were taken as the node's world",
-        )
+        # Else the fitted locals were taken as the node's world.
+        self.assertMoves(before, stray=1e-6)
 
         restored, errors = WorldFitBake.restore(outcome["records"])
 
@@ -3721,7 +3721,7 @@ class TestShearedMatrixFlatten(unittest.TestCase):
             [p for p in locked if not cmds.getAttr(p, lock=True)], [], "relocked"
         )
         self.assertEqual(cmds.keyframe(cube, query=True, keyframeCount=True), 0)
-        self.assertLess(self._drift(before, self._worlds([uuid])), 1e-9)
+        self.assertMoves(before, stray=1e-9)
 
 
 class TestFbxMatrixOpmExport(unittest.TestCase):
@@ -5717,7 +5717,7 @@ class TestStashRegistryLifetime(unittest.TestCase):
         self.assert_carrier_intact()
 
 
-class TestFoldOffsets(unittest.TestCase):
+class TestFoldOffsets(MayaTkTestCase):
     """``SmartBake.fold_offsets``: the matrix pass's fold of an offsetParentMatrix,
     for an FBX write that does not bake -- which drops every offset (measured on
     Maya 2025 / FBX 2020.3.6: a static translate-3 offset shipped at world 0, a
@@ -5732,23 +5732,8 @@ class TestFoldOffsets(unittest.TestCase):
     FRAMES = (1, 13, 37, 60, 100)
     CHANNELS = ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz")
 
-    @classmethod
-    def setUpClass(cls):
-        try:
-            from maya import standalone
-
-            try:
-                standalone.initialize(name="python")
-            except (RuntimeError, TypeError):
-                pass
-            cls.maya_available = True
-        except ImportError:
-            cls.maya_available = False
-
     def setUp(self):
-        if not self.maya_available:
-            self.skipTest("Maya not available")
-        cmds.file(new=True, force=True)
+        super().setUp()
         cmds.playbackOptions(min=1, max=100, ast=1, aet=100)
         cmds.currentTime(7)
 
@@ -5775,14 +5760,6 @@ class TestFoldOffsets(unittest.TestCase):
         cmds.setKeyframe(cube, attribute="rotateY", time=100, value=90)
         cmds.keyTangent(cube, attribute="rotateY", itt="linear", ott="step")
         return cube
-
-    def _worlds(self, node):
-        worlds = []
-        for frame in self.FRAMES:
-            cmds.currentTime(frame)
-            worlds.append(cmds.getAttr(f"{node}.worldMatrix[0]"))
-        cmds.currentTime(7)
-        return worlds
 
     def _state(self, nodes):
         """Everything the fold may touch, to the bit: offsets and their inputs,
@@ -5815,12 +5792,6 @@ class TestFoldOffsets(unittest.TestCase):
                 )
         return state
 
-    def _assert_same_worlds(self, before, after):
-        for frame, (a, b) in zip(self.FRAMES, zip(before, after)):
-            self.assertLess(
-                max(abs(x - y) for x, y in zip(a, b)), 1e-4, f"world at frame {frame}"
-            )
-
     def test_a_static_offset_folds_to_plain_values_with_no_key(self):
         """A static prop stays static: no curve on any channel, the offset at
         identity, the world unchanged -- and the restore puts the offset back."""
@@ -5829,7 +5800,8 @@ class TestFoldOffsets(unittest.TestCase):
         cube = cmds.ls(cmds.polyCube(name="static")[0], long=True)[0]
         cmds.xform(cube, translation=(1, 2, 3))
         self._offset(cube)
-        worlds, state = self._worlds(cube), self._state([cube])
+        motion = AnimUtils.get_motion_check(cube, self.FRAMES)
+        state = self._state([cube])
 
         result, restore = SmartBake.fold_offsets([cube])
 
@@ -5843,7 +5815,7 @@ class TestFoldOffsets(unittest.TestCase):
                 cmds.keyframe(f"{cube}.{channel}", query=True, keyframeCount=True),
                 f"{channel} was keyed",
             )
-        self._assert_same_worlds(worlds, self._worlds(cube))
+        self.assertMoves(motion, stray=1e-4)
 
         self.assertEqual(restore(), [])
         self.assertEqual(self._state([cube]), state)
@@ -5856,14 +5828,15 @@ class TestFoldOffsets(unittest.TestCase):
 
         cube = self._keyed()
         self._offset(cube)
-        worlds, state = self._worlds(cube), self._state([cube])
+        motion = AnimUtils.get_motion_check(cube, self.FRAMES)
+        state = self._state([cube])
 
         result, restore = SmartBake.fold_offsets([cube])
 
         self.assertEqual(list(result.baked), [cube])
         times = cmds.keyframe(f"{cube}.translateZ", query=True, timeChange=True)
         self.assertEqual(times, [float(f) for f in range(1, 101)])
-        self._assert_same_worlds(worlds, self._worlds(cube))
+        self.assertMoves(motion, stray=1e-4)
 
         self.assertEqual(restore(), [])
         self.assertEqual(self._state([cube]), state)
@@ -5880,7 +5853,8 @@ class TestFoldOffsets(unittest.TestCase):
         cube = cmds.ls(cmds.polyCube(name="keyed_once")[0], long=True)[0]
         cmds.setKeyframe(cube, attribute="translateZ", time=1, value=2)
         self._offset(cube)
-        worlds, state = self._worlds(cube), self._state([cube])
+        motion = AnimUtils.get_motion_check(cube, self.FRAMES)
+        state = self._state([cube])
 
         result, restore = SmartBake.fold_offsets([cube])
 
@@ -5889,7 +5863,7 @@ class TestFoldOffsets(unittest.TestCase):
         self.assertEqual(
             cmds.getAttr(f"{cube}.offsetParentMatrix"), SmartBake.IDENTITY_MATRIX
         )
-        self._assert_same_worlds(worlds, self._worlds(cube))
+        self.assertMoves(motion, stray=1e-4)
 
         self.assertEqual(restore(), [])
         self.assertEqual(self._state([cube]), state)
@@ -5904,7 +5878,8 @@ class TestFoldOffsets(unittest.TestCase):
         cmds.setKeyframe(driver, attribute="translateX", time=100, value=10)
         cube = cmds.ls(cmds.polyCube(name="driven")[0], long=True)[0]
         cmds.connectAttr(f"{driver}.worldMatrix[0]", f"{cube}.offsetParentMatrix")
-        worlds, state = self._worlds(cube), self._state([cube])
+        motion = AnimUtils.get_motion_check(cube, self.FRAMES)
+        state = self._state([cube])
 
         result, restore = SmartBake.fold_offsets([cube])
 
@@ -5912,7 +5887,7 @@ class TestFoldOffsets(unittest.TestCase):
         self.assertFalse(
             cmds.listConnections(f"{cube}.offsetParentMatrix", source=True)
         )
-        self._assert_same_worlds(worlds, self._worlds(cube))
+        self.assertMoves(motion, stray=1e-4)
 
         self.assertEqual(restore(), [])
         self.assertEqual(self._state([cube]), state)
@@ -6035,7 +6010,8 @@ class TestFoldOffsets(unittest.TestCase):
             with self.subTest(locked=locked):
                 self.setUp()
                 group, cube = self._pinned_under(locked=locked)
-                worlds, state = self._worlds(cube), self._state([cube])
+                motion = AnimUtils.get_motion_check(cube, self.FRAMES)
+                state = self._state([cube])
 
                 result, restore = SmartBake.fold_offsets([cube])
 
@@ -6044,7 +6020,7 @@ class TestFoldOffsets(unittest.TestCase):
                 self._assert_anchored(group, cube)
                 times = cmds.keyframe(f"{cube}.translateX", query=True, timeChange=True)
                 self.assertEqual(times, [float(f) for f in range(1, 101)])
-                self._assert_same_worlds(worlds, self._worlds(cube))
+                self.assertMoves(motion, stray=1e-4)
 
                 self.assertEqual(restore(), [])
                 self.assertEqual(self._state([cube]), state)
@@ -6075,7 +6051,8 @@ class TestFoldOffsets(unittest.TestCase):
             cmds.setKeyframe(group, attribute=attr, time=100, value=last)
         for channel in self.CHANNELS:
             cmds.setAttr(f"{cube}.{channel}", lock=True)
-        worlds, state = self._worlds(cube), self._state([cube])
+        motion = AnimUtils.get_motion_check(cube, self.FRAMES)
+        state = self._state([cube])
 
         result, restore = SmartBake.fold_offsets([cube])
 
@@ -6083,7 +6060,7 @@ class TestFoldOffsets(unittest.TestCase):
         self.assertEqual(
             cmds.getAttr(f"{cube}.rotatePivotTranslate"), [(-19.8, 0.0, -9.1)]
         )
-        self._assert_same_worlds(worlds, self._worlds(cube))
+        self.assertMoves(motion, stray=1e-4)
         self.assertEqual(restore(), [])
         self.assertEqual(self._state([cube]), state)
 
@@ -6096,12 +6073,13 @@ class TestFoldOffsets(unittest.TestCase):
         group, cube = self._pinned_under()
         cmds.setAttr(f"{cube}.rotateAxis", 0, 30, 15)
         cmds.setAttr(f"{cube}.rotateAxis", lock=True)
-        worlds, state = self._worlds(cube), self._state([cube])
+        motion = AnimUtils.get_motion_check(cube, self.FRAMES)
+        state = self._state([cube])
 
         result, restore = SmartBake.fold_offsets([cube])
 
         self.assertEqual(result.declined, {})
-        self._assert_same_worlds(worlds, self._worlds(cube))
+        self.assertMoves(motion, stray=1e-4)
         self.assertEqual(restore(), [])
         self.assertEqual(self._state([cube]), state)
         self.assertEqual(
@@ -6114,7 +6092,8 @@ class TestFoldOffsets(unittest.TestCase):
         from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
 
         group, cube = self._pinned_under(keyed=False)
-        worlds, state = self._worlds(cube), self._state([cube])
+        motion = AnimUtils.get_motion_check(cube, self.FRAMES)
+        state = self._state([cube])
 
         result, restore = SmartBake.fold_offsets([cube])
 
@@ -6125,7 +6104,7 @@ class TestFoldOffsets(unittest.TestCase):
                 cmds.keyframe(f"{cube}.{channel}", query=True, keyframeCount=True),
                 f"{channel} was keyed",
             )
-        self._assert_same_worlds(worlds, self._worlds(cube))
+        self.assertMoves(motion, stray=1e-4)
         self.assertEqual(restore(), [])
         self.assertEqual(self._state([cube]), state)
 
@@ -6178,13 +6157,14 @@ class TestFoldOffsets(unittest.TestCase):
         cube = cmds.ls(cmds.parent(cube, group)[0], long=True)[0]
         self._offset(cube)
         cmds.setAttr(f"{cube}.inheritsTransform", False)
-        worlds, state = self._worlds(cube), self._state([cube])
+        motion = AnimUtils.get_motion_check(cube, self.FRAMES)
+        state = self._state([cube])
 
         result, restore = SmartBake.fold_offsets([cube])
 
         self.assertEqual(list(result.baked), [cube])
         self.assertFalse(cmds.getAttr(f"{cube}.inheritsTransform"))
-        self._assert_same_worlds(worlds, self._worlds(cube))
+        self.assertMoves(motion, stray=1e-4)
         self.assertEqual(restore(), [])
         self.assertEqual(self._state([cube]), state)
 
@@ -6330,6 +6310,336 @@ class TestNearestEulerThroughGimbal(unittest.TestCase):
                         for got, want in zip(baked, authored):
                             for g, w in zip(got, want):
                                 self.assertAlmostEqual(g, w, delta=1e-6, msg=baked)
+
+
+class TestWiresOfAWholeCompound(MayaTkTestCase):
+    """A translate, rotate or scale wired as a whole, on the way to what is baked or into it.
+
+    Bugs: a control's ``translate`` read whole was taken for a still one, so what it drives was
+    baked over one frame; and a channel wired whole was not keyed at all, since Maya keys no
+    number of such a plug. Both shipped still, and an export said nothing. Fixed: 2026-12-26
+    """
+
+    FRAMES = range(1, 11)
+
+    def setUp(self):
+        super().setUp()
+        cmds.playbackOptions(minTime=1, maxTime=10, animationStartTime=1, animationEndTime=10)
+        self.lead = cmds.spaceLocator(name="lead")[0]
+        for attr, last in (("tx", 9), ("ty", -4), ("rz", 80), ("sx", 2)):
+            for frame, value in ((1, 1), (10, last)):
+                cmds.setKeyframe(self.lead, attribute=attr, time=frame, value=value)
+
+    @staticmethod
+    def _node(kind, **wires):
+        node = cmds.createNode(kind)
+        for attr, source in wires.items():
+            cmds.connectAttr(source, f"{node}.{attr.replace('__', '.')}")
+        return node
+
+    def _driven(self, name, **wires):
+        obj = cmds.spaceLocator(name=name)[0]
+        cmds.setAttr(f"{obj}.translate", 1, 2, 3)
+        for attr, source in wires.items():
+            cmds.connectAttr(source, f"{obj}.{attr}")
+        return obj
+
+    def _read_whole(self):
+        """What a control's whole translate reaches through a node or another object."""
+        lead = self.lead
+        distance = self._node("distanceBetween", point1=f"{lead}.translate")
+        composed = self._node("composeMatrix", inputTranslate=f"{lead}.translate")
+        hub = self._driven("hub", translate=f"{lead}.translate")
+        added = self._node("addDoubleLinear", input1=f"{hub}.translateX")
+        return [
+            self._driven("far", translateY=f"{distance}.distance"),
+            self._driven("offset", offsetParentMatrix=f"{composed}.outputMatrix"),
+            self._driven("beyond", translateY=f"{added}.output"),
+        ]
+
+    def _wired_whole(self):
+        """Channels wired as a whole: from an object, a node, through a unit conversion."""
+        lead = self.lead
+        parts = self._node("decomposeMatrix", inputMatrix=f"{lead}.worldMatrix[0]")
+        total = cmds.createNode("plusMinusAverage")
+        cmds.connectAttr(f"{lead}.translate", f"{total}.input3D[0]")
+        return [
+            self._driven("copied", translate=f"{lead}.translate", rotate=f"{lead}.rotate", scale=f"{lead}.scale"),
+            self._driven("taken", translate=f"{parts}.outputTranslate", rotate=f"{parts}.outputRotate"),
+            self._driven("turned", rotate=f"{total}.output3D"),
+        ]
+
+    def _played_apart(self):
+        """Channels wired as a whole, one number of each playing its own: a key, a driven key, a layer's."""
+        objects = [self._driven(name, translate=f"{self.lead}.translate") for name in ("keyed", "driven", "nudged")]
+        for obj, kind, over in (("keyed", "animCurveTL", "time"), ("driven", "animCurveUL", "float")):
+            curve = cmds.createNode(kind, name=f"{obj}_own")
+            for at, value in ((1, 20), (10, 30)):
+                cmds.setKeyframe(curve, value=value, **{over: at})
+            if over == "float":
+                cmds.connectAttr(f"{self.lead}.translateX", f"{curve}.input")
+            cmds.connectAttr(f"{curve}.output", f"{obj}.translateX", force=True)
+        self._nudge("nudged")
+        return objects
+
+    def _nudge(self, obj):
+        """A layer of the person's, keyed on one number of *obj*."""
+        layer = cmds.animLayer(f"{obj}_layer")
+        cmds.animLayer(layer, edit=True, attribute=f"{obj}.translateX")
+        for frame, value in ((1, 40), (10, 60)):
+            cmds.setKeyframe(obj, attribute="translateX", time=frame, value=value, animLayer=layer)
+
+    def _stands(self, objects):
+        places = {}
+        for frame in self.FRAMES:
+            cmds.currentTime(frame)
+            places.update({(o, frame): cmds.xform(o, query=True, worldSpace=True, matrix=True) for o in objects})
+        cmds.currentTime(1)
+        return places
+
+    def assertStand(self, places, wanted):
+        for key, matrix in wanted.items():
+            for got, want in zip(places[key], matrix):
+                self.assertAlmostEqual(got, want, places=3, msg=key)
+
+    @staticmethod
+    def _wires(objects):
+        """Every wire into the channels of *objects*, a unit conversion by its factor."""
+        wires = set()
+        for obj in objects:
+            pairs = cmds.listConnections(obj, source=True, destination=False, plugs=True, connections=True) or []
+            for into, source in zip(pairs[::2], pairs[1::2]):
+                node = source.partition(".")[0]
+                factor = None
+                if cmds.nodeType(node) == "unitConversion":
+                    factor = round(cmds.getAttr(f"{node}.conversionFactor"), 6)
+                    source = cmds.listConnections(f"{node}.input", plugs=True)[0]
+                wires.add((into, source, factor))
+        return wires
+
+    def test_what_reads_a_whole_channel_is_baked_over_its_frames(self):
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        objects = self._read_whole()
+        wanted = self._stands(objects)
+        for layered in (True, False):
+            with self.subTest(override_layer=layered):
+                result = SmartBake(objects=objects, use_override_layer=layered).execute()
+                self.assertEqual({o: tuple(result.object_time_ranges[o]) for o in objects}, dict.fromkeys(objects, (1, 10)))
+                self.assertStand(self._stands(objects), wanted)
+                SmartBake.restore(result.session_id)
+                self.assertStand(self._stands(objects), wanted)
+
+    def test_what_reads_one_number_of_a_list_is_baked_over_its_frames(self):
+        """Bug: an attribute that is a list of compounds stopped the bake, and an
+        FBX write's look for deformed meshes with it: its numbers were asked
+        with no index, a name Maya does not have. Added: 2026-12-28"""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        rig = cmds.group(empty=True, name="rig")
+        cmds.addAttr(rig, longName="slots", attributeType="compound", numberOfChildren=2, multi=True)
+        for name in ("low", "high"):
+            cmds.addAttr(rig, longName=name, attributeType="double", parent="slots")
+        mover = cmds.group(empty=True, name="mover")
+        for time, value in ((4, 0), (17, 5)):
+            cmds.setKeyframe(mover, attribute="translateX", time=time, value=value)
+        cmds.connectAttr(f"{mover}.translateX", f"{rig}.slots[3].high")
+        distance = self._node("distanceBetween", point1X=f"{rig}.slots[3].high")
+        cube = cmds.polyCube(name="follower")[0]
+        cmds.connectAttr(f"{distance}.distance", f"{cube}.translateY")
+        result = SmartBake(objects=[cube]).execute()
+        self.assertEqual(tuple(result.object_time_ranges[cube]), (4, 17))
+        self.assertAlmostEqual(cmds.getAttr(f"{cube}.translateY", time=17), 5)
+
+    def test_a_channel_wired_whole_is_baked_and_joined_again(self):
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        objects = self._wired_whole()
+        wanted, wires = self._stands(objects), self._wires(objects)
+        conversions = len(cmds.ls(type="unitConversion"))
+        for layered in (True, False, True):
+            with self.subTest(override_layer=layered):
+                result = SmartBake(objects=objects, use_override_layer=layered).execute()
+                self.assertEqual(result.declined, {})
+                self.assertEqual(set(result.baked), set(objects))
+                self.assertStand(self._stands(objects), wanted)
+                cmds.mute(self.lead)  # what is baked no longer follows it
+                self.assertStand(self._stands(objects), wanted)
+                cmds.mute(self.lead, disable=True, force=True)
+                back = SmartBake.restore(result.session_id)
+                self.assertEqual((back.success, back.warnings), (True, []))
+                self.assertEqual(self._wires(objects), wires)
+                self.assertEqual(len(cmds.ls(type="unitConversion")), conversions)
+                self.assertStand(self._stands(objects), wanted)
+
+    def test_a_number_that_plays_its_own_keeps_it(self):
+        """Bug: the split wired every number to the whole's source, over a layer, a key or a driven
+        key one of them had: the bake shipped without it and Restore did not bring it back.
+        Fixed: 2026-12-27"""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        objects = self._played_apart()
+        wanted, wires = self._stands(objects), self._wires(objects)
+        for layered in (True, False):
+            # a layer of the person's under a bake of the base layer reads otherwise, whole or not
+            baked = objects if layered else objects[:2]
+            with self.subTest(override_layer=layered):
+                result = SmartBake(objects=baked, use_override_layer=layered).execute()
+                self.assertEqual((set(result.baked), result.declined), (set(baked), {}))
+                self.assertStand(self._stands(objects), wanted)
+                back = SmartBake.restore(result.session_id)
+                self.assertEqual((back.success, back.warnings), (True, []))
+                self.assertEqual(self._wires(objects), wires)
+                self.assertStand(self._stands(objects), wanted)
+
+    def test_what_a_person_adds_after_the_bake_outlives_the_restore(self):
+        """Bug: the join cut every wire of the numbers, a layer or keys put on since among them.
+        Fixed: 2026-12-27"""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        objects = self._wired_whole()[:2]
+        result = SmartBake(objects=objects, use_override_layer=True).execute()
+        self._nudge("copied")
+        cmds.delete(result.override_layer)
+        cmds.disconnectAttr(cmds.listConnections("taken.rotateY", plugs=True)[0], "taken.rotateY")
+        cmds.setKeyframe("taken", attribute="rotateY", time=1, value=33)
+        wanted, wires = self._stands(objects), self._wires(objects)
+        back = SmartBake.restore(result.session_id)
+        self.assertStand(self._stands(objects), wanted)
+        kept = {w for w in wires if w[0].startswith(("copied.translate", "taken.rotate"))}
+        self.assertEqual(kept - self._wires(objects), set())
+        told = " ".join(back.warnings)
+        self.assertIn("'copied.t.translateX' is driven otherwise since the bake", told)
+        self.assertIn("'taken.r.rotateY' is driven otherwise since the bake", told)
+        whole = {w[0] for w in self._wires(objects)}
+        self.assertLessEqual({"copied.rotate", "copied.scale", "taken.translate"}, whole)
+
+    def test_a_restore_can_be_undone_and_redone(self):
+        """Bug: the whole was wired while its numbers were: Maya could not undo that, stopped
+        midway and crashed later. Fixed: 2026-12-27"""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+        from mayatk.anim_utils.smart_bake.bake_session import BakeSessionStore
+
+        objects = self._wired_whole() + self._played_apart()
+        wires = self._wires(objects)
+        undo = cmds.undoInfo(query=True, state=True)
+        cmds.undoInfo(state=True, infinity=True)
+        try:
+            for layered in (True, False):
+                with self.subTest(override_layer=layered):
+                    result = SmartBake(objects=objects, use_override_layer=layered).execute()
+                    baked = self._wires(objects)
+                    SmartBake.restore(result.session_id)
+                    self.assertEqual(self._wires(objects), wires)
+                    cmds.undo()
+                    self.assertEqual(self._wires(objects), baked)
+                    self.assertEqual(len(BakeSessionStore.load()), 1)
+                    cmds.redo()
+                    self.assertEqual(self._wires(objects), wires)
+                    cmds.undo()
+                    cmds.undo()  # the bake
+                    self.assertEqual(self._wires(objects), wires)
+                    self.assertEqual(BakeSessionStore.load(), [])
+        finally:
+            cmds.undoInfo(state=undo)
+
+    def test_a_driven_offset_beside_driven_channels_comes_back_unkeyed(self):
+        """Bug: on the base layer the fold of the offset keyed the channels and the standard pass
+        keyed them over: Restore left the first keys on the object. Fixed: 2026-12-27"""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        composed = self._node("composeMatrix", inputRotate=f"{self.lead}.rotate")
+        objects = [
+            self._driven("both", translate=f"{self.lead}.translate", offsetParentMatrix=f"{composed}.outputMatrix"),
+            self._driven("numbers", offsetParentMatrix=f"{composed}.outputMatrix"),
+        ]
+        for axis in "XYZ":
+            cmds.connectAttr(f"{self.lead}.translate{axis}", f"numbers.translate{axis}")
+        wanted, wires = self._stands(objects), self._wires(objects)
+        for layered in (False, True):
+            with self.subTest(override_layer=layered):
+                result = SmartBake(objects=objects, use_override_layer=layered).execute()
+                self.assertEqual(set(result.baked), set(objects))
+                self.assertStand(self._stands(objects), wanted)
+                back = SmartBake.restore(result.session_id)
+                self.assertEqual((back.success, back.warnings), (True, []))
+                self.assertEqual(self._wires(objects), wires)
+                self.assertStand(self._stands(objects), wanted)
+
+    def test_a_referenced_rig_wired_whole_is_declined(self):
+        """A bake of its numbers writes values into the reference's edits, on what the rig holds
+        still: a later pose of the rig's own would not show. Declined by name, as it was."""
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        self._wired_whole()
+        with ptk.TempArtifacts("whole_wires_ref", policy="scoped") as store:
+            path = os.path.join(store.dir_path(), "rig.ma")
+            cmds.file(rename=path)
+            cmds.file(save=True, type="mayaAscii")
+            cmds.file(new=True, force=True)
+            cmds.file(path, reference=True, namespace="rig")
+            objects = ["rig:copied", "rig:taken", "rig:turned"]
+            node = cmds.referenceQuery(path, referenceNode=True)
+            wires = self._wires(objects)
+            for layered in (True, False):
+                with self.subTest(override_layer=layered):
+                    result = SmartBake(objects=objects, use_override_layer=layered).execute()
+                    self.assertEqual((result.baked, set(result.declined)), ({}, set(objects)))
+                    self.assertIn("r, s, t wired as a whole", result.declined["rig:copied"])
+                    self.assertEqual(self._wires(objects), wires)
+                    self.assertEqual(cmds.referenceQuery(node, editStrings=True) or [], [])
+            cmds.file(new=True, force=True)
+
+    def test_the_export_ships_the_motion_of_both(self):
+        from mayatk.env_utils.scene_exporter._scene_exporter import SceneExporter
+
+        objects = self._read_whole() + self._wired_whole() + self._played_apart()
+        wanted, wires = self._stands(objects), self._wires(objects)
+        with ptk.TempArtifacts("whole_wires", policy="scoped") as store:
+            folder = store.dir_path()
+            done = SceneExporter(log_level="ERROR").perform_export(
+                export_dir=folder, objects=objects, output_name="whole", tasks={"smart_bake": True}
+            )
+            self.assertTrue(done)
+            self.assertEqual(self._wires(objects), wires)
+            cmds.file(new=True, force=True)
+            cmds.file(os.path.join(folder, "whole.fbx"), i=True, type="FBX", options="v=0;")
+        self.assertStand(self._stands(objects), wanted)
+
+    def test_the_export_says_what_the_bake_declined(self):
+        from unittest import mock
+
+        from mayatk.anim_utils._anim_utils import AnimUtils
+        from mayatk.env_utils.scene_exporter._scene_exporter import SceneExporter
+
+        exporter = SceneExporter(log_level="ERROR")
+        manager = exporter.task_manager
+        manager.objects = objects = self._wired_whole()[:1]
+        wires = self._wires(objects)
+        with mock.patch.object(manager.logger, "warning") as said, mock.patch(
+            "mayatk.anim_utils.smart_bake._smart_bake.SmartBake.SAMPLE_LAYER_BAKE", False
+        ), mock.patch.object(AnimUtils, "bake", return_value=[]):
+            manager.smart_bake()
+        self.assertEqual(self._wires(objects), wires)  # nothing was baked: nothing is cut
+        manager.run_deferred_restores()
+        told = " ".join(str(call.args[0]) for call in said.call_args_list)
+        self.assertIn("copied (bakeResults keyed nothing)", told)
+
+    def test_a_locked_channel_wired_whole_is_declined(self):
+        from mayatk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        objects = self._wired_whole()[:1]
+        cmds.setAttr("copied.translateY", lock=True)
+        wanted, wires = self._stands(objects), self._wires(objects)
+        for layered in (True, False):
+            with self.subTest(override_layer=layered):
+                result = SmartBake(objects=objects, use_override_layer=layered).execute()
+                self.assertEqual(list(result.declined), ["copied"])
+                self.assertIn("t wired as a whole", result.declined["copied"])
+                self.assertEqual(result.baked, {"copied": ["rx", "ry", "rz", "sx", "sy", "sz"]})
+                self.assertStand(self._stands(objects), wanted)
+                SmartBake.restore(result.session_id)
+                self.assertEqual(self._wires(objects), wires)
 
 
 if __name__ == "__main__":

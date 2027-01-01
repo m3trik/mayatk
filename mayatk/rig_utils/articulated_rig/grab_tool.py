@@ -86,7 +86,7 @@ class ArticulatedRigGrab(ptk.LoggingMixin):
             spec = rig.spec
             for joint in spec["joints"]:
                 for member in spec["links"][joint["link"]]:
-                    part = rig._by_uuid(member["uuid"])
+                    part = rig._node_of(member)
                     if not part:
                         continue
                     shapes = (

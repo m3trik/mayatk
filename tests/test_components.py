@@ -14,11 +14,19 @@ Tests for Components class functionality including:
 """
 
 import math
+import os
 import unittest
+from unittest import mock
 from mayatk.core_utils.components import Components
 
 from base_test import MayaTkTestCase
 import maya.cmds as cmds
+import pythontk as ptk
+
+
+def looks_unlike(node, original):
+    """What *node* no longer shares with *original* (or its surface check): its normals, its hard edges."""
+    return Components.compare_surface(node, original, ptk.SurfaceLimits(normals=0.01)).issues
 
 
 class TestComponents(MayaTkTestCase):
@@ -701,6 +709,110 @@ class TestComponents(MayaTkTestCase):
                 break
             vert_iter.next()
 
+    @staticmethod
+    def _soft_looking(node):
+        """The edges of *node* whose two faces share their normal at both ends."""
+        import maya.api.OpenMaya as om
+
+        dag = om.MSelectionList().add(node).getDagPath(0)
+        mesh, edge, soft = om.MFnMesh(dag), om.MItMeshEdge(dag), set()
+        while not edge.isDone():
+            faces = edge.getConnectedFaces()
+            if len(faces) == 2 and all(
+                mesh.getFaceVertexNormal(faces[0], v).isEquivalent(
+                    mesh.getFaceVertexNormal(faces[1], v), 1e-3
+                )
+                for v in (edge.vertexId(0), edge.vertexId(1))
+            ):
+                soft.add(edge.index())
+            edge.next()
+        return soft
+
+    @staticmethod
+    def _hard_flagged(node):
+        import maya.api.OpenMaya as om
+
+        edge = om.MItMeshEdge(om.MSelectionList().add(node).getDagPath(0))
+        hard = set()
+        while not edge.isDone():
+            if not edge.isSmooth:
+                hard.add(edge.index())
+            edge.next()
+        return hard
+
+    def _soft_sphere(self):
+        """A smooth sphere: 180 edges, of which 30 and 31 share a vertex."""
+        ball = cmds.polySphere(sx=12, sy=8, ch=False, name="hardnessBall")[0]
+        cmds.polySoftEdge(ball, angle=180, ch=False)
+        return ball
+
+    def test_set_edge_hardness_leaves_the_unselected_edges(self):
+        """Selected edges alone are set, "Unlock Normals" on (the panel's default).
+
+        Bug: the unlock reset the whole mesh to face normals, which hardens every
+        edge, and only the selected ones were then set.
+        """
+        for unlock in (True, False):
+            with self.subTest(unlock_normals=unlock):
+                ball = self._soft_sphere()
+                cmds.select(f"{ball}.e[30:31]", replace=True)
+                Components.set_edge_hardness(None, 5, 0, 180, unlock_normals=unlock)
+                self.assertEqual(self._hard_flagged(ball), {30, 31})
+
+    def test_set_edge_hardness_unlocks_only_around_the_selected_edges(self):
+        """A mesh as FBX imports it: every normal locked and looking smooth, every
+        edge flagged hard under them. The other edges keep their look, and the
+        normals away from the selection their lock."""
+        ball = self._soft_sphere()
+        cmds.polyNormalPerVertex(f"{ball}.vtx[*]", freezeNormal=True)
+        cmds.polySoftEdge(ball, angle=0, ch=False)
+        looked_soft = self._soft_looking(ball)
+        self.assertEqual(len(looked_soft), 180, "setup: every edge looks soft")
+        self.assertEqual(len(self._hard_flagged(ball)), 180, "setup: all flagged hard")
+
+        cmds.select(f"{ball}.e[30:31]", replace=True)
+        Components.set_edge_hardness(None, 5, 0, 180, unlock_normals=True)
+
+        # A hard line splits the shading where it passes through a vertex.
+        self.assertEqual(looked_soft - self._soft_looking(ball), {30, 31})
+        touched = set(
+            cmds.ls(
+                cmds.polyListComponentConversion(f"{ball}.e[30:31]", toVertex=True),
+                flatten=True,
+            )
+        )
+        for vertex in cmds.ls(f"{ball}.vtx[*]", flatten=True):
+            locked = cmds.polyNormalPerVertex(vertex, q=True, freezeNormal=True)
+            self.assertEqual(any(locked), vertex not in touched, vertex)
+
+    def test_set_edge_hardness_leaves_a_disabled_bucket(self):
+        """``None`` leaves that bucket's edges as they are, unlocking or not."""
+        Components.set_edge_softness(self.cube, soft=True)
+        Components.set_edge_hardness(
+            self.cube, 45, None, lower_hardness=0, unlock_normals=True
+        )
+        self.assertEqual(self._hard_flagged(self.cube), set())
+
+    def test_set_edge_hardness_is_not_blocked_by_a_lock_elsewhere(self):
+        """A locked normal blocks only the edges at its own vertex."""
+        ball = self._soft_sphere()
+        cmds.polyNormalPerVertex(f"{ball}.vtx[80]", freezeNormal=True)
+        blocked = Components.set_edge_hardness(f"{ball}.e[30:31]", 5, 0, 180)
+        self.assertEqual(blocked, [])
+        self.assertEqual(self._hard_flagged(ball), {30, 31})
+
+    def test_average_normals_leaves_the_unselected_edges(self):
+        """Selected edges alone are softened, by UV shell or not."""
+        for by_uv_shell in (False, True):
+            with self.subTest(by_uv_shell=by_uv_shell):
+                ball = self._soft_sphere()
+                cmds.polySoftEdge(ball, angle=0, ch=False)
+                cmds.select(f"{ball}.e[30:31]", replace=True)
+                Components.average_normals(None, by_uv_shell=by_uv_shell)
+                self.assertEqual(
+                    set(range(180)) - self._hard_flagged(ball), {30, 31}
+                )
+
     def test_average_normals(self):
         """Test averaging normals."""
         Components.average_normals(self.cube)
@@ -1085,6 +1197,83 @@ class TestWorldTriangles(MayaTkTestCase):
         self.assertEqual((list(distances), list(hits)), ([], []))
 
 
+class TestCompareShape(MayaTkTestCase):
+    """``compare_shape``, ``get_shape_check`` and ``get_surface_deviation``: a changed mesh held to
+    the one it was made from (``ptk.ShapeCheck``, whose own tests say what counts as what), read
+    where it stands and faced as Maya draws it."""
+
+    def setUp(self):
+        super().setUp()
+        self.ball = cmds.polySphere(radius=2, sx=16, sy=12, name="ball", constructionHistory=False)[0]
+
+    def test_what_has_no_surface_is_said_and_measured_as_nothing(self):
+        empty = cmds.group(empty=True)
+        self.assertIsNone(Components.get_shape_check(empty))
+        self.assertIsNone(Components.get_surface_deviation(self.ball, empty))
+        self.assertIsNone(Components.get_surface_deviation(self.ball, None))
+        self.assertEqual(Components.get_surface_deviation(empty, self.ball), float("inf"))
+        for original in (empty, None):
+            with self.assertRaises(ValueError):
+                Components.compare_shape(self.ball, original)
+
+    def test_a_copy_holds_and_each_fault_is_named_by_face(self):
+        copy = cmds.duplicate(self.ball)[0]
+        self.assertTrue(Components.compare_shape(copy, self.ball).ok)
+
+        cmds.polyNormal(f"{copy}.f[20:22]", normalMode=0, userNormalMode=0, constructionHistory=False)
+        report = Components.compare_shape(copy, self.ball)
+        self.assertEqual(report.turned, [20, 21, 22])
+        self.assertEqual([issue.code for issue in report.issues], ["shape.turned"])
+
+        cut = cmds.duplicate(self.ball)[0]
+        cmds.delete(f"{cut}.f[40]")
+        self.assertEqual(len(Components.compare_shape(cut, self.ball).opened), 1)
+
+        pulled = cmds.duplicate(self.ball)[0]
+        cmds.move(0, 1, 0, f"{pulled}.vtx[60]", relative=True)
+        report = Components.compare_shape(pulled, self.ball, ptk.ShapeLimits(stray=1, turned=None))
+        around = {int(face.rsplit("[", 1)[1][:-1]) for face in cmds.ls(cmds.polyListComponentConversion(f"{pulled}.vtx[60]", toFace=True), flatten=True)}
+        self.assertEqual(set(report.outward.faces), around)
+
+    def test_a_mirrored_mesh_faces_as_it_is_drawn(self):
+        """A negative scale, frozen or not, and the mesh's Opposite each turn what is drawn over;
+        two of them turn it back. The winding alone says none of it."""
+        mirrored = cmds.duplicate(self.ball)[0]
+        cmds.scale(-1, 1, 1, mirrored)
+        self.assertEqual(Components.compare_shape(mirrored, self.ball).turned, [], "drawn facing out")
+
+        frozen = cmds.duplicate(mirrored)[0]
+        cmds.makeIdentity(frozen, apply=True, scale=True)
+        self.assertEqual(Components.compare_shape(frozen, self.ball).turned, [], "frozen, it still is")
+
+        opposite = cmds.duplicate(self.ball)[0]
+        shape = cmds.listRelatives(opposite, shapes=True)[0]
+        cmds.setAttr(f"{shape}.opposite", True)
+        count = cmds.polyEvaluate(self.ball, face=True)
+        self.assertEqual(len(Components.compare_shape(opposite, self.ball).turned), count)
+
+        reversed_ = cmds.duplicate(self.ball)[0]
+        cmds.polyNormal(reversed_, normalMode=0, userNormalMode=0, constructionHistory=False)
+        self.assertEqual(len(Components.compare_shape(reversed_, self.ball).turned), count)
+
+    def test_the_two_are_compared_where_they_stand(self):
+        copy = cmds.duplicate(self.ball)[0]
+        cmds.xform(copy, translation=(1, 0, 0))
+        size = Components.get_shape_check(self.ball).size
+        self.assertAlmostEqual(size, 4 * 3**0.5, delta=0.01)
+        self.assertAlmostEqual(Components.get_surface_deviation(copy, self.ball), 100 / size, delta=0.3)
+        cmds.parent(copy, cmds.group(empty=True, name="moved"))
+        cmds.xform("moved", translation=(-1, 0, 0))
+        self.assertAlmostEqual(Components.get_surface_deviation(copy, self.ball), 0.0, places=3)
+
+    def test_what_has_no_surface_is_said(self):
+        nothing = cmds.group(empty=True)
+        self.assertIsNone(Components.get_surface_deviation(self.ball, nothing))
+        self.assertEqual(Components.get_surface_deviation(nothing, self.ball), float("inf"))
+        with self.assertRaises(ValueError):
+            Components.compare_shape(self.ball, nothing)
+
+
 class TestStandoffDistances(MayaTkTestCase):
     """``get_standoff_distances`` -- what sizes the Marmoset bake cage.
 
@@ -1109,6 +1298,16 @@ class TestStandoffDistances(MayaTkTestCase):
         self.assertEqual(list(distances), cmds.ls(slab, long=True))
         # Slab spans y 5..8 over a plane at y=0: the furthest face is at 8.
         self.assertAlmostEqual(list(distances.values())[0], 8.0, places=4)
+
+    def test_every_source_of_several_is_measured_at_its_own_points(self):
+        """A point read off an ``MPointArray`` is a view of it: kept past the
+        array it reads freed memory, so every source but the last could be off."""
+        plane = cmds.polyPlane(w=20, h=20, sx=1, sy=1, name="standoff_target")[0]
+        slabs = [self._slab(f"standoff_source_{i}", y=1.0 + i, height=1.0) for i in range(12)]
+        expected = {path: 2.0 + i for i, path in enumerate(cmds.ls(slabs, long=True))}
+        for _ in range(40):
+            distances = Components.get_standoff_distances(slabs, [plane], sample_limit=0)
+            self.assertEqual({path: round(d, 4) for path, d in distances.items()}, expected)
 
     def test_the_standoff_is_true_under_a_scale_that_is_not_uniform(self):
         """The closest point in a mesh's own space is not the closest in the
@@ -1224,21 +1423,6 @@ class TestTransferNormalsPreservesDeformers(MayaTkTestCase):
     Maya's *Delete History* and takes the deformer stack with it.
     """
 
-    @staticmethod
-    def _face_vertex_normals(mesh):
-        """Every per-face-vertex normal, in face order (object space)."""
-        import maya.api.OpenMaya as om
-
-        shape = cmds.listRelatives(
-            str(mesh), shapes=True, noIntermediate=True, fullPath=True
-        )[0]
-        sel = om.MSelectionList()
-        sel.add(shape)
-        fn = om.MFnMesh(sel.getDagPath(0))
-        table = fn.getNormals(om.MSpace.kObject)
-        _counts, ids = fn.getNormalIds()
-        return [tuple(round(c, 4) for c in table[i]) for i in ids]
-
     def _resoftened_donor(self, name):
         """A topology-matched copy whose normals differ from a stock cylinder.
 
@@ -1253,16 +1437,6 @@ class TestTransferNormalsPreservesDeformers(MayaTkTestCase):
         cmds.polySoftEdge(donor, angle=180, ch=False)  # soft normals to transfer
         return donor
 
-    def assertNormalsMatch(self, got, want, msg=""):
-        """Compare normal lists, reporting only the first mismatch.
-
-        A raw assertEqual on ~300 float triples buries the run log.
-        """
-        self.assertEqual(len(got), len(want), f"{msg} normal count differs")
-        for i, (a, b) in enumerate(zip(got, want)):
-            if a != b:
-                self.fail(f"{msg} normal {i} differs: {a} != {b}")
-
     def test_keeps_the_skin_cluster(self):
         mesh, _joints, _skin = self.create_skinned_mesh("tnSkin")
         donor = self._resoftened_donor("tnSkin_donor")
@@ -1270,6 +1444,110 @@ class TestTransferNormalsPreservesDeformers(MayaTkTestCase):
         Components.transfer_normals([donor, mesh], space="topology")
 
         self.assertSkinIntact(mesh)
+
+    def test_a_character_still_plays_after_it(self):
+        """Its skin kept what it had worked out from the old normals, and Maya crashed at the next frame."""
+        rig = os.path.join(os.environ.get("MAYA_LOCATION", ""), "Examples/Animation/Rigs/rp_eric_rigged_HIK_arnold.ma")
+        if not os.path.isfile(rig):
+            self.skipTest("this Maya has no example rigs")
+        cmds.file(rig, open=True, force=True, prompt=False)
+        cmds.undoInfo(state=True, infinity=True)
+        mesh = next(
+            mesh
+            for mesh in cmds.listRelatives(cmds.ls(type="mesh", noIntermediate=True), parent=True, fullPath=True)
+            if cmds.polyEvaluate(mesh, vertex=True) > 9000
+        )
+        joints = cmds.skinCluster(self.assertSkinIntact(mesh), query=True, influence=True)
+
+        def played(turned):
+            """How far the mesh's vertices stand from the origin, in all, as a joint turns."""
+            cmds.undoInfo(stateWithoutFlush=False)
+            reach, stood = [], cmds.getAttr(turned)
+            for angle in (30, 60, 0):
+                cmds.setAttr(turned, stood + angle)
+                points = cmds.xform(f"{mesh}.vtx[*]", query=True, worldSpace=True, translation=True)
+                reach.append(round(sum(map(abs, points)), 2))
+            cmds.undoInfo(stateWithoutFlush=True)
+            return reach
+
+        for turned in (f"{joint}.rotateX" for joint in joints):
+            before = played(turned) if cmds.getAttr(turned, settable=True) else [0, 0]
+            if before[0] != before[1]:
+                break
+        else:
+            self.fail("fixture: no joint moves it")
+        donor = cmds.duplicate(mesh, name="donor")[0]
+        cmds.delete(donor, constructionHistory=True)
+        cmds.polySoftEdge(donor, angle=0, constructionHistory=False)
+
+        Components.transfer_normals([donor, mesh], space="component")
+
+        self.assertEqual(played(turned), before)
+        cmds.undo()
+        self.assertEqual(played(turned), before)
+        cmds.redo()
+        self.assertEqual(played(turned), before)
+        self.assertSkinIntact(mesh)
+
+    def _transferred(self, donor, mesh, space):
+        """The normals of *donor* given to *mesh*, with nothing to warn of."""
+        with mock.patch.object(cmds, "warning") as said:
+            Components.transfer_normals([donor, mesh], space=space)
+        self.assertFalse(said.call_args_list)
+        cmds.dgdirty(allPlugs=True)
+
+    def test_a_posed_target_shows_the_normals_where_it_stands(self):
+        """Bug: a skinned mesh in a pose took the normals of its pose on the shape it has at rest, which
+        the skin then turned again: up to 90 degrees off.
+        Fixed: 2026-12-24
+        """
+        for space in ("world", "local", "component"):
+            with self.subTest(space=space):
+                mesh, joints, _skin = self.create_skinned_mesh(f"tnPosed_{space}")
+                cmds.setAttr(f"{joints[0]}.rotate", 20, 0, 35)
+                cmds.setAttr(f"{joints[-1]}.rotate", 0, 70, 90)
+                cmds.setAttr(f"{joints[1]}.scale", 1.5, 0.6, 1)
+                donor = cmds.duplicate(mesh, name=f"tnPosed_{space}_donor")[0]
+                cmds.delete(donor, constructionHistory=True)
+                cmds.polySoftEdge(donor, angle=180, ch=False)
+                want, before = Components.get_surface_check(donor), Components.get_surface_check(mesh)
+                self.assertTrue(looks_unlike(mesh, want), "fixture is not discriminating")
+                self._transferred(donor, mesh, space)
+                self.assertEqual(looks_unlike(mesh, want), [])
+                self.assertSkinIntact(mesh)
+                for step, look in ((cmds.undo, before), (cmds.redo, want)):
+                    step()
+                    cmds.dgdirty(allPlugs=True)
+                    self.assertEqual(looks_unlike(mesh, look), [], step.__name__)
+
+    def test_by_number_a_mesh_at_rest_gives_its_normals_to_the_rest_of_a_posed_one(self):
+        mesh, joints, _skin = self.create_skinned_mesh("tnRest")
+        cmds.setAttr(f"{joints[-1]}.rotateZ", 70)
+        donor = self._resoftened_donor("tnRest_donor")
+        cmds.move(30, 0, 0, f"{donor}.vtx[*]", relative=True)  # wherever it stands
+        self._transferred(donor, mesh, "component")
+        cmds.setAttr(f"{joints[-1]}.rotateZ", 0)
+        cmds.move(-30, 0, 0, f"{donor}.vtx[*]", relative=True)
+        self.assertEqual(looks_unlike(mesh, donor), [])
+
+    def test_a_bent_target_shows_the_normals_where_it_stands(self):
+        """A blend shape and a lattice leave a locked normal as it is: nothing was wrong there, and a
+        warning said that it was."""
+        for kind in ("blendShape", "lattice"):
+            with self.subTest(kind=kind):
+                mesh = cmds.polyCylinder(name=f"tn_{kind}", r=1, h=8, sx=12, sy=6, ch=False)[0]
+                if kind == "blendShape":
+                    goal = cmds.duplicate(mesh)[0]
+                    cmds.rotate(0, 0, 60, f"{goal}.f[30:71]", relative=True)
+                    cmds.setAttr(f"{cmds.blendShape(goal, mesh)[0]}.{goal}", 1)
+                else:
+                    points = cmds.lattice(mesh, divisions=(2, 3, 2), objectCentered=True)[1]
+                    cmds.rotate(0, 0, 60, f"{points}.pt[0:1][2][0:1]", relative=True)
+                donor = cmds.duplicate(mesh)[0]
+                cmds.delete(donor, constructionHistory=True)
+                cmds.polySoftEdge(donor, angle=180, ch=False)
+                self._transferred(donor, mesh, "world")
+                self.assertEqual(looks_unlike(mesh, donor), [])
 
     def test_normals_actually_arrive_and_survive_the_donor(self):
         """The transfer must still do its job — and outlive its source.
@@ -1280,16 +1558,13 @@ class TestTransferNormalsPreservesDeformers(MayaTkTestCase):
         mesh, _joints, _skin = self.create_skinned_mesh("tnArrive")
         donor = self._resoftened_donor("tnArrive_donor")
 
-        before = self._face_vertex_normals(mesh)
-        want = self._face_vertex_normals(donor)
-        self.assertNotEqual(before[:8], want[:8], "fixture is not discriminating")
+        want = Components.get_surface_check(donor)
+        self.assertTrue(looks_unlike(mesh, want), "fixture is not discriminating")
 
         Components.transfer_normals([donor, mesh], space="topology")
         cmds.delete(donor)  # nothing may be left live-driving the normals
 
-        self.assertNormalsMatch(
-            self._face_vertex_normals(mesh), want, "after transfer:"
-        )
+        self.assertEqual(looks_unlike(mesh, want), [])
 
     def test_transfer_is_one_undo_step(self):
         """The normals it writes onto the input shape are recorded: one undo puts
@@ -1297,18 +1572,18 @@ class TestTransferNormalsPreservesDeformers(MayaTkTestCase):
         mesh, _joints, _skin = self.create_skinned_mesh("tnUndo")
         donor = self._resoftened_donor("tnUndo_donor")
         cmds.undoInfo(state=True, infinity=True)
-        before = self._face_vertex_normals(mesh)
+        before = Components.get_surface_check(mesh)
 
         Components.transfer_normals([donor, mesh], space="topology")
-        after = self._face_vertex_normals(mesh)
-        self.assertNotEqual(after[:8], before[:8], "fixture: nothing transferred")
+        after = Components.get_surface_check(mesh)
+        self.assertTrue(looks_unlike(mesh, before), "fixture: nothing transferred")
 
         cmds.undo()
         cmds.dgdirty(allPlugs=True)
-        self.assertNormalsMatch(self._face_vertex_normals(mesh), before, "after undo:")
+        self.assertEqual(looks_unlike(mesh, before), [], "after undo")
         cmds.redo()
         cmds.dgdirty(allPlugs=True)
-        self.assertNormalsMatch(self._face_vertex_normals(mesh), after, "after redo:")
+        self.assertEqual(looks_unlike(mesh, after), [], "after redo")
         self.assertSkinIntact(mesh)
 
     def test_normals_survive_evaluation_with_history_on_the_shape(self):
@@ -1322,20 +1597,14 @@ class TestTransferNormalsPreservesDeformers(MayaTkTestCase):
         """
         mesh, _joints, _skin = self.create_skinned_mesh("tnHist", history=True)
         donor = self._resoftened_donor("tnHist_donor")
-        want = self._face_vertex_normals(donor)
-        self.assertNotEqual(
-            self._face_vertex_normals(mesh)[:8],
-            want[:8],
-            "fixture is not discriminating",
-        )
+        want = Components.get_surface_check(donor)
+        self.assertTrue(looks_unlike(mesh, want), "fixture is not discriminating")
 
         Components.transfer_normals([donor, mesh], space="topology")
         cmds.delete(donor)
         cmds.dgdirty(allPlugs=True)
 
-        self.assertNormalsMatch(
-            self._face_vertex_normals(mesh), want, "after recompute:"
-        )
+        self.assertEqual(looks_unlike(mesh, want), [])
         self.assertSkinIntact(mesh)
 
     def test_deformation_is_unchanged(self):
@@ -1422,6 +1691,19 @@ class TestNormalsOperations(MayaTkTestCase):
         for b, a in zip(before, after):
             self.assertAlmostEqual(a, -b, places=3)
 
+    def test_a_group_takes_every_mesh_in_it(self):
+        """Nothing was done to it.
+        Fixed: 2026-12-23
+        """
+        group = cmds.group(self.cube, name="nrmGroup")
+        Components.set_edge_softness(group, soft=False)
+        self.assertEqual(self._hard_edges(self.cube), 12)
+        Components.average_normals(group)
+        self.assertEqual(self._hard_edges(self.cube), 0)
+        before = cmds.polyInfo(f"{self.cube}.f[0]", faceNormals=True)
+        Components.reverse_normals(group)
+        self.assertNotEqual(cmds.polyInfo(f"{self.cube}.f[0]", faceNormals=True), before)
+
     def test_toggle_normal_lock_locks_then_unlocks(self):
         def locked():
             return all(cmds.polyNormalPerVertex(f"{self.cube}.vtx[*]", q=True, freezeNormal=True))
@@ -1430,6 +1712,215 @@ class TestNormalsOperations(MayaTkTestCase):
         self.assertTrue(locked())
         self.assertIs(Components.toggle_normal_lock(self.cube), False)
         self.assertFalse(locked())
+
+    def _mixed_ball(self):
+        """A ball, half its edges hard, with one normal of its own at a corner of
+        one face (locked) beside corners that have none."""
+        ball = self._half_hard_ball()
+        cmds.polyNormalPerVertex(f"{ball}.vtx[30:33]", xyz=(0.2, 0.9, 0.3))
+        cmds.polyNormalPerVertex(f"{ball}.vtxFace[40][40]", xyz=(0.6, 0.0, 0.8))
+        cmds.delete(ball, constructionHistory=True)
+        return ball
+
+    def _half_hard_ball(self):
+        ball = cmds.polySphere(name="nrmBall", sx=12, sy=8)[0]
+        cmds.polySoftEdge(ball, angle=180)
+        cmds.polySoftEdge(f"{ball}.e[0:90]", angle=0)
+        cmds.delete(ball, constructionHistory=True)
+        return ball
+
+    def test_locking_leaves_the_look(self):
+        """Bug: beside a normal locked before, locking turned others by up to 158
+        degrees, and it marked every edge hard, which showed once unlocked.
+        Fixed: 2026-12-23
+        """
+        ball = self._mixed_ball()
+        look = Components.get_surface_check(ball)
+        self.assertIs(Components.toggle_normal_lock([ball]), True)
+        self.assertTrue(all(cmds.polyNormalPerVertex(f"{ball}.vtx[*]", q=True, freezeNormal=True)))
+        self.assertEqual(looks_unlike(ball, look), [])
+        cmds.undo()
+        self.assertEqual(looks_unlike(ball, look), [])
+
+    def test_locking_some_of_it_leaves_the_look(self):
+        ball = self._mixed_ball()
+        look = Components.get_surface_check(ball)
+        cmds.select(f"{ball}.f[30:44]")
+        self.assertIs(Components.toggle_normal_lock(None), True)
+        self.assertEqual(looks_unlike(ball, look), [])
+        self.assertEqual(cmds.ls(sl=True), [f"{ball}.f[30:44]"])
+
+    def test_locked_and_unlocked_again_is_as_it_was(self):
+        ball = self._half_hard_ball()
+        cmds.select(clear=True)
+        joints = [cmds.joint(p=(0, y, 0)) for y in (-1, 0, 1)]
+        cmds.skinCluster(joints, ball)  # what is under a deformer is worked out anew
+        look = Components.get_surface_check(ball)
+        self.assertIs(Components.toggle_normal_lock([ball]), True)
+        self.assertEqual(looks_unlike(ball, look), [])
+        self.assertIs(Components.toggle_normal_lock([ball]), False)
+        self.assertEqual(looks_unlike(ball, look), [])
+
+    def _turned_ball(self, name):
+        """A ball (its middle at 1, 2, 3) with every other edge hard, turned and
+        scaled unevenly by its transform."""
+        ball = cmds.polySphere(name=name, sx=12, sy=8)[0]
+        cmds.polySoftEdge(ball, angle=180)
+        cmds.polySoftEdge([f"{ball}.e[{e}]" for e in range(0, 180, 2)], angle=0)
+        cmds.delete(ball, constructionHistory=True)
+        cmds.xform(ball, translation=(1, 2, 3), rotation=(20, 30, 40), scale=(1, 0.5, 2))
+        return ball
+
+    def test_transferred_normals_look_the_same_in_the_world(self):
+        """Bug: Maya gave a target its source's normals by their direction on the
+        object, so a copy whose transform is frozen looked wrong all over.
+        Fixed: 2026-12-23
+        """
+        for frozen in ("source", "target"):
+            for scale in ((1, 0.5, 2), (-1, 1, 1)):
+                with self.subTest(frozen=frozen, scale=scale):
+                    source = self._turned_ball("nrmSource")
+                    cmds.setAttr(f"{source}.scale", *scale)
+                    target = cmds.duplicate(source, name="nrmTarget")[0]
+                    cmds.polySoftEdge(target, angle=180)
+                    # A mirrored mesh is frozen by turning its Opposite on.
+                    cmds.makeIdentity(source if frozen == "source" else target, apply=True)
+                    Components.transfer_normals([source, target])
+                    self.assertEqual(looks_unlike(target, source), [])
+
+    def test_transferred_normals_do_not_cross_a_hard_edge(self):
+        """Bug: beside a hard edge a target that stood a little off, or was cut
+        into other faces, took the normals of the other side.
+        Fixed: 2026-12-23
+        """
+        source, near = (cmds.polyCube(name=n, ch=False)[0] for n in ("nrmSource", "nrmNear"))
+        cmds.polySoftEdge(near, angle=180)
+        cmds.move(0.01, 0.01, 0.01, near)
+        turned = cmds.polyCube(name="nrmTurned", ch=False)[0]  # its corners by other numbers
+        cmds.xform(turned, rotation=(0, 90, 0))
+        cmds.polySoftEdge(turned, angle=180)
+        look = Components.get_surface_check(source)
+        Components.transfer_normals([source, near, turned])
+        for target in (near, turned):
+            with self.subTest(target=target):
+                cmds.makeIdentity(target)  # corner by corner, as it stands where the source does
+                self.assertEqual(looks_unlike(target, look), [])
+
+    def test_transferred_normals_bring_their_hard_edges_and_no_other(self):
+        """Onto a plain target and a skinned one alike.
+
+        Bug: writing them left every edge hard on a skinned target.
+        Fixed: 2026-12-23
+        """
+        source = self._half_hard_ball()
+        for skinned in (False, True):
+            for angle in (0, 180):  # the target all hard, all soft
+                with self.subTest(skinned=skinned, angle=angle):
+                    target = cmds.polySphere(name="nrmTarget", sx=12, sy=8)[0]
+                    cmds.polySoftEdge(target, angle=angle)
+                    cmds.delete(target, constructionHistory=True)
+                    if skinned:
+                        cmds.select(clear=True)
+                        joints = [cmds.joint(p=(0, y, 0)) for y in (-1, 0, 1)]
+                        cmds.skinCluster(joints, target)
+                    before = Components.get_surface_check(target)
+                    Components.transfer_normals([source, target])
+                    self.assertEqual(looks_unlike(target, source), [])
+                    if skinned:
+                        self.assertSkinIntact(target)
+                    cmds.undo()
+                    cmds.dgdirty(allPlugs=True)
+                    self.assertEqual(looks_unlike(target, before), [])
+                    locked = cmds.polyNormalPerVertex(f"{target}.vtx[*]", q=True, freezeNormal=True)
+                    self.assertFalse(any(locked), "locked before the undo, and after it")
+
+    def test_normals_are_never_transferred_onto_the_source(self):
+        """Bug: an instance of the source among the targets had the source's own normals rewritten, up to
+        134 degrees off, and locked. A mesh shown twice takes them once, as the one named first stands.
+        Fixed: 2026-12-24
+        """
+        for space in ("world", "local", "component"):
+            with self.subTest(space=space):
+                source = self._half_hard_ball()
+                beside = cmds.instance(source)[0]
+                cmds.xform(beside, translation=(1, 0, 0), rotation=(0, 0, 90))
+                first = cmds.polySphere(sx=12, sy=8, ch=False)[0]
+                second = cmds.instance(first)[0]
+                cmds.xform(second, rotation=(50, 0, 0))
+                before = Components.get_surface_check(source)
+                Components.transfer_normals([source, beside, first, second], space=space)
+                self.assertEqual(looks_unlike(source, before), [])
+                self.assertFalse(any(cmds.polyNormalPerVertex(f"{source}.vtx[*]", q=True, freezeNormal=True)))
+                self.assertEqual(looks_unlike(first, before), [])
+
+    def test_normals_are_transferred_by_place_whatever_the_vertices(self):
+        """Bug: matched by place too, a target of another vertex count was refused. By number it still is,
+        before any other target is changed.
+        Fixed: 2026-12-24
+        """
+        source, finer = (cmds.polyCube(sx=n, sy=n, sz=n, ch=False)[0] for n in (1, 3))
+        twin = cmds.duplicate(source)[0]
+        for target in (finer, twin):
+            cmds.polySoftEdge(target, angle=180, ch=False)
+        before = Components.get_surface_check(twin)
+        for space in ("component", "topology"):
+            with self.assertRaisesRegex(ValueError, "same topology"):
+                Components.transfer_normals([source, twin, finer], space=space)
+            self.assertEqual(looks_unlike(twin, before), [])
+        hard = cmds.polyCube(sx=3, sy=3, sz=3, ch=False)[0]
+        for space in ("world", "local"):
+            with self.subTest(space=space):
+                target = cmds.duplicate(finer)[0]
+                Components.transfer_normals([source, target], space=space)
+                self.assertEqual(looks_unlike(target, hard), [])
+
+    def test_like_parts_joined_in_another_order_take_their_own_normals(self):
+        """Bug: two like parts of a mesh that had each other's numbers took each other's normals.
+        Fixed: 2026-12-24
+        """
+
+        def joined(*names):
+            parts = [cmds.polyCube(w=6, ch=False)[0]]
+            for name in names:
+                parts.append(cmds.polySphere(sx=8, sy=6, r=0.5, ch=False)[0])
+                cmds.polySoftEdge(parts[-1], angle={"hard": 0, "soft": 180}[name], ch=False)
+                cmds.move({"hard": -2, "soft": 2}[name], 3, 0, parts[-1])
+            return cmds.polyUnite(parts, ch=False)[0]
+
+        source, other = joined("hard", "soft"), joined("soft", "hard")
+        self.assertEqual(looks_unlike(other, source), [])
+        target = cmds.duplicate(other)[0]
+        cmds.polySoftEdge(target, angle=180, ch=False)
+        Components.transfer_normals([source, target])
+        self.assertEqual(looks_unlike(target, source), [])
+
+    def test_a_referenced_target_with_history_is_left_and_named(self):
+        """Its history cannot be deleted, and over one no undo takes the normals back."""
+        path = os.path.join(ptk.TempArtifacts.scoped("mtk_normals").dir_path(), "ball.ma")
+        ball = cmds.polySphere(name="ball", sx=12, sy=8, ch=False)[0]
+        cmds.file(rename=path)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        cmds.file(new=True, force=True)
+        cmds.file(path, reference=True, namespace="R")
+        plain = f"R:{ball}"
+        source = cmds.polySphere(sx=12, sy=8, ch=False)[0]
+        cmds.polySoftEdge(source, angle=0, ch=False)
+        cmds.polyMoveVertex(f"{plain}.vtx[0]", translateY=0.0)
+        before = Components.get_surface_check(plain)
+        with mock.patch.object(cmds, "warning") as said:
+            Components.transfer_normals([source, plain])
+        self.assertTrue([call for call in said.call_args_list if "R:ball" in call.args[0]], said.call_args_list)
+        self.assertEqual(looks_unlike(plain, before), [])
+
+    def test_toggle_normal_lock_takes_a_group_and_two_shapes(self):
+        from mayatk.testing.trial import Trial
+
+        group = cmds.group(self.cube, name="nrmGroup")
+        self.assertIs(Components.toggle_normal_lock(group), True)
+        given = Trial.scene(data="two shapes")
+        self.assertIs(Components.toggle_normal_lock(given), True)
+        for shape in cmds.listRelatives(given[0], shapes=True, fullPath=True, noIntermediate=True):
+            self.assertTrue(all(cmds.polyNormalPerVertex(f"{shape}.vtx[*]", q=True, freezeNormal=True)))
 
     def test_toggle_normal_lock_on_nothing_reports_none(self):
         self.assertIsNone(Components.toggle_normal_lock([]))
@@ -1440,6 +1931,27 @@ class TestNormalsOperations(MayaTkTestCase):
         Components.set_edge_softness(self.cube, soft=False)
         cmds.undo()
         self.assertEqual(self._hard_edges(self.cube), 0)
+
+
+class TestNormalsOfAwkwardObjects(MayaTkTestCase):
+    """Two meshes under one hidden transform, and a camera picked along, are no error."""
+
+    def test_every_mesh_is_done_and_the_rest_left_out(self):
+        from mayatk.testing.trial import Trial
+
+        for tool, option in (
+            (Components.reverse_normals, {}),
+            (Components.average_normals, {}),
+            (Components.average_normals, {"by_uv_shell": True}),
+            (Components.set_edge_softness, {"soft": False}),
+        ):
+            for conditions in ({"data": "two shapes", "shown": "hidden"}, {"given": "a camera too"}):
+                with self.subTest(tool=tool.__name__, **option, **conditions):
+                    given = Trial.scene(**conditions)
+                    shapes = cmds.listRelatives(given[0], shapes=True, fullPath=True)
+                    tool(given, **option)
+                    for shape in shapes:
+                        self.assertTrue(cmds.ls(cmds.listHistory(shape), type=("polyNormal", "polySoftEdge")))
 
 
 class TestCreaseOperations(MayaTkTestCase):

@@ -295,6 +295,14 @@ class TestLightsFromGeometry(MayaTkTestCase):
         for axis in range(3):
             self.assertAlmostEqual(before[axis], after[axis], places=4)
 
+    def test_a_sync_is_redone_beneath_a_turned_parent(self):
+        """Maya redoes ``xform -worldSpace -matrix`` as if nothing stood above
+        the node. Fixed: 2026-12-24"""
+        self._floor()
+        plate = self._troffer("ridden_plate", y=390.0)
+        self.beneath_a_turned_parent(*mtk.LightUtils.lights_from_geometry([plate]))
+        self.assertEqual(len(self.assertRedone(mtk.LightUtils.sync_lights_from_geometry)), 1)
+
     def test_no_selection_creates_nothing(self):
         cmds.select(clear=True)
         self.assertEqual(mtk.LightUtils.lights_from_geometry(), [])

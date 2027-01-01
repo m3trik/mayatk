@@ -92,11 +92,46 @@ class TestUnits(MayaTkTestCase):
         for got, want in zip(m[4:7], (0.0, 0.0, -1.0)):
             self.assertAlmostEqual(got, want)
 
+    def test_a_tool_that_works_internally_takes_and_leaves_the_working_unit(self):
+        @Units.internally("reach", "weld")
+        def tool(reach, name="", **kwargs):
+            """What it says."""
+            return reach, name, kwargs, Units.working(), Units.working("angle")
+
+        plain = tool(2.0, weld=1.0)
+        self.assertEqual(plain, (2.0, "", {"weld": 1.0}, "cm", "deg"))
+        cmds.currentUnit(linear="m", angle="rad")
+        reach, name, kwargs, *units = tool((0.01, 0.02), "a", weld=1.0, turn=3.0)
+        self.assertEqual([round(v, 9) for v in reach], [1.0, 2.0])
+        self.assertEqual((name, kwargs), ("a", {"weld": 100.0, "turn": 3.0}))
+        self.assertEqual(units, ["cm", "deg"])
+        self.assertEqual(tool("object")[0], "object")
+        self.assertEqual((Units.working(), Units.working("angle")), ("m", "rad"))
+        self.assertEqual(tool.__doc__, "What it says.")
+
     def test_an_unknown_unit_is_an_error_not_a_guess(self):
         with self.assertRaises(ValueError):
             Units.convert(1.0, "furlong")
         with self.assertRaises(ValueError):
             Units.angle(1.0, "grad")
+
+
+class TestAUnitSwitchIsNoEdit(MayaTkTestCase):
+    """The switch stays out of the undo queue: an undo that stops halfway, as Maya's can, would leave
+    the scene working in another unit."""
+
+    def test_one_undo_takes_back_the_edit_alone(self):
+        cube = cmds.polyCube()[0]
+        cmds.currentUnit(linear="m")
+        cmds.flushUndo()
+        with Units.working_as():
+            cmds.setAttr(f"{cube}.translateX", 5)
+        cmds.undo()
+        self.assertEqual(cmds.getAttr(f"{cube}.translateX"), 0)
+        self.assertEqual(cmds.currentUnit(q=True, linear=True), "m")
+        cmds.redo()
+        self.assertAlmostEqual(cmds.getAttr(f"{cube}.translateX"), 0.05)
+        self.assertEqual(cmds.currentUnit(q=True, linear=True), "m")
 
 
 if __name__ == "__main__":

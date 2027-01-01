@@ -777,6 +777,13 @@ class TestValueAttrs(QuickTestCase):
                 "coatColor": "coat_color",
                 "coatRoughness": "coat_roughness",
                 "coatIOR": "coat_ior",
+                "diffuseRoughness": "diffuse_roughness",
+                "specularAnisotropy": "anisotropy",
+                "sheen": "sheen_weight",
+                "sheenColor": "sheen_color",
+                "sheenRoughness": "sheen_roughness",
+                "thinFilmThickness": "thin_film_thickness",
+                "thinFilmIOR": "thin_film_ior",
             },
         )
 
@@ -797,12 +804,14 @@ class TestValueAttrs(QuickTestCase):
             ("coatWeight", "coat_weight"),
             ("specularIOR", "specular_ior"),
             ("coatIOR", "coat_ior"),
+            ("specularRoughnessAnisotropy", "anisotropy"),
+            ("fuzzWeight", "sheen_weight"),
             # The luminance, in nits: VALUE_SCALES states what it is as a weight.
             ("emissionLuminance", "emission_weight"),
         ):
             with self.subTest(attr):
                 self.assertEqual(held[attr], value)
-        self.assertEqual(len(held), 15)
+        self.assertEqual(len(held), 20)
 
     def test_a_stingray_holds_its_uniforms_never_a_sampler(self):
         self.assertEqual(

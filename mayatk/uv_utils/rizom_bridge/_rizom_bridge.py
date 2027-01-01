@@ -1,6 +1,6 @@
+import contextlib
 import os
 import re
-import subprocess
 from pathlib import Path
 
 try:
@@ -105,15 +105,28 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
     # and removed again during cleanup.
     _IMPORT_NAMESPACE = "RizomUVImport"
 
-    #: Exit codes of a RizomUV that died rather than ended (Windows: its own
-    #: abort, and an access violation), and what is known to cause one
-    #: (``tests/rizom_headless_probe.py``'s results). It prints nothing in
-    #: ``-cfi`` mode, so the code is the only evidence.
-    _CRASH_CODES = (0xC00000FF, 0xC0000005)
-    _CRASH_HINT = (
-        "RizomUV crashed. Known causes: input UVs collapsed onto one point "
-        "(unwrap or lay them out first, or run an unwrap preset); a field this "
-        "RizomUV version does not have; a Lua syntax error in a custom script."
+    #: How RizomUV runs a script, and what is known of how a run of it ends badly, by
+    #: exit code (``ptk.ScriptRunner.run_script_in_place``). It prints nothing in
+    #: ``-cfi`` mode, so the code is the only evidence: 0xC00000FF is its own abort,
+    #: 0xC0000005 an access violation (``mayatk/tests/rizom_headless_probe.py`` holds
+    #: the measurements).
+    _RUN = dict(
+        app=APP,
+        launch_args=lambda script: ["-cfi", script],
+        show_with="tick Show App Window, or use RizomUVBridge(hidden=False), to see it",
+        known={
+            **dict.fromkeys(
+                (0xC00000FF, 0xC0000005),
+                "RizomUV crashed. Known causes: input UVs collapsed onto one point "
+                "(unwrap or lay them out first, or run an unwrap preset); a field this "
+                "RizomUV version does not have; a Lua syntax error in a custom script.",
+            ),
+            0: "The Lua script stopped before ZomSave. RizomUV prints no diagnostics in "
+            "-cfi mode: open the script in its Script Editor and run it there to see the "
+            "failing line. Degenerate input UVs (every coordinate collapsed onto one "
+            "point) are one known trigger.",
+            None: "For dense meshes, raise RizomUVBridge(timeout=...).",
+        },
     )
 
     def __init__(self, rizom_path=None, timeout=600, hidden=True):
@@ -742,15 +755,10 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
                 f'<a href="action://open?path={self.export_path}">{self.export_path}</a>'
             )
 
-            # Live Maya sessions don't always have fbxmaya on by default;
-            # cmds.file(type="FBX export") raises "Invalid file type" without it.
-            FbxUtils.load_plugin()
-            self._reset_fbx_export()
-
             try:
                 # A scratch write: the session's export preparers stand down, so
                 # no producer stamps ``data_export`` into the user's scene.
-                with FbxUtils.scratch_export():
+                with FbxUtils.scratch_export(), self._factory_fbx_export():
                     CoreUtils.export_selected(
                         AppLauncher.ansi_safe_path(
                             self.export_path
@@ -776,8 +784,10 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
                 self._delete_nodes(cmds.ls(list(tag)) or [], "subset tag")
         return tag[0] if tag else None
 
-    def _reset_fbx_export(self) -> None:
-        """Start the export from the FBX plug-in's factory options, best effort.
+    @contextlib.contextmanager
+    def _factory_fbx_export(self):
+        """The block's export from the FBX plug-in's factory options, best effort, and
+        the session's own back after it (``FbxUtils.session_options_kept``).
 
         Its export options are sticky across the session: an interactive
         export with Triangulate or Smooth Mesh on made the next round trip
@@ -785,10 +795,12 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
         exact topology copy to a spatial sample. Every other hand-off resets
         first (``handoff_export``); a reset that fails never blocks the run.
         """
-        try:
-            FbxUtils.reset_export()
-        except Exception:  # noqa: BLE001
-            self.logger.debug("FBX export options not reset.", exc_info=True)
+        with FbxUtils.session_options_kept():
+            try:
+                FbxUtils.reset_export()
+            except Exception:  # noqa: BLE001
+                self.logger.debug("FBX export options not reset.", exc_info=True)
+            yield
 
     def _keep_current_uv_set(self, copy) -> None:
         """Leave *copy* (an export duplicate) its CURRENT UV set alone, as its
@@ -954,183 +966,26 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
                 members = [f"{dup}.f[{r.replace('..', ':')}]" for r in runs]
             cmds.sets(members, edit=True, forceElement=shading_group)
 
+    def _run_options(self) -> dict:
+        """What this run hands the runner beside its files. The panel's Show App Window
+        shows RizomUV for this run, as ``hidden=False`` does."""
+        hidden = self.hidden and not self._params.get("SHOW_APP_WINDOW")
+        return dict(self._RUN, hidden=hidden, timeout=self.timeout, log=self.logger)
+
     def _execute_uv_script(self):
-        """Run the RizomUV script using the prepared script file path."""
-        # Ensure the script content is prepared before execution
-        if (
-            self._script_path
-        ):  # Assuming _script_path is set to a valid path or script content
-            user_script_content = Path(self._script_path).read_text(encoding="utf-8")
-        else:
-            user_script_content = ""  # Default script content if not provided
+        """Run RizomUV on the script set (none: load and save alone), which saves over
+        the FBX, and verify that it did.
 
-        # Construct the full script with dynamic inclusion of ZomLoad, ZomSave, ZomQuit
-        full_script_content = self._construct_full_script(user_script_content)
-
-        # Prepare the full script file
-        self._script_path = self._prepare_script_file(full_script_content)
-
-        # The panel's Show App Window shows RizomUV for this run, as
-        # hidden=False does. Esc reaches a hidden run through an active
-        # CancelScope (the panel's @Cancelable Process).
-        hidden = self.hidden and not (self._params or {}).get("SHOW_APP_WINDOW")
-        hides = hidden and AppLauncher.can_hide()
-        esc = " -- hold Esc to cancel" if hides and ptk.CancelScope.current() else ""
-        self.logger.info(
-            f"Running RizomUV{' hidden' if hides else ''} with script "
-            f'<a href="action://open?path={self._script_path}">{self._script_path}</a>{esc}'
-        )
-        self.logger.debug(f"Script content:\n{full_script_content}")
-        self.logger.debug(f"Export file path: {self.export_path}")
-
-        # Check if export file exists before RizomUV processing
-        export_file = Path(self.export_path)
-        if export_file.exists():
-            self.logger.debug(
-                f"Export file exists before RizomUV: {export_file.stat().st_size} bytes"
-            )
-        else:
-            self.logger.warning("Export file does not exist before RizomUV!")
-
-        # Execute RizomUV via AppLauncher.
-        exe = self.rizom_path
-        if not exe:
-            raise RuntimeError(
-                "RizomUV executable not found. Pass rizom_path= or add RizomUV to PATH."
-            )
-
-        # Snapshot the export file's pre-run state so we can verify RizomUV
-        # actually wrote new UVs back to it. A non-zero exit, a Lua error
-        # before ZomSave, or a license/license-server failure all leave the
-        # file untouched -- detecting that here lets us raise a meaningful
-        # error instead of silently re-importing the original UVs.
-        pre_mtime = export_file.stat().st_mtime if export_file.exists() else 0
-        pre_size = export_file.stat().st_size if export_file.exists() else 0
-
-        self.logger.debug(f"Executing command: {exe} -cfi {self.script_path}")
-        try:
-            # RizomUV reads its command line in the ANSI code page: a -cfi script
-            # under a folder that page cannot hold (a Cyrillic user name) hung
-            # the run to the timeout.
-            result = AppLauncher.run(
-                exe,
-                args=["-cfi", AppLauncher.ansi_safe_path(self.script_path)],
-                timeout=self.timeout,
-                hidden=hidden,
-            )
-        except ptk.OperationCancelled:
-            # Never folded into the RuntimeError below: a cancel is the
-            # user's, not a failure, and the caller's cancel handling (the
-            # panel's dispatcher) reports it.
-            self.logger.warning(
-                "RizomUV cancelled: the run was ended before it saved, so nothing changed."
-            )
-            raise
-        except subprocess.TimeoutExpired as e:
-            unseen = (
-                " It ran hidden: a dialog it may have opened waited unseen (tick "
-                "Show App Window, or use RizomUVBridge(hidden=False), to see it)."
-                if hides
-                else ""
-            )
-            raise RuntimeError(
-                f"RizomUV did not exit within {self.timeout}s -- killed. "
-                f"For dense meshes, raise RizomUVBridge(timeout=...).{unseen}"
-            ) from e
-        except FileNotFoundError as e:
-            raise RuntimeError(f"RizomUV executable not runnable: {e}") from e
-
-        self.logger.debug(f"RizomUV return code: {result.returncode}")
-        if result.stdout:
-            self.logger.debug(f"RizomUV stdout:\n{result.stdout}")
-        if result.stderr:
-            self.logger.debug(f"RizomUV stderr:\n{result.stderr}")
-
-        if result.returncode != 0:
-            # Surface Rizom's actual error in the panel -- the bare exit code
-            # is meaningless without it (e.g. 0xC00000FF = access violation
-            # could be any of dozens of incompatible field names). Tail the
-            # last 2 KB of each stream so a panicking Rizom that dumps MB of
-            # crash text doesn't blow up the log.
-            def tail(s, n=2048):
-                return (s or "")[-n:].rstrip()
-
-            stdout_tail = tail(result.stdout)
-            stderr_tail = tail(result.stderr)
-            ver = self.rizom_version
-            code = result.returncode & 0xFFFFFFFF
-            msg = [
-                f"RizomUV exited with code 0x{code:08X} "
-                f"(version detected: {ver}, script: {self._script_path})."
-            ]
-            if code in self._CRASH_CODES:
-                msg.append(self._CRASH_HINT)
-            if stdout_tail:
-                msg.append(f"--- stdout (tail) ---\n{stdout_tail}")
-            if stderr_tail:
-                msg.append(f"--- stderr (tail) ---\n{stderr_tail}")
-            if not stdout_tail and not stderr_tail:
-                msg.append(
-                    "(RizomUV produced no captured output -- the process "
-                    "likely crashed before flushing. Try running the script "
-                    "manually in RizomUV's Script Editor to see the failing "
-                    "line.)"
-                )
-            raise RuntimeError("\n".join(msg))
-
-        if not export_file.exists():
-            raise RuntimeError(
-                f"RizomUV claimed success but the export file is gone: {export_file}"
-            )
-
-        post_mtime = export_file.stat().st_mtime
-        post_size = export_file.stat().st_size
-        self.logger.debug(
-            f"Export file after RizomUV: {post_size} bytes "
-            f"(mtime_changed={post_mtime != pre_mtime})"
-        )
-        if post_mtime == pre_mtime and post_size == pre_size:
-            raise RuntimeError(self._no_save_diagnosis(full_script_content))
-
-    def _no_save_diagnosis(self, expected_script: str) -> str:
-        """Explain a clean RizomUV exit that never reached ``ZomSave``.
-
-        RizomUV writes nothing to stdout/stderr in ``-cfi`` mode, so there is
-        no Lua traceback to enable -- the script itself is the only evidence.
-        The first thing worth ruling out is a mid-run overwrite of that
-        script (see :attr:`_temp_store` for why that used to happen and how
-        the paths now prevent it), so compare what's on disk against what we
-        handed RizomUV instead of guessing.
+        Raises:
+            RuntimeError: RizomUV is missing, or its run failed or saved nothing
+                (``ptk.ScriptRunner.run_script_in_place`` says which, and why).
+            pythontk.OperationCancelled: The run was canceled (hold Esc).
         """
-        # Both rendered OS-native: ``export_path`` is a POSIX string (Rizom's
-        # Lua wants forward slashes) and ``_script_path`` a Path, so quoting
-        # them as-is mixed separators in one message the user has to act on.
-        lines = [
-            "RizomUV exited cleanly but never wrote the FBX -- the Lua "
-            "script stopped before ZomSave.",
-            f"Script: {Path(self._script_path)}",
-            f"FBX:    {Path(self.export_path)}",
-        ]
-        try:
-            on_disk = Path(self._script_path).read_text(encoding="utf-8")
-        except OSError as e:
-            lines.append(f"The script file is no longer readable: {e}")
-        else:
-            if on_disk != expected_script:
-                lines.append(
-                    "The script on disk no longer matches what the bridge "
-                    "wrote -- another process replaced it while RizomUV was "
-                    "running (RizomUV re-reads the -cfi file after launch). "
-                    "Run one bridge at a time."
-                )
-        lines.append(
-            "RizomUV prints no diagnostics in -cfi mode, so no amount of "
-            "debug logging will surface the failing Lua line -- open the "
-            "script above in RizomUV's Script Editor and run it there. "
-            "Degenerate input UVs (every coordinate collapsed onto one "
-            "point) are one known trigger."
+        body = Path(self._script_path).read_text(encoding="utf-8") if self._script_path else ""
+        self._prepare_script_file(self._construct_full_script(body))
+        ptk.ScriptRunner.run_script_in_place(
+            self.rizom_path, self.script_path, target=self.export_path, **self._run_options()
         )
-        return "\n".join(lines)
 
     def _transfer_uvs_and_cleanup(self, imported_objects, original_objects):
         """Transfer UVs onto the originals, then tear the import down.
@@ -1629,125 +1484,16 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
 
     @staticmethod
     def _resolve_script(uv_script=None, preset=None):
-        """Return the Lua body to execute inside the wrapper.
-
-        Accepts a raw string, a file path, or a preset name.  Returns the
-        resolved Lua text (or *None* if nothing was supplied).
-        """
-        if uv_script and preset:
-            raise ValueError("Provide either uv_script or preset, not both.")
-
-        if preset:
-            lua_path = _SCRIPT_DIR / f"{preset}.lua"
-            if not lua_path.is_file():
-                raise FileNotFoundError(
-                    f"Preset '{preset}' not found.  "
-                    f"Expected: {lua_path}\n"
-                    f"Available: {[p.stem for p in _SCRIPT_DIR.glob('*.lua')]}"
-                )
-            return lua_path.read_text(encoding="utf-8")
-
-        if uv_script is not None:
-            p = Path(uv_script)
-            if p.is_file():
-                return p.read_text(encoding="utf-8")
-            return uv_script  # raw Lua string
-
-        return None
+        """The Lua body to run inside the wrapper (raw text, a file or a preset's name;
+        ``None`` when neither is given: ``ptk.ScriptTemplate.source``)."""
+        return ptk.ScriptTemplate.source(_SCRIPT_DIR, preset, uv_script, ".lua")
 
     def _construct_full_script(self, user_script):
-        """Wrap *user_script* inside the ZomLoad / ZomSave / ZomQuit boilerplate.
-
-        If the user script already contains ``ZomLoad`` / ``ZomSave``, the
-        wrapper is skipped -- but version-stripping and placeholder
-        substitution still run, so a custom script can use the registered
-        ``__KEY__`` tokens and stay safe on older Rizom.
-        """
-        from mayatk.uv_utils.rizom_bridge import parameters as _params
-
-        # RizomUV 2020.1 reads the UTF-8 bytes of a Lua path as ANSI, so any
-        # non-ASCII component (even an "e-acute" cp1252 holds) makes ZomLoad /
-        # ZomSave hang to the timeout: name the payload by its 8.3 form.
-        export_path_normalized = str(
-            AppLauncher.ansi_safe_path(self.export_path, ascii_only=True)
-        ).replace("\\", "/")
-        is_fbx = Path(self.export_path).suffix.lower() == ".fbx"
-        version = self.rizom_version
-
-        # Expand shared includes (__PACK_BLOCK__) so their lines participate
-        # in version-stripping + param substitution below.
-        user_script = _params.Parameters.expand_includes(user_script)
-
-        # Strip lines referencing placeholders that the installed Rizom
-        # doesn't support -- otherwise the unsupported field hits Rizom and
-        # crashes the process (access violation on 2020.1, see MIN_VERSIONS
-        # in parameters.py for the gate list).
-        user_script = _params.Parameters.strip_unsupported(user_script, version)
-
-        # Resolve param values: registered defaults, then user overrides.
-        merged = _params.Parameters.defaults()
-        merged.update(self._params or {})
-        param_context = _params.Parameters.render_context(merged)
-
-        # User-script substitution happens first so its placeholders see the
-        # resolved param values; the wrapper then sees the (already-substituted)
-        # user_script as a single block.
-        user_script = StrUtils.replace_delimited(user_script, param_context)
-        self._refuse_unresolved_tokens(user_script, param_context)
-
-        # If the script handles its own load/save, pass it through (already
-        # stripped + substituted above).
-        if "ZomLoad" in user_script and "ZomSave" in user_script:
-            self.logger.debug("User script contains ZomLoad/ZomSave; using as-is.")
-            return user_script
-
-        # FBX={UseUVSetNames=true} (nested table) preserves Maya's UV-set
-        # name across the round-trip; the bare ``FBX=true`` form is silently
-        # dropped, leaving the round-trip on a generic set name that the
-        # UV-transfer step can't find. Both forms only exist on newer Rizom
-        # (see FBX_USE_UV_SET_NAMES_MIN_VERSION); pre-2022 just relies on
-        # file-extension auto-detect and works fine with an empty flag.
-        fbx_flag = (
-            ", FBX={UseUVSetNames=true}"
-            if is_fbx and version >= _params.FBX_USE_UV_SET_NAMES_MIN_VERSION
-            else ""
+        """*user_script* as the installed RizomUV runs it on the exported FBX, with this
+        run's settings (``parameters.Parameters.build_script``)."""
+        return self.params_registry().build_script(
+            user_script, self.export_path, self.rizom_version, self._params
         )
-
-        wrapper = (_TEMPLATE_DIR / "wrapper.lua").read_text(encoding="utf-8")
-        full_script = StrUtils.replace_delimited(
-            wrapper,
-            {
-                "EXPORT_PATH": export_path_normalized,
-                "FBX_FLAG": fbx_flag,
-                "USER_SCRIPT": user_script,
-            },
-        )
-
-        self.logger.debug(f"Constructed full script:\n{full_script}")
-        return full_script
-
-    #: A placeholder as a script spells one: ``__PACK_SPACING__``.
-    _TOKEN_RE = re.compile(r"__[A-Z][A-Z0-9_]*__")
-
-    @classmethod
-    def _refuse_unresolved_tokens(cls, script: str, known) -> None:
-        """Raise when *script* still holds a ``__TOKEN__`` after substitution.
-
-        Lua reads one as a global nobody set: nil. A field given it silently
-        vanishes and an ``if`` on it is false, so a misspelt token in a custom
-        script (``__ITERATION__``) ran with that setting dropped and said
-        nothing. Comment lines are not code and may name tokens.
-
-        Raises:
-            ValueError: naming the tokens and the ones that exist.
-        """
-        code = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("--"))
-        unknown = sorted(set(cls._TOKEN_RE.findall(code)))
-        if unknown:
-            raise ValueError(
-                f"The script uses {', '.join(unknown)}, which no setting provides "
-                f"(RizomUV would read each as nil). Known: {', '.join(f'__{k}__' for k in sorted(known))}."
-            )
 
     def _prepare_script_file(self, script_contents) -> Path:
         """Save the Lua script for RizomUV; returns (and stores) its Path.
@@ -1838,9 +1584,7 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
 
         exe = self.rizom_path
         if not exe:
-            raise RuntimeError(
-                "RizomUV executable not found. Pass rizom_path= or add RizomUV to PATH."
-            )
+            raise RuntimeError(self.APP.not_found_message)
 
         # Per-send unique paths so prior Rizom sessions (which the -cfi flag
         # keeps watching via mtime) are not disturbed by a subsequent send.
@@ -1902,12 +1646,8 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
             f'<a href="action://open?path={export_path}">{export_path}</a>'
         )
 
-        # Live Maya sessions don't always have fbxmaya loaded by default.
-        FbxUtils.load_plugin()
-        self._reset_fbx_export()
-
         try:
-            with FbxUtils.scratch_export():  # not a deliverable: no preparers
+            with FbxUtils.scratch_export(), self._factory_fbx_export():  # not a deliverable: no preparers
                 CoreUtils.export_selected(
                     AppLauncher.ansi_safe_path(export_path),  # see _import_objects
                     "FBX export",

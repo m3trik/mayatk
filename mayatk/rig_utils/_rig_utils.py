@@ -1,6 +1,5 @@
 # !/usr/bin/python
 # coding=utf-8
-import contextlib
 from typing import List, Set, Tuple, Dict, Union, Optional, Iterable
 
 try:
@@ -18,6 +17,7 @@ from mayatk.core_utils.units import Units
 from mayatk.display_utils._display_utils import DisplayUtils
 from mayatk.edit_utils.naming._naming import Naming
 from mayatk.node_utils._node_utils import NodeUtils
+from mayatk.node_utils._skin_record import SkinRecord
 from mayatk.node_utils.attributes._attributes import Attributes
 from mayatk.xform_utils._xform_utils import XformUtils
 
@@ -223,6 +223,10 @@ class RigUtils(ptk.HelpMixin):
     ) -> List[str]:
         """Rig object under a zeroed locator aligned to its manip pivot.
 
+        A group is rigged as an object is: on its pivot, turned as it is, or as
+        the manipulator was turned (a custom axis orientation). One whose pivot
+        nobody placed takes its contents' center (:meth:`_locator_rig_matrix`).
+
         An object whose transform something drives -- keys, a constraint, an
         expression -- keeps its channels: they ARE its animation, so neither
         the pivot bake nor either freeze touches them, and its
@@ -358,7 +362,13 @@ class RigUtils(ptk.HelpMixin):
             current regardless of rename order or leaf-name collisions.
             """
             paths = cmds.ls(uuid, long=True) if uuid else []
-            return cmds.rename(paths[0], new_name) if paths else uuid
+            if not paths:
+                return uuid
+            try:
+                return cmds.rename(paths[0], new_name)
+            except RuntimeError:  # a startup camera: rigged, its name its own
+                cmds.warning(f"Maya does not let '{paths[0]}' be renamed.")
+                return paths[0]
 
         objects_str = (
             [str(o) for o in objects]
@@ -367,10 +377,15 @@ class RigUtils(ptk.HelpMixin):
             if objects
             else []
         )
-        loc_uuids: List[str] = []
-        for obj in (
+        targets = (
             cmds.ls(objects_str, long=True, type="transform", flatten=True) or []
-        ):
+            if objects_str
+            else []
+        )
+        # Read once, before the first bake or selection change clears them.
+        axes = XformUtils._custom_tool_axes()
+        loc_uuids: List[str] = []
+        for obj in targets:
             orig_name = CoreUtils.leaf_name(obj)
 
             # Strip suffixes from the original name once
@@ -399,87 +414,13 @@ class RigUtils(ptk.HelpMixin):
             if not is_group and not driven:
                 XformUtils.bake_pivot(obj, position=True, orientation=True)
 
-            matrix = XformUtils.get_manip_pivot_matrix(obj, ws=True)
-            if driven and not is_group:
-                # Where bake_pivot would have moved the transform -- its pivot
-                # -- read instead of baked. ``xform -rotatePivot`` answers in the
-                # working unit, the matrix in the internal one.
-                flat = [matrix.getElement(r, c) for r in range(4) for c in range(4)]
-                flat[12:15] = Units.convert(
-                    cmds.xform(obj, q=True, ws=True, rotatePivot=True),
-                    "working",
-                    "internal",
-                )
-                matrix = om.MMatrix(flat)
-
-            # For groups, bake_pivot is skipped so the world matrix only
-            # contains the group's own rotation — it misses any custom
-            # manipulator-pivot orientation the user has set.  Query the
-            # actual manip-pivot orientation so the locator axes match
-            # what the user sees in the viewport, and use the bounding-box
-            # center for position so the rig is visually meaningful.
-            if is_group:
-                children = cmds.listRelatives(obj, children=True, type="transform")
-                if children:
-                    bb = cmds.exactWorldBoundingBox(
-                        obj
-                    )  # [xmin,ymin,zmin,xmax,ymax,zmax]
-                    # The box is in the working unit, the matrix in the internal one.
-                    center = Units.convert(
-                        [
-                            (bb[0] + bb[3]) / 2.0,
-                            (bb[1] + bb[4]) / 2.0,
-                            (bb[2] + bb[5]) / 2.0,
-                        ],
-                        "working",
-                        "internal",
-                    )
-                    # Start with the world-matrix rotation as default — `matrix` is an
-                    # om.MMatrix from XformUtils.get_manip_pivot_matrix. MMatrix supports
-                    # row/col indexing via API 2.0 MMatrix
-                    # MMatrix where you index via getElement(r, c).
-                    flat = [matrix.getElement(r, c) for r in range(4) for c in range(4)]
-                    # Try to capture the actual manip pivot orientation;
-                    # fall back to the world-matrix rotation when manipPivot
-                    # reports identity (batch mode always returns 0,0,0).
-                    prev_sel = cmds.ls(selection=True) or []
-                    try:
-                        cmds.select(obj, replace=True)
-                        rot_deg = cmds.manipPivot(q=True, o=True)[0]
-                        if isinstance(rot_deg[0], (list, tuple)):
-                            rot_deg = rot_deg[0]
-                        if any(abs(c) > 1e-6 for c in rot_deg):
-                            from math import radians
-
-                            euler = om.MEulerRotation(
-                                radians(rot_deg[0]),
-                                radians(rot_deg[1]),
-                                radians(rot_deg[2]),
-                            )
-                            rot_mat = euler.asMatrix()
-                            flat = [
-                                rot_mat.getElement(r, c)
-                                for r in range(4)
-                                for c in range(4)
-                            ]
-                    except Exception:
-                        pass  # Keep flat from world matrix
-                    finally:
-                        if prev_sel:
-                            cmds.select(prev_sel, replace=True)
-                        else:
-                            cmds.select(clear=True)
-                    # Override translation with bounding-box center
-                    flat[12] = center[0]
-                    flat[13] = center[1]
-                    flat[14] = center[2]
-                    matrix = om.MMatrix(flat)
+            matrix = cls._locator_rig_matrix(obj, is_group, axes)
 
             # Sized by its shape: the pose matrix below overwrites the transform's
             # scale and the freeze zeroes it; neither touches the shape.
             loc = cls.create_locator(size=loc_scale)
             cmds.setAttr(f"{loc}.rotateOrder", rotate_order_index)
-            cmds.xform(loc, matrix=list(matrix), ws=True)
+            XformUtils.set_object_matrix(loc, matrix, world=True)
 
             grp = None
             if parent:
@@ -552,6 +493,52 @@ class RigUtils(ptk.HelpMixin):
             cmds.select(locators, replace=True)
         return locators
 
+    @staticmethod
+    def _locator_rig_matrix(
+        obj: str, is_group: bool, axes: Optional[List[float]] = None
+    ) -> "om.MMatrix":
+        """The world matrix *obj*'s locator takes: at its pivot, turned as it is.
+
+        A group's pivot is where its rig goes, as any object's. The one exception
+        is a pivot nobody placed: still at its parent's origin and clear of the
+        contents, as an empty group that things were dragged into has. Its rig
+        goes to the center of the contents.
+
+        Parameters:
+            obj (str): The transform.
+            is_group (bool): Whether *obj* is a group.
+            axes (list): A world XYZ euler in degrees that stands in for *obj*'s own
+                turn: the manipulator's custom axes.
+        """
+        matrix = XformUtils.get_manip_pivot_matrix(obj, ws=True)
+        if axes:
+            matrix = om.MEulerRotation(*Units.angle(axes, "deg", "rad")).asMatrix()
+        # ``xform`` and the box answer in the working unit, a matrix in the internal one.
+        point = cmds.xform(obj, q=True, ws=True, rotatePivot=True)
+        if is_group:
+            parent = cmds.listRelatives(obj, parent=True, fullPath=True)
+            origin = (
+                Units.convert(
+                    cmds.xform(parent[0], q=True, ws=True, matrix=True)[12:15],
+                    "internal",
+                    "working",
+                )
+                if parent
+                else (0.0, 0.0, 0.0)
+            )
+            if all(abs(a - b) < 1e-5 for a, b in zip(point, origin)):
+                box = cmds.exactWorldBoundingBox(obj)
+                low, high = box[:3], box[3:]
+                # Contents with no extent answer with an inverted box.
+                measured = all(a <= b for a, b in zip(low, high))
+                if measured and any(
+                    not a - 1e-5 <= p <= b + 1e-5 for a, p, b in zip(low, point, high)
+                ):
+                    point = [(a + b) / 2.0 for a, b in zip(low, high)]
+        flat = list(matrix)
+        flat[12:15] = Units.convert(point, "working", "internal")
+        return om.MMatrix(flat)
+
     @classmethod
     @CoreUtils.undoable
     def remove_locator(cls, objects=None):
@@ -582,9 +569,12 @@ class RigUtils(ptk.HelpMixin):
                 continue
 
             if NodeUtils.is_locator(obj):
-                # Unlock attributes
+                # Free it, and what moves out from under it
                 Attributes.set_lock_state(
-                    obj, translate=False, rotate=False, scale=False
+                    [obj, *NodeUtils.get_children(obj, full_path=True)],
+                    translate=False,
+                    rotate=False,
+                    scale=False,
                 )
 
                 # Full paths throughout -- Maya hands back the shortest
@@ -700,27 +690,6 @@ class RigUtils(ptk.HelpMixin):
         plugs = [f"{node}.translate"] + [f"{node}.translate{a}" for a in "XYZ"]
         return bool(cmds.listConnections(plugs, source=True, destination=False))
 
-    #: Plugs :meth:`_offset_translate` writes.
-    _TRANSLATE_ATTRS = ("translate", "translateX", "translateY", "translateZ")
-
-    @staticmethod
-    def _unlock_if_needed(node: str, attrs: Tuple[str, ...]):
-        """Unlock *attrs* on *node* for the duration of a write — but only when
-        some of them are actually locked.
-
-        ``Attributes.temporarily_unlock`` probes every name with
-        ``attributeQuery`` before it can act, which costs 2.01 ms for the 16
-        pivot plugs; one ``listAttr -locked`` answers the same question in
-        0.048 ms and reports compound AND child locks (both measured). On the
-        overwhelmingly common unlocked node this skips the unlock/relock round
-        trip entirely, which matters because the pivot walk-back runs on every
-        node of every rig in the selection.
-        """
-        locked = cmds.listAttr(node, locked=True)
-        if locked and not set(locked).isdisjoint(attrs):
-            return Attributes.temporarily_unlock([node], attrs)
-        return contextlib.nullcontext()
-
     @staticmethod
     def _mesh_shapes_with_points(node: str) -> List[str]:
         """*node*'s visible mesh shapes that actually carry vertices.
@@ -752,7 +721,7 @@ class RigUtils(ptk.HelpMixin):
         """Add *offset* — already expressed in *node*'s PARENT space — to its
         ``translate``. Callers must have cleared :meth:`_translate_is_driven`.
         """
-        with cls._unlock_if_needed(node, cls._TRANSLATE_ATTRS):
+        with Attributes.temporarily_unlock(node, ["translate"]):
             current = cmds.getAttr(f"{node}.translate")[0]
             cmds.setAttr(
                 f"{node}.translate",
@@ -766,15 +735,11 @@ class RigUtils(ptk.HelpMixin):
     #: itself plus the translate term that holds the node still. Unlocked
     #: explicitly around the write because ``Attributes.get_lock_state`` only
     #: covers translate/rotate/scale.
-    _PIVOT_WRITE_ATTRS = tuple(
-        f"{base}{axis}"
-        for base in (
-            "rotatePivot",
-            "rotatePivotTranslate",
-            "scalePivot",
-            "scalePivotTranslate",
-        )
-        for axis in ("", "X", "Y", "Z")
+    _PIVOT_WRITE_ATTRS = (
+        "rotatePivot",
+        "rotatePivotTranslate",
+        "scalePivot",
+        "scalePivotTranslate",
     )
 
     @classmethod
@@ -1050,7 +1015,7 @@ class RigUtils(ptk.HelpMixin):
                 ws_sp = om.MVector(*cmds.xform(node, q=True, ws=True, sp=True))
                 target_rp = ws_rp - delta_world
                 target_sp = ws_sp - delta_world
-                with cls._unlock_if_needed(node, cls._PIVOT_WRITE_ATTRS):
+                with Attributes.temporarily_unlock(node, cls._PIVOT_WRITE_ATTRS):
                     cmds.xform(
                         node,
                         worldSpace=True,
@@ -1913,12 +1878,14 @@ class RigUtils(ptk.HelpMixin):
         temp_dir: Optional[str] = None,
         inherits_transform: Optional[bool] = None,
     ) -> Dict[str, list]:
-        """Rebinds skinClusters on the given meshes, preserving weights, bind pose, and transform lock state.
+        """Give each mesh a new skinCluster in place of the one it has: the same weights, bind, settings and
+        name, the same place among its deformers, and whatever drives them (keys on the envelope, a driven bind).
+
+        What was modeled over a skin is taken in under it first (``NodeUtils.delete_history``).
 
         Parameters:
             meshes (List[str], optional): Mesh transform names to process. If None, all skinned meshes are used.
-            temp_dir (str, optional): Directory for exporting temporary weight files.
-                Defaults to a scoped ``ptk.TempArtifacts`` folder removed on return.
+            temp_dir (str, optional): Not used: the weights no longer go through a file.
             inherits_transform (bool or None, optional):
                 - True: explicitly sets inheritsTransform = True
                 - False: explicitly sets inheritsTransform = False
@@ -1931,27 +1898,6 @@ class RigUtils(ptk.HelpMixin):
                 - "wrong_type" (List[str]): inputs that weren't a mesh transform.
                 - "failed" (List[Tuple[str, str]]): (name, error) for objects that raised.
         """
-        if temp_dir is not None:
-            return cls._rebind_skin_clusters_via(meshes, temp_dir, inherits_transform)
-        with ptk.TempArtifacts.scoped("skin_rebind") as scratch:
-            return cls._rebind_skin_clusters_via(
-                meshes, scratch.dir_path(), inherits_transform
-            )
-
-    @classmethod
-    def _rebind_skin_clusters_via(
-        cls,
-        meshes: Optional[List[str]],
-        temp_dir: str,
-        inherits_transform: Optional[bool],
-    ) -> Dict[str, list]:
-        """:meth:`rebind_skin_clusters`, its weight files written in *temp_dir*."""
-        import os
-
-        from mayatk.rig_utils.skinning import SkinUtils, _BindPoses
-
-        os.makedirs(temp_dir, exist_ok=True)
-
         result = {
             "rebound": [],
             "no_skin_cluster": [],
@@ -1959,170 +1905,48 @@ class RigUtils(ptk.HelpMixin):
             "failed": [],
         }
 
-        # Resolve inputs to (shape, transform, label) triples, recording
-        # invalid inputs so the caller can distinguish "wrong type" from
-        # "no skinCluster".
-        shape_inputs = []  # list of (mesh_shape, transform, input_label)
+        # Resolve inputs to transforms, recording invalid ones so the caller
+        # can distinguish "wrong type" from "no skinCluster".
+        transforms = []
         if meshes is None:
-            for shape in cmds.ls(type="mesh", noIntermediate=True) or []:
-                transform = NodeUtils.get_parent(shape)
-                if transform:
-                    shape_inputs.append(
-                        (shape, transform, CoreUtils.leaf_name(transform))
-                    )
+            shapes = cmds.ls(type="mesh", noIntermediate=True) or []
+            transforms = list(dict.fromkeys(filter(None, map(NodeUtils.get_parent, shapes))))
         else:
             for m in meshes:
                 label = CoreUtils.leaf_name(m)
                 if not cmds.objectType(m, isAType="transform"):
                     result["wrong_type"].append(label)
                     print(f"[SKIP] Not a mesh transform: {label}")
-                    continue
-                shapes = NodeUtils.get_shapes(m, no_intermediate=True)
-                mesh_shapes = [s for s in shapes if cmds.nodeType(s) == "mesh"]
-                if not mesh_shapes:
+                elif "mesh" not in map(cmds.nodeType, NodeUtils.get_shapes(m, no_intermediate=True)):
                     result["wrong_type"].append(label)
                     print(f"[SKIP] No mesh shape: {label}")
-                    continue
-                # ``m`` is the selected transform; use it directly so instanced
-                # shapes operate on the chosen parent, not an arbitrary one.
-                shape_inputs.append((mesh_shapes[0], m, label))
+                else:
+                    transforms.append(m)
 
-        for shape, transform, label in shape_inputs:
+        for transform in transforms:
+            label = CoreUtils.leaf_name(transform)
             try:
-                # ``cmds.listHistory`` doesn't accept ``type=``;
-                # filter the result post-call.
-                history = cmds.listHistory(shape) or []
-                skin_clusters = [
-                    h for h in history if cmds.nodeType(h) == "skinCluster"
-                ]
-                if not skin_clusters:
+                skin_cluster = SkinRecord.cluster_of(transform)
+                if not skin_cluster:
                     result["no_skin_cluster"].append(label)
                     print(f"[SKIP] No skinCluster: {label}")
                     continue
-
-                skin_cluster = skin_clusters[0]
+                if cmds.referenceQuery(skin_cluster, isNodeReferenced=True):
+                    raise RuntimeError(f"{skin_cluster} is referenced: Maya cannot replace it here")
                 print(f"Processing: {skin_cluster} on {label}")
 
-                inherits_plug = f"{transform}.inheritsTransform"
-
-                # Preserve inheritsTransform and unlock transform attrs
-                original_inherits = cmds.getAttr(inherits_plug)
-                lock_state = Attributes.get_lock_state(transform, unlock=True)
-
-                # Cache influences and bindPreMatrix.
-                # bindPreMatrix[]/matrix[] are indexed by the LOGICAL plug
-                # index, which becomes sparse once any influence has been
-                # removed (e.g. remaining plugs at [0, 2] with [1] gone).
-                # Resolve each influence's logical index from its matrix[]
-                # connection rather than its dense position in the ``-influence``
-                # query, which would otherwise read the wrong (or an
-                # unpopulated identity) bindPreMatrix plug.
-                influences = (
-                    cmds.skinCluster(skin_cluster, query=True, influence=True) or []
-                )
-
-                def _full_path(node):
-                    resolved = cmds.ls(node, long=True)
-                    return resolved[0] if resolved else node
-
-                logical_by_influence = {}
-                for i in (
-                    cmds.getAttr(f"{skin_cluster}.matrix", multiIndices=True) or []
-                ):
-                    src = (
-                        cmds.listConnections(
-                            f"{skin_cluster}.matrix[{i}]",
-                            source=True,
-                            destination=False,
-                        )
-                        or []
-                    )
-                    if src:
-                        logical_by_influence[_full_path(src[0])] = i
-
-                bind_pre_matrices = {}
-                for jnt in influences:
-                    idx = logical_by_influence.get(_full_path(jnt))
-                    if idx is None:  # Contiguous-cluster fallback.
-                        idx = influences.index(jnt)
-                    bind_pre_matrices[jnt] = cmds.getAttr(
-                        f"{skin_cluster}.bindPreMatrix[{idx}]"
-                    )
-
-                # Export weights
-                weight_file = os.path.join(temp_dir, f"{label}_weights.xml")
-                cmds.deformerWeights(
-                    os.path.basename(weight_file),
-                    export=True,
-                    deformer=skin_cluster,
-                    path=temp_dir,
-                    shape=shape,
-                )
-
-                # Its deformation settings: rebuilt with the defaults, a
-                # dual-quaternion skin came back classic linear.
-                settings = {
-                    attr: cmds.getAttr(f"{skin_cluster}.{attr}")
-                    for attr in SkinUtils._CLUSTER_SETTINGS
-                    if cmds.attributeQuery(attr, node=skin_cluster, exists=True)
-                }
-
-                # Delete original skinCluster (its dagPose outlives it)
-                skin_cluster_name = CoreUtils.leaf_name(skin_cluster)
-                bind_pose = _BindPoses.of(skin_cluster)
+                # The new one is bound before the old one goes: curves that drive the old go with it otherwise.
+                record = SkinRecord.of(transform)
+                rebound = record.bind(transform, record.weights, record.blend)
+                cmds.reorderDeformers(skin_cluster, rebound, transform)
                 cmds.delete(skin_cluster)
+                cmds.rename(rebound, CoreUtils.leaf_name(skin_cluster))
 
-                # Recreate skinCluster. Its own old pose and every other
-                # skin's pose on these joints are kept as they are; the pose
-                # cmds.skinCluster records (the CURRENT pose) is swapped for
-                # the old one below, which agrees with the restored bind.
-                with _BindPoses.kept(influences, also=[bind_pose]):
-                    new_skin_cluster = cmds.skinCluster(
-                        influences,
-                        transform,
-                        toSelectedBones=True,
-                        bindMethod=0,
-                        skinMethod=0,
-                        normalizeWeights=1,
-                        name=skin_cluster_name,
-                    )[0]
-
-                # Restore bindPreMatrix
-                for jnt, mat in bind_pre_matrices.items():
-                    idx = cmds.skinCluster(
-                        new_skin_cluster, query=True, influence=True
-                    ).index(jnt)
-                    cmds.setAttr(
-                        f"{new_skin_cluster}.bindPreMatrix[{idx}]",
-                        mat,
-                        type="matrix",
-                    )
-                _BindPoses.reattach(new_skin_cluster, bind_pose)
-
-                # Import weights
-                cmds.deformerWeights(
-                    os.path.basename(weight_file),
-                    im=True,
-                    deformer=new_skin_cluster,
-                    method="index",
-                    path=temp_dir,
-                    shape=shape,
-                )
-                for attr, value in settings.items():
-                    cmds.setAttr(f"{new_skin_cluster}.{attr}", value)
-
-                # Set or restore inheritsTransform
-                final_inherits = (
-                    original_inherits
-                    if inherits_transform is None
-                    else inherits_transform
-                )
-                cmds.setAttr(inherits_plug, final_inherits)
+                inherits_plug = f"{transform}.inheritsTransform"
+                if inherits_transform is not None:
+                    cmds.setAttr(inherits_plug, inherits_transform)
                 cmds.setAttr(inherits_plug, keyable=True)
                 cmds.setAttr(inherits_plug, channelBox=True)
-
-                # Restore transform lock state
-                Attributes.set_lock_state(transform, lock_state=lock_state)
 
                 result["rebound"].append(label)
                 print(f"[OK] Rebound: {label}")

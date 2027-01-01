@@ -2,7 +2,7 @@
 # coding=utf-8
 import contextlib
 from typing import Any, Union, List, Optional, Tuple, Callable
-from functools import wraps
+from functools import lru_cache, wraps
 
 try:
     import maya.cmds as cmds
@@ -11,6 +11,10 @@ except ImportError:
     # AttributeError on None rather than a NameError on an undefined global --
     # which matters now that two error paths here report through cmds.warning.
     cmds = None
+try:
+    import maya.api.OpenMaya as om
+except ImportError:
+    om = None
 import pythontk as ptk
 
 # from this package:
@@ -256,37 +260,87 @@ class DisplayUtils(ptk.HelpMixin):
 
         Returns:
             bool: True when the node and every ancestor pass.
+
+        Raises:
+            ValueError: *node* names no DAG object.
         """
-        current = node
-        while current:
-            if not cmds.getAttr(f"{current}.visibility"):
-                if consider_animated_visible and cmds.listConnections(
-                    f"{current}.visibility", source=True, destination=False
-                ):
-                    pass  # Treat as visible — animation will be baked
-                else:
-                    return False
-            if not cmds.getAttr(f"{current}.lodVisibility") and not (
-                consider_lod_visible
-                and cmds.listConnections(
-                    f"{current}.lodVisibility",
-                    source=True,
-                    destination=False,
-                    type="lodGroup",
-                )
+        # Read through OpenMaya: the material lists and the baker ask this of
+        # thousands of nodes, and the same reads through cmds take 4x as long.
+        path = cls._dag_path(node)
+        while path.length():
+            if not cls._shows_itself(
+                path.node(),
+                consider_templated_visible,
+                consider_animated_visible,
+                consider_lod_visible,
             ):
                 return False
-            overridden = cmds.getAttr(f"{current}.overrideEnabled")
-            if overridden and not cmds.getAttr(f"{current}.overrideVisibility"):
-                return False
-            if not consider_templated_visible and (
-                cls.is_templated(current)
-                or (overridden and cmds.getAttr(f"{current}.overrideDisplayType") == 1)
-            ):
-                return False
-            parents = cmds.listRelatives(current, parent=True, fullPath=True)
-            current = parents[0] if parents else None
+            path.pop()
         return True
+
+    @staticmethod
+    def _shows_itself(
+        node: "om.MObject", templated: bool, animated: bool = False, lod: bool = False
+    ) -> bool:
+        """Whether *node*'s own flags show it, its parents' aside
+        (:meth:`is_visible`, whose ``consider_*`` the rest are)."""
+        find = om.MFnDependencyNode(node).findPlug
+        shown = find("visibility", False)
+        if not shown.asBool() and not (animated and shown.isDestination):
+            return False
+        level = find("lodVisibility", False)
+        if not level.asBool() and not (
+            lod
+            and level.isDestination
+            and om.MFnDependencyNode(level.source().node()).typeName == "lodGroup"
+        ):
+            return False
+        overridden = find("overrideEnabled", False).asBool()
+        if overridden and not find("overrideVisibility", False).asBool():
+            return False
+        return templated or not (
+            find("template", False).asBool()
+            or (overridden and find("overrideDisplayType", False).asInt() == 1)
+        )
+
+    @classmethod
+    def shown_in_view(cls, consider_templated_visible: bool = False) -> Callable[[str], bool]:
+        """A test of a full DAG path: whether the viewport in use shows it, so it
+        is visible (:meth:`is_visible`) and among what Isolate Select leaves.
+        Mirror of blendertk's.
+
+        For what a person means by "visible". One test serves one search: it
+        remembers what it was asked, and the isolation it began with.
+
+        Parameters:
+            consider_templated_visible: As :meth:`is_visible`.
+        """
+
+        @lru_cache(maxsize=None)
+        def shown(path: str) -> bool:  # each node read once, however many are beneath
+            parent = path.rpartition("|")[0]
+            return (not parent or shown(parent)) and cls._shows_itself(
+                cls._dag_path(path).node(), consider_templated_visible
+            )
+
+        isolated = cls.get_isolated_objects()
+        if isolated is None:
+            return shown
+        held = NodeUtils.at_or_beneath(isolated)
+        return lambda path: held(path) and shown(path)
+
+    @staticmethod
+    def _dag_path(node: str) -> "om.MDagPath":
+        """*node*'s DAG path, the first of several a short name matches."""
+        selection = om.MSelectionList()
+        try:
+            try:
+                selection.add(node)
+            except RuntimeError:  # no such node, or a name several share
+                selection.add((cmds.ls(node, long=True) or [node])[0])
+            return selection.getDagPath(0)
+        except (RuntimeError, TypeError) as error:
+            raise ValueError(f"No DAG object matches name: {node}") from error
 
     @classmethod
     def get_visible_geometry(
@@ -392,6 +446,98 @@ class DisplayUtils(ptk.HelpMixin):
             except RuntimeError:  # panel torn down between the query and the use
                 continue
         return panels
+
+    @classmethod
+    def get_isolated_objects(cls, panel: Optional[str] = None) -> Optional[List[str]]:
+        """What Isolate Select leaves in a viewport.
+
+        Isolation is the viewport's, never the object's: one it leaves out still
+        passes :meth:`is_visible`, so a tool that means "what the user sees" asks
+        this too.
+
+        Parameters:
+            panel (str): The model panel; None: the viewport in use
+                (:meth:`UiUtils.get_model_panel`).
+
+        Returns:
+            list | None: Full paths, each shown with all that is beneath it (an
+            isolated component stands for its shape); ``[]`` while isolated on
+            nothing. None when the viewport is not isolated, and in batch.
+        """
+        members = cls._get_isolated_members(panel)
+        if not members:  # an argless ls would list the scene
+            return members
+        return list(dict.fromkeys(cmds.ls(members, objectsOnly=True, long=True) or []))
+
+    @classmethod
+    def _get_isolated_members(cls, panel: Optional[str]) -> Optional[List[str]]:
+        """:meth:`get_isolated_objects` as the isolation set holds them: nodes,
+        and the faces of a mesh isolated in part (vertices and edges are kept as
+        the faces they touch)."""
+        from mayatk.ui_utils._ui_utils import UiUtils
+
+        panel = panel or UiUtils.get_model_panel(with_focus=True)
+        if not panel or panel not in cls.get_isolated_panels():
+            return None
+        # "" until something is added: there is no set yet.
+        held = cmds.modelEditor(panel, query=True, viewObjects=True)
+        return (cmds.sets(held, query=True) or []) if held else []
+
+    #: A mesh component's kind, as its name spells it, and the
+    #: ``polyListComponentConversion`` flag that gives it.
+    _COMPONENT_FLAGS = {"vtx": "toVertex", "e": "toEdge", "f": "toFace", "map": "toUV"}
+
+    @classmethod
+    def filter_isolated(cls, nodes, panel: Optional[str] = None) -> List[str]:
+        """Those of *nodes* an isolated viewport shows; all of them, hidden ones
+        too, when it is not isolated.
+
+        Parameters:
+            nodes (str/list): Objects, each kept while it is visible
+                (:meth:`is_visible`) and isolated, in whole or in part; and mesh
+                components, kept where the faces they belong to are.
+            panel (str): As :meth:`get_isolated_objects`.
+
+        Returns:
+            list[str]: Names as given; one per component for a mesh isolated in
+            part.
+        """
+        nodes = CoreUtils.as_strings(nodes)
+        members = cls._get_isolated_members(panel)
+        if members is None:
+            return nodes
+        objects = [m for m in members if "." not in m]
+        whole = NodeUtils.at_or_beneath(cmds.ls(objects, long=True) if objects else [])
+        faces = {}  # the shapes isolated in part
+        for member in members:
+            if "." in member:
+                shape = cmds.ls(member, objectsOnly=True, long=True)[0]
+                faces.setdefault(shape, []).append(member)
+
+        def shown_part(owner):
+            """True for all of *owner*, else its isolated faces."""
+            shapes = NodeUtils.get_shapes(owner) or cmds.ls(owner, long=True) or []
+            shapes = [s for s in shapes if cls.is_visible(s)]
+            if any(whole(s) for s in shapes):
+                return True
+            return [face for s in shapes for face in faces.get(s, ())]
+
+        groups, parts, kept = {}, {}, []
+        for node in nodes:
+            owner, _, component = node.partition(".")
+            groups.setdefault((owner, component.partition("[")[0]), []).append(node)
+        for (owner, kind), group in groups.items():
+            if owner not in parts:
+                parts[owner] = shown_part(owner)
+            part = parts[owner]
+            if part is True or (part and not kind):
+                kept.extend(group)
+            elif part and kind in cls._COMPONENT_FLAGS:
+                flag = {cls._COMPONENT_FLAGS[kind]: True}
+                within = cmds.polyListComponentConversion(part, fromFace=True, **flag)
+                within = set(cmds.ls(within, flatten=True) or [])
+                kept.extend(c for c in cmds.ls(group, flatten=True) or [] if c in within)
+        return kept
 
     @classmethod
     def add_to_isolation_set(

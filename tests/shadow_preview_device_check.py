@@ -2,7 +2,7 @@
 # coding=utf-8
 """The horizon preview on BOTH Viewport 2.0 devices, against the reference.
 
-For each device this launches a **fresh** GUI Maya (never an existing
+For each device this launches a **fresh**, hidden GUI Maya (never an existing
 session) with ``MAYA_VP2_DEVICE_OVERRIDE`` set for that process alone -- the
 user's ``vp2RenderingEngine`` preference is never touched -- builds a
 table-shaped horizon rig, attaches the preview, checks that the effect
@@ -119,7 +119,7 @@ if fx:
     cmds.hide(cam)
     out["camera_centre"] = [px, pz]
     out["plane_corners"] = [cmds.xform(f"{plane}.vtx[{i}]", q=True, ws=True, t=True) for i in range(4)]
-    out["plane_opacity"] = cmds.getAttr(f"{plane}.{ShadowRig.OPACITY_ATTR}")
+    out["plane_opacity"] = cmds.getAttr(f"{plane}.{ShadowRig.OPACITY_ATTR}") * ShadowRig.plane_fade(plane)
     # The shot's ALPHA channel is the signal: an offscreen playblast writes
     # the background at alpha 0 and a blended surface at its own alpha, so the
     # plane's pixels carry a * opacity exactly (the opacity carries the
@@ -172,20 +172,21 @@ print("DEVICE CHECK WROTE", r"__RESULT__")
 def _expected_alpha(res):
     """``(alpha, inside, scale)``: ``HeightFieldMap.alpha`` over the shot's
     pixel grid in the plane's frame, the mask of pixels the plane covers, and
-    the plane's opacity the shader multiplies the alpha by (it carries
-    the intensity: the expression multiplies shadowIntensity in)."""
+    what the shader multiplies the alpha by: the plane's authored opacity
+    times its fade (``ShadowRig.plane_fade``), which carries the intensity."""
     rec = res["record_before"]
     hz = rec["horizon"]
     png = np.asarray(Image.open(res["horizon_png"]).convert("RGBA"))
     cx, cy, cz = res["contact"]
+    cm = 100.0  # the record's lengths are meters, the scene's points centimeters
     hmap = ptk.HeightFieldMap.from_rgba(
         png,
         size=hz["size"],
         spans=hz["spans"],
-        bounds=hz["bounds"],
-        ground=rec["ground"] - cy,
+        bounds=[cm * edge for edge in hz["bounds"]],
+        ground=cm * rec["ground"] - cy,
         up=1,
-        height_scale=hz["height_scale"],
+        height_scale=cm * hz["height_scale"],
     )
     ccx, ccz = res["camera_centre"]
     n = SHOT
@@ -196,7 +197,7 @@ def _expected_alpha(res):
     # The map's frame is the contact's (unrotated here): a translation.
     pts = np.column_stack([xs.ravel() - cx, np.zeros(n * n), zs.ravel() - cz])
     light = np.asarray(LIGHT_A, dtype=float) - np.array([cx, cy, cz])
-    alpha = hmap.alpha(pts, light=light, source_size=rec["source_size"])
+    alpha = hmap.alpha(pts, light=light, source_size=cm * rec["source_size"])
     # Only inside the plane's quad: the rest of the frame is the background.
     corners = np.asarray(res["plane_corners"], dtype=float)[:, [0, 2]]
     centre = corners.mean(axis=0)
@@ -211,7 +212,7 @@ def _expected_alpha(res):
 
 
 def run_device(device: str) -> bool:
-    from mayatk.env_utils.maya_connection import MayaConnection
+    from mayatk import MayaWindowSceneFiles
 
     os.makedirs(TEMP, exist_ok=True)
     project = os.path.join(TEMP, f"shadow_preview_{device}").replace("\\", "/")
@@ -233,16 +234,16 @@ def run_device(device: str) -> bool:
         .replace("__SIZE__", str(SIZE))
     )
 
-    os.environ["MAYA_VP2_DEVICE_OVERRIDE"] = DEVICES[device]
     print(f"\n=== {device}: launching a fresh Maya ({DEVICES[device]}) ===")
-    conn = MayaConnection()
-    conn.connect()
-    try:
-        _, editor = conn.execute_and_capture_editor_output(code, timeout=600)
-    finally:
-        conn.shutdown(force=True)
+    said = []
+    host = MayaWindowSceneFiles.operation_host(
+        timeout=900,
+        env=dict(os.environ, MAYA_VP2_DEVICE_OVERRIDE=DEVICES[device]),
+        on_output=said.append,
+    )
+    outcome = ptk.PythonConsole.run_in(host, code, host="maya")
     if not os.path.exists(result):
-        print("NO RESULT FILE. Script Editor said:\n", editor)
+        print(f"NO RESULT FILE: {outcome.error or outcome.status}. Maya said:\n", "".join(said))
         return False
     with open(result, "r", encoding="utf-8") as fh:
         res = json.load(fh)
@@ -314,12 +315,12 @@ def run_device(device: str) -> bool:
         want = {
             "gSize": hz["size"],
             "gSpans": hz["spans"],
-            "gLevels": hz["levels"],
-            "gBoundsA0": hz["bounds"][0],
-            "gBoundsA1": hz["bounds"][1],
-            "gBoundsB0": hz["bounds"][2],
-            "gBoundsB1": hz["bounds"][3],
-            "gHeightScale": hz["height_scale"],
+            "gLevels": int(np.log2(hz["size"])),  # derived: the record states the layout alone
+            "gBoundsA0": 100 * hz["bounds"][0],  # centimeters
+            "gBoundsA1": 100 * hz["bounds"][1],
+            "gBoundsB0": 100 * hz["bounds"][2],
+            "gBoundsB1": 100 * hz["bounds"][3],
+            "gHeightScale": 100 * hz["height_scale"],
         }
         got = res.get("constants") or {}
         bad = {

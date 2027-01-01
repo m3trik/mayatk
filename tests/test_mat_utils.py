@@ -14,12 +14,13 @@ Tests for MatUtils class functionality including:
 
 import os
 import unittest
+from unittest import mock
 import maya.cmds as cmds
 import mayatk as mtk
 from mayatk.mat_utils._mat_utils import MatUtils
 from mayatk.node_utils._node_utils import NodeUtils
 
-from base_test import MayaTkTestCase
+from base_test import MayaTkTestCase, skipIfBatch
 
 
 class TestMatUtils(MayaTkTestCase):
@@ -1608,6 +1609,8 @@ class TestViewportOpacity(MayaTkTestCase):
         cmds.select(clear=True)
         self.assertEqual(MatUtils.get_mats_by_scope("selected"), [])
         self.assertIn(mat, MatUtils.get_mats_by_scope("scene"))
+        with self.assertRaises(ValueError):
+            MatUtils.get_mats_by_scope("everything")
 
     def test_set_transparency_algorithm(self):
         """Named viewport transparency modes map to their index."""
@@ -2669,15 +2672,10 @@ class TestFindTextureFilesByName(MayaTkTestCase):
         with open(src, "wb") as fh:
             fh.write(b"the only copy")
         alias = os.path.join(self.root, "junction_alias")
-        try:
-            if os.name == "nt":
-                import _winapi
+        import pythontk as ptk
 
-                _winapi.CreateJunction(src_dir, alias)
-            else:
-                os.symlink(src_dir, alias, target_is_directory=True)
-        except (OSError, AttributeError, NotImplementedError):
-            self.skipTest("no junction or symlink can be made here")
+        if ptk.TestSandbox.link_folder(alias, src_dir) is None:
+            self.skipTest("no folder link can be made here")
 
         copied = MatUtils.move_texture_files([src], alias, delete_old=True)
 
@@ -2801,6 +2799,214 @@ class TestNamedMaterialOperations(MayaTkTestCase):
         cmds.select("crateA_geo", "wood_geo")
         self.assertEqual(sorted(MatUtils.get_mat_names()), ["crateA_mat", "wood_mat"])
         self.assertEqual(MatUtils.get_mat_names(["wood_geo"]), ["wood_mat"])
+
+    def test_the_visible_scope_is_what_shows(self):
+        """A material counts when some geometry wearing it shows: hidden by its
+        shape, a parent or a display layer, or under a shown parent, it does not.
+        Added: 2026-12-22 (a hidden shape's material was listed)."""
+
+        def visible():
+            names = MatUtils.get_mats_by_scope("visible")
+            return sorted(n for n in names if n.endswith("_mat"))
+
+        self.assertEqual(visible(), ["crateA_mat", "crateB_mat", "wood_mat"])
+        shape = cmds.listRelatives("crateA_geo", shapes=True)[0]
+        cmds.setAttr(f"{shape}.visibility", 0)
+        self.assertEqual(visible(), ["crateB_mat", "wood_mat"], "a hidden shape")
+        cmds.parent("crateB_geo", "wood_geo")
+        cmds.setAttr("crateB_geo.visibility", 0)
+        self.assertEqual(visible(), ["wood_mat"], "hidden under a shown parent")
+        cmds.select("wood_geo")
+        layer = cmds.createDisplayLayer(name="hidden_layer", noRecurse=True)
+        cmds.setAttr(f"{layer}.visibility", 0)
+        self.assertEqual(visible(), [], "a hidden layer")
+
+    def test_a_material_on_some_faces_or_one_shown_instance_is_visible(self):
+        """Added: 2026-12-22"""
+        cmds.hide("crateA_geo", "crateB_geo")
+        MatUtils.assign_mat(["wood_geo.f[0:1]"], "old_mat")
+        names = MatUtils.get_mats_by_scope("visible")
+        self.assertLessEqual({"old_mat", "wood_mat"}, set(names))
+        self.assertNotIn("crateA_mat", names)
+        cmds.showHidden("crateA_geo")
+        cmds.instance("crateA_geo", name="crateA_twin")
+        cmds.hide("crateA_geo")
+        self.assertIn("crateA_mat", MatUtils.get_mats_by_scope("visible"))
+
+    def test_an_instance_shows_the_material_it_wears_itself(self):
+        """Its hidden twin's is not on screen. Added: 2026-12-22"""
+        cmds.instance("crateA_geo", name="crateA_twin")
+        MatUtils.assign_mat("crateA_twin", "old_mat")
+        cmds.hide("crateA_geo")
+        names = MatUtils.get_mats_by_scope("visible")
+        self.assertIn("old_mat", names)
+        self.assertNotIn("crateA_mat", names)
+
+    def test_the_selected_scope_is_what_is_selected_wears(self):
+        """A group stands for all it holds, some faces for their own material, and a
+        selected material for itself. Added: 2026-12-22"""
+
+        def selected(*nodes):
+            cmds.select(*nodes)
+            return sorted(MatUtils.get_mats_by_scope("selected"))
+
+        MatUtils.assign_mat(["wood_geo.f[0:1]"], "old_mat")
+        cmds.group("crateA_geo", "wood_geo", name="props")
+        cmds.hide("crateA_geo")  # hidden is still selected
+        self.assertEqual(selected("props"), ["crateA_mat", "old_mat", "wood_mat"])
+        self.assertEqual(selected("wood_geo"), ["old_mat", "wood_mat"])
+        self.assertEqual(selected("wood_geo.f[0]"), ["old_mat"])
+        self.assertEqual(selected("crateB_geo", "wood_geo.f[3]"), ["crateB_mat", "wood_mat"])
+        self.assertEqual(selected("crateB_mat"), ["crateB_mat"])
+
+    def test_scene_mat_names_within_a_scope(self):
+        """The list both hosts' material panel shows: sorted, its filters kept.
+        Added: 2026-12-22"""
+        cube = cmds.polyCube(name="plain_geo")[0]  # wears the default material
+        cmds.hide("crateB_geo")
+        shown = MatUtils.get_scene_mat_names(scope="visible")
+        self.assertEqual(shown, sorted(shown, key=mtk.CoreUtils.short_name))
+        self.assertLessEqual({"crateA_mat", "wood_mat"}, set(shown))
+        self.assertTrue({"crateB_mat", "old_mat"}.isdisjoint(shown))
+        cmds.select(cube, "wood_geo")
+        self.assertEqual(
+            MatUtils.get_scene_mat_names(exclude_defaults=True, scope="selected"),
+            ["wood_mat"],
+        )
+        self.assertEqual(len(MatUtils.get_scene_mat_names(scope="selected")), 2)
+        cmds.select(clear=True)
+        self.assertEqual(MatUtils.get_scene_mat_names(scope="selected"), [])
+
+    def _wear(self, mat, *objects):
+        for obj in objects:
+            MatUtils.assign_mat([obj], mat)
+
+    def test_select_by_mat_stays_within_a_scope(self):
+        """What a scope leaves out is not selected, whatever wears the material.
+        Added: 2026-12-22 (it reached hidden objects from a list of visible ones)."""
+        self._wear("wood_mat", "crateA_geo", "crateB_geo")
+        shape = cmds.listRelatives("crateA_geo", shapes=True)[0]
+        cmds.setAttr(f"{shape}.visibility", 0)
+        found = MatUtils.select_by_mat("wood_mat", shell=True, scope="visible")
+        self.assertEqual(sorted(found), ["|crateB_geo", "|wood_geo"], "a hidden shape")
+        self.assertEqual(sorted(cmds.ls(sl=True)), ["crateB_geo", "wood_geo"])
+        cmds.select("crateB_geo")
+        layer = cmds.createDisplayLayer(name="hidden_layer", noRecurse=True)
+        cmds.setAttr(f"{layer}.visibility", 0)
+        MatUtils.select_by_mat("wood_mat", shell=True, scope="visible")
+        self.assertEqual(cmds.ls(sl=True), ["wood_geo"], "a hidden layer")
+        MatUtils.select_by_mat("wood_mat", shell=True)
+        self.assertEqual(len(cmds.ls(sl=True)), 3, "the scene, by default")
+
+    def test_the_visible_scope_is_what_isolate_select_leaves(self):
+        """Isolate Select hides nothing on the object: one it leaves out read
+        visible, was listed and was selected. Added: 2026-12-22"""
+        self._wear("wood_mat", "crateA_geo")
+        cmds.polyCube(name="bare_geo")
+        group = cmds.group("wood_geo", name="wood_grp")
+        held = {"objects": [f"|{group}"]}
+        isolated = mock.patch.object(
+            mtk.DisplayUtils, "get_isolated_objects", lambda *a, **k: held["objects"]
+        )
+        with isolated:
+            self.assertEqual(MatUtils.get_mats_by_scope("visible"), ["wood_mat"])
+            found = MatUtils.select_by_mat("wood_mat", shell=True, scope="visible")
+            self.assertEqual(found, ["|wood_grp|wood_geo"], "beneath a held group")
+            self.assertEqual(MatUtils.find_unassigned(scope="visible"), [])
+            cmds.hide("wood_geo")
+            self.assertEqual(MatUtils.find_by_mat_id("wood_mat", scope="visible"), [])
+            held["objects"] = []
+            self.assertEqual(MatUtils.get_mats_by_scope("visible"), [], "isolated on nothing")
+            held["objects"] = None
+            self.assertIn("crateB_mat", MatUtils.get_mats_by_scope("visible"))
+            self.assertEqual(len(MatUtils.find_by_mat_id("wood_mat")), 2, "the scene")
+
+    @skipIfBatch("isolateSelect needs a real model panel")
+    def test_a_face_outside_the_isolated_ones_is_not_selected(self):
+        """Added: 2026-12-22"""
+        MatUtils.assign_mat(["wood_geo.f[2:4]"], "old_mat")
+        panel = mtk.UiUtils.get_model_panel()
+        self.addCleanup(cmds.isolateSelect, panel, state=0)
+        cmds.select("wood_geo.f[0:2]")
+        cmds.isolateSelect(panel, state=1)
+        cmds.isolateSelect(panel, addSelected=1)
+        for mat, faces in (("old_mat", [2]), ("wood_mat", [0, 1])):
+            MatUtils.select_by_mat(mat, scope="visible")
+            self.assertEqual(
+                cmds.ls(sl=True, flatten=True), [f"wood_geo.f[{i}]" for i in faces]
+            )
+
+    def test_select_by_mat_within_the_selection_scope(self):
+        """A group holds what is under it, as in the list of its materials.
+        Added: 2026-12-22"""
+        self._wear("wood_mat", "crateA_geo", "crateB_geo")
+        cmds.select("crateA_geo.f[0:2]", "wood_geo")
+        MatUtils.select_by_mat("wood_mat", shell=True, scope="selected")
+        self.assertEqual(sorted(cmds.ls(sl=True)), ["crateA_geo", "wood_geo"])
+        group = cmds.group("crateA_geo", "crateB_geo", name="crates_grp")
+        cmds.select(group)
+        self.assertEqual(MatUtils.get_mats_by_scope("selected"), ["wood_mat"])
+        MatUtils.select_by_mat("wood_mat", shell=True, scope="selected")
+        self.assertEqual(sorted(cmds.ls(sl=True)), ["crateA_geo", "crateB_geo"])
+        cmds.select(clear=True)
+        self.assertEqual(MatUtils.select_by_mat("wood_mat", scope="selected"), [])
+        self.assertEqual(cmds.ls(sl=True), [], "nothing selected holds nothing")
+
+    def test_select_by_mat_takes_the_faces_and_instances_that_show(self):
+        """Added: 2026-12-22"""
+        MatUtils.assign_mat(["wood_geo.f[0:1]", "crateA_geo.f[3]"], "old_mat")
+        cmds.hide("crateA_geo")
+        found = MatUtils.select_by_mat("old_mat", scope="visible")
+        self.assertEqual(found, ["|wood_geo.f[0:1]"])
+        cmds.instance("crateB_geo", name="crateB_twin")
+        cmds.hide("crateB_geo")
+        found = MatUtils.select_by_mat("crateB_mat", shell=True, scope="visible")
+        self.assertEqual(found, ["|crateB_twin"])
+
+    def test_a_scope_and_objects_hold_together(self):
+        """Added: 2026-12-22"""
+        self._wear("wood_mat", "crateA_geo", "crateB_geo")
+        cmds.hide("crateA_geo")
+        found = MatUtils.select_by_mat(
+            "wood_mat", ["crateA_geo", "crateB_geo"], shell=True, scope="visible"
+        )
+        self.assertEqual(found, ["|crateB_geo"])
+
+    def test_the_unassigned_within_a_scope(self):
+        """Added: 2026-12-22"""
+        for name in ("bareA_geo", "bareB_geo"):
+            cmds.polyCube(name=name)
+        cmds.hide("bareB_geo")
+        cmds.select(clear=True)
+        self.assertEqual(MatUtils.select_unassigned(scope="selected"), [])
+        self.assertEqual(MatUtils.select_unassigned(scope="visible"), ["|bareA_geo"])
+        self.assertEqual(cmds.ls(sl=True), ["bareA_geo"])
+        cmds.select("bareB_geo", "wood_geo")
+        self.assertEqual(MatUtils.select_unassigned(scope="selected"), ["|bareB_geo"])
+        self.assertEqual(
+            sorted(MatUtils.find_unassigned()), ["|bareA_geo", "|bareB_geo"]
+        )
+
+    def test_an_unassigned_instance_is_judged_by_itself(self):
+        """Added: 2026-12-22 (a mesh went by its first instance alone)."""
+        cmds.polyCube(name="bare_geo")
+        cmds.instance("bare_geo", name="bare_twin")
+        cmds.hide("bare_geo")
+        self.assertEqual(MatUtils.find_unassigned(scope="visible"), ["|bare_twin"])
+        cmds.select("bare_twin")
+        self.assertEqual(MatUtils.find_unassigned(scope="selected"), ["|bare_twin"])
+
+    def test_a_scope_unknown_is_refused_by_every_reader(self):
+        """Added: 2026-12-22"""
+        cmds.polyCube(name="bare_geo")
+        for read in (
+            lambda: MatUtils.get_mats_by_scope("everything"),
+            lambda: MatUtils.get_scene_mat_names(scope="everything"),
+            lambda: MatUtils.select_by_mat("wood_mat", scope="everything"),
+            lambda: MatUtils.select_unassigned(scope="everything"),
+        ):
+            with self.assertRaisesRegex(ValueError, "everything"):
+                read()
 
     def test_the_facts_flag_what_needs_attention(self):
         names = ["crateA_mat", "crateB_mat", "wood_mat", "old_mat", "lambert1", "nope"]

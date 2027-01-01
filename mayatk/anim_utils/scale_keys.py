@@ -857,6 +857,7 @@ class ScaleKeys:
         # This is safer than guessing
         current_segments = SegmentKeys.collect_segments(
             self.objects_list,
+            editing=True,
             ignore=self.ignore,
             split_static=self.split_static,
             selected_keys_only=self.selected_keys_only,
@@ -1306,6 +1307,7 @@ class ScaleKeys:
         # Use SegmentKeys for segment-based collection and grouping
         self.segments = SegmentKeys.collect_segments(
             self.objects_list,
+            editing=True,
             ignore=self.ignore,
             split_static=self.split_static,
             selected_keys_only=self.selected_keys_only,
@@ -1324,6 +1326,7 @@ class ScaleKeys:
             if self.channel_box_attrs or self.ignore:
                 probe = SegmentKeys.collect_segments(
                     self.objects_list,
+                    editing=True,
                     split_static=self.split_static,
                     selected_keys_only=self.selected_keys_only,
                     time_range=(
@@ -1348,6 +1351,7 @@ class ScaleKeys:
             # Re-collect with detailed view for reporting
             detailed_segments = SegmentKeys.collect_segments(
                 self.objects_list,
+                editing=True,
                 ignore=self.ignore,
                 split_static=self.split_static,
                 selected_keys_only=self.selected_keys_only,
@@ -1465,6 +1469,7 @@ class ScaleKeys:
             # Re-collect segments to get updated times
             new_segments = SegmentKeys.collect_segments(
                 self.objects_list,
+                editing=True,
                 ignore=self.ignore,
                 split_static=self.split_static,
                 selected_keys_only=self.selected_keys_only,

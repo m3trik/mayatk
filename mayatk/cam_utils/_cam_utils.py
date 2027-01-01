@@ -17,25 +17,24 @@ from mayatk.core_utils._core_utils import BoundingBox, CoreUtils
 from mayatk.node_utils._node_utils import NodeUtils
 from mayatk.display_utils._display_utils import DisplayUtils
 from mayatk.ui_utils._ui_utils import UiUtils
+from mayatk.xform_utils._xform_utils import XformUtils
 
 
 class CamUtils(ptk.HelpMixin):
     """ """
 
     # Maya's built-in startup cameras plus common orthographic views
-    # created on-demand by CamUtils helpers.
-    DEFAULT_CAMERAS = frozenset(
-        {
-            "persp",
-            "top",
-            "front",
-            "side",
-            "back",
-            "bottom",
-            "left",
-            "right",
-            "alignToPoly",
-        }
+    # created on-demand by CamUtils helpers, in the order a menu lists them.
+    DEFAULT_CAMERAS = (
+        "persp",
+        "top",
+        "front",
+        "side",
+        "back",
+        "bottom",
+        "left",
+        "right",
+        "alignToPoly",
     )
 
     @staticmethod
@@ -221,7 +220,7 @@ class CamUtils(ptk.HelpMixin):
         if not xform or not cmds.objExists(xform):
             return False
         try:
-            cmds.xform(xform, ws=True, matrix=state["matrix"])
+            XformUtils.set_object_matrix(xform, state["matrix"], world=True)
             moved = True
         except RuntimeError:  # locked / constrained / referenced transform
             moved = False
@@ -569,23 +568,30 @@ class CamUtils(ptk.HelpMixin):
 
         return camera_used
 
-    @staticmethod
-    def get_cameras() -> list:
+    @classmethod
+    def get_cameras(cls, default: bool = False) -> list:
         """The cameras a user picks from: each camera's transform, named as
-        ``cmds.ls`` names it, without Maya's startup cameras (persp, top, front,
-        side). Twin of blendertk's ``CamUtils.get_cameras`` (the scene's camera
-        objects there, by name).
+        ``cmds.ls`` names it. Twin of blendertk's ``CamUtils.get_cameras`` (the
+        scene's camera objects there, by name).
+
+        Parameters:
+            default: The default cameras in place of the user's own: Maya's
+                startup cameras and the views the helpers here make
+                (:attr:`DEFAULT_CAMERAS`, in its order).
         """
+        order = {name: i for i, name in enumerate(cls.DEFAULT_CAMERAS)}
         cameras = []
         for shape in cmds.ls(type="camera", long=True) or []:
             try:
-                if cmds.camera(shape, query=True, startupCamera=True):
-                    continue
+                startup = cmds.camera(shape, query=True, startupCamera=True)
             except RuntimeError:
                 continue
-            parent = cmds.listRelatives(shape, parent=True, fullPath=True) or []
-            if parent:
-                cameras.extend(cmds.ls(parent[0]) or [])
+            for name in cmds.ls(shape.rsplit("|", 1)[0]) or []:
+                # By its namespace too: an asset's "ns:left" is the asset's own.
+                if (startup or CoreUtils.leaf_name(name) in order) == default:
+                    cameras.append(name)
+        if default:
+            cameras.sort(key=lambda n: order.get(CoreUtils.leaf_name(n), len(order)))
         return cameras
 
     #: The camera attributes a capture through another camera borrows for
@@ -640,7 +646,8 @@ class CamUtils(ptk.HelpMixin):
         Raises:
             ValueError: *camera* names no camera.
         """
-        persp = "persp"
+        # By its path: a scene may hold another node of that name (an import's).
+        persp = (cmds.ls("|persp") or ["persp"])[0]
         source = None
         if camera is not None:
             if not cmds.objExists(camera):
@@ -684,11 +691,7 @@ class CamUtils(ptk.HelpMixin):
                 cmds.setAttr(f"{other}.renderable", False)
             if source is not None:
                 owner = cmds.listRelatives(source, parent=True, fullPath=True)[0]
-                cmds.xform(
-                    persp,
-                    worldSpace=True,
-                    matrix=cmds.xform(owner, query=True, worldSpace=True, matrix=True),
-                )
+                XformUtils.set_object_matrix(persp, XformUtils.get_object_matrix(owner, world=True), world=True)
                 for attr in CamUtils.CAPTURE_ATTRS:
                     cmds.setAttr(f"{shape}.{attr}", cmds.getAttr(f"{source}.{attr}"))
             elif objects:
@@ -716,13 +719,13 @@ class CamUtils(ptk.HelpMixin):
             )
             if not written or not os.path.isfile(written):
                 raise RuntimeError("Maya's hardware render wrote no image.")
-            if os.path.normcase(os.path.abspath(written)) != os.path.normcase(os.path.abspath(path)):
-                os.replace(written, path)  # a scene set to render frames numbers the file
+            if not ptk.FileUtils.is_same_file(written, path):
+                ptk.FileUtils.replace_file(written, path)  # a scene set to render frames numbers the file
         finally:
             # Each put back on its own: one that fails (a locked attribute)
             # never keeps the undo queue off or the scene marked changed.
             restores = [
-                lambda: cmds.xform(persp, worldSpace=True, matrix=matrix),
+                lambda: XformUtils.set_object_matrix(persp, matrix, world=True),
                 lambda: cmds.setAttr(
                     "defaultRenderGlobals.imageFilePrefix", render["imageFilePrefix"] or "", type="string"
                 ),

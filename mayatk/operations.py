@@ -22,6 +22,8 @@ OPERATIONS = (
         effect="code",
         title="Run Python in Maya",
         host="maya",
+        note="`import mayatk as mtk; print(mtk.Trial(tool).run())` tries a tool over awkward scenes. It "
+        "starts new ones, so unsaved work here is lost without a question.",
     ),
     Operation(
         "maya.scene.view",

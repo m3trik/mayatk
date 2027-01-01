@@ -478,6 +478,28 @@ class TestDilateLightmap(MayaTkTestCase):
         self.assertLessEqual(float(out.max()), LightmapBaker.HALF_FLOAT_MAX)
         self.assertAlmostEqual(float(out[0, 0, 0]), 0.5, places=3)  # good texels kept
 
+    def test_a_texel_the_renderer_could_not_shade_takes_its_neighbors_light(self):
+        """Arnold gave a pipe's hidden back 1e38 and infinity along its islands' edges: read as light, they were
+        continued into the gutters and shipped as specks at the half-float ceiling. Added: 2026-12-24"""
+        cv2, np = _cv2()
+        p = os.path.join(self.tmp, "specks.exr")
+        img = np.zeros((32, 32, 4), np.float32)
+        img[4:28, 4:28, :3], img[4:28, 4:28, 3] = 0.5, 1.0
+        img[4, 10, :3], img[12, 12, 0], img[27, 20, :3] = 1.5e38, np.inf, np.nan
+        cv2.imwrite(p, img)
+        self.assertTrue(LightmapBaker._dilate_lightmap(p, alpha_threshold=1e-3, iterations=4, denoise=True))
+        out = _read(p)
+        self.assertLess(float(np.abs(out - 0.5).max()), 0.01)
+
+    def test_a_map_blown_out_all_over_stays_so_and_is_told(self):
+        cv2, np = _cv2()
+        p = os.path.join(self.tmp, "blown.exr")
+        img = np.full((16, 16, 4), 1e6, np.float32)
+        img[..., 3] = 1.0
+        cv2.imwrite(p, img)
+        LightmapBaker._dilate_lightmap(p, alpha_threshold=1e-3, iterations=4)
+        self.assertEqual(float(_read(p).min()), LightmapBaker.HALF_FLOAT_MAX)
+
 
 @unittest.skipUnless(HAVE_CV2, "cv2/OpenEXR unavailable")
 class TestLightmapBakerComposition(MayaTkTestCase):
@@ -1174,6 +1196,7 @@ class TestCommitLightmap(MayaTkTestCase):
         from mayatk.env_utils.fbx_utils import FbxUtils
 
         _, _, long = self._baked_then_moved("lmStale")
+        stored = ptk.SceneRecords.LIGHTMAPS.read_text(DataNodes)
         snapshot = FbxUtils.publish(
             FbxUtils.export_context(scope=(long,)),
             only=[ptk.SceneRecords.LIGHTMAPS],
@@ -1183,32 +1206,25 @@ class TestCommitLightmap(MayaTkTestCase):
         self.assertTrue(
             any("lmStale ('lightmap' at index 2)" in n for n in snapshot.ctx.notes)
         )
-        self.assertIsNone(ptk.SceneRecords.LIGHTMAPS.load(DataNodes), "cleared, not left stale")
+        self.assertEqual(ptk.SceneRecords.LIGHTMAPS.read_text(DataNodes), stored)
 
-    def test_a_hand_off_ships_none_of_a_refused_stored_record_and_puts_it_back(self):
-        """A hand-off ships the authored record as stored, so it vets the copy
-        first (``LightmapRecords.withheld``, stated on its context by
-        ``FbxUtils.export_context``): the write ships no lightmaps, says why
+    def test_a_write_ships_none_of_a_refused_stored_record_and_leaves_the_scene_its_own(self):
+        """The write ships no lightmaps, what the scene stored neither, says why
         with the fix, and the scene keeps its record. Added: 2026-11-07"""
         from mayatk.env_utils.fbx_utils import FbxUtils
 
         _, _, long = self._baked_then_moved("lmHanded")
         stored = ptk.SceneRecords.LIGHTMAPS.read_text(DataNodes)
-        ctx = FbxUtils.export_context(mode=ptk.ExportContext.HANDOFF, scope=(long,))
-        why = ctx.withheld.get(ptk.SceneRecords.LIGHTMAPS.key, "")
-        self.assertIn("lmHanded ('lightmap' at index 2)", why)
-        self.assertIn("create_lightmap_uvs", why)
+        ctx = FbxUtils.export_context(scope=(long,))
         with FbxUtils.export_prepared(ctx) as snapshot:
-            self.assertIsNone(
-                ptk.SceneRecords.LIGHTMAPS.load(DataNodes), "the write ships none"
+            why = ctx.withheld.get(ptk.SceneRecords.LIGHTMAPS.key, "")
+            self.assertIn("lmHanded ('lightmap' at index 2)", why)
+            self.assertIn("create_lightmap_uvs", why)
+            self.assertFalse(
+                snapshot.written.get(ptk.SceneRecords.LIGHTMAPS.key), "the write ships none"
             )
             self.assertIn(why, snapshot.ctx.notes)
-        self.assertEqual(ptk.SceneRecords.LIGHTMAPS.read_text(DataNodes), stored)
-        self.assertEqual(
-            FbxUtils.export_context(mode=ptk.ExportContext.PIPELINE).withheld,
-            {},
-            "a write whose producer runs refuses for itself",
-        )
+            self.assertEqual(ptk.SceneRecords.LIGHTMAPS.read_text(DataNodes), stored)
 
     def test_the_refusals_fix_cures_it(self):
         """The fix the refusal names -- create_lightmap_uvs -- moves the set
@@ -1238,40 +1254,10 @@ class TestCommitLightmap(MayaTkTestCase):
         self.assertIn("lmRenamed ('lightmap', which it no longer has)", said)
         self.assertIn("rename", said)
 
-    def test_manifest_notes_duplicate_leaf_names_without_warning(self):
-        # Every record carries its hierarchy and both readers -- the GLB
-        # applier and unitytk's Lightmaps importer -- tell same-named objects
-        # apart by it, so a recurring leaf is a note for an older reader, not
-        # a warning asking for a rename.
-        a, _, _ = self._cube_with_material("dupLeaf")
-        cmds.group(a, name="dupGrpA")  # reparent -> the long name changes
-        la = cmds.ls("dupGrpA|dupLeaf", long=True)[0]
-        _, _, lb = self._cube_with_material("dupLeaf")  # same leaf, root level
-        UvUtils.create_lightmap_uvs([la, lb], map_size=64, quiet=True)
-
-        baker = LightmapBaker(resolution=64)
-        with (
-            mock.patch.object(LightmapRecords.logger, "warning") as warn,
-            mock.patch.object(LightmapRecords.logger, "info") as info,
-        ):
-            baker.commit_lightmap({la: self.tex, lb: self.tex})
-        self.assertFalse(
-            [m for m in _rendered_warnings(warn) if "dupLeaf" in m],
-            "a recurring leaf name is not a warning",
-        )
-        noted = _rendered_warnings(info)
-        self.assertTrue(
-            any("recur" in m and "dupLeaf" in m and "hierarchy" in m for m in noted),
-            f"expected the recurring-name note, got: {noted}",
-        )
-
     def test_manifest_publishes_each_objects_hierarchy(self):
-        """FBX carries leaf names only, so two objects sharing one arrive
-        downstream as two same-named nodes -- the production room's
-        machine bodies are both ``BODY``, and its WebXR GLB bound one machine's
-        lightmap onto both. Each record carries its scene path, root first
-        (namespaces kept, like ``name``), which the GLB applier matches
-        against where each node sits."""
+        """Two objects may share a name, a production room's two machine bodies:
+        each entry says where its own stands, root first (namespaces kept, like
+        ``name``), and by that the export gives it the id of that object."""
         a, _, _ = self._cube_with_material("hierLeaf")
         cmds.group(a, name="hierGrpA")
         la = cmds.ls("hierGrpA|hierLeaf", long=True)[0]
@@ -1403,10 +1389,8 @@ class TestPerInstanceMarkers(MayaTkTestCase):
         long = cmds.ls(cube, long=True)[0]
         shape = cmds.listRelatives(long, shapes=True, fullPath=True)[0]
         baker = LightmapBaker(resolution=16)
-        LightmapRecords._set_string_attr(
-            shape,
-            LightmapBaker.LIGHTMAP_INFO_ATTR,
-            json.dumps(
+        LightmapRecords.HOST.write_marker(
+            shape, json.dumps(
                 {
                     "map": "legacy.exr",
                     "uv_set": "lightmap",
@@ -1429,11 +1413,11 @@ class TestPerInstanceMarkers(MayaTkTestCase):
                 LightmapBaker.LIGHTMAP_INFO_ATTR, node=shape, exists=True
             )
         )
-        self.assertEqual(LightmapRecords._marker_node(long), long)
+        self.assertEqual(LightmapRecords.HOST.marker(long)[0], long)
         self.assertEqual(len(self._manifest_objects()), 1)
 
         baker.revert_lightmap([long])
-        self.assertIsNone(LightmapRecords._marker_node(long))
+        self.assertIsNone(LightmapRecords.HOST.marker(long))
         self.assertEqual(self._manifest_objects(), [])
 
     def test_commit_revert_commit_is_idempotent(self):
@@ -1458,7 +1442,7 @@ class TestMarkerScan(MayaTkTestCase):
     The scan used to run ``cmds.attributeQuery(..., exists=True)`` on EVERY
     scene transform and mesh -- seconds on a production scene (measured: 4.3 s
     for 3,020 transforms + 1,511 meshes; 0.11 s after). It is now one
-    attribute-scoped :meth:`LightmapRecords._marked_nodes` lookup plus an O(1)
+    attribute-scoped :meth:`MayaLightmapHost._marked_nodes` lookup plus an O(1)
     set test, so this class pins the equivalence rather than the speed: the
     scan must still find exactly what the walk found across namespaces,
     references, intermediate shapes, DAG instances, duplicate short names and
@@ -1595,7 +1579,7 @@ class TestMarkerScan(MayaTkTestCase):
     @classmethod
     def _scoped_candidates(cls, baker):
         """The same listing, driven by the scoped lookup."""
-        marked = LightmapRecords._marked_nodes()
+        marked = LightmapRecords.HOST._marked_nodes()
         return [
             node
             for kind in ("transform", "mesh")
@@ -1622,7 +1606,7 @@ class TestMarkerScan(MayaTkTestCase):
     def test_marked_nodes_pins_the_collected_set(self):
         """The raw lookup: every marked node, whatever its type or home."""
         self._build_scene()
-        marked = LightmapRecords._marked_nodes()
+        marked = LightmapRecords.HOST._marked_nodes()
 
         expected = {
             "|plainCube",
@@ -1679,16 +1663,82 @@ class TestMarkerScan(MayaTkTestCase):
         self.assertNotIn("unsetCube", names)
         self.assertNotIn("nurbsBall", names)
         self.assertNotIn("markedLambert", names)
-        # PRE-EXISTING GAP, pinned deliberately (unchanged by the scoped scan):
-        # a marker on an INTERMEDIATE shape is collected by the scan but
-        # dropped by _marker_node, which resolves a shape through
-        # NodeUtils.get_shape -- that returns the deformed (non-intermediate)
-        # shape, so the orig's marker is unreachable. It therefore publishes
-        # nothing here and revert cannot clear it either (see
+        # A marker on an INTERMEDIATE shape is collected by the scan and
+        # publishes nothing: an object's lightmap is read off its transform and
+        # its deformed shape, never the orig. A revert clears it (see
         # test_revert_all_clears_every_marked_node). Reachable in the wild: a
         # deformer's orig shape is a copy, dynamic attributes included, so a
         # legacy shape-stamped mesh that later gets a deformer grows one.
         self.assertNotIn("interCube", names)
+
+    def test_the_markers_read_are_each_homes_own(self):
+        """What the one enumeration reads on the scene of every hard case, a
+        joint and a transform marked over its marked shape with them: each
+        transform's own marker, a legacy shape's under its transform."""
+        self._build_scene()
+        cmds.select(clear=True)
+        self._stamp(cmds.joint(name="markedJoint"), {"map": "joint.exr"})
+        both = cmds.polyCube(name="bothHomes")[0]
+        self._stamp(both, self._info("transform"))
+        self._stamp(cmds.listRelatives(both, shapes=True, fullPath=True)[0], {"map": "shape.exr"})
+        expected = {
+            "|NS:INNER:innerCube": "inner.exr",
+            "|NS:nsCube": "ns.exr",
+            "|REF:refCube": "ref.exr",
+            "|bothHomes": "transform.exr",
+            "|grpA|dupLeaf": "grpA.exr",
+            "|grpB|dupLeaf": "grpB.exr",
+            "|grpSrc|member": "member.exr",
+            "|instCube": "inst.exr",
+            "|instCube1": "instCopy.exr",
+            "|legacyCube": "legacy.exr",
+            "|markedJoint": "joint.exr",
+            "|plainCube": "plain.exr",
+        }
+        read = LightmapRecords._marker_records()
+        self.assertEqual([(node, info["map"]) for node, info in read], sorted(expected.items()))
+        scoped = LightmapRecords._marker_records(["grpA", "legacyCube"])
+        self.assertEqual([node for node, _info in scoped], ["|grpA|dupLeaf", "|legacyCube"])
+
+    def test_a_marker_costs_one_query(self):
+        """Bug: an export of a thousand lightmapped objects spent most of its
+        time here: each name the lookup gave was resolved again, eleven queries
+        an object, and the scope was compared root by root. Added: 2026-12-26"""
+        cubes = [cmds.polyCube(name=f"litCube{i}")[0] for i in range(20)]
+        for cube in cubes:
+            self._stamp(cube, {"map": f"{cube}.exr"})
+        asked = []
+
+        def counted(name):
+            query = getattr(cmds, name)
+
+            def ask(*args, **kwargs):
+                asked.append(name)
+                return query(*args, **kwargs)
+
+            return mock.patch.object(cmds, name, ask)
+
+        queries = ("ls", "getAttr", "attributeQuery", "objectType", "nodeType", "listRelatives")
+        for objects in (None, cubes):
+            with self.subTest(scope=objects and "the export set"), contextlib.ExitStack() as stack:
+                for name in queries:
+                    stack.enter_context(counted(name))
+                asked.clear()
+                self.assertEqual(len(LightmapRecords._marker_records(objects)), len(cubes))
+                self.assertEqual(asked.count("getAttr"), len(cubes))
+                self.assertLessEqual(len(asked), len(cubes) + 3, asked)
+
+    def test_a_name_means_every_object_that_has_it(self):
+        """A short name two groups share scopes a read to both, as an export
+        set's names do. Added: 2026-12-27"""
+        for parent in ("nameA", "nameB"):
+            group = cmds.group(empty=True, name=parent)
+            cmds.parent(cmds.polyCube(name="Body")[0], group)
+            self._stamp(cmds.ls(f"{group}|*", long=True)[0], self._info(parent))
+        both = ["|nameA|Body", "|nameB|Body"]
+        for asked in ("Body", ["Body"]):
+            with self.subTest(asked=asked):
+                self.assertEqual([n for n, _i in LightmapRecords._marker_records(asked)], both)
 
     def test_revert_all_clears_every_marked_node(self):
         """``revert_lightmap()`` with no argument uses the same scan."""
@@ -1698,13 +1748,11 @@ class TestMarkerScan(MayaTkTestCase):
 
         cleared = baker.revert_lightmap()
 
-        # Everything the scan found is cleared EXCEPT the intermediate-shape
-        # marker -- the same pre-existing _marker_node gap the manifest test
-        # pins; the scoped scan changed neither side of it.
-        orig = "|interCube|interCubeShapeOrig"
-        self.assertIn(orig, expected)
-        self.assertEqual(sorted(set(cleared)), sorted(set(expected) - {orig}))
-        self.assertEqual(self._scoped_candidates(baker), [orig])
+        # The intermediate shape's too: left there, it kept the probe and the
+        # bake baseline of a scene with no bake (2026-12-27).
+        self.assertIn("|interCube|interCubeShapeOrig", expected)
+        self.assertEqual(sorted(set(cleared)), sorted(set(expected)))
+        self.assertEqual(self._scoped_candidates(baker), [])
 
 
 @unittest.skipUnless(HAVE_CV2, "cv2/OpenEXR unavailable")
@@ -1813,7 +1861,7 @@ class TestPackAtlas(MayaTkTestCase):
         LightmapRecords.commit({obj: path})
         info = LightmapRecords._marker_info(obj)
         info["uvRect"] = [float(v) for v in rect]
-        LightmapRecords._write_marker(LightmapRecords._marker_node(obj), info)
+        LightmapRecords._write_marker(LightmapRecords.HOST.marker(obj)[0], info)
 
     @staticmethod
     def _panel(name, sg, x0, width=3.94, depth=1.31):
@@ -2565,7 +2613,7 @@ class TestPackAtlas(MayaTkTestCase):
         sg, _ = self._make_sg("Area")
         a = self._cube_on_sg("areaCube", sg)
         self.assertGreater(LightmapBaker()._surface_area(a), 0.0)
-        self.assertEqual(LightmapBaker._primary_material(a), sg)
+        self.assertEqual(LightmapRecords.HOST.primary_material(a), sg)
 
     def test_atlas_leaves_lightmap_uvs_untouched(self):
         # The rect is the deliverable, NOT a UV edit: after packing, every
@@ -2659,7 +2707,7 @@ class TestPackAtlas(MayaTkTestCase):
         baker.revert_lightmap([a])
         for got, want in zip(self._uv_bounds(a), pre):
             self.assertAlmostEqual(got, want, places=5)
-        self.assertIsNone(LightmapRecords._marker_node(a))  # cleared from BOTH homes
+        self.assertIsNone(LightmapRecords.HOST.marker(a))  # cleared from BOTH homes
 
     def test_migration_restores_a_legacy_remap_losslessly(self):
         """LEGACY-scene safety: a bake over an old squeezed-UV atlas commit
@@ -2690,11 +2738,11 @@ class TestPackAtlas(MayaTkTestCase):
         a = self._cube_on_sg("shapeHome", self._make_sg("ShapeHome")[0])
         shape = cmds.listRelatives(a, shapes=True, fullPath=True)[0]
         info = {"map": "old.exr", "uv_set": "lightmap", "scaleOffset": [1, 1, 0, 0]}
-        LightmapRecords._set_string_attr(
-            shape, LightmapRecords.LIGHTMAP_INFO_ATTR, json.dumps(info)
+        LightmapRecords.HOST.write_marker(
+            shape, json.dumps(info)
         )
         self.assertEqual(LightmapRecords.migrate_legacy(), [a])
-        self.assertEqual(LightmapRecords._marker_node(a), a)
+        self.assertEqual(LightmapRecords.HOST.marker(a)[0], a)
         self.assertFalse(
             cmds.attributeQuery(
                 LightmapRecords.LIGHTMAP_INFO_ATTR, node=shape, exists=True
@@ -2747,7 +2795,7 @@ class TestPackAtlas(MayaTkTestCase):
             },
         )
         LightmapRecords.revert([a])
-        self.assertIsNone(LightmapRecords._marker_node(a))
+        self.assertIsNone(LightmapRecords.HOST.marker(a))
         for uv_set, bounds in pre.items():
             got = self._uv_bounds(a, uv_set)
             for g, w in zip(got, bounds):
@@ -2822,7 +2870,7 @@ class TestDenoise(unittest.TestCase):
     """Every map is denoised where it SHIPS: a per-object map at its own size,
     an atlas tile at the cell it is shrunk into.
 
-    Arnold's bake has no denoiser (RTT ignores imagers), so a map shipped its
+    Arnold's bake has no denoiser (it runs no imager), so a map shipped its
     sampling noise: measured on a production floor, 9% per texel in the cell,
     read as splotches in the WebXR preview. Added: 2026-09-21
     """
@@ -3523,6 +3571,13 @@ class TestAtlasPlanFirst(MayaTkTestCase):
         cmds.sets(shape, edit=True, forceElement=sg)
         return cmds.ls(cube, long=True)[0]
 
+    def _laid_out_cube(self, name, sg):
+        """A cube with a lightmap layout, for a bake whose unwrap is mocked: one
+        with none gets no map."""
+        cube = self._cube(name, sg)
+        cmds.polyUVSet(cube, copy=True, uvSet="map1", newUVSet="lightmap")
+        return cube
+
     def test_plan_groups_by_material_and_weights_by_area(self):
         sg = self._sg("planShared")
         big = self._cube("planBig", sg, size=4.0)
@@ -3873,8 +3928,8 @@ class TestAtlasPlanFirst(MayaTkTestCase):
 
     def test_bake_atlas_sizes_the_bake_from_the_plan_and_reuses_it(self):
         sg = self._sg("bakePlan")
-        a = self._cube("bakePlanA", sg)
-        b = self._cube("bakePlanB", sg)
+        a = self._laid_out_cube("bakePlanA", sg)
+        b = self._laid_out_cube("bakePlanB", sg)
         baker = LightmapBaker(resolution=128)
         plan = baker.atlas_plan([a, b])
         expected = baker.plan_sizes(plan)
@@ -4115,8 +4170,8 @@ class TestAtlasPlanFirst(MayaTkTestCase):
         # per-object maps -- which live in a temp dir bake_atlas is about to
         # sweep. Losing a finished bake to a packing problem is not acceptable.
         sg = self._sg("drainPlan")
-        a = self._cube("drainPlanA", sg)
-        b = self._cube("drainPlanB", sg)
+        a = self._laid_out_cube("drainPlanA", sg)
+        b = self._laid_out_cube("drainPlanB", sg)
         baker = LightmapBaker(resolution=64)
         work = tempfile.mkdtemp(prefix="lm_work_")
         self.addCleanup(shutil.rmtree, work, ignore_errors=True)
@@ -4151,8 +4206,8 @@ class TestAtlasPlanFirst(MayaTkTestCase):
         # binding must say so, or the engine samples it across the whole
         # layout.
         sg = self._sg("drainRegion")
-        a = self._cube("drainRegionA", sg)
-        b = self._cube("drainRegionB", sg)
+        a = self._laid_out_cube("drainRegionA", sg)
+        b = self._laid_out_cube("drainRegionB", sg)
         baker = LightmapBaker(resolution=64)
         work = tempfile.mkdtemp(prefix="lm_work_")
         self.addCleanup(shutil.rmtree, work, ignore_errors=True)
@@ -4631,6 +4686,132 @@ class TestWhatMovesIsOutOfTheRender(MayaTkTestCase):
                 [floor], packing="per_object", output_dir=self.tmp
             )
         self.assertFalse(_hidden_meshes(), f"{prop} left hidden")
+
+
+@unittest.skipUnless(HAVE_CV2, "cv2/OpenEXR unavailable")
+class TestNoLightmapUvsNoMap(MayaTkTestCase):
+    """A mesh left without lightmap UVs -- its unwrap refused, or none asked for
+    -- gets no map and is reported unbaked, and still lights the others' bake.
+
+    Bug: it was baked through its texture UVs, a warning its only trace.
+    Fixed: 2026-12-23. A fake backend stands in for Arnold.
+    """
+
+    PACKINGS = ("per_object", "atlas")
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = self.enterContext(
+            ptk.TempArtifacts("lm_no_uvs", policy="scoped")
+        ).dir_path()
+
+    @staticmethod
+    def _shape(node):
+        return cmds.listRelatives(node, shapes=True, fullPath=True)[0]
+
+    @staticmethod
+    def _pair(tag):
+        """Two cubes on one material, by their long names."""
+        return [
+            cmds.ls(cmds.polyCube(name=f"{tag}{end}")[0], long=True)[0]
+            for end in ("A", "B")
+        ]
+
+    def _refusing(self, *nodes):
+        """The unwrap refused for *nodes* alone, as Maya refuses a locked shape."""
+        shapes = tuple(self._shape(n) for n in nodes)
+        real = cmds.polyAutoProjection
+
+        def project(faces, *args, **kwargs):
+            if str(faces).startswith(shapes):
+                raise RuntimeError("refused")
+            return real(faces, *args, **kwargs)
+
+        return mock.patch.object(cmds, "polyAutoProjection", side_effect=project)
+
+    def _bake(self, objects, packing, **kwargs):
+        """``(result, backend, warnings)`` of a whole bake of *objects*."""
+        fake = _FakeBaker()
+        baker = LightmapBaker(resolution=64, baker=fake)
+        with mock.patch.object(baker.logger, "warning") as warn:
+            result = baker.bake(
+                objects, packing=packing, output_dir=self.tmp, **kwargs
+            )
+        return result, fake, _rendered_warnings(warn)
+
+    @staticmethod
+    def _reasoned(warnings, node):
+        """Whether a warning names *node* and says it has no lightmap UVs."""
+        leaf = node.rsplit("|", 1)[-1]
+        return any("no lightmap UVs" in w and leaf in w for w in warnings)
+
+    def test_a_refused_unwrap_costs_only_its_own_map(self):
+        for packing in self.PACKINGS:
+            with self.subTest(packing=packing):
+                refused, kept = self._pair(f"nuRefused_{packing}")
+                with self._refusing(refused):
+                    result, fake, said = self._bake([refused, kept], packing)
+                self.assertEqual(list(result.maps), [kept])
+                self.assertEqual(result.unbaked, [refused])
+                self.assertIsNone(result.refused)
+                self.assertTrue(self._reasoned(said, refused), said)
+                self.assertIn(kept, LightmapRecords.baked_objects())
+                self.assertNotIn(refused, LightmapRecords.baked_objects())
+                self.assertEqual(fake.called_uv_set, {kept: "lightmap"})
+                # It shades the other: in the render, though no map is its own.
+                self.assertNotIn(self._shape(refused), fake.hidden_at_bake)
+
+    def test_a_bake_told_to_make_no_uvs_reports_the_mesh_without(self):
+        for packing in self.PACKINGS:
+            with self.subTest(packing=packing):
+                bare, ready = self._pair(f"nuBare_{packing}")
+                _lightmap_set(ready)
+                result, fake, said = self._bake(
+                    [bare, ready], packing, create_uvs=False
+                )
+                self.assertEqual(list(result.maps), [ready])
+                self.assertEqual(result.unbaked, [bare])
+                self.assertTrue(self._reasoned(said, bare), said)
+                self.assertNotIn(self._shape(bare), fake.hidden_at_bake)
+
+    def test_a_set_the_caller_names_is_baked_where_the_mesh_has_it(self):
+        """An explicit *uv_set* needs no lightmap name, only to be there."""
+        for packing in self.PACKINGS:
+            with self.subTest(packing=packing):
+                bare, own = self._pair(f"nuNamed_{packing}")
+                _lightmap_set(own, "bakeUV")
+                result, fake, _said = self._bake(
+                    [bare, own], packing, create_uvs=False, uv_set="bakeUV"
+                )
+                self.assertEqual(fake.called_uv_set, {own: "bakeUV"})
+                self.assertEqual(list(result.maps), [own])
+                self.assertEqual(result.unbaked, [bare])
+
+    def test_a_bake_with_no_lightmap_uvs_at_all_renders_nothing(self):
+        for packing in self.PACKINGS:
+            with self.subTest(packing=packing):
+                pair = self._pair(f"nuNone_{packing}")
+                with self._refusing(*pair):
+                    result, fake, said = self._bake(pair, packing)
+                self.assertEqual(fake.passes, [])
+                self.assertFalse(result)
+                self.assertEqual(result.unbaked, pair)
+                self.assertTrue(all(self._reasoned(said, n) for n in pair), said)
+
+    def test_the_reflection_probe_still_sees_it(self):
+        """Asked for and static, it is the room the maps were lit in, never
+        one of the movers a probe leaves out."""
+        room = cmds.polyCube(name="nuRoom", width=1000, height=400, depth=1000)[0]
+        cmds.move(0, 200, 0, room)
+        table = cmds.polyCube(name="nuTable", width=240, height=90, depth=100)[0]
+        cmds.move(-100, 45, -200, table)
+        prop = cmds.polyCube(name="nuProp", width=20, height=20, depth=20)[0]
+        cmds.move(-300, 100, -150, prop)
+        room, table, prop = (cmds.ls(n, long=True)[0] for n in (room, table, prop))
+        with self._refusing(table):
+            result, fake, _said = self._bake([room, table], "per_object")
+        self.assertEqual(result.unbaked, [table])
+        self.assertEqual(fake.called_panorama["hidden"], {self._shape(prop)})
 
 
 class TestIsolatedObjectsBakeAlone(MayaTkTestCase):
@@ -6600,7 +6781,7 @@ class TestSupersededMaps(MayaTkTestCase):
         old = self._bake([cube]).maps[cube]
         self._bake([cube], suffix="_LM")
         self.assertEqual(
-            LightmapRecords._find_files([os.path.basename(old)], self.tmp), []
+            LightmapRecords.HOST.find_files([os.path.basename(old)], self.tmp), []
         )
 
     def test_a_superseded_map_goes_to_the_trash_where_there_is_one(self):
@@ -6750,25 +6931,57 @@ class TestSupersededMaps(MayaTkTestCase):
         )
         self.assertEqual(LightmapRecords._marker_info(cube), marker)
 
-    def test_a_renamed_scenes_own_maps_are_still_its_own(self):
-        """Saved under a new name with the old file gone: nothing else can
-        open it to read the maps it wrote."""
-        cube = self._cube("supRenamed")
+    def test_after_a_save_as_and_a_delete_a_rebake_writes_new_maps(self):
+        """The scene a Save As left may still read its maps wherever it was
+        archived, and one renamed by a Save As and a delete looks the same. The
+        price: its re-bake writes new maps and the old ones stay, for good.
+        Changed: 2026-12-24"""
+        cube = self._cube("supArchived")
         source = self._save_as("before.ma")
         old = self._bake([cube]).maps[cube]
-        self._save_as("after.ma", write=False)
+        self._save_as("before.ma")
+        self._save_as("after.ma")
         os.remove(source)
 
-        self._bake([cube], suffix="_LM")
+        new = self._bake([cube], suffix="_LM").maps[cube]
+        self.assertTrue(os.path.exists(old))
+        self.assertTrue(os.path.exists(new))
+        self.assertNotEqual(os.path.normcase(new), os.path.normcase(old))
+        self._save_as("after.ma")
+        self.assertEqual(LightmapRecords.foreign_writer(os.path.basename(old)), "before.ma")
 
-        self.assertFalse(os.path.exists(old))
+    def test_a_scene_renamed_outside_keeps_its_own_maps(self):
+        """Renamed or moved on disk, not by a Save As, it is the one file that
+        read the maps it wrote; its next save writes that down for good."""
+        for name in ("outside.ma", "moved/outside.ma"):
+            with self.subTest(name):
+                cmds.file(new=True, force=True)
+                cube = self._cube("supOutside")
+                source = self._save_as("before.ma")
+                old = self._bake([cube]).maps[cube]
+                self._save_as("before.ma")
+                cmds.file(new=True, force=True)
+                renamed = os.path.join(self.tmp, name)
+                os.makedirs(os.path.dirname(renamed), exist_ok=True)
+                os.rename(source, renamed)
+                cmds.file(renamed, open=True, force=True)
+
+                self.assertTrue(LightmapRecords.wrote(os.path.basename(old)))
+                self._save_as(name)
+                with open(source, "w") as fh:  # the old name is back
+                    fh.write("//Maya ASCII")
+                self.assertIsNone(LightmapRecords.foreign_writer(os.path.basename(old)))
+                self._bake([cube], suffix="_LM")
+                self.assertFalse(os.path.exists(old), "still this scene's to retire")
+                os.remove(source)
 
     def test_a_renamed_scene_keeps_its_maps_when_its_old_name_comes_back(self):
         """2026-10-21: renamed, the writer record still named the old file,
         own only while nothing was there. A file back at the old name (a Save
         As back to it, a restored backup) then owned the maps: this scene's
         re-bake kept off them, and that file's wrote over what this one reads.
-        The renamed scene's save writes the ownership down."""
+        The renamed scene's save writes the ownership down. Here its file went
+        while it was open, before the save: no Save As left one behind."""
         cube = self._cube("supRenamedBack")
         source = self._save_as("before.ma")
         old = self._bake([cube]).maps[cube]
@@ -6798,7 +7011,7 @@ class TestSupersededMaps(MayaTkTestCase):
         """Its own file may name the same map."""
         cube = self._cube("supReferenced")
         old = self._bake([cube]).maps[cube]
-        with mock.patch.object(LightmapRecords, "_referenced_nodes", side_effect=set):
+        with mock.patch.object(LightmapRecords.HOST, "referenced", side_effect=set):
             self._bake([cube], suffix="_LM")
         self.assertTrue(os.path.exists(old))
 
@@ -7667,12 +7880,6 @@ class TestLightmapFolderHints(MayaTkTestCase):
             [("fh_legacy_LightMap.exr", LightmapRecords.FOUND_BY_HINT)],
             "a legacy marker's folder must still resolve before any lift",
         )
-        prepare, finish = FbxUtils.stagers(["lightmap_folder_hints"])[
-            "lightmap_folder_hints"
-        ]
-        self.assertTrue(callable(prepare))
-        self.assertIsNone(finish, "the lift is one way: nothing to restore")
-
         FbxUtils.load_plugin()
         self.addCleanup(mel.eval, "FBXResetExport")
         mel.eval("FBXResetExport")
@@ -7680,6 +7887,7 @@ class TestLightmapFolderHints(MayaTkTestCase):
         out = self.store.path(".fbx", name="fh_legacy")
         cmds.select(cube)
         with FbxUtils.export_prepared():
+            held = self._found_by()
             cmds.file(
                 out,
                 force=True,
@@ -7688,16 +7896,110 @@ class TestLightmapFolderHints(MayaTkTestCase):
                 exportSelected=True,
                 preserveReferences=False,
             )
+        self.assertEqual(
+            held,
+            [("fh_legacy_LightMap.exr", LightmapRecords.FOUND_BY_HINT)],
+            "the map still resolves once its folder is off the marker",
+        )
         with open(out, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
         self.assertIn("fh_legacy_LightMap.exr", text, "the marker itself still ships")
         self.assertNotIn("&quot;dir&quot;", text)
         self.assertNotIn('"dir"', text)
-        self.assertNotIn("dir", self._marker(cube))
+        # The folder moved to the scene's record, once: a second export finds
+        # nothing to move, and an undo has nothing of it to go through.
+        without = {k: v for k, v in legacy.items() if k != "dir"}
+        moved = {"fh_legacy_lightmap.exr": legacy["dir"]}
+        for write in ("the first", "a second"):
+            with self.subTest(write=write):
+                self.assertEqual(self._marker(cube), without)
+                self.assertEqual(LightmapRecords._folder_hints(), moved)
+                cmds.undoInfo(state=False)
+                cmds.undoInfo(state=True, infinity=True)
+                cmds.undoInfo(openChunk=True, chunkName="the edit")
+                cmds.setAttr(f"{cube}.scaleX", 2)
+                cmds.undoInfo(closeChunk=True)
+                with FbxUtils.export_prepared():
+                    pass
+                self.assertEqual(cmds.undoInfo(query=True, undoName=True), "the edit")
+                cmds.undo()
+
+    def test_an_export_leaves_referenced_legacy_markers_alone(self):
+        """Bug: an export held the folder off every marker and put each back by
+        its uuid. Two references of one file share those, so one's marker was
+        written onto the other, and every referenced marker kept an edit that
+        hides a later bake of the file. Only the scene's own markers move their
+        folder; a referenced one is read past. Added: 2026-12-24"""
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        cube, path = self._lit("fh_twice")
+        legacy = dict(self._marker(cube), dir=LightmapRecords._portable_dir(path))
+        LightmapRecords._write_marker(cube, legacy)
+        LightmapRecords._save_folder_hints({})
+        module = self.store.path(".ma", name="fh_twice_module")
+        cmds.file(rename=module)
+        cmds.file(save=True, type="mayaAscii", force=True)
+        cmds.file(new=True, force=True)
+        for namespace in ("A", "B"):
+            cmds.file(module, reference=True, namespace=namespace)
+        other = dict(legacy, intensity=0.25)
+        LightmapRecords._write_marker("B:fh_twice", other)
+        edits = {
+            n: cmds.referenceQuery(f"{n}:fh_twice", editStrings=True) for n in ("A", "B")
+        }
+
+        for run in ("an export", "a bake's migration"):
+            with self.subTest(run=run):
+                if run == "an export":
+                    with FbxUtils.export_prepared():
+                        found = self._found_by()
+                else:
+                    self.assertEqual(LightmapRecords.migrate_folder_hints(), [])
+                    found = self._found_by()
+                self.assertEqual(
+                    found, [("fh_twice_LightMap.exr", LightmapRecords.FOUND_BY_HINT)]
+                )
+                self.assertEqual(self._marker("A:fh_twice"), legacy)
+                self.assertEqual(self._marker("B:fh_twice"), other)
+                self.assertEqual(LightmapRecords._folder_hints(), {})
+                self.assertEqual(
+                    {
+                        n: cmds.referenceQuery(f"{n}:fh_twice", editStrings=True)
+                        for n in ("A", "B")
+                    },
+                    edits,
+                )
+
+    def test_an_interrupted_move_loses_no_folder(self):
+        """The record takes the folders before a marker gives one up, so a
+        Ctrl+C between the two leaves each still said somewhere.
+        Added: 2026-12-24"""
+        cubes = []
+        for name in ("fh_stop_a", "fh_stop_b"):
+            cube, path = self._lit(name)
+            LightmapRecords._write_marker(
+                cube, dict(self._marker(cube), dir=LightmapRecords._portable_dir(path))
+            )
+            cubes.append(cube)
+        LightmapRecords._save_folder_hints({})
+        write, calls = LightmapRecords._write_marker, []
+
+        def stopping(node, info):
+            calls.append(node)
+            write(node, info)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(LightmapRecords, "_write_marker", side_effect=stopping):
+            with self.assertRaises(KeyboardInterrupt):
+                LightmapRecords.migrate_folder_hints()
+        self.assertEqual(len(calls), 1)
         self.assertEqual(
-            LightmapRecords._folder_hints().get("fh_legacy_lightmap.exr"),
-            legacy["dir"],
+            sorted(LightmapRecords._folder_hints()),
+            ["fh_stop_a_lightmap.exr", "fh_stop_b_lightmap.exr"],
         )
+        self.assertEqual(len(LightmapRecords.migrate_folder_hints()), 1)
+        for cube in cubes:
+            self.assertNotIn("dir", self._marker(cube))
 
     def test_the_records_folder_wins_and_a_second_lift_is_a_no_op(self):
         cube, _path = self._lit("fh_win")
@@ -7990,7 +8292,7 @@ class TestRebakeChanged(MayaTkTestCase):
         a, b = self._crates(("rcA", "rcB"), sg=sg)
         (c,) = self._crates(("rcC",), sg=other)
         cmds.move(20, 0, 0, c)
-        groups = {o: LightmapRecords._primary_material(o) for o in (a, b, c)}
+        groups = {o: LightmapRecords.HOST.primary_material(o) for o in (a, b, c)}
         with contextlib.ExitStack() as stack:
             if legacy:
                 stack.enter_context(
@@ -8021,7 +8323,7 @@ class TestRebakeChanged(MayaTkTestCase):
                 objects, groups = self._split(same_shader)
                 self.assertEqual(self._maps_read(objects), {self.ATLAS})
                 for obj, sg in groups.items():
-                    self.assertEqual(LightmapRecords._primary_material(obj), sg)
+                    self.assertEqual(LightmapRecords.HOST.primary_material(obj), sg)
                 self.assertEqual(self._report().targets, ())
 
     def test_an_existing_split_is_named_and_combines_without_a_render(self):
@@ -8061,8 +8363,8 @@ class TestRebakeChanged(MayaTkTestCase):
                 self.assertEqual({o: state[o]["baked_at"] for o in (a, b, c)}, dated)
                 shader = LightmapBaker._surface_shader
                 self.assertEqual(
-                    shader(LightmapRecords._primary_material(c)),
-                    shader(LightmapRecords._primary_material(a)),
+                    shader(LightmapRecords.HOST.primary_material(c)),
+                    shader(LightmapRecords.HOST.primary_material(a)),
                     "the duplicate is merged",
                 )
                 self.assertEqual(len(result.files), 1)
@@ -8123,7 +8425,7 @@ class TestRebakeChanged(MayaTkTestCase):
         with open(bad, "wb") as fh:
             fh.write(b"cut short")
         shader = LightmapBaker._surface_shader
-        shaders = {o: shader(LightmapRecords._primary_material(o)) for o in (a, c)}
+        shaders = {o: shader(LightmapRecords.HOST.primary_material(o)) for o in (a, c)}
         self.assertEqual(len(set(shaders.values())), 2)
 
         with mock.patch.object(LightmapBaker.logger, "warning") as warn:
@@ -8131,7 +8433,7 @@ class TestRebakeChanged(MayaTkTestCase):
 
         for obj, mat in shaders.items():
             self.assertTrue(cmds.objExists(mat), f"{mat} was deleted")
-            self.assertEqual(shader(LightmapRecords._primary_material(obj)), mat)
+            self.assertEqual(shader(LightmapRecords.HOST.primary_material(obj)), mat)
         self.assertEqual(sorted(result.maps), sorted([a, b]))
         self.assertEqual(self._maps_read([c]), {os.path.basename(bad)})
         said = _rendered_warnings(warn)
@@ -8144,7 +8446,7 @@ class TestRebakeChanged(MayaTkTestCase):
         it (_atlas_keys)."""
         (a, b, c), _groups = self._split(False, legacy=True)
         shader = LightmapBaker._surface_shader
-        shaders = {o: shader(LightmapRecords._primary_material(o)) for o in (a, c)}
+        shaders = {o: shader(LightmapRecords.HOST.primary_material(o)) for o in (a, c)}
         self.assertEqual(len(set(shaders.values())), 2)
 
         result = self._baker().combine(on_progress=lambda *_args: False)
@@ -8152,7 +8454,7 @@ class TestRebakeChanged(MayaTkTestCase):
         self.assertIn("cancelled", result.refused)
         for obj, mat in shaders.items():
             self.assertTrue(cmds.objExists(mat), f"{mat} was deleted")
-            self.assertEqual(shader(LightmapRecords._primary_material(obj)), mat)
+            self.assertEqual(shader(LightmapRecords.HOST.primary_material(obj)), mat)
 
     def test_a_group_an_earlier_merge_mended_is_skipped(self):
         """Review 2026-10-24: a group no longer split by the time Combine
@@ -8175,7 +8477,7 @@ class TestRebakeChanged(MayaTkTestCase):
         intensity by ``intensity / its own``, and a marker at 0 raised
         ZeroDivisionError. Such a map holds no light to rescale."""
         (a, b, c), _groups = self._split(False, legacy=True)
-        node = LightmapRecords._marker_node(c)
+        node = LightmapRecords.HOST.marker(c)[0]
         LightmapRecords._write_marker(
             node, dict(LightmapRecords._marker_info(c), intensity=0.0)
         )

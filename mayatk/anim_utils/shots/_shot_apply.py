@@ -62,6 +62,16 @@ class _ShotApplyInternal(object):
     """Internal helpers for ShotApply."""
 
     @staticmethod
+    def _keys_stayed(cmds, crv: str, times: list, delta: float) -> bool:
+        """Whether *crv*'s keys at *times* are still there after a relative
+        move by *delta*: Maya moves none of a locked or referenced curve's,
+        and says nothing."""
+        last = min(times) if delta > 0 else max(times)  # nothing lands on it
+        tol = min(_ENVELOPE_SLOP, abs(delta) / 2)
+        window = (last - tol, last + tol)
+        return bool(cmds.keyframe(crv, q=True, time=window, keyframeCount=True))
+
+    @staticmethod
     def _batch_move_keys(
         cmds,
         objects: Iterable[str],
@@ -97,18 +107,11 @@ class _ShotApplyInternal(object):
         epsilon -- which undid the fencepost deflation and shifted the claim
         on a bound sample whose key had stayed put (measured 2026-09-06: a
         Move to Shot's end pin kept its key at 70 while its claim read 80).
+        A curve whose keys stayed (:meth:`_keys_stayed`) is not in it.
         """
         if not objects or abs(delta) < 1e-6:
             return []
-        long_names = cmds.ls(list(objects), long=True) or []
-        if not long_names:
-            return []
-        curves = (
-            cmds.listConnections(long_names, type="animCurve", s=True, d=False) or []
-        )
-        curves = list(set(curves))
-        if not curves:
-            return []
+        from mayatk.anim_utils._anim_utils import AnimUtils
 
         tr = (
             env_start + _ENVELOPE_SLOP if lo_open else env_start - _ENVELOPE_SLOP,
@@ -116,7 +119,7 @@ class _ShotApplyInternal(object):
         )
         option = "over" if over else "move"
         moved = []
-        for crv in curves:
+        for crv in sorted({crv for _plug, crv in AnimUtils.channel_curves(objects)}):
             times = cmds.keyframe(crv, q=True, time=tr, timeChange=True)
             if not times:
                 continue
@@ -131,7 +134,8 @@ class _ShotApplyInternal(object):
                 )
             except RuntimeError:
                 continue
-            moved.append((crv, [float(t) for t in times]))
+            if not _ShotApplyInternal._keys_stayed(cmds, crv, times, delta):
+                moved.append((crv, [float(t) for t in times]))
         return moved
 
     @staticmethod
@@ -195,6 +199,8 @@ class _ShotApplyInternal(object):
                 )
                 if not _ShotApplyInternal._near(still, t, 1e-6)
             )
+            if landed == times:
+                continue  # a locked or referenced curve's keys stay
             pairs = []
             for t in times:
                 want = time_map(t)
@@ -244,19 +250,8 @@ class _ShotApplyInternal(object):
         Returns the number of curves it moved, and separately how many it
         declined for a collapsed gap: ``(moved, declined)``.
         """
-        if not objects:
-            return 0, 0
-        long_names = cmds.ls(list(objects), long=True) or []
-        if not long_names:
-            return 0, 0
-        curves = list(
-            set(
-                cmds.listConnections(long_names, type="animCurve", s=True, d=False)
-                or []
-            )
-        )
         window = (lo + _ENVELOPE_SLOP, hi - _ENVELOPE_SLOP)
-        if window[1] <= window[0]:
+        if not objects or window[1] <= window[0]:
             return 0, 0
         from mayatk.anim_utils._anim_utils import AnimUtils
 
@@ -264,7 +259,7 @@ class _ShotApplyInternal(object):
         # Where the claims say: GUI Maya rounds a scaled key to a whole frame,
         # a gap's keys onto its bounds (AnimUtils.exact_scale).
         with AnimUtils.exact_scale():
-            for crv in curves:
+            for crv in sorted({c for _plug, c in AnimUtils.channel_curves(objects)}):
                 if not cmds.keyframe(crv, q=True, time=window):
                     continue
                 if scale <= 0.0:
@@ -287,7 +282,6 @@ class _ShotApplyInternal(object):
         delta: float,
         track_ids=None,
         lo_open: bool = False,
-        hi_closed: bool = False,
         ledger=None,
     ):
         """Shift audio keys whose timeline position falls within the envelope.
@@ -302,21 +296,18 @@ class _ShotApplyInternal(object):
         audio stranded.  If a future use case requires gap audio to stay
         put, separate the audio envelope from the keyframe envelope here.
 
-        Both bounds are adjusted by :data:`_AUDIO_UPPER_MARGIN` so
+        The upper bound is deflated by :data:`_AUDIO_UPPER_MARGIN` so
         ``audio_utils.shift_keys_in_range``'s internal ±1e-3 inflation
-        cannot double-claim a clip sitting exactly on a shot boundary —
-        see the constant's comment for why.  Which way each bound moves
-        follows the fencepost flags: contiguous shots share a sample and it
-        belongs to the preceding shot, so that shot inflates its upper
-        bound to keep it and the next shot inflates its lower bound to
-        decline it.  With a gap both bounds deflate, the old behavior.
+        cannot double-claim a clip sitting exactly on a shot boundary: it
+        goes with the shot that starts there — see the constant's comment.
+        *lo_open* leaves out one on ``env_start`` the same way.
         """
         if abs(delta) < 1e-6:
             return []
         from mayatk.audio_utils._audio_utils import AudioUtils as audio_utils
 
         hi = env_end if env_end < _INF else env_start + 1.0e7
-        hi += _AUDIO_UPPER_MARGIN if hi_closed else -_AUDIO_UPPER_MARGIN
+        hi -= _AUDIO_UPPER_MARGIN
         lo = env_start + _AUDIO_UPPER_MARGIN if lo_open else env_start
         if hi <= lo:
             return []
@@ -359,11 +350,7 @@ class ShotApply(_ShotApplyInternal):
         )
         if not targets or not bounds:
             return [] if report else 0
-        # Only the curves wired straight onto their plugs: the ones the shot
-        # movers carry and every sequencer pass that owns a pin reads. A layered
-        # channel's base and layer curves sit behind its blend node, where a pin
-        # is claimed in the ledger and then moved, retired and shown by nothing.
-        curves = AnimUtils.objects_to_curves(targets, through_blends=False)
+        curves = sorted({crv for _plug, crv in AnimUtils.channel_curves(targets)})
         if not curves:
             return [] if report else 0
         return AnimUtils.insert_keys(curves, bounds, report=report)

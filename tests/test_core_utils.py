@@ -512,6 +512,24 @@ class TestCoreUtils(MayaTkTestCase):
             cmds.polySphere(name="psel_sphere")  # leaves the sphere selected
         self.assertEqual(cmds.ls(selection=True), [node_set])
 
+    def test_preserved_selection_follows_a_node_whose_path_changes(self):
+        """One renamed or given another parent by the block was dropped from the
+        selection as if deleted."""
+        cube, ball, gone = (
+            cmds.polyCube(name="psel_cube")[0],
+            cmds.polySphere(name="psel_ball")[0],
+            cmds.polyCube(name="psel_gone")[0],
+        )
+        group = cmds.group(empty=True, name="psel_group")
+        cmds.select([f"{cube}.vtx[0:3]", ball, gone])
+        with CoreUtils.preserved_selection():
+            cmds.parent(cube, group)
+            cmds.rename(ball, "psel_renamed")
+            cmds.delete(gone)
+        self.assertEqual(
+            cmds.ls(selection=True), ["psel_cube.vtx[0:3]", "psel_renamed"]
+        )
+
     def test_preserved_selection_restore_is_logged_not_raised(self):
         """A restore raising inside a caller's ``finally`` masks the body's
         real result; the one teardown policy is ``teardown_guard``.

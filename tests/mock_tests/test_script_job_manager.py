@@ -563,6 +563,87 @@ class TestChannelBoxSJM(ScriptJobManagerTestCase):
 # ===========================================================================
 
 
+class TestViewEvents(ScriptJobManagerTestCase):
+    """``ViewportRedrawn``: Maya has no event for what a viewport shows (an
+    isolate and a set ``.visibility`` fire none), so each viewport's own redraw
+    is the event. Added: 2026-12-22"""
+
+    def setUp(self):
+        super().setUp()
+        from mayatk.core_utils import script_job_manager as sjm
+
+        self.hooks = {}  # hook id -> (panel, callback)
+        self.panels = ["modelPanel1", "modelPanel4"]
+        ids = iter(range(100, 200))
+
+        def add(panel, callback):
+            hook = next(ids)
+            self.hooks[hook] = (panel, callback)
+            return hook
+
+        ui, api = MagicMock(), MagicMock()
+        ui.MUiMessage.add3dViewPostRenderMsgCallback = add
+        api.MMessage.removeCallback = self.hooks.pop
+        mock_cmds.getPanel.side_effect = lambda **kw: list(self.panels)
+        self.addCleanup(setattr, mock_cmds.getPanel, "side_effect", None)
+        for name, value in (("omui2", ui), ("om2", api), ("MFileIO", None)):
+            patcher = patch.object(sjm, name, value, create=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _redraw(self, panel):
+        for hooked, callback in list(self.hooks.values()):
+            if hooked == panel:
+                callback(panel, None)
+
+    def _hooked(self):
+        return sorted(panel for panel, _callback in self.hooks.values())
+
+    def test_a_redraw_of_any_viewport_dispatches(self):
+        seen = MagicMock()
+        self.mgr.subscribe("ViewportRedrawn", seen)
+        self._redraw("modelPanel1")
+        self._redraw("modelPanel4")
+        self.assertEqual(seen.call_count, 2)
+        events = [c.kwargs["event"][0] for c in mock_cmds.scriptJob.call_args_list
+                  if "event" in c.kwargs]
+        self.assertNotIn("ViewportRedrawn", events, "no such scriptJob event")
+
+    def test_one_hook_a_viewport_whoever_listens(self):
+        first = self.mgr.subscribe("ViewportRedrawn", MagicMock())
+        second = self.mgr.subscribe("ViewportRedrawn", MagicMock())
+        self.assertEqual(self._hooked(), self.panels)
+        self.mgr.unsubscribe(first)
+        self.assertEqual(self._hooked(), self.panels)
+        self.mgr.unsubscribe(second)
+        self.assertEqual(self.hooks, {}, "nobody listens: no call per frame")
+        self.assertEqual(self.mgr._jobs, {})
+
+    def test_a_viewport_torn_off_later_is_hooked_as_it_takes_the_focus(self):
+        seen = MagicMock()
+        self.mgr.subscribe("ViewportRedrawn", seen)
+        self.panels.append("modelPanel5")
+        self.mgr._dispatch("ModelPanelSetFocus")
+        self.assertEqual(self._hooked(), self.panels, "each once")
+        self._redraw("modelPanel5")
+        seen.assert_called_once()
+
+    def test_teardown_removes_the_hooks(self):
+        self.mgr.subscribe("ViewportRedrawn", MagicMock())
+        self.mgr.teardown()
+        self.assertEqual(self.hooks, {})
+
+    def test_the_view_events_are_each_subscribable(self):
+        self.assertIn("ViewportRedrawn", ScriptJobManager.VIEW_EVENTS)
+        seen = MagicMock()
+        for event in ScriptJobManager.VIEW_EVENTS:
+            self.mgr.subscribe(event, seen, owner=self)
+            self.mgr._dispatch(event)
+        self.assertEqual(seen.call_count, len(ScriptJobManager.VIEW_EVENTS))
+        self.mgr.unsubscribe_all(self)
+        self.assertEqual((self.hooks, self.mgr._jobs), ({}, {}))
+
+
 class TestOMCallbackFileRead(ScriptJobManagerTestCase):
     """An OM callback never runs while Maya reads a file: Maya's Secure Python
     Import hook vets every ``import`` statement executed during a load, so a

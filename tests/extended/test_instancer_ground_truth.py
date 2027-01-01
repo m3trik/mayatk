@@ -60,13 +60,16 @@ def _world_points(transform):
     return np.array([[p.x, p.y, p.z] for p in fn.getPoints(om.MSpace.kWorld)])
 
 
-def _partition_scores(expected_parts, produced_groups):
-    """Pair precision/recall of the produced partition vs the expected one.
+def _partition_scores(expected_parts, produced_groups, radius):
+    """Pair precision/recall of the produced partition vs the expected one, and how many
+    of the expected parts were produced: with none of them, nothing is wrong either.
 
     ``expected_parts``: list of (topo, centroid, name, group_label).
     ``produced_groups``: list of (group_name, [mesh transforms]).
-    Parts map to expected entries by topology + nearest centroid (the
-    reference copies sit at identical world coordinates).
+    A part maps to the nearest expected one of its topology no farther than
+    ``radius``: how far off its place the scene has a reference copy. Two of a
+    kind may stand nearer to each other than that; one mapped to the other's
+    leaves an expected part unfound, or a pair wrong.
     """
 
     def find_expected(topo, c):
@@ -84,8 +87,8 @@ def _partition_scores(expected_parts, produced_groups):
         for p in parts:
             topo, c = _part_key(p)
             i, d = find_expected(topo, c)
-            if i is not None and d <= 0.5:
-                assigned[p] = (gname, expected_parts[i][3], expected_parts[i][2])
+            if i is not None and d <= radius:
+                assigned[p] = (gname, expected_parts[i][3], expected_parts[i][2], i)
 
     def pairs(partition):
         s = set()
@@ -97,14 +100,14 @@ def _partition_scores(expected_parts, produced_groups):
         return s
 
     exp_p, prod_p = defaultdict(list), defaultdict(list)
-    for p, (gname, eg, en) in assigned.items():
+    for p, (gname, eg, en, _) in assigned.items():
         exp_p[eg].append(en)
         prod_p[gname].append(en)
     P, E = pairs(prod_p), pairs(exp_p)
     tp = len(P & E)
     precision = tp / len(P) if P else 1.0
     recall = tp / len(E) if E else 1.0
-    return precision, recall
+    return precision, recall, len({found[3] for found in assigned.values()})
 
 
 def _run_sorting(input_node):
@@ -155,7 +158,10 @@ class TestScene1GroundTruth(MayaTkTestCase):
                 expected.append((topo, c, part.split("|")[-1], label))
 
         produced = _run_sorting("|original_combined_mesh")
-        precision, recall = _partition_scores(expected, produced)
+        # Ten of the 170 reference parts were set down 0.67 to 2.45 units off.
+        precision, recall, parts = _partition_scores(expected, produced, radius=3.0)
+        groups = {part[3] for part in expected}
+        self.assertEqual((parts, len(produced)), (len(expected), len(groups)))
         self.assertEqual(precision, 1.0, "no part may land in a wrong assembly")
         self.assertEqual(recall, 1.0, "every expected assembly must reconstruct")
 
@@ -261,7 +267,11 @@ class TestAltSceneGroundTruth(MayaTkTestCase):
                     expected.append((topo, c, part.split("|")[-1], glabel))
 
         produced = _run_sorting("|original_combined_mesh")
-        precision, recall = _partition_scores(expected, produced)
+        # Every reference part of this scene is in its place.
+        precision, recall, parts = _partition_scores(expected, produced, radius=0.5)
+        # A setting read as a difference left the mesh whole, and one part that is none
+        # of these has no pair to get wrong. Fixed: 2026-12-25
+        self.assertEqual((parts, len(produced)), (len(expected), 56))
         self.assertEqual(precision, 1.0, "no part may land in a wrong assembly")
         # Data-honest residuals: the H-type copies carry different SG
         # assignments in the source, so pairing them is correctly refused.

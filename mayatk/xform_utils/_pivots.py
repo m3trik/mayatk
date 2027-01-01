@@ -22,7 +22,10 @@ except Exception:
     cmds = mel = om = None
 
 
+import numpy as np
+
 from mayatk.core_utils._core_utils import CoreUtils
+from mayatk.core_utils.units import Units
 from mayatk.node_utils._node_utils import NodeUtils
 from mayatk.xform_utils.matrices import Matrices
 
@@ -275,80 +278,70 @@ class _PivotInternal:
             )
 
     @staticmethod
-    def _bake_pivot(objects, position=False, orientation=False):
+    def _manip_tool() -> tuple:
+        """The transform tool in hand: its context, the command that reads it, the
+        name that command takes, and its *Custom* axis orientation's mode. The Move
+        tool where none is."""
+        ctx = cmds.currentCtx()
+        if ctx in ("RotateSuperContext", "manipRotateContext"):
+            return ctx, cmds.manipRotateContext, "Rotate", 3
+        if ctx in ("scaleSuperContext", "manipScaleContext"):
+            return ctx, cmds.manipScaleContext, "Scale", 6
+        return ctx, cmds.manipMoveContext, "Move", 6
+
+    @classmethod
+    def _custom_tool_axes(cls) -> Optional[List[float]]:
+        """The axes a person turned the manipulator to, as a world XYZ euler in
+        degrees; ``None`` with none set (always, without a GUI). A pivot bake clears
+        them, and so does a change of selection: read them before either."""
+        _, tool, name, custom = cls._manip_tool()
+        if tool(name, q=True, mode=True) != custom:
+            return None
+        return [math.degrees(a) for a in tool(name, q=True, orientAxes=True)]
+
+    @classmethod
+    def _bake_pivot(cls, objects, position=False, orientation=False):
         """``bake_pivot``'s body — a port of Maya's ``bakeCustomToolPivot.mel``.
 
         Split out so the public entry point can scope it; it assumes its
         inputs are already resolved transforms and does no instance guarding
-        of its own.
+        of its own. Returns the transforms baked.
         """
-        ctx = cmds.currentCtx()
-        pivotModeActive = 0
-        customModeActive = 0
-        if ctx in ("RotateSuperContext", "manipRotateContext"):
-            customOri = cmds.manipRotateContext("Rotate", q=True, orientAxes=True)
-            pivotModeActive = cmds.manipRotateContext(
-                "Rotate", q=True, editPivotMode=True
-            )
-            customModeActive = cmds.manipRotateContext("Rotate", q=True, mode=True) == 3
-        elif ctx in ("scaleSuperContext", "manipScaleContext"):
-            customOri = cmds.manipScaleContext("Scale", q=True, orientAxes=True)
-            pivotModeActive = cmds.manipScaleContext(
-                "Scale", q=True, editPivotMode=True
-            )
-            customModeActive = cmds.manipScaleContext("Scale", q=True, mode=True) == 6
-        else:
-            customOri = cmds.manipMoveContext("Move", q=True, orientAxes=True)
-            pivotModeActive = cmds.manipMoveContext("Move", q=True, editPivotMode=True)
-            customModeActive = cmds.manipMoveContext("Move", q=True, mode=True) == 6
+        if position:
+            held = [obj for obj in objects if cls._is_place_held(obj)]
+            if held:
+                names = ", ".join(CoreUtils.short_name(obj) for obj in held)
+                cmds.warning(f"Skipping bake_pivot: a layer, a constraint or a driver plays the translation of {names}.")
+                objects = [obj for obj in objects if obj not in held]
+            if not objects:
+                return []
+        ctx, tool, name, _ = cls._manip_tool()
+        axes = cls._custom_tool_axes() if orientation else None
+        pivotModeActive = tool(name, q=True, editPivotMode=True)
 
-        if orientation and customModeActive:
+        if axes:
             if not position:
                 mel.eval(
                     'error (uiRes("m_bakeCustomToolPivot.kWrongAxisOriToolError"))'
                 )
-                return
+                return []
 
-            from math import degrees
-
-            cX, cY, cZ = customOri = [
-                degrees(customOri[0]),
-                degrees(customOri[1]),
-                degrees(customOri[2]),
-            ]
-
-            cmds.rotate(
-                cX, cY, cZ, objects, a=True, pcp=True, pgp=True, ws=True, fo=True
-            )
+            cmds.rotate(*axes, objects, a=True, pcp=True, pgp=True, ws=True, fo=True)
 
         if position:
-            for obj in objects:
-                m = cmds.xform(obj, q=True, m=True)
-                p = cmds.xform(obj, q=True, os=True, sp=True)
-                oldX, oldY, oldZ = [
-                    (p[0] * m[0] + p[1] * m[4] + p[2] * m[8] + m[12]),
-                    (p[0] * m[1] + p[1] * m[5] + p[2] * m[9] + m[13]),
-                    (p[0] * m[2] + p[1] * m[6] + p[2] * m[10] + m[14]),
-                ]
-
-                cmds.xform(obj, zeroTransformPivots=True)
-
-                newX, newY, newZ = cmds.getAttr(f"{obj}.translate")[0]
-                cmds.move(
-                    oldX - newX,
-                    oldY - newY,
-                    oldZ - newZ,
-                    obj,
-                    pcp=True,
-                    pgp=True,
-                    ls=True,
-                    r=True,
-                )
+            # Auto key would give one key of a keyed object the new place, which all of them take.
+            keying = cmds.autoKeyframe(q=True, state=True)
+            cmds.autoKeyframe(state=False)
+            try:
+                for obj in objects:
+                    cls._bake_pivot_position(obj)
+            finally:
+                cmds.autoKeyframe(state=keying)
 
         if pivotModeActive:
             cmds.ctxEditMode()
 
-        if orientation and customModeActive:
+        if axes:
             if ctx in ("RotateSuperContext", "manipRotateContext"):
                 cmds.manipPivot(rotateToolOri=0)
             elif ctx in ("scaleSuperContext", "manipScaleContext"):
@@ -357,6 +350,66 @@ class _PivotInternal:
                 cmds.manipPivot(moveToolOri=0)
                 if ctx not in ("moveSuperContext", "manipMoveContext"):
                     cmds.manipPivot(ro=True)
+        return objects
+
+    @staticmethod
+    def _pivot_in_parent(obj) -> List[float]:
+        """Where a transform's pivot stands in its parent's space: its translation once that is baked."""
+        m = cmds.xform(obj, q=True, m=True)
+        p = cmds.xform(obj, q=True, os=True, sp=True)
+        return [p[0] * m[i] + p[1] * m[i + 4] + p[2] * m[i + 8] + m[i + 12] for i in range(3)]
+
+    @classmethod
+    def _is_place_held(cls, obj) -> bool:
+        """Whether something other than its own keys plays a channel that a bake of its pivot would write:
+        it would put the old place back at the next frame."""
+        for axis, to, now in zip("XYZ", cls._pivot_in_parent(obj), cmds.getAttr(f"{obj}.translate")[0]):
+            plugs = [f"{obj}.translate{axis}", f"{obj}.translate"]
+            sources = cmds.listConnections(plugs, source=True, destination=False) or []
+            if abs(to - now) > 1e-6 and len(cmds.ls(sources, type="animCurve")) < len(sources):
+                return True
+        return False
+
+    @classmethod
+    def _bake_pivot_position(cls, obj) -> None:
+        """Move a transform onto its pivot, its points held where they are."""
+        was = cmds.getAttr(f"{obj}.translate")[0]
+        oldX, oldY, oldZ = cls._pivot_in_parent(obj)
+
+        cmds.xform(obj, zeroTransformPivots=True)
+
+        newX, newY, newZ = cmds.getAttr(f"{obj}.translate")[0]
+        cmds.move(
+            oldX - newX,
+            oldY - newY,
+            oldZ - newZ,
+            obj,
+            pcp=True,
+            pgp=True,
+            ls=True,
+            r=True,
+        )
+        # Its keys would put it back at the next frame: they take what was written over them. The pivot
+        # moves by as much, in the parent's space, at every one of them.
+        for axis, old, new in zip("XYZ", was, cmds.getAttr(f"{obj}.translate")[0]):
+            if new != old:
+                curves = cls._own_curves(obj, [f"translate{axis}"])
+                if curves:
+                    cmds.keyframe(curves, edit=True, relative=True, valueChange=new - old)
+
+    @staticmethod
+    def _own_curves(node, channels) -> List[str]:
+        """The curves that key *channels* of *node*, each playing nothing else: one that also moves
+        another object, or another channel, is copied first, so what is written to it stays here."""
+        curves = []
+        for plug in (f"{node}.{channel}" for channel in channels):
+            for curve in cmds.listConnections(plug, source=True, destination=False, type="animCurve") or []:
+                played = cmds.listConnections(f"{curve}.output", source=False, destination=True, plugs=True) or []
+                if len(played) > 1:
+                    curve = cmds.duplicate(curve)[0]
+                    cmds.connectAttr(f"{curve}.output", plug, force=True)
+                curves.append(curve)
+        return curves
 
     @staticmethod
     def _resolve_transforms(objects) -> List[str]:
@@ -370,7 +423,7 @@ class _PivotInternal:
         pivot ops require.
         """
         objects = CoreUtils.as_strings(objects)
-        if not objects:  # an empty list would turn the filtered ``ls`` scene-wide
+        if not objects:
             return []
         resolved = cmds.ls(objects, objectsOnly=True, long=True) or []
         transforms = cmds.ls(resolved, transforms=True, long=True) or []
@@ -517,6 +570,7 @@ class _PivotInternal:
             "baked",
         ]
 
+    #: The manipulator's pivot by object: its rotation (degrees) and position (cm).
     _manip_cache = {}
 
     @staticmethod
@@ -563,7 +617,10 @@ class _PivotInternal:
 
             cache_key = cls._manip_cache_key(node)
             if is_diff(manip_pivot_pos, rp_pos):
-                cls._manip_cache[cache_key] = (manip_pivot_rot, manip_pivot_pos)
+                cls._manip_cache[cache_key] = (
+                    manip_pivot_rot,
+                    Units.convert(manip_pivot_pos, "working", "cm"),
+                )
             else:
                 if cache_key in cls._manip_cache:
                     del cls._manip_cache[cache_key]
@@ -638,7 +695,10 @@ class _PivotInternal:
 
                 cache_key = cls._manip_cache_key(node)
                 if is_diff(manip_pos, rp_pos):
-                    cls._manip_cache[cache_key] = (manip_rot_deg, manip_pos)
+                    cls._manip_cache[cache_key] = (
+                        manip_rot_deg,
+                        Units.convert(manip_pos, "working", "cm"),
+                    )
                 elif cache_key in cls._manip_cache:
                     cached_vals = cls._manip_cache[cache_key]
                     if cached_vals and len(cached_vals) == 2:
@@ -714,7 +774,7 @@ class _PivotInternal:
                     # custom position for this node — restore it.
                     _cached_rot, cached_pos = cls._manip_cache[cache_key]
                     if cached_pos is not None:
-                        manip_pivot_ws = list(cached_pos)
+                        manip_pivot_ws = Units.convert(cached_pos, "cm", "working")
                 # else: manip_pivot_ws stays at rp_pos (the natural default).
 
             except Exception as e:
@@ -861,7 +921,6 @@ class _PivotInternal:
 
     #: :meth:`XformUtils.center_pivot` mode -> its ``xform`` flags.
     _CENTER_PIVOT_FLAGS = {
-        "object": {"centerPivots": True},
         "component": {"centerPivotsOnComponents": True},
         "median": {"centerPivotsOnComponents": True},
         "world": {"worldSpace": True, "pivots": [0, 0, 0]},
@@ -870,8 +929,9 @@ class _PivotInternal:
     @classmethod
     def _center_pivot(cls, objects, mode):
         """Body of :meth:`XformUtils.center_pivot`."""
-        flags = cls._CENTER_PIVOT_FLAGS.get(str(mode).lower())
-        if flags is None:
+        mode = str(mode).lower()
+        flags = cls._CENTER_PIVOT_FLAGS.get(mode)
+        if flags is None and mode != "object":
             raise ValueError(
                 f"Invalid mode {mode!r}; use 'object', 'component' or 'world'."
             )
@@ -882,11 +942,67 @@ class _PivotInternal:
             mel.eval("manipPivotReset 1 1")
         except RuntimeError:  # no manipulator to follow (batch)
             pass
-        cmds.xform(nodes, **flags)
+        if mode == "object":
+            cls._center_on_geometry(nodes)
+        else:
+            cmds.xform(nodes, **flags)
         return nodes
 
-    @staticmethod
-    def _reset_pivot_transforms(objects):
+    @classmethod
+    def _center_on_geometry(cls, nodes) -> None:
+        """``xform -centerPivots``, right for what is hidden too: Maya reads the bounds a hidden mesh
+        was last drawn with, so an edit since is not in them."""
+        for node in cmds.ls(CoreUtils.as_strings(nodes), long=True) or []:
+            path = om.MSelectionList().add(node).getDagPath(0)
+            below = cmds.ls(node, dag=True, type="mesh", noIntermediate=True, long=True) or []
+            shown = cmds.ls(below, visible=True, long=True) if below else []
+            if path.node().hasFn(om.MFn.kTransform) and len(shown) < len(below):
+                center = cls._geometry_bounds(path).center * path.inclusiveMatrix()
+                center = [om.MDistance(v).asUnits(om.MDistance.uiUnit()) for v in list(center)[:3]]
+                cmds.xform(node, worldSpace=True, pivots=center)
+            else:
+                cmds.xform(node, centerPivots=True)
+
+    @classmethod
+    def _center_if_still(cls, node) -> None:
+        """Center the pivot of what a tool made of *node*, as a step beside its work: not where something
+        plays that acts about the pivot (a constraint, a driven turn or scale), or it would move."""
+        acting = [f"{node}.{channel}{axis}" for channel in ("rotate", "scale") for axis in ("", "X", "Y", "Z")]
+        if not (
+            cmds.listConnections(acting, source=True, destination=False)
+            or cmds.listConnections(node, source=True, destination=False, type="constraint")
+            or cmds.listRelatives(node, type="constraint")  # one that a layer or keys are blended with
+        ):
+            cls._center_on_geometry(node)
+
+    @classmethod
+    def _geometry_bounds(cls, path: "om.MDagPath") -> "om.MBoundingBox":
+        """The bounds of a DAG node in its own space, built as Maya builds them, from the points its
+        meshes have now. What is empty counts as a point at its origin."""
+        node = path.node()
+        if node.hasFn(om.MFn.kMesh):
+            try:
+                points = np.array(om.MFnMesh(path).getPoints())
+                return om.MBoundingBox(*(om.MPoint(corner) for corner in (points.min(axis=0), points.max(axis=0))))
+            except (RuntimeError, ValueError):  # a mesh with nothing in it
+                return om.MBoundingBox(om.MPoint(), om.MPoint())
+        if node.hasFn(om.MFn.kShape):
+            return om.MFnDagNode(path).boundingBox
+        found = None
+        for i in range(path.childCount()):
+            child = om.MDagPath(path).push(path.child(i))
+            if om.MFnDagNode(child).isIntermediateObject:
+                continue
+            bounds = om.MBoundingBox(cls._geometry_bounds(child))
+            bounds.transformUsing(child.inclusiveMatrix() * path.inclusiveMatrixInverse())
+            if found is None:
+                found = bounds
+            else:
+                found.expand(bounds)
+        return found or om.MBoundingBox(om.MPoint(), om.MPoint())
+
+    @classmethod
+    def _reset_pivot_transforms(cls, objects):
         """Body of :meth:`XformUtils.reset_pivot_transforms`."""
         if objects is None:
             objs = cmds.ls(sl=True, type="transform", flatten=True) or []
@@ -897,7 +1013,7 @@ class _PivotInternal:
             )
 
         for obj in objs:
-            cmds.xform(obj, centerPivots=True)
+            cls._center_on_geometry(obj)
             # The legacy ``manipPivot(obj, rotatePivot=True, scalePivot=True)``
             # was a wrapper that re-aligned the manipulator pivot to the
             # object's rotate/scale pivots. ``cmds.manipPivot`` only takes

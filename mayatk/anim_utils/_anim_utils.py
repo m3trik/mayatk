@@ -17,6 +17,7 @@ methods themselves never move):
 - ``_key_transfer`` -- copy/paste keys and object-to-object transfer.
 - ``_tied_keys`` -- bookend keys (tie / untie / detect).
 - ``_anim_layers`` -- animation layers and the transient preview layer.
+- ``_motion_check`` -- whether objects still move as they did.
 """
 
 from typing import (
@@ -48,6 +49,7 @@ from mayatk.anim_utils._key_edit import _KeyEditInternal
 from mayatk.anim_utils._key_transfer import _KeyTransferInternal
 from mayatk.anim_utils._tied_keys import _TiedKeysInternal
 from mayatk.anim_utils._anim_layers import _AnimLayerInternal
+from mayatk.anim_utils._motion_check import _MotionCheckInternal
 
 # A public module constant since tie_keyframes shipped; kept importable here.
 from mayatk.anim_utils._tied_keys import TIED_KEYS_ATTR  # noqa: F401
@@ -72,6 +74,7 @@ class _AnimUtilsInternal(
     _KeyTransferInternal,
     _TiedKeysInternal,
     _AnimLayerInternal,
+    _MotionCheckInternal,
 ):
     """The helper base of :class:`AnimUtils`, composed from its concept modules.
 
@@ -126,7 +129,7 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         # ... plus the redundant middle keys of a flat run.  What every caller
         # got before levels existed (see DEFAULT_OPTIMIZE_LEVEL).
         "flat": {"remove_static_curves": True, "remove_flat_keys": True},
-        # ... plus filterCurve(keyReducer) within value_tolerance.  Lossy by
+        # ... plus filterCurve(keyReducer) within SIMPLIFY_TOLERANCE.  Lossy by
         # construction: it removes keys whose absence changes the curve by less
         # than the tolerance, which is a judgment about the tolerance.
         "simplify": {
@@ -148,6 +151,12 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
     #: The level a bare ``True`` resolves to -- what every caller got before
     #: levels existed, so a bool keeps behaving exactly as it did.
     DEFAULT_OPTIMIZE_LEVEL: str = "flat"
+
+    #: How far :meth:`simplify_curve` may move a frame when a call does not say: the
+    #: least that is worth its run. On motion captures of a full-size person 0.01
+    #: removes 15-25% of the keys, moves no joint by more than 0.06 cm, and takes half
+    #: the time 0.001 does, which removes 8-12%; at 0.05 a joint strays 0.3 cm.
+    SIMPLIFY_TOLERANCE: float = 0.01
 
     @staticmethod
     def scene_animation_range() -> Tuple[float, float]:
@@ -293,14 +302,12 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         Parameters:
             objects: Single object name or list of names (keyed objects or curves).
             recursive: Whether to recursively search through children of objects for curves.
-            through_blends: Also return the curves a layered, constrained or
-                unit-converted channel hides behind an animBlendNode / pairBlend /
-                unitConversion (the default). A direct connection query sees
-                only the intermediary, so every range-scoped key tool built on
-                it skipped a layered channel. ``False`` reads direct
-                connections only: the shot sequencer's sites, whose
-                ``Detection`` classifies layer curves on its own terms, and
-                the Scene Exporter's key tasks, whose baked layer SmartBake
+            through_blends: Also return the curves a layered, muted,
+                constrained or unit-converted channel hides behind another node
+                (:meth:`channel_curves`; the default). A direct connection query
+                sees only that node, so every range-scoped key tool built on it
+                skipped a layered channel. ``False`` reads direct connections
+                only: the Scene Exporter's key tasks, whose baked layer SmartBake
                 optimizes itself.
 
         Returns:
@@ -311,6 +318,31 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
             recursive=recursive,
             through_blends=through_blends,
         )
+
+    @classmethod
+    def channel_curves(
+        cls, objects: Union[str, List[str]]
+    ) -> List[Tuple[str, str]]:
+        """Every curve that keys a channel of *objects*, beside that channel.
+
+        Whatever stands between the two: a unit conversion, an animation layer
+        (the base's curve and each layer's), a mute, a constraint's blend with
+        the keys. A set-driven curve, whose keys are no frames, is left out; so
+        are a layer's weight keys, which are the layer's own.
+
+        Parameters:
+            objects: Nodes, or plugs (``node.attribute``) for those channels alone.
+
+        Returns:
+            ``[(plug, curve), ...]``: a curve two channels share comes with each.
+        """
+        return cls._channel_curves(objects)
+
+    @classmethod
+    def driven_plugs(cls, curve: str) -> List[str]:
+        """The channels *curve* keys, whatever stands between: the mirror of
+        :meth:`channel_curves`."""
+        return cls._driven_plugs(str(curve))
 
     @classmethod
     def get_anim_curves(
@@ -440,15 +472,19 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         to delete.
 
         A static curve is one where all keyframe values are identical
-        (within *value_tolerance*).  However, if the constant value
-        differs from the driven attribute's default value, removing the
-        curve would change the object's resting state (e.g. a
+        (within *value_tolerance*) and the curve plays that value between
+        them and past its ends: equal keys whose tangents swing, or a linear
+        infinity that runs on along a slope, are motion.  However, if the
+        constant value differs from the driven attribute's default value,
+        removing the curve would change the object's resting state (e.g. a
         constraint-baked constant position would revert to zero).  Such
-        curves are **excluded** from the result.
+        curves are **excluded** from the result, and so are those
+        :meth:`optimize_keys` leaves as they are.
 
         Parameters:
             objects: List of nodes (curves or objects).
-            value_tolerance: The value tolerance to consider for static curves (difference between keyframe values).
+            value_tolerance: The value tolerance to consider for static curves (difference between keyframe values),
+                in the units of :meth:`optimize_keys`.
             recursive: Whether to recursively search through children of objects for curves.
 
         Returns:
@@ -471,22 +507,33 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         *,
         time_range: Optional[Tuple[float, float]] = None,
         selected_only: bool = False,
+        on_delete: Optional[Callable[[str, List[float]], Any]] = None,
     ) -> List[Tuple[Any, List[float]]]:
         """Detects redundant flat keys in curves and optionally deletes them.
 
         A "flat segment" is a run of 3+ consecutive keys whose values all
-        fall within ``value_tolerance`` of the first key in the run.  The
-        interior keys are redundant because the boundary pair alone
-        reproduces the constant value.
+        fall within ``value_tolerance`` of each other, on a curve that holds
+        between them.  The interior keys are redundant
+        because the boundary pair alone reproduces the constant value.
+        Equal keys the curve swings between (``spline`` or shaped tangents)
+        are its shape: such a span ends the run, and the keys beside it stay.
+        Tangents are read only on a curve that has a run to lose, at the
+        spans a frame can show: on a per-frame bake, none.  The curves
+        :meth:`optimize_keys` leaves as they are lose no key here either.
 
         Parameters:
             objects: List of nodes (curves or objects).
-            value_tolerance: The value tolerance to consider for redundant flat keys.
-            remove: If True, the redundant keys are deleted.
+            value_tolerance: The value tolerance to consider for redundant flat keys, in the units of
+                :meth:`optimize_keys`.
+            remove: If True, the redundant keys are deleted, and the two
+                tangents left facing each gap are made flat (a stepped one
+                stays), whatever slope they held over the span before.
             recursive: Whether to recursively search through children of objects for curves.
             time_range: ``(start, end)`` window a key must fall inside to be
                 removable; None considers every interior key.
             selected_only: Only keys selected in the Graph Editor are removable.
+            on_delete: ``on_delete(curve, frames)`` hears the keys deleted, per
+                curve, as :meth:`simplify_curve`'s does.
 
         Returns:
             A list of ``(curve, [redundant_times])`` tuples.
@@ -509,7 +556,7 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         ``keyTangent`` edits per run (14 s) -- where the om2 form of the
         identical edit is under a second.
         """
-        return cls._get_redundant_flat_keys(
+        redundant = cls._get_redundant_flat_keys(
             objects=objects,
             value_tolerance=value_tolerance,
             remove=remove,
@@ -517,12 +564,17 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
             time_range=time_range,
             selected_only=selected_only,
         )
+        if remove and on_delete is not None:
+            for curve, times in redundant:
+                on_delete(curve, times)
+        return redundant
 
     @classmethod
+    @CoreUtils.undoable
     def simplify_curve(
         cls,
         objects: List[str],
-        value_tolerance: float = 0.001,
+        value_tolerance: float = SIMPLIFY_TOLERANCE,
         *,
         recursive: bool = False,
         time_range: Optional[Tuple[float, float]] = None,
@@ -532,11 +584,18 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         """Simplify curves by removing keys that don't contribute to shape.
 
         Uses Maya's ``filterCurve`` with the ``keyReducer`` filter, which
-        evaluates each key's contribution to the overall curve shape and
-        removes keys whose absence would change the curve by less than
-        *value_tolerance*.  This is far more effective than ``cmds.simplify``
-        for post-bake cleanup because it handles smooth transitions (not
-        just per-key value differences).
+        removes the keys the curve plays on without, and holds the result to
+        *value_tolerance* at every frame.  The filter alone does not: it looks
+        at the keys, not between them, and under ``auto`` tangents or weighted
+        ones it strays many times its own precision.  A curve it cannot thin
+        within the tolerance keeps its keys.
+
+        A key left facing a gap has ``fixed`` tangents; one whose neighbors
+        both stay keeps its types.  A step stays a step, and of stepped keys that
+        repeat one value the first stays.  Left as they are: a curve driven by another
+        attribute, one behind a time warp, one whose cycle comes round between two
+        frames, and those :meth:`optimize_keys` names.  A weighted curve keyed on every
+        frame is made non-weighted, which moves no frame.
 
         Scope narrows two ways, and both keep the boundary keys: *time_range*
         reduces only inside the window, *selected_only* only the keys the
@@ -547,14 +606,14 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
 
         Parameters:
             objects: List of nodes (curves or objects).
-            value_tolerance: Maximum allowed value deviation when removing
-                a key.  Maps to ``filterCurve -precision``.
+            value_tolerance: How far any frame may move, in the units of
+                :meth:`optimize_keys`.
             recursive: Whether to recursively search children for curves.
             time_range: ``(start, end)`` to reduce within; None is the whole
                 curve.  The two ends survive the pass.
-            selected_only: Reduce only the currently selected keys
-                (``filterCurve -selectedKeys``).  A curve with no selected
-                key is left alone.
+            selected_only: Reduce only the currently selected keys, each run
+                of them keeping its two ends.  A curve with no selected key is
+                left alone.
             on_delete: ``on_delete(curve, frames)`` hears the frames of the keys
                 the reducer removed, per curve -- what the shot system
                 releases its claims on. Mirror of blendertk's.
@@ -665,9 +724,15 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         deleted samples, so the sparse curve traces the baked motion within
         the bound.  A hold stays exactly flat -- its facing tangents are
         ``flat`` and that key's tangents are broken; everywhere else the tangents
-        are unified.  Curves are made non-weighted.  Curves carrying stepped
-        tangents are left untouched (a step has no tween to refit) and are not
-        returned.
+        are unified.  Keys more than a frame apart are no samples of what plays
+        between them: every frame with no key of its own is sampled too, on a
+        straight line or an eased one, so the bound holds there.  A linear infinity
+        runs on by the slope it did.  Curves are made non-weighted.
+
+        Left untouched, and not returned: curves carrying stepped tangents (a step
+        has no tween to refit), one behind a time warp or whose cycle comes round
+        between two frames (it shows what no frame sampled), and those
+        :meth:`optimize_keys` leaves as they are.
 
         Driven (unitless-input) curves are reduced per driver unit.  Tangents
         are written through ``MFnAnimCurve`` (exact in UI units per frame for
@@ -679,7 +744,8 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
             objects: Objects or curves to reduce; None means every keyed
                 transform in the scene.
             value_tolerance: Consecutive samples closer than this are one flat
-                step, and a segment within it of its start value is a hold.
+                step, and a segment within it of its start value is a hold.  In
+                the curve's UI units: degrees, and a length in the scene's unit.
             recursive: Whether to search through children of objects.
             quiet: If True, suppress output messages.
             stats: If provided, receives ``reduced`` (curve count),
@@ -730,8 +796,8 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
 
         Parameters:
             objects: The nodes whose curves are thinned (not their descendants).
-            level: The level; ``"extremes"`` holds each curve's shape within
-                *max_error*.
+            level: The level; ``"extremes"`` runs its static and flat passes, then
+                holds each curve's shape within *max_error*.
             max_error: The largest deviation an ``"extremes"`` reduction may leave,
                 by curve type (``animCurveTL`` in centimeters, ``animCurveTA`` in
                 radians, ``animCurveTU`` a factor), whatever the scene's units.
@@ -744,6 +810,11 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         if options.get("value_tolerance", 0.0) >= 0:
             cls.optimize_keys(objects, quiet=True, recursive=False, baked_only=True, **options)
             return
+        # The level's own passes first, as Optimize Keys runs them: a channel that
+        # never moves is unkeyed, a flat run loses its middle keys.
+        passes = {key: options[key] for key in ("remove_static_curves", "remove_flat_keys") if key in options}
+        if any(passes.values()):
+            cls.optimize_keys(objects, quiet=True, recursive=False, baked_only=True, **passes)
         shown = {  # a key's value is in the scene's units
             "animCurveTL": om.MDistance(1.0, om.MDistance.kCentimeters).asUnits(om.MDistance.uiUnit()),
             "animCurveTA": om.MAngle(1.0, om.MAngle.kRadians).asUnits(om.MAngle.uiUnit()),
@@ -776,6 +847,7 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         remove_flat_keys: bool = True,
         remove_static_curves: bool = True,
         simplify_keys: bool = False,
+        simplify_tolerance: float = SIMPLIFY_TOLERANCE,
         recursive: bool = True,
         quiet: bool = False,
         stats: Optional[dict] = None,
@@ -794,14 +866,30 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         pass.  ``simplify_keys`` is ignored in that mode and the static/flat
         tolerance falls back to the default.
 
+        Left as they are, by every pass:
+
+        - a locked curve (its node, its keys, or its animation layer) and one of a
+          referenced file; a locked one that *objects* names itself is warned of.  A
+          locked attribute does not lock its curve.
+        - the curves of a rotation Maya plays as one (``rotationInterpolation``): a
+          quaternion one, which has a value only from the three together, and a
+          synchronized Euler one, where a key goes from all three at once (a still
+          curve of the three may still be removed whole).  Set them to independent
+          Euler to have them thinned.
+
         Parameters:
             objects (str, node, or list): The objects to optimize; ``None`` is every
                 transform in the scene.
-            value_tolerance (float): Tolerance for value comparison; negative
-                selects extremes mode.
+            value_tolerance (float): How far apart values may be and count as
+                one, for a static curve or flat keys: degrees for a rotation,
+                centimeters for a length whatever the scene's unit, else the
+                curve's own numbers. Negative selects extremes mode.
             remove_flat_keys (bool): Whether to remove redundant flat keys.
             remove_static_curves (bool): Whether to remove static curves.
-            simplify_keys (bool): Whether to simplify curves.
+            simplify_keys (bool): Whether to simplify curves
+                (:meth:`simplify_curve`).
+            simplify_tolerance (float): How far that may move a frame, in the same
+                units; the flat pass then has only what is left of its own.
             recursive (bool): Whether to search through children of objects.
             quiet (bool): If True, suppress output messages.
             through_blends (bool): Also optimize the curves behind a layered or
@@ -837,6 +925,7 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
             remove_flat_keys=remove_flat_keys,
             remove_static_curves=remove_static_curves,
             simplify_keys=simplify_keys,
+            simplify_tolerance=simplify_tolerance,
             recursive=recursive,
             quiet=quiet,
             stats=stats,
@@ -2630,6 +2719,67 @@ class AnimUtils(_AnimUtilsInternal, ptk.HelpMixin):
         base curve directly (verified Maya 2025) — nothing is merged down.
         """
         return AnimUtils._remove_preview_layer(layer=layer)
+
+    # ---- whether objects still move as they did --------------------------------
+
+    @staticmethod
+    def get_motion_check(
+        objects,
+        frames: Optional[Iterable[float]] = None,
+        attributes: Union[str, Iterable[str]] = (),
+        readers: Optional[Dict[str, Callable[[str], Any]]] = None,
+        curves: bool = True,
+    ) -> "ptk.MotionCheck":
+        """How *objects* and all beneath them move, read once, to hold any number of changed versions
+        to (:meth:`compare_motion`). Twin of blendertk's.
+
+        The scene is played over *frames* and put back; nothing is left to undo. As on any step of time, a
+        pose set by hand on a keyed channel and not keyed is lost.
+
+        Parameters:
+            objects: Names of transforms, joints or shapes.
+            frames: The frames read; every whole frame of the scene's range by default. A key between
+                two of them shows only in *curves*, or where the frames between are read too.
+            attributes: Attributes read beside each object's place and visibility, its own or a
+                shape's of it ("focalLength"): lengths in centimeters, angles in degrees.
+            readers: ``{name: read(object)}`` for anything else: called with an object's path at each
+                frame, it answers a number, a list of them, or None for one it has nothing to read of.
+            curves: Read the channels' curves too, so that a report says which key is at fault and
+                ``ptk.MotionLimits(curve=..., keys=...)`` can be asked.
+
+        Raises:
+            ValueError: None of *objects* is there, or none has one of the *attributes* or *readers*.
+
+        Example:
+            check = mtk.AnimUtils.get_motion_check("rig_grp")
+            mtk.AnimUtils.optimize_keys(...)
+            report = mtk.AnimUtils.compare_motion(None, check)
+            print(report)        # report.ok, report.issues
+        """
+        return AnimUtils._get_motion_check(objects, frames, attributes, readers, curves)
+
+    @staticmethod
+    def compare_motion(
+        objects,
+        original: "ptk.MotionCheck",
+        limits: Optional["ptk.MotionLimits"] = None,
+        frames: Optional[Iterable[float]] = None,
+        from_first: bool = False,
+    ) -> "ptk.MotionReport":
+        """Whether *objects* still move as *original* (:meth:`get_motion_check`) does. Twin of blendertk's.
+
+        Parameters:
+            objects: What to hold to it: names, or None for the original's own objects, found again
+                wherever they were renamed or parented to.
+            original: The check read before the change.
+            limits: What may be off by how much; ``ptk.MotionLimits()`` holds every point of an object,
+                and those a meter out along its axes, to 0.01 cm.
+            frames: The frames to read *objects* at, where they are others than the original's: as
+                many, compared in order (a shift, another rate).
+            from_first: Compare from the first frame on, so that a fixed change of an object's own
+                space (a freeze, another application's axes) is no fault.
+        """
+        return AnimUtils._compare_motion(objects, original, limits, frames, from_first)
 
 
 # -----------------------------------------------------------------------------

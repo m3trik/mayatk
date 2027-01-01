@@ -3,17 +3,18 @@
 # Read by BlenderBridge before launch, and named here so the panel shows its row.
 # Rows: __SCOPE__
 
-"""Open the sent Maya scene in Blender, with optional clean-slate and
-frame-on-import behaviors.
+"""Open the sent Maya scene in Blender, from an empty scene unless told otherwise, and
+framed on import where asked.
 
 The single Blender-side recipe for the bridge. Two booleans pick the variant the artist wants
 (this replaces what used to be three near-identical templates):
 
-- ``CLEAR_SCENE`` -- delete the existing scene objects first (clean-slate / replace-scene hand-off).
+- ``CLEAR_SCENE`` -- start from an empty scene (on by default), which takes the sent scene's clock.
 - ``FRAME_VIEW``  -- after import, select the new objects, frame them in the viewport, and switch to
   material-preview shading.
 
-With both off this is a plain additive import into the current scene; both on clears then frames.
+With both off this is a plain additive import into the startup file's scene; both on empties then
+frames.
 
 The scene is Maya's own file, a ``.ma``, which blendertk reads itself
 (``MayaSceneImport.import_payload``, the one reader of every Maya scene: this send,
@@ -28,7 +29,11 @@ import bpy
 # The sent scene, and what of it arrives.
 PAYLOAD = r"__PAYLOAD_PATH__"
 OPTIONS = {
+    # What the landing is called: the payload's own name is a scratch file's.
+    "name": __SCENE_NAME__,
     "rig_mode": __RIG_MODE__,
+    # How the keys the rig's motion was baked into are thinned: None keeps every key.
+    "reduce_keys": __REDUCE_KEYS__,
     "include_animation": __INCLUDE_ANIMATION__,
     "materials": __INCLUDE_MATERIALS__,
     "lights": __INCLUDE_LIGHTS__,
@@ -55,8 +60,8 @@ def release_payload():
 
 def main():
     if CLEAR_SCENE:
-        # Through the data: the delete operator leaves every object it cannot select.
-        bpy.data.batch_remove(list(bpy.context.scene.objects))
+        # The person's window layout with nothing in it: Maya's ``file -new``.
+        bpy.ops.wm.read_homefile(use_empty=True)
 
     new = import_payload(PAYLOAD, **OPTIONS)
     release_payload()
@@ -73,13 +78,14 @@ def main():
     if new:
         bpy.context.view_layer.objects.active = new[0]
 
-    screen = getattr(bpy.context, "screen", None)
-    for area in screen.areas if screen else []:
+    # A scene just read leaves the context without a window.
+    window = next(iter(bpy.context.window_manager.windows), None)
+    for area in window.screen.areas if window else []:
         if area.type != "VIEW_3D":
             continue
         for region in area.regions:
             if region.type == "WINDOW":
-                with bpy.context.temp_override(area=area, region=region):
+                with bpy.context.temp_override(window=window, area=area, region=region):
                     bpy.ops.view3d.view_selected()
         for space in area.spaces:
             if space.type == "VIEW_3D":

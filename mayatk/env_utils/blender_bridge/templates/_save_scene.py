@@ -30,7 +30,6 @@ Underscore-prefixed: hidden from the bridge panel's template list (this is not a
 user-pickable send recipe; it belongs to ``BlenderBridge.save_as``).
 """
 
-import os
 import traceback
 
 import bpy
@@ -38,7 +37,11 @@ import bpy
 # The sent scene, and what of it arrives (as ``import.py``).
 PAYLOAD = r"__PAYLOAD_PATH__"
 OPTIONS = {
+    # What the landing is called: the payload's own name is a scratch file's.
+    "name": __SCENE_NAME__,
     "rig_mode": __RIG_MODE__,
+    # How the keys the rig's motion was baked into are thinned: None keeps every key.
+    "reduce_keys": __REDUCE_KEYS__,
     "include_animation": __INCLUDE_ANIMATION__,
     "materials": __INCLUDE_MATERIALS__,
     "lights": __INCLUDE_LIGHTS__,
@@ -72,11 +75,19 @@ def main():
         print("make_paths_absolute skipped:")
         traceback.print_exc()
 
+    # Run on another machine, it reads each file at its place there: the .blend names
+    # them, and what its records say of them, where they are for the person who sent it.
+    paths = pythontk.RemotePaths.of_run()
+    if paths.pairs:
+        from blendertk import EnvUtils
+
+        EnvUtils.name_files_home(paths)
+
     # Beside OUT_FILE, so a path the file names relative to itself holds.
     bpy.ops.wm.save_as_mainfile(
         filepath=OUT_PART, check_existing=False, relative_remap=False
     )
-    os.replace(OUT_PART, OUT_FILE)  # last: OUT_FILE exists once the save finished
+    pythontk.FileUtils.replace_file(OUT_PART, OUT_FILE)  # last: OUT_FILE exists once the save finished
     print("Saved {} object(s) into {}".format(len(new), OUT_FILE))
 
 

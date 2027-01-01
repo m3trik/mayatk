@@ -1,6 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
-"""What hangs on a joint, in a USD write: mayaUsd stops at the joint and leaves it out."""
+"""What one pass of mayaUsd leaves out of a USD write: what hangs on a joint, where it stops, and an
+object whose name the file spells as another's."""
 
 import contextlib
 import logging
@@ -30,6 +31,9 @@ class UsdJointTrees:
       writer gives a bone's child.
 
     A tree with nothing on it is mayaUsd's as it was.
+
+    An object whose name a USD spells as that of one beside it (``ns:fan`` and ``ns_fan``) is written
+    beside that one the same way, under a number (:attr:`twins`): mayaUsd makes one prim of the two.
 
     Adopted: mayaUsd's own extension point, a prim writer registered for the one write, so what hangs
     on a joint gets the exporter's materials, sampling and visibility. Weighed against it:
@@ -80,13 +84,24 @@ class UsdJointTrees:
                     skinned.update(root(j) for j in cmds.ls(influences, long=True, type="joint") or [])
         #: The root joints of the trees written as transforms.
         self.rigid: Set[str] = set(self.parts.values()) - skinned
-        #: ``{part: the DAG path its prim is written at}``, for what a skin's skeleton carries.
+        #: The objects the write would put at the prim of another beside them.
+        self.twins: List[str] = []
+        merged: List[str] = []
+        for node in self._alike(scope):
+            under = root(node) or next((t for t in self.twins if node.startswith(t + "|")), None)
+            (merged if under else self.twins).append(node)
+        if merged:
+            logger.warning(
+                "USD: one prim each with an object beside it whose name a USD spells alike, so name them apart: "
+                + ptk.StrUtils.listed(merged)
+            )
+        #: ``{part: the DAG path its prim is written at}``, for the :attr:`twins` and for what a skin's
+        #: skeleton carries.
         self.riders: Dict[str, str] = {}
         taken: Dict[str, Set[str]] = {}
-        for part, above in self.parts.items():
-            if above in self.rigid:
-                continue
-            home = above.rpartition("|")[0]
+        homes = {twin: twin.rpartition("|")[0] for twin in self.twins}
+        homes.update((part, r.rpartition("|")[0]) for part, r in self.parts.items() if r not in self.rigid)
+        for part, home in homes.items():
             if home not in taken:
                 beside = (
                     cmds.listRelatives(home, children=True, fullPath=True) if home else cmds.ls(assemblies=True, long=True)
@@ -97,7 +112,34 @@ class UsdJointTrees:
                 n += 1
                 name = f"{self._spelled(part)}_{n}"
             taken[home].add(name)
-            self.riders[part] = f"{home}|{name}"
+            self.riders[part] = f"{self.path(home)}|{name}"
+
+    @staticmethod
+    def under(chosen: Iterable[str]) -> List[str]:
+        """The DAG paths at and under those of *chosen*: ``ls`` gives what an instance holds by its
+        first path alone, wherever that is."""
+        tops = {node.partition(".")[0] for node in chosen}
+        found = cmds.ls(list(tops), dag=True, long=True, allPaths=True) or [] if tops else []
+        ends = ((n, [i for i, c in enumerate(n) if c == "|" and i] + [len(n)]) for n in found)
+        return [n for n, at in ends if any(n[:i] in tops for i in at)]
+
+    def _alike(self, scope: Optional[Set[str]]) -> List[str]:
+        """The transforms of *scope* (None: the scene) whose prim's name is that of one beside them, the
+        outermost first: all but the one named so, or the first."""
+        apparatus = set(cmds.ls(type=self.APPARATUS, long=True, allPaths=True) or [])
+        nodes = [n for n in cmds.ls(type="transform", long=True, allPaths=True) or [] if n not in apparatus]
+        if not any(":" in node.rpartition("|")[2] for node in nodes):
+            return []  # nothing else in a node's name is respelled
+        beside: Dict[Any, List[str]] = {}
+        for node in nodes:
+            if scope is None or node in scope:
+                beside.setdefault((node.rpartition("|")[0], self._spelled(node)), []).append(node)
+        found: List[str] = []
+        for (_home, name), held in beside.items():
+            if len(held) > 1:
+                first = next((n for n in held if n.rpartition("|")[2] == name), held[0])
+                found += [n for n in held if n != first]
+        return sorted(found, key=lambda n: n.count("|"))
 
     def _spelled(self, node: str) -> str:
         """*node*'s name as the write spells its prim."""
@@ -105,8 +147,8 @@ class UsdJointTrees:
         return ptk.UsdLayers.spelled(name.rpartition(":")[2] if self._opts.get("stripNamespaces") else name)
 
     def path(self, node: str) -> str:
-        """The DAG path *node*'s prim is written at: its own, but for what hangs on a skin's skeleton."""
-        for part, at in self.riders.items():
+        """The DAG path *node*'s prim is written at: its own, but for the :attr:`riders`."""
+        for part, at in reversed(list(self.riders.items())):  # what hangs on a joint of a twin, before the twin
             if node == part or node.startswith(part + "|"):
                 return at + node[len(part) :]
         return node
@@ -174,39 +216,63 @@ class UsdJointTrees:
         return JointWriter
 
     def add_riders(self, layer_path: str, write: Callable[[str], Any], prim_path: Callable[[str], str]) -> None:
-        """Write what hangs on a skin's skeleton into the layer at *layer_path*, beside the skeleton.
+        """Write the :attr:`riders` into the layer at *layer_path*: a twin beside the object it is spelled as,
+        what hangs on a skin's skeleton beside that.
 
         Parameters:
             layer_path: The layer the rest of the scene was just written to.
             write: Writes the selection to a layer's path, as the rest was.
             prim_path: The prim a DAG path is written at, what hangs on a joint where it is in the scene.
         """
-        if not self.riders:
-            return
-        chosen: List[str] = []
+        # A write for each twin, ahead of what hangs in one: two in one write can be spelled alike,
+        # or the one as what holds the other. The rest is one write, that of a twin its own.
+        hung: Dict[Optional[str], List[str]] = {}
         for part in self.riders:
+            if part not in self.twins:
+                hung.setdefault(next((t for t in self.twins if part.startswith(t + "|")), None), []).append(part)
+        writes = [([twin], self.rigid) for twin in self.twins]
+        writes += [(parts, set(self.parts.values())) for parts in hung.values()]
+        lost: List[str] = []
+        for parts, trees in writes:
+            moves = {prim_path(part): prim_path(self.riders[part]) for part in parts}
+            written = self._ride(layer_path, write, parts, moves, trees)
+            lost += [own for own, at in moves.items() if at not in written]
+        if lost:
+            logger.warning(
+                "USD: left out, beside an object spelled alike or on a skin's joint: " + ", ".join(lost)
+            )
+
+    def _ride(
+        self, layer_path: str, write: Callable[[str], Any], riders: List[str], moves: Dict[str, str], trees: Set[str]
+    ) -> Set[str]:
+        """Write *riders* alone, the joint *trees* as transforms, and graft each into the layer at
+        *layer_path* as *moves* says; the prims written."""
+        chosen: List[str] = []
+        for part in riders:
             if self._nodes is None or part in self._nodes:
                 chosen.append(part)
             else:  # it stands above what the write carries: that alone
                 under = sorted(n for n in self._nodes if n.startswith(part + "|"))
                 chosen.extend(n for n in under if n.rpartition("|")[0] not in self._nodes)
-        moves = {prim_path(part): prim_path(at) for part, at in self.riders.items()}
         prior = cmds.ls(selection=True, long=True) or []
         with ptk.TempArtifacts.scoped("mtk_usd_riders") as store:
             side = store.path(extension=".usdc")
             try:
                 cmds.select(chosen, replace=True)
-                with self.as_transforms(set(self.parts.values())):
+                with self.as_transforms(trees):
                     write(side)
             finally:
                 if prior:
                     cmds.select(prior, replace=True, noExpand=True)
                 else:
                     cmds.select(clear=True)
-            written = set(ptk.UsdJoints.graft(side, layer_path, moves))
-        lost = [old for old, new in moves.items() if new not in written]
-        if lost:
-            logger.warning("USD: what hangs on a skin's joint was left out: " + ", ".join(lost))
+            from pxr import Sdf
+
+            layer = Sdf.Layer.FindOrOpen(side)
+            for own, at in list(moves.items()):  # what mayaUsd plays a mesh's blend shapes on, beside it
+                if layer.GetPrimAtPath(own + "_Skeleton"):
+                    moves.setdefault(own + "_Skeleton", at + "_Skeleton")
+            return set(ptk.UsdJoints.graft(side, layer_path, moves))
 
     def missing(self, held: Callable[[str], bool]) -> List[str]:
         """The meshes the write carries that the layer has no prim for, as *held* says of a DAG path's."""

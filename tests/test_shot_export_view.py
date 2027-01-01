@@ -4,6 +4,8 @@
 FBX takes + metadata round-trip through an ASCII export."""
 
 import os
+import shutil
+import tempfile
 import pythontk as ptk
 import unittest
 
@@ -329,17 +331,16 @@ class TestExportRoundTrip(MayaTkTestCase):
         try:
             self.assertTrue(FbxUtils.is_auto_takes_enabled())
             # Mutate AFTER enabling and WITHOUT republishing — the before-export
-            # hook must regenerate both channels from the live store, so the late
-            # shot can't be missing (the staleness fix).
+            # hook must state both from the live store, so the late shot can't be
+            # missing (the staleness fix).
             store.define_shot("LateAdd", 51, 100)
             FbxUtils.reset_takes()
 
             text = _export_selected_ascii([cube, DataNodes.EXPORT], "mtk_fresh.fbx")
 
             self.assertIn("LateAdd", text)  # fresh take, not the stale node
-            self.assertIn(
-                "LateAdd", DataNodes.read(ptk.Scope.DELIVERABLE, ptk.SceneRecords.SHOTS.key)
-            )
+            row = next(line for line in text.splitlines() if '"animation"' in line)
+            self.assertIn("LateAdd", row, "the file's record too")
         finally:
             ShotStore.disable_auto_export()
         self.assertFalse(FbxUtils.is_auto_takes_enabled())
@@ -362,8 +363,8 @@ class TestExportRoundTrip(MayaTkTestCase):
 
         tm.apply_declared_takes()
 
-        # data_export carrier added to the export set, and takes realized.
-        self.assertTrue(any(o.endswith(DataNodes.EXPORT) for o in tm.objects))
+        # The data node ships, and the takes are realized.
+        self.assertIn("Intro", tm.shipped_records[ptk.SceneRecords.SHOTS.key])
         self.assertTrue(mel.eval("FBXExportSplitAnimationIntoTakes -q"))
 
     def test_exporter_task_adds_nothing_when_no_shots_are_declared(self):
@@ -389,9 +390,8 @@ class TestExportRoundTrip(MayaTkTestCase):
 
         tm.apply_declared_takes()
 
-        self.assertFalse(
-            any(o.endswith(DataNodes.EXPORT) for o in tm.objects),
-            "the carrier joined the export set without a take to justify it",
+        self.assertEqual(
+            tm.shipped_records, {}, "the data node ships without a take to justify it"
         )
         self.assertFalse(mel.eval("FBXExportSplitAnimationIntoTakes -q"))
 
@@ -545,7 +545,7 @@ class TestExportRoundTrip(MayaTkTestCase):
         """A selected or visible-only export ships every take, and its record
         names no member -- the record carries no ``objects`` since
         2026-10-20 (no reader used them), so it is the scene's own: not
-        export-scoped, nothing to restore after the write."""
+        export-scoped."""
         cube, store = self._keyed_shots("inCube")
         out = cmds.ls(self.create_test_cube("outCube"), long=True)[0]
         store.update_shot(store.shot_by_name("Intro").shot_id, objects=[cube, out])
@@ -562,7 +562,7 @@ class TestExportRoundTrip(MayaTkTestCase):
         snap = ptk.ExportSnapshot.assemble(
             {ptk.SceneRecords.SHOTS: store.export_records}, ctx
         )
-        self.assertEqual(list(snap.scene_wide), [], "nothing to restore")
+        self.assertEqual(snap.record(ptk.SceneRecords.SHOTS), record.payload)
 
     def test_removing_stale_shots_moves_no_key(self):
         """The shot list's Remove Stale Shots drops RECORDS: a Sequencer delete
@@ -817,8 +817,7 @@ class TestCsvToFbxPipeline(MayaTkTestCase):
 
     def test_csv_to_fbx_carries_names_and_descriptions(self):
         from mayatk.anim_utils.shots.shot_manifest._shot_manifest import ShotManifest
-        from mayatk.env_utils.scene_exporter.task_manager import TaskManager
-        import logging
+        from mayatk.env_utils.scene_exporter._scene_exporter import SceneExporter
 
         # Scene objects matching the CSV asset names, animated.
         door = self.create_test_cube("door_L")
@@ -857,22 +856,20 @@ class TestCsvToFbxPipeline(MayaTkTestCase):
         self.assertEqual(rec["metadata"].get("section"), "A")
         self.assertNotIn(ShotManifest.BUILT, rec["metadata"])
 
-        # Exporter task: publish → include carrier → realize takes.
-        tm = TaskManager(logging.getLogger("test_pipeline"))
-        tm.objects = cmds.ls([door, plat], long=True)
-        tm.apply_declared_takes()
-        self.assertTrue(any(o.endswith(DataNodes.EXPORT) for o in tm.objects))
-
-        # Export to ASCII FBX and confirm everything Unity needs is present.
-        text = _export_selected_ascii(tm.objects, "mtk_pipeline.fbx")
-
-        # Two named AnimStacks (→ Unity clips).
-        self.assertIn("A01", text)
-        self.assertIn("A02", text)
-        # Embedded metadata: attr name + CSV-sourced description survive
-        # inside the FBX user-property JSON (escaping-agnostic).
-        self.assertIn('"animation"', text)
-        self.assertIn("Open the hangar doors", text)
+        # The Scene Exporter's file holds what Unity needs: a named AnimStack for
+        # each shot, and the record with the CSV's description.
+        folder = tempfile.mkdtemp(prefix="mtk_pipeline_")
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        SceneExporter(log_level="ERROR").perform_export(
+            export_dir=folder,
+            objects=cmds.ls([door, plat], long=True),
+            output_name="pipeline",
+            tasks={"apply_declared_takes": True},
+        )
+        path, key = os.path.join(folder, "pipeline.fbx"), ptk.SceneRecords.SHOTS.key
+        self.assertEqual(sorted(ptk.FbxFile.load(path).take_names()), ["A01", "A02"])
+        shots = ptk.FbxMedia.records(path, [key])[key]["shots"]
+        self.assertEqual(shots[0]["description"], "Open the hangar doors")
 
 
 if __name__ == "__main__":

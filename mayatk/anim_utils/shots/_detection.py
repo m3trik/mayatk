@@ -227,57 +227,13 @@ class Detection(_DetectionInternal):
             cache[node] = result
         return result
 
-    #: DG node types that sit BETWEEN an anim curve and the plug it
-    #: ultimately drives.  Keys on a constrained channel route through a
-    #: pairBlend ('inTranslateX1'), animation-layer keys through the
-    #: animBlendNode* family ('inputA'/'inputB'), unit-mismatched channels
-    #: through a unitConversion ('input') — testing THOSE attrs against
-    #: STANDARD_TRANSFORM_ATTRS classifies every such curve as
-    #: non-standard.
-    _DG_INTERMEDIARIES = AnimUtils._CURVE_INTERMEDIARIES
-
-    @classmethod
-    def terminal_destinations(cls, node, _depth=0):
-        """Yield ``(attr, node)`` for the terminal plugs downstream of *node*.
-
-        Follows DG intermediaries (see :data:`_DG_INTERMEDIARIES` plus the
-        ``animBlendNode*`` family) to the plugs they ultimately drive.
-        Depth-bounded so DG feedback loops can't recurse forever.
-        """
-        import maya.cmds as cmds
-
-        # ``connections=True`` pairs each destination with the plug on *node*
-        # it leaves from, so bookkeeping edges can be told from data flow: an
-        # animBlendNode's ``message`` feeds the animLayer's ``blendNodes[]``
-        # registry, and following it yields the layer as a "terminal".
-        pairs = (
-            cmds.listConnections(node, d=True, s=False, plugs=True, connections=True)
-            or []
-        )
-        plugs = [
-            dst
-            for src, dst in zip(pairs[0::2], pairs[1::2])
-            if src.rsplit(".", 1)[-1] != "message"
-        ]
-        yield from cls._terminals_from_plugs(plugs, _depth)
-
-    @classmethod
-    def _terminals_from_plugs(cls, plugs, _depth):
-        import maya.cmds as cmds
-
-        for plug in plugs:
-            dst = plug.split(".")[0]
-            attr = plug.rsplit(".", 1)[-1] if "." in plug else ""
-            try:
-                ntype = cmds.nodeType(dst)
-            except RuntimeError:
-                continue
-            if _depth < 3 and (
-                ntype in cls._DG_INTERMEDIARIES or ntype.startswith("animBlendNode")
-            ):
-                yield from cls.terminal_destinations(dst, _depth + 1)
-            else:
-                yield attr, dst
+    @staticmethod
+    def terminal_destinations(curve):
+        """Yield ``(attr, node)`` of each channel *curve* keys, whatever stands
+        between (:meth:`AnimUtils.driven_plugs`): the plug a layered, muted or
+        constrained curve feeds is the node's in between."""
+        for plug in AnimUtils.driven_plugs(curve):
+            yield plug.rsplit(".", 1)[-1], plug.split(".", 1)[0]
 
     @classmethod
     def transform_from_curve_names(cls, leaf_name, curves=None):
@@ -338,13 +294,12 @@ class Detection(_DetectionInternal):
 
         plugs = cmds.listConnections(crv, d=True, s=False, plugs=True) or []
         # Fast path: a DIRECTLY-driven standard plug — the overwhelmingly
-        # common case — needs none of the per-plug nodeType probes the
-        # intermediary walk requires.
+        # common case — needs no walk.
         for plug in plugs:
             attr = plug.rsplit(".", 1)[-1] if "." in plug else ""
             if attr in CONTENT_ATTRS:
                 return attr, plug.split(".")[0]
-        for attr, node in cls._terminals_from_plugs(plugs, 0):
+        for attr, node in cls.terminal_destinations(crv):
             if attr in CONTENT_ATTRS:
                 return attr, node
         return None

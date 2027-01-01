@@ -343,7 +343,7 @@ class MarmosetEngine(ptk.Deliverer, ptk.LoggingMixin):
         # MAPS are project textures and belong wherever the host's materials
         # reference textures from. A host with such a folder names it -- and
         # what landing them anywhere else costs is that host's story, told
-        # where it applies (the Maya bridge's ``baked_texture_dir``).
+        # where it applies (the host's half of the bake).
         map_dir = texture_dir or output_dir
 
         result: Dict[str, Any] = {
@@ -379,7 +379,7 @@ class MarmosetEngine(ptk.Deliverer, ptk.LoggingMixin):
                     map_dir,
                     strip_stem=(
                         f"{template_params.TemplateParams.BAKE_OUTPUT_STEM}_"
-                        if template == "bake"
+                        if MarmosetEngine.tool_name(template) == "bake"
                         else ""
                     ),
                     set_aliases=texture_set_aliases,
@@ -806,6 +806,14 @@ class MarmosetEngine(ptk.Deliverer, ptk.LoggingMixin):
         nowhere names the bundled path, which is then not a file."""
         found = ptk.ScriptTemplate.find(MarmosetEngine.template_dirs(), template, ".py")
         return found or _TEMPLATE_DIR / f"{template}.py"
+
+    @staticmethod
+    def tool_name(template: str) -> str:
+        """The host's tool *template* asks for (``# Tool: bake`` in its header,
+        :class:`pythontk.ScriptTool`), ``""`` for none. A person's own copy of the
+        bake script from before its header named the tool still asks for it."""
+        said = ptk.ScriptTemplate.declared(MarmosetEngine.template_path(template)).tool
+        return said or ("bake" if said is None and template == "bake" else "")
 
     @staticmethod
     def list_templates() -> List[Path]:

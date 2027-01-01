@@ -2,8 +2,8 @@
 # coding=utf-8
 """Segment collection and attribute extraction for the shot sequencer.
 
-Pure functions — no mixin needed.  The controller calls these directly,
-passing in only the data they need.
+pythontk's ``SegmentCollector`` over Maya's anim curves.  The panel calls these
+directly, passing in only the data they need.
 """
 
 from __future__ import annotations
@@ -15,115 +15,17 @@ try:
 except ImportError:
     cmds = None
 
-# Tolerance for matching shift-moved-out key times.
-KEY_PROXIMITY_EPS = 0.5
+from pythontk.core_utils.engines.shots.segment_collector import (
+    SegmentCollector as _SegmentCollectorCore,
+)
 
 __all__ = [
     "SegmentCollector",
 ]
 
 
-class SegmentCollector:
-    """SegmentCollector — module namespace."""
-
-    @staticmethod
-    def collect_segments(
-        sequencer,
-        shot,
-        visible_shots,
-        segment_cache,
-        shifted_out_keys,
-        logger,
-    ):
-        """Collect animation segments for visible shots.
-
-        Returns ``(segments_by_shot, all_objects)``.
-
-        Object-level tracks always ignore holds — hold visibility is an
-        attribute-level detail handled by ``_provide_sub_rows``.
-
-        Parameters
-        ----------
-        sequencer : ShotSequencer
-        shot : ShotBlock
-            The active shot.
-        visible_shots : list[ShotBlock]
-        segment_cache : dict
-            ``{shot_id: segments_list}`` — mutated in-place.
-        shifted_out_keys : dict
-            ``{obj_name: {time, …}}`` — keys shift-moved out of their shot.
-        logger
-            A logging-compatible logger.
-        """
-        segments_by_shot: dict = {}
-        all_objects: set = set()
-        pinned = (
-            sequencer.store.pinned_objects if sequencer and sequencer.store else set()
-        )
-        for vs in visible_shots:
-            is_active_shot = vs.shot_id == shot.shot_id
-            if is_active_shot or vs.shot_id not in segment_cache:
-                segs = sequencer.collect_object_segments(vs.shot_id, ignore_holds=True)
-                segment_cache[vs.shot_id] = segs
-            else:
-                segs = segment_cache[vs.shot_id]
-            segments_by_shot[vs.shot_id] = segs
-            all_objects.update(seg["obj"] for seg in segs)
-            all_objects.update(o for o in vs.objects if o in pinned)
-
-        active_segs = segments_by_shot.get(shot.shot_id, [])
-
-        # Filter out segments for keys that were shift-moved out of this shot.
-        if shifted_out_keys:
-            filtered = []
-            for seg in active_segs:
-                obj = seg.get("obj")
-                t = seg.get("start")
-                if (
-                    obj in shifted_out_keys
-                    and t is not None
-                    and any(
-                        abs(t - ex) < KEY_PROXIMITY_EPS for ex in shifted_out_keys[obj]
-                    )
-                ):
-                    logger.debug(
-                        "[SYNC] excluding shift-moved-out segment: obj=%s time=%s",
-                        obj,
-                        t,
-                    )
-                    continue
-                filtered.append(seg)
-            active_segs = filtered
-            segments_by_shot[shot.shot_id] = active_segs
-
-        logger.debug(
-            "[SYNC] shot=%s range=(%s,%s) total_segments=%s objects=%s",
-            shot.shot_id,
-            shot.start,
-            shot.end,
-            len(active_segs),
-            sorted(all_objects),
-        )
-        for seg in active_segs:
-            logger.debug(
-                "[SYNC]   obj=%s start=%s end=%s dur=%s attr=%s",
-                seg.get("obj"),
-                seg.get("start"),
-                seg.get("end"),
-                seg.get("duration"),
-                seg.get("attr"),
-            )
-        return segments_by_shot, all_objects
-
-    @staticmethod
-    def active_object_set(shot, segments_by_shot) -> set:
-        """Return the set of objects that belong to the active shot.
-
-        Only objects that have actual animation segments are included;
-        objects stored in ``shot.objects`` but with flat/constant-only
-        animation are excluded.
-        """
-        return {seg["obj"] for seg in segments_by_shot.get(shot.shot_id, [])}
+class SegmentCollector(_SegmentCollectorCore):
+    """The shared collector, and what reads a Maya anim curve."""
 
     @staticmethod
     def abbreviate_attrs(attrs) -> str:
@@ -146,6 +48,8 @@ class SegmentCollector:
         segment's own ``keyframes`` list (already collected upstream)
         instead of issuing per-curve ``cmds.keyframe`` queries.
         """
+        from mayatk.anim_utils._anim_utils import AnimUtils
+
         attrs: set = set()
         _curve_attr_cache: dict = {}
 
@@ -157,21 +61,10 @@ class SegmentCollector:
                 try:
                     crv_str = str(curve)
                     if crv_str not in _curve_attr_cache:
-                        conns = (
-                            cmds.listConnections(
-                                crv_str,
-                                plugs=True,
-                                destination=True,
-                                source=False,
-                            )
-                            or []
+                        plugs = AnimUtils.driven_plugs(crv_str)
+                        _curve_attr_cache[crv_str] = (
+                            plugs[0].rsplit(".", 1)[-1] if plugs else None
                         )
-                        attr = None
-                        for conn in conns:
-                            if "." in conn:
-                                attr = conn.rsplit(".", 1)[-1]
-                                break
-                        _curve_attr_cache[crv_str] = attr
 
                     attr = _curve_attr_cache[crv_str]
                     if attr is None:
@@ -208,42 +101,9 @@ class SegmentCollector:
         return sorted(attrs)
 
     @staticmethod
-    def summary_times(segments, claimed_times) -> list:
-        """Every key time an object row ticks in the flat key style.
-
-        The segments' own ``keyframes`` (already collected upstream), minus
-        the shot system's claimed bound samples: a time drops only when every
-        curve of its segment that is keyed there holds it as a claimed sample.
-        A claim on one channel beside an animator key on another keeps the
-        tick -- the object has a real key there.
-
-        Parameters:
-            segments: Segment dicts of one object (``curves``, ``keyframes``).
-            claimed_times: ``curve -> [time, ...]``, the samples the shot
-                system created on that curve (the ledger).
-
-        Returns:
-            Ascending, de-duplicated times.
-        """
-        out: set = set()
-        for seg in segments:
-            curves = list(seg.get("curves") or [])
-            claims = {id(c): list(claimed_times(c) or ()) for c in curves}
-            for t in seg.get("keyframes") or ():
-                claimers = [
-                    c for c in curves if any(abs(t - h) <= 1e-3 for h in claims[id(c)])
-                ]
-                if not claimers or any(
-                    SegmentCollector._has_key_at(c, t)
-                    for c in curves
-                    if all(c is not k for k in claimers)
-                ):
-                    out.add(float(t))
-        return sorted(out)
-
-    @staticmethod
-    def _has_key_at(curve, t: float) -> bool:
-        """Whether *curve* carries a key at *t* (within 1e-3 frames)."""
+    def has_key_at(curve, t: float) -> bool:
+        """Whether *curve* carries a key at *t* (within 1e-3 frames):
+        :meth:`summary_times`' reader."""
         try:
             return bool(
                 cmds.keyframe(

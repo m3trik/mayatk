@@ -38,7 +38,8 @@ rename in between is harmless; a deleted object keeps the record so the clip
 can later be retrieved onto another target.
 """
 
-from typing import Any, ContextManager, Dict, List, Optional, Sequence, Tuple
+import copy
+from typing import Any, Callable, ContextManager, Dict, List, Optional, Sequence, Tuple
 
 try:
     import maya.cmds as cmds
@@ -93,6 +94,15 @@ class _KeyStashInternal(object):
             if cmds.nodeType(dst.split(".")[0]).startswith("animBlendNode"):
                 return dst
         return None
+
+    @staticmethod
+    def _holds_a_mute(curve: str, times: Sequence[float]) -> bool:
+        """Whether cutting *times* takes the last key of *curve*, a muted
+        channel's: Maya deletes the curve and the mute with it, so nothing
+        would put the mute, or the value it holds, back."""
+        return len(times) == cmds.keyframe(curve, q=True, keyframeCount=True) and bool(
+            cmds.listConnections(f"{curve}.output", d=True, s=False, type="mute")
+        )
 
     @staticmethod
     def _long_name(node: str) -> str:
@@ -368,6 +378,46 @@ class KeyStash(ptk.KeyStash, _KeyStashInternal):
             )
         cls.invalidate()
 
+    @classmethod
+    def landed(cls, record: Dict[str, Any], find: Callable[[Any], Optional[str]]) -> Optional[Dict[str, Any]]:
+        """*record*, the ``key_stash`` record of a file whose nodes an import made, told by those
+        nodes, its parked copies kept by this scene's registry; ``None`` where nothing of it
+        landed. A copy with no channel to go back to goes.
+
+        Parameters:
+            record: As the file holds it (``ptk.MaKeyStash``).
+            find: ``find(ref) -> node``: what a node it names landed as, or ``None``.
+        """
+        out = copy.deepcopy(record)
+        for clip in out.get("clips") or []:
+            curves, objects = [], {}
+            for rec in clip.get("curves") or []:
+                attr = (rec.get("plug") or {}).get("attr")
+                stash, node, live, socket = (find(rec.get(word)) for word in ("stash", "plug", "curve", "socket"))
+                if stash is None:
+                    continue
+                ref = BakeSessionStore.node_ref
+                if node is None or not attr or not cmds.objExists(f"{node}.{attr}"):
+                    cls._delete_stash({"stash": ref(stash)})
+                    continue
+                refs = {"curve": live and ref(live), "plug": {**ref(node), "attr": attr}, "stash": ref(stash)}
+                if socket:
+                    refs["socket"] = {**ref(socket), "attr": rec["socket"]["attr"]}
+                curves.append({"times": rec["times"], **refs})
+                objects[cls._long_name(node)] = None
+            clip.update(curves=curves, objects=list(objects))
+        out["clips"] = [clip for clip in out.get("clips") or [] if clip["curves"]]
+        kept_by = {
+            node
+            for clip in out["clips"]
+            for rec in clip["curves"]
+            for node in cmds.listConnections(f"{BakeSessionStore.resolve_ref(rec['stash'])}.message", source=False, type="network") or []
+        }
+        for node in kept_by - {_BakeSessionStoreInternal._registry_node()} if kept_by else ():
+            _BakeSessionStoreInternal._migrate_stash_registries(node)
+            cmds.delete(node)
+        return out if out["clips"] else None
+
     # ---- operations ----------------------------------------------------
 
     def stash(
@@ -459,10 +509,23 @@ class KeyStash(ptk.KeyStash, _KeyStashInternal):
         with self._undo_step("Store Keys"):
             records = []
             owners: List[str] = []
+            shut = AnimUtils._locked_layer_curves(mapping)
             for curve, times in mapping.items():
+                if curve in shut:
+                    cmds.warning(
+                        f"KeyStash.stash: {curve} is on {shut[curve]}, a locked "
+                        "animation layer — skipped. Unlock it first"
+                    )
+                    continue
                 plug = self._plug_of(curve)
                 if plug is None:
                     cmds.warning(f"KeyStash.stash: {curve} drives nothing — skipped")
+                    continue
+                if self._holds_a_mute(curve, times):
+                    cmds.warning(
+                        f"KeyStash.stash: {plug} is muted — skipped: Maya drops the "
+                        "mute with the channel's last key. Unmute it first"
+                    )
                     continue
                 owner = self._long_name(plug.partition(".")[0])
                 if owner not in owners:

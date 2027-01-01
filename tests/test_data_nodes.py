@@ -7,10 +7,12 @@ input), the store contract (``read`` / ``write`` / ``values`` per scope and
 the inherited ``dump``), and the record layer on top of it.
 """
 
+import importlib.util
 import json
 import os
 import pathlib
 import unittest
+from contextlib import suppress
 from unittest import mock
 
 try:
@@ -21,6 +23,7 @@ except ImportError:
 import pythontk as ptk
 from base_test import MayaTkTestCase
 from mayatk.core_utils._core_utils import CoreUtils
+from mayatk.node_utils import data_nodes
 from mayatk.node_utils.data_nodes import DataNodes
 
 PRIVATE, DELIVERABLE = ptk.Scope.PRIVATE, ptk.Scope.DELIVERABLE
@@ -127,14 +130,15 @@ class TestEnsureExport(MayaTkTestCase):
         DataNodes.ensure_internal()
         self.assertEqual(cmds.ls(selection=True), [cube])
 
-    def test_has_stamped_locator_shape(self):
+    def test_has_a_bare_locator_shape(self):
+        """The carrier's shape is a locator with nothing added: a mark no code read
+        (``data_export_locator``) made a carrier that came back from another app differ
+        from one made here."""
         DataNodes.ensure_export()
         shapes = cmds.listRelatives(DataNodes.EXPORT, shapes=True) or []
         self.assertTrue(shapes, "Should have a locator shape")
         self.assertEqual(cmds.nodeType(shapes[0]), "locator")
-        self.assertTrue(
-            cmds.attributeQuery(DataNodes._LOCATOR_ATTR, node=shapes[0], exists=True)
-        )
+        self.assertEqual(cmds.listAttr(shapes[0], userDefined=True) or [], [])
 
     def test_transform_channels_locked(self):
         DataNodes.ensure_export()
@@ -189,9 +193,6 @@ class TestEnsureExport(MayaTkTestCase):
         self.assertEqual(cmds.getAttr("|data_export.probe"), "scene")
         self.assertEqual(cmds.getAttr(f"{nested}.probe"), "module")
         DataNodes.write(DELIVERABLE, "probe", "")
-        self.assertTrue(DataNodes.discard_if_empty(DELIVERABLE))
-        self.assertEqual(cmds.ls(DataNodes.EXPORT, long=True), [nested])
-        self.assertFalse(DataNodes.discard_if_empty(DELIVERABLE))
         self.assertEqual(cmds.getAttr(f"{nested}.probe"), "module")
 
     def test_hidden_carrier_still_exportable(self):
@@ -202,6 +203,27 @@ class TestEnsureExport(MayaTkTestCase):
 
 
 # -- node access ------------------------------------------------------------------
+
+
+class TestAnExportBesideAModule(MayaTkTestCase):
+    def test_a_grouped_modules_carrier_is_as_it_was_after_an_export(self):
+        """A write makes no node and edits none: it once dropped the module's whole as
+        a leftover. Added: 2026-12-25"""
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        shots = ptk.SceneRecords.SHOTS
+        cmds.group(empty=True, name="Module")
+        carrier = cmds.createNode("transform", name=DataNodes.EXPORT, parent="Module")
+        cmds.createNode("locator", name="data_exportShape", parent=carrier)
+        cmds.addAttr(carrier, longName=shots.key, dataType="string")
+        text = shots.make({"fps": 30.0, "shots": []}).text
+        cmds.setAttr(f"{carrier}.{shots.key}", text, type="string")
+        producers = {shots: lambda ctx: shots.make({"fps": 24.0, "shots": []})}
+        with mock.patch.object(FbxUtils, "producers", lambda only=None: producers):
+            with FbxUtils.export_prepared(FbxUtils.export_context()) as snapshot:
+                self.assertIn('"fps": 24.0', snapshot.written[shots.key], "the scene's own is stated")
+        self.assertEqual(cmds.ls(DataNodes.EXPORT, long=True), ["|Module|data_export"])
+        self.assertEqual(cmds.getAttr(f"|Module|data_export.{shots.key}"), text)
 
 
 class TestGetNode(MayaTkTestCase):
@@ -900,15 +922,17 @@ class TestRecordMigration(MayaTkTestCase):
         )
 
 
-class TestLeftoverCarriers(MayaTkTestCase):
-    """A carrier a plain import left beside the scene's own -- never merged,
-    so read and refreshed by nothing -- is settled by ``migrate``
-    (``ptk.SceneStoreBase._drop_leftover_carriers``).
+class TestModulesCarriers(MayaTkTestCase):
+    """A module's carrier -- a copy a plain import left beside the scene's own, one under
+    a group, a reference's -- is its module's: it stays where it is, whatever is opened,
+    exported or published, and a file states what stands of it
+    (``ptk.StoredEntries.composed``).
 
-    REGRESSION (2026-10-28): a production assembly held ``data_export1``, an
-    imported module's carrier with a pre-rename ``lightmap_metadata`` and a
-    version-1 handoff; every export shipped both, and the deliverable
-    verifier failed the file on them. Added: 2026-10-28"""
+    REGRESSION (2026-10-28): a production assembly held ``data_export1``, an imported
+    module's carrier with a pre-rename ``lightmap_metadata`` and a version-1 handoff;
+    every export shipped both, and the deliverable verifier failed the file on them. It
+    was then dropped whole at the open and at every export, the entries of its nodes with
+    it. Added: 2026-10-28; Changed: 2026-12-26"""
 
     STALE = {
         "lightmap_metadata": {"version": 1, "objects": [{"name": "BASEBOARD_A"}]},
@@ -918,100 +942,69 @@ class TestLeftoverCarriers(MayaTkTestCase):
     def _leftover(self, records=None, name="data_export1"):
         """A module's carrier as a plain import leaves it: name-locked, its
         locator shape below it."""
-        node = TestCarrierCrossings._carrier(
-            "transform", name, self.STALE if records is None else records
-        )
+        node = TestCarrierCrossings._carrier("transform", name, {**self.STALE, **(records or {})})
         cmds.createNode("locator", name=f"{name}Shape", parent=node)
         cmds.lockNode(node, lock=False, lockName=True)
         return node
 
-    def test_opening_a_scene_removes_a_copy_holding_derived_records(self):
-        """What the production scene needed: the open's migration removes it
-        and leaves the scene's own carrier as it was -- no edit, as the key
-        moves are none."""
+    def test_opening_a_scene_edits_nothing(self):
         store = ptk.TempArtifacts("mtk_dn_leftover", policy="scoped")
         self.addCleanup(store.cleanup)
         self.addCleanup(cmds.file, new=True, force=True)  # off the file first
         path = os.path.join(store.dir_path(), "assembly.ma")
-        own = '{"version": 2, "objects": []}'
-        DataNodes.write(DELIVERABLE, ptk.SceneRecords.LIGHTMAPS.key, own)
+        DataNodes.write(DELIVERABLE, ptk.SceneRecords.LIGHTMAPS.key, '{"version": 2, "objects": []}')
         self._leftover()
         cmds.file(rename=path)
         cmds.file(save=True, type="mayaAscii", force=True)
         cmds.file(new=True, force=True)
         DataNodes.install_path_rebase()
         self.addCleanup(DataNodes.remove_path_rebase)
+        held = {}
+
+        def look(*_):
+            held.update(DataNodes.dump_export_nodes())
+
+        DataNodes.remove_path_rebase()
         cmds.file(path, open=True, force=True)
-        self.assertFalse(cmds.objExists("data_export1"))
-        self.assertEqual(
-            DataNodes.read(DELIVERABLE, ptk.SceneRecords.LIGHTMAPS.key), own
-        )
+        look()
+        as_saved = dict(held)
+        DataNodes.install_path_rebase()
+        cmds.file(path, open=True, force=True)
+        look()
+        self.assertEqual(held, as_saved)
+        self.assertIn("|data_export1", held)
         self.assertFalse(cmds.file(query=True, modified=True))
 
-    def test_an_export_commit_removes_it_and_ships_none(self):
-        DataNodes.write(DELIVERABLE, "lightmaps", '{"version": 2, "objects": []}')
-        self._leftover()
-        ptk.ExportSnapshot.publish(DataNodes, {})
-        self.assertFalse(cmds.objExists("data_export1"))
-        self.assertEqual(DataNodes.get_export_nodes(), ["|data_export"])
+    def test_a_file_states_what_stands_of_it_and_the_scene_keeps_it(self):
+        from mayatk.env_utils.fbx_utils import FbxUtils
 
-    def test_one_the_scene_has_no_own_carrier_beside_goes_too(self):
-        """The scene's own was deleted after the import: the copy is still no
-        carrier a tool writes, and the next publish makes the scene's own."""
-        self._leftover()
-        DataNodes.migrate()
-        self.assertFalse(cmds.objExists("data_export1"))
-
-    def test_a_private_copy_holding_what_a_merge_keeps_stays(self):
-        DataNodes.ensure_internal()
-        TestCarrierCrossings._carrier(
-            "network", "data_internal1", {"audio_file_map": {"2": "b.wav"}}
-        )
-        with self.assertLogs("pythontk.core_utils.engines.scene_export", "WARNING"):
-            DataNodes.migrate()
-        self.assertTrue(cmds.objExists("data_internal1"))
-
-    def test_a_copy_holding_a_keyed_weight_stays(self):
-        DataNodes.ensure_export()
-        node = self._leftover()
-        cmds.addAttr(node, longName="emissive_glow", attributeType="double")
-        cmds.setKeyframe(node, attribute="emissive_glow", time=1, value=0.5)
-        with self.assertLogs("pythontk.core_utils.engines.scene_export", "WARNING"):
-            DataNodes.migrate()
-        self.assertTrue(cmds.objExists(node))
-
-    def test_a_copy_parenting_other_nodes_stays(self):
-        DataNodes.ensure_export()
-        node = self._leftover()
-        cmds.createNode("transform", name="ARTIST_GRP", parent=node)
-        DataNodes.migrate()
-        self.assertTrue(cmds.objExists(node))
+        cmds.polyCube(name="WALL")
+        lit = ptk.SceneRecords.LIGHTMAPS
+        entry = {"name": "WALL", "map": "WALL.exr"}
+        self._leftover({lit.key: json.loads(lit.make({"objects": [entry, {"name": "GONE"}]}).text)})
+        held = DataNodes.dump_export_nodes()
+        stated = FbxUtils.publish().written
+        self.assertEqual(json.loads(stated[lit.key])["objects"], [{**entry, "name_path": ["|WALL"]}])
+        self.assertNotIn("lightmap_metadata", stated)
+        self.assertEqual(DataNodes.dump_export_nodes(), held)
+        self.assertIsNone(DataNodes.get_export_node(create=False), "a write makes none")
 
     def test_a_mesh_or_joint_named_like_a_copy_is_no_carrier(self):
-        """A copy is a carrier by its shape, not its name alone: a user's
-        mesh and joint named as numbered copies survive the migration, while
-        the real copy beside them goes.
+        """A copy is a carrier by its shape, not its name alone.
 
-        REGRESSION (review, 2026-11-03): ``_leftover_carriers`` took every
-        transform-typed node named ``data_export<N>`` -- a joint is one -- and
-        holding no record, a polyCube ``data_export1`` and a joint
-        ``data_export2`` were deleted at open and at every export commit.
-        Added: 2026-11-03"""
+        REGRESSION (review, 2026-11-03): a polyCube ``data_export1`` and a joint
+        ``data_export2`` were deleted at open and at every export commit."""
         DataNodes.ensure_export()
-        mesh = cmds.polyCube(name="data_export1")[0]
-        joint = cmds.createNode("joint", name="data_export2", skipSelect=True)
-        copy = self._leftover(name="data_export3")
-        DataNodes.migrate()
-        self.assertTrue(cmds.objExists(mesh), "a mesh named like a copy was deleted")
-        self.assertTrue(cmds.objExists(joint), "a joint named like a copy was deleted")
-        self.assertFalse(cmds.objExists(copy), "the real copy was kept")
+        cmds.polyCube(name="data_export1")
+        cmds.createNode("joint", name="data_export2", skipSelect=True)
+        self._leftover(name="data_export3")
+        self.assertEqual(DataNodes.get_export_nodes(), ["|data_export", "|data_export3"])
 
     def test_a_referenced_modules_carrier_is_its_files(self):
         store = ptk.TempArtifacts("mtk_dn_leftover_ref", policy="scoped")
         self.addCleanup(store.cleanup)
         self.addCleanup(cmds.file, new=True, force=True)
         path = os.path.join(store.dir_path(), "module.ma")
-        # Shaped as a carrier, so only the reference keeps it from the list.
         node = TestCarrierCrossings._carrier("transform", "data_export", self.STALE)
         cmds.createNode("locator", name="data_exportShape", parent=node)
         cmds.file(rename=path)
@@ -1019,9 +1012,10 @@ class TestLeftoverCarriers(MayaTkTestCase):
         cmds.file(new=True, force=True)
         DataNodes.ensure_export()
         cmds.file(path, reference=True, namespace="MOD")
-        DataNodes.migrate()
-        self.assertTrue(cmds.objExists("MOD:data_export"))
-        self.assertEqual(DataNodes._leftover_carriers(), {})
+        own, module = DataNodes.carriers()
+        self.assertEqual((own.node, own.local), (None, True))
+        self.assertEqual((module.node, module.local), ("|MOD:data_export", False))
+        self.assertEqual(set(module.values) & set(self.STALE), set(self.STALE))
 
 
 class TestProjectRelativePaths(MayaTkTestCase):
@@ -1126,13 +1120,11 @@ class TestProjectRelativePaths(MayaTkTestCase):
         project, so they are spelled for it while it is written; the open
         scene still has no project, so its paths are absolute again after,
         and the remembered project stays none. Maya writes an autosave as an
-        EXPORT -- measured in a fresh GUI Maya 2025: ``kBeforeExport`` with
-        the autosave path as ``beforeExportFilename``, then ``kAfterExport``,
+        EXPORT -- measured in a fresh GUI Maya 2025: ``kBeforeExportCheck``
+        with the autosave path, ``kBeforeExport``, then ``kAfterExport``,
         never ``kBeforeSave`` -- so that is the sequence driven here. (The
         GUI's untitled scene name is empty; mocked alike here, since batch
         reports a phantom instead.)"""
-        import maya.OpenMaya as om1
-
         spec = ptk.SceneRecords.LIGHTMAP_DIRS
         spelled = ptk.FileUtils.portable_path(self.lib, None)
         spec.save(DataNodes, {"lib.exr": spelled})
@@ -1145,18 +1137,51 @@ class TestProjectRelativePaths(MayaTkTestCase):
                 return ""
             return real_file(*args, **kwargs)
 
-        with (
-            mock.patch.object(
-                om1.MFileIO, "beforeExportFilename", return_value=autosave, create=True
-            ),
-            mock.patch.object(cmds, "file", side_effect=scene_file),
-        ):
+        announced = mock.Mock(**{"resolvedFullName.return_value": autosave})
+        with mock.patch.object(cmds, "file", side_effect=scene_file):
+            self.assertTrue(DataNodes._note_file(announced, "exports"))
             DataNodes._rebase_before_export()
             written = spec.load(DataNodes)
             DataNodes._restore_after_copy()
         self.assertEqual(written, {"lib.exr": "../../library/lm"})
         self.assertEqual(spec.load(DataNodes), {"lib.exr": spelled})
         self.assertIsNone(DataNodes._rebase_state()["base"])
+
+    def test_an_export_makes_the_files_written_for_the_scene_the_projects(self):
+        """Whatever the format, and an autosave with it: the file written may name
+        them, so none is written over from then on. Added: 2026-12-25"""
+        cmds.polyCube(name="shipped")
+        drawn = os.path.join(self.proj_a, "drawn.png")
+        for ending, kind in ((".ma", "mayaAscii"), (".obj", "OBJexport")):
+            with self.subTest(kind):
+                cmds.loadPlugin("objExport", quiet=True)
+                DataNodes.ensure_path_rebase()
+                with open(drawn, "wb") as fh:
+                    fh.write(b"drawn")
+                ptk.PendingFiles.session().add_new(drawn)
+                out = os.path.join(self.proj_a, f"out{ending}")
+                cmds.file(out, exportAll=True, type=kind, force=True)
+                self.assertFalse(ptk.PendingFiles.session().is_new(drawn))
+
+    def test_a_reloaded_module_takes_the_hook_over(self):
+        """An older copy's hook counted as this one's: what an import brought was noted
+        in the copy, and an object renamed right after lost its records."""
+        found = importlib.util.spec_from_file_location("_older_data_nodes", data_nodes.__file__)
+        older = importlib.util.module_from_spec(found)
+        found.loader.exec_module(older)
+        older.DataNodes.install_path_rebase()
+        state, count = DataNodes._rebase_state(), len(DataNodes._rebase_state()["ids"])
+        state["base"] = self.proj_b  # as the older copy remembers it
+        DataNodes.ensure_path_rebase()
+        self.assertEqual((state["base"], len(state["ids"])), (self.proj_b, count))
+        held = list(state["ids"])
+        DataNodes.ensure_path_rebase()
+        self.assertEqual(state["ids"], held, "its own is left alone")
+        path = os.path.join(self.proj_a, "scenes", "module.ma")
+        self._save_as(path)
+        with mock.patch.object(DataNodes, "note_nodes") as ours, mock.patch.object(older.DataNodes, "note_nodes") as theirs:
+            cmds.file(path, i=True)
+        self.assertEqual((ours.call_count, theirs.call_count), (1, 0))
 
     def test_an_export_to_a_maya_scene_is_spelled_for_its_own_project(self):
         """BACKLOG 2026-09-23: Export All into another project wrote the
@@ -1175,6 +1200,117 @@ class TestProjectRelativePaths(MayaTkTestCase):
         self.assertTrue(
             self._same(os.path.join(self.proj_b, moved["in.exr"]), self.maps), moved
         )
+
+    def test_an_export_another_tool_exports_a_file_in_is_spelled_for_its_own_project(self):
+        """Its name was asked of ``MFileIO.beforeExportFilename``, which crashes Maya there,
+        and the end of the file within handed the scene its own spelling back before the
+        export was written. Added: 2026-12-29"""
+        import maya.api.OpenMaya as om
+        import maya.app.startup.masterLayerOnExport as mayas_own
+
+        # Maya's own callback asks MFileIO too, and takes Maya down where another export
+        # came between, none of ours loaded (``upstream_patches.EXPORT_NAME``).
+        if mayas_own._callbackIDs:
+            mayas_own.finalize()
+            self.addCleanup(mayas_own.initialize)
+        spec, message = ptk.SceneRecords.LIGHTMAP_DIRS, om.MSceneMessage
+        self._save_as(os.path.join(self.proj_a, "scenes", "shot.ma"))
+        spec.save(DataNodes, {"in.exr": "sourceimages/lm"})
+        export, side = (os.path.join(self.proj_b, "scenes", f"{name}.ma") for name in ("export", "side"))
+        made = []
+
+        def another_tools(*_):
+            if not made:
+                made.append(side)
+                cmds.file(side, exportAll=True, type="mayaAscii", force=True)
+
+        DataNodes.remove_path_rebase()
+        heard = message.addCallback(message.kBeforeExport, another_tools)
+        self.addCleanup(om.MMessage.removeCallback, heard)
+        DataNodes.install_path_rebase()
+        cmds.file(export, exportAll=True, type="mayaAscii", force=True)
+        self.assertEqual(made, [side])
+        self.assertEqual(spec.load(DataNodes), {"in.exr": "sourceimages/lm"})
+        for path in (side, export):
+            with self.subTest(os.path.basename(path)):
+                cmds.file(path, open=True, force=True)
+                moved = spec.load(DataNodes)
+                self.assertTrue(self._same(os.path.join(self.proj_b, moved["in.exr"]), self.maps), moved)
+
+    def test_an_import_of_no_file_within_an_export_leaves_it_its_name(self):
+        """What the import named was taken for the file being written. Added: 2026-12-29"""
+        import maya.api.OpenMaya as om
+
+        spec, message, asked = ptk.SceneRecords.LIGHTMAP_DIRS, om.MSceneMessage, []
+        self._save_as(os.path.join(self.proj_a, "scenes", "shot.ma"))
+        spec.save(DataNodes, {"in.exr": "sourceimages/lm"})
+        export = os.path.join(self.proj_b, "scenes", "export.ma")
+
+        def another_tools(*_):
+            asked.append(True)
+            with suppress(RuntimeError):
+                cmds.file(os.path.join(self.proj_b, "not_there.ma"), i=True)
+
+        DataNodes.remove_path_rebase()
+        heard = message.addCallback(message.kBeforeExport, another_tools)
+        self.addCleanup(om.MMessage.removeCallback, heard)
+        DataNodes.install_path_rebase()
+        cmds.file(export, exportAll=True, type="mayaAscii", force=True)
+        self.assertEqual(asked, [True])
+        cmds.file(export, open=True, force=True)
+        moved = spec.load(DataNodes)
+        self.assertTrue(self._same(os.path.join(self.proj_b, moved["in.exr"]), self.maps), moved)
+
+    def test_what_a_file_left_under_way_goes_with_the_scene(self):
+        """One that was refused, or a module reloaded in its middle. Added: 2026-12-29"""
+        state = DataNodes._rebase_state()
+        scene = os.path.join(self.proj_a, "scenes", "shot.ma")
+        self._save_as(scene)
+        for label, act in (
+            ("new", lambda: cmds.file(new=True, force=True)),
+            ("open", lambda: cmds.file(scene, open=True, force=True)),
+            ("the hooks put in again", DataNodes.install_path_rebase),
+        ):
+            with self.subTest(label):
+                state["standing"].append(set())  # as an older copy of the module kept it
+                state["imports"].append("a.ma")
+                state["exports"].append("b.ma")
+                act()
+                self.assertEqual([state[k] for k in ("standing", "imports", "exports")], [[], [], []])
+
+    def test_a_sessions_first_export_is_spelled_for_its_own_project(self):
+        """With the FBX export's hook alone in place the records' own came with the first
+        record touched, in the middle of the export. Added: 2026-12-29"""
+        from mayatk.env_utils.fbx_utils import FbxUtils
+
+        spec = ptk.SceneRecords.LIGHTMAP_DIRS
+        scene = os.path.join(self.proj_a, "scenes", "shot.ma")
+        self._save_as(scene)
+        spec.save(DataNodes, {"in.exr": "sourceimages/lm"})
+        cmds.file(save=True, force=True)
+        hooked = FbxUtils._auto_takes_are_current()
+        DataNodes.remove_path_rebase()
+        cmds.file(scene, open=True, force=True)
+        FbxUtils._install_auto_export_hook(quiet=True)
+        if not hooked:
+            self.addCleanup(FbxUtils._remove_auto_export_hook, quiet=True)
+        self.assertTrue(DataNodes._rebase_state()["ids"])
+        export = os.path.join(self.proj_b, "scenes", "export.ma")
+        cmds.file(export, exportAll=True, type="mayaAscii", force=True)
+        cmds.file(export, open=True, force=True)
+        moved = spec.load(DataNodes)
+        self.assertTrue(self._same(os.path.join(self.proj_b, moved["in.exr"]), self.maps), moved)
+
+    def test_a_save_ends_whatever_copy_was_never_ended(self):
+        """Maya never says that a save it refused is over. Added: 2026-12-29"""
+        spec = ptk.SceneRecords.LIGHTMAP_DIRS
+        self._save_as(os.path.join(self.proj_a, "scenes", "shot.ma"))
+        spec.save(DataNodes, {"in.exr": "sourceimages/lm"})
+        for name in ("copy.ma", "copy.fbx", "other.ma"):
+            DataNodes._respell_copy(os.path.join(self.proj_b, "scenes", name), DataNodes._spelled_from())
+        self.assertNotEqual(spec.load(DataNodes), {"in.exr": "sourceimages/lm"})
+        cmds.file(save=True, force=True)
+        self.assertEqual((spec.load(DataNodes), DataNodes._rebase_state()["copies"]), ({"in.exr": "sourceimages/lm"}, []))
 
     def test_an_export_leaves_a_saved_scene_unmodified(self):
         """The copy's re-spelling and the hand-back are writes to the open
@@ -1210,7 +1346,7 @@ class TestProjectRelativePaths(MayaTkTestCase):
             os.path.join(self.proj_b, "scenes", "shot.fbx"), DataNodes._spelled_from()
         )
         self.assertEqual(spec.load(DataNodes), {"in.exr": "sourceimages/lm"})
-        self.assertIsNone(DataNodes._rebase_state()["pending"])
+        self.assertEqual([copy["records"] for copy in DataNodes._rebase_state()["copies"]], [None])
 
     def test_a_first_save_stamps_what_was_made_unsaved(self):
         """BACKLOG 2026-09-23: a writer stamp made while unsaved (``""``) is
@@ -1225,6 +1361,49 @@ class TestProjectRelativePaths(MayaTkTestCase):
         self._save_as(os.path.join(self.proj_a, "scenes", "second.ma"))
         self.assertEqual(spec.load(DataNodes), {"a.exr": "scenes/first.ma"})
         self.assertFalse(DataNodes.written_here("scenes/first.ma"), "a copy's")
+
+    def test_the_old_version_archived_after_a_save_as_is_no_old_name(self):
+        """Bug: a writer that is gone reads as the scene renamed, so once the
+        version a Save As left was archived the new one took its maps for its
+        own, and a re-bake deleted them. Fixed: 2026-12-24"""
+        from mayatk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
+
+        writers, left = ptk.SceneRecords.LIGHTMAP_WRITERS, ptk.SceneRecords.SAVED_FROM
+        first, second = (
+            os.path.join(self.proj_a, "scenes", name) for name in ("room_v1.ma", "room_v2.ma")
+        )
+        self._save_as(first)
+        writers.save(DataNodes, {"a.exr": DataNodes.writer_stamp()})
+        self._save_as(second)
+        held = left.load(DataNodes)
+        self.assertEqual([*held.values()], ["scenes/room_v1.ma"])
+        # A write that saves no scene, and a save that fails, change nothing.
+        export = os.path.join(self.proj_b, "scenes", "export.ma")
+        cmds.file(export, exportAll=True, type="mayaAscii", force=True)
+        taken = os.path.join(self.proj_a, "scenes", "taken.ma")
+        with open(taken, "w"):
+            pass
+        os.chmod(taken, 0o444)
+        self.addCleanup(os.chmod, taken, 0o666)
+        cmds.file(rename=taken)
+        with self.assertRaises(RuntimeError):
+            cmds.file(save=True, type="mayaAscii", force=True)
+        cmds.file(rename=second)
+        self.assertEqual(left.load(DataNodes), held)
+        os.remove(first)
+        self.assertFalse(LightmapRecords.wrote("a.exr"))
+        self.assertEqual(LightmapRecords.foreign_writer("a.exr"), "scenes/room_v1.ma")
+        cmds.file(save=True, type="mayaAscii", force=True)  # which adopts what is gone
+        cmds.file(second, open=True, force=True)
+        self.assertFalse(LightmapRecords.wrote("a.exr"))
+        # Renamed outside, the scene is still the one that wrote its own.
+        writers.save(DataNodes, {"b.exr": DataNodes.writer_stamp()})
+        cmds.file(save=True, type="mayaAscii", force=True)
+        cmds.file(new=True, force=True)
+        renamed = os.path.join(self.proj_a, "scenes", "room.ma")
+        os.rename(second, renamed)
+        cmds.file(renamed, open=True, force=True)
+        self.assertTrue(LightmapRecords.wrote("b.exr"))
 
     def test_an_export_of_an_unsaved_scene_stamps_nothing(self):
         """A copy of an unsaved scene is not its first save: the export keeps
@@ -1373,8 +1552,13 @@ class TestProjectRelativePaths(MayaTkTestCase):
         self.assertEqual(asked, [])
 
     def test_install_is_idempotent_and_remove_takes_it_out(self):
-        DataNodes.install_path_rebase()
-        self.assertEqual(len(DataNodes._rebase_state()["ids"]), 6)
+        once = None
+        for _ in range(2):
+            DataNodes.install_path_rebase()
+            ids = list(DataNodes._rebase_state()["ids"])
+            self.assertTrue(ids)
+            self.assertEqual(len(ids), once or len(ids))
+            once = len(ids)
         DataNodes.remove_path_rebase()
         self.assertEqual(DataNodes._rebase_state()["ids"], [])
 

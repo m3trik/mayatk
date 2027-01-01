@@ -4,12 +4,14 @@
 (``mayatk/env_utils/upstream_patches.py``).
 
 The sweep: every entry's probe reproduces its defect against the STOCK plugin, so
-the release that fixes one upstream fails this test and names the entry to delete.
+the release that fixes one upstream fails this test and names the entry to delete; one
+fixed in a version mayatk supports beside an older holds on both (``fixed_in``).
 """
 
 import unittest
 
 import maya.cmds as cmds
+import pythontk as ptk
 
 from mayatk.env_utils import upstream_patches
 from mayatk.env_utils.fbx_utils import FbxUtils
@@ -32,10 +34,8 @@ class TestMayatksOwnPatches(MayaTkTestCase):
                 continue
             swept += 1
             with self.subTest(patch.name):
-                self.assertTrue(
-                    patch.still_needed(),
-                    f"{patch.name}: upstream ships the fix now -- DELETE the correction: {patch.reason}",
-                )
+                verdict = patch.verdict()
+                self.assertIsNone(verdict, verdict)
         if not swept:
             self.skipTest("no entry's target is here (neither plug-in is loaded)")
 
@@ -50,11 +50,25 @@ class TestMayatksOwnPatches(MayaTkTestCase):
         kept = cmds.polyCube(name="kept")[0]
         cmds.select(kept, replace=True)
         before = sorted(cmds.ls(long=True))
-        for patch in (upstream_patches.JOINT_PARTS, upstream_patches.INSTANCE_MATERIALS):
+        for patch in (
+            upstream_patches.JOINT_PARTS,
+            upstream_patches.TWIN_PRIMS,
+            upstream_patches.INSTANCE_MATERIALS,
+            upstream_patches.LAYER_FRAME,
+            upstream_patches.RADIAN_FRAME,
+        ):
             with self.subTest(patch.name):
                 patch.still_needed()
                 self.assertEqual(sorted(cmds.ls(long=True)), before)
                 self.assertEqual(cmds.ls(selection=True), [kept])
+                self.assertEqual(cmds.currentUnit(query=True, angle=True), "deg")
+
+    def test_this_mayas_versions_can_be_compared(self):
+        """What an entry fixed in one version is told apart by."""
+        for upstream in (upstream_patches.MAYA_USD, upstream_patches.MAYA):
+            with self.subTest(upstream["oldest"]):
+                here = ptk.Deprecation.version_key(upstream["version"]())
+                self.assertGreaterEqual(here, ptk.Deprecation.version_key(upstream["oldest"]))
 
 
 if __name__ == "__main__":

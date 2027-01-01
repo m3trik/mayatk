@@ -11,6 +11,7 @@ Maya for FBX export and is covered separately by the Maya test suite.
 """
 
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -1285,6 +1286,33 @@ class TestRecordedMeshConflict(_SentMeshCase):
         self.save_as("a_v002.ma")
         self.assertEqual(self.bridge.recorded_mesh_conflict(), source)
 
+    def test_the_mesh_of_a_scene_archived_after_a_save_as_is_asked_for_once(self):
+        """Its Painter project may still read it (``SceneStoreBase.written_here``):
+        an Update Mesh asks until one is confirmed. Bug: none did, once the old
+        scene was gone. Fixed: 2026-12-24"""
+        source = self.scene("a_v001.ma")
+        SubstanceBridge._record_export_path(self.mesh())
+        self.save_as("a_v002.ma")
+        os.remove(source)
+        self.assertEqual(self.bridge.recorded_mesh_conflict(), source)
+        self.save_as("a_v002.ma")
+        self.assertEqual(self.bridge.recorded_mesh_conflict(), source, "a save changes nothing")
+        script = Path(self.root, "update_mesh.py")
+        script.write_text("", encoding="utf-8")
+        request = mock.MagicMock(params={})
+        request.extras = {"_meta": {"REUSE_RECORDED_EXPORT": True, "WORKS_ON": "mesh"}, "_template_path": script}
+        said = {"adopt_recorded_mesh": True, "output_dir": self.root}
+        request.get.side_effect = lambda key, default=None: said.get(key, default)
+        with mock.patch.object(self.bridge, "_write_model", return_value=True) as write, mock.patch.object(
+            self.bridge, "_is_temp_path", return_value=False
+        ), mock.patch.object(self.bridge, "_export_bake_source", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):  # the mesh is sent by then
+                self.bridge._produce(["box"], request)
+        self.assertEqual(write.call_args.args[1], self.mesh())
+        for _lap in range(2):
+            self.assertIsNone(self.bridge.recorded_mesh_conflict())
+            self.save_as("a_v002.ma")
+
     def test_an_older_record_is_held_to_the_same_rule(self):
         source = self.scene("a_v001.ma")
         self.old.update({SubstanceBridge.EXPORT_RECORD_KEY: self.mesh(), SubstanceBridge.EXPORT_SCENE_KEY: source})
@@ -1821,6 +1849,73 @@ class TestBakeSourceGate(unittest.TestCase):
                 None,
             )
         self.assertIs(seen["FBXExportEmbeddedTextures"], False)
+
+
+class TestWhatASendSays(unittest.TestCase):
+    """The mesh, the bake source and the manifest of a send, each said as it is written
+    with a link that opens it; a mesh that fails ends the send, a bake source that does
+    not. Added: 2026-12-23"""
+
+    def _send(self, broken=""):
+        """The payload of a send whose export of the file ending in *broken* fails, and
+        what it said, each link as the path it opens."""
+        import mayatk.mat_utils.substance_bridge._substance_bridge as mod
+
+        art = ptk.TempArtifacts("mtk_substance_said", policy="scoped")
+        self.addCleanup(art.cleanup)
+        self.folder = art.dir_path()
+
+        def export(bridge, path, objects, request, options):
+            if broken and path.endswith(broken):
+                raise RuntimeError("the plug-in is not loaded")
+            Path(path).write_text("mesh")
+
+        extras = {"output_dir": self.folder, "output_name": "hero"}
+        request = ptk.HandoffRequest(template="new_project", mode=SEND_TO, params={}, extras=extras)
+        bridge = SubstanceBridge()
+        bridge.logger.setLevel("INFO")
+        with (
+            mock.patch.object(mod, "cmds", _SelectionStub()),
+            mock.patch.object(mod.BakeSourceSet, "members", classmethod(lambda cls: ["|a", "|b"])),
+            mock.patch.object(SubstanceBridge, "_export_model", export),
+            mock.patch.object(SubstanceBridge, "_material_manifest", lambda *_: {"materials": {}}),
+            mock.patch.object(SubstanceBridge, "_stage_textures", lambda *_, **__: {}),
+            mock.patch.object(SubstanceBridge, "_record_export_path"),
+            self.assertLogs(bridge.logger, "INFO") as logs,
+        ):
+            self.assertTrue(bridge._preflight(["|box"], request))
+            payload = bridge._produce(["|box"], request)
+        return payload, [re.sub(r"<a [^>]*>(.*?)</a>", r"\1", r.getMessage()) for r in logs.records]
+
+    def test_each_file_is_said_as_it_is_written(self):
+        payload, said = self._send()
+        mesh, source, manifest = (
+            os.path.join(self.folder, name) for name in ("hero.fbx", "hero_source.fbx", "hero.materials.json")
+        )
+        self.assertEqual(
+            said,
+            [
+                "Exporting FBX ...",
+                f"FBX written: {mesh}",
+                "Exporting bake source (2 object(s)) ...",
+                f"Bake source written: {payload.extras['high_poly_path']}",
+                "Building material manifest ...",
+                f"Manifest written: {manifest}",
+            ],
+        )
+        self.assertEqual(os.path.normpath(payload.extras["high_poly_path"]), source)
+        self.assertEqual(Path(manifest).read_text(encoding="utf-8").split(), ["{", '"materials":', "{}", "}"])
+
+    def test_a_mesh_that_fails_ends_the_send(self):
+        payload, said = self._send(broken="hero.fbx")
+        self.assertIsNone(payload)
+        self.assertEqual(said[-1], "FBX export failed: the plug-in is not loaded")
+
+    def test_a_bake_source_that_fails_does_not(self):
+        payload, said = self._send(broken="_source.fbx")
+        self.assertIsNone(payload.extras["high_poly_path"])
+        self.assertIn("Bake source export failed: the plug-in is not loaded", said)
+        self.assertTrue(said[-1].startswith("Manifest written"), said)
 
 
 class TestUnpackPackedMaps(unittest.TestCase):

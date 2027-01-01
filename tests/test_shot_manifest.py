@@ -80,7 +80,10 @@ def _make_steps(*names, behaviors=None):
 
 def _fresh_store():
     """Create and activate a fresh ShotStore."""
-    ShotStore._persistence = None  # clear class-level persistence from prior tests
+    # Drops a prior test's backend with its scene jobs.  Dropped by reference alone, it
+    # kept listening: Maya fires "new scene" when idle, so an earlier test's scene took
+    # the store away in the middle of a later test.
+    ShotStore.clear_active()
     store = ShotStore()
     ShotStore._active = store
     return store
@@ -377,8 +380,7 @@ class TestCrossScenePrefs(unittest.TestCase):
     """
 
     def setUp(self):
-        ShotStore._active = None
-        ShotStore._persistence = None
+        ShotStore.clear_active()
         self._tmpdir = tempfile.TemporaryDirectory()
         # ``ShotStore`` is pythontk's one store: put back the suite-level
         # override (or the engine default) it held, never delete it.
@@ -386,8 +388,7 @@ class TestCrossScenePrefs(unittest.TestCase):
         ShotStore._prefs_dir_override = self._tmpdir.name
 
     def tearDown(self):
-        ShotStore._active = None
-        ShotStore._persistence = None
+        ShotStore.clear_active()
         ShotStore._prefs_dir_override = self._prefs_dir_before
         self._tmpdir.cleanup()
 

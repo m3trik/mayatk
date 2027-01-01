@@ -23,7 +23,9 @@ names the kind of query that produced the value and runs at the moment the
 value is read. A deliverable record ships meters (``ptk.SceneRecords``).
 """
 import contextlib
-from typing import Any, Optional
+import functools
+import inspect
+from typing import Any, Callable, Optional
 
 try:
     import maya.cmds as cmds
@@ -31,6 +33,8 @@ except Exception:
     cmds = None
 
 import pythontk as ptk
+
+from mayatk.core_utils._core_utils import CoreUtils
 
 
 class Units(ptk.HelpMixin):
@@ -76,16 +80,89 @@ class Units(ptk.HelpMixin):
         (measured: an expression made in meters evaluates in meters after a
         switch to centimeters). So a tool whose stored numbers are in fixed
         units -- the articulated rig's plan, in centimeters and degrees -- runs
-        right in a scene that works in any. A unit switch is not undoable:
-        undo and redo replay the block's edits and leave the user's units be.
+        right in a scene that works in any. The switch is kept out of the undo
+        queue: undo and redo replay the block's edits and leave the user's units be.
         """
         return _WorkingAs(linear, angle)
+
+    @classmethod
+    def internally(cls, *lengths: str) -> Callable:
+        """Decorator: the function's body works in centimeters and degrees
+        (:meth:`working_as`), whatever the scene works in, so what it reads
+        from ``cmds`` and what it reads from the API or a matrix are one unit.
+
+        *lengths* names the arguments a caller gives in the working unit; they
+        reach the body in centimeters. A name that is not a parameter is looked
+        up in the function's ``**kwargs``, and a string (a pivot's name) passes
+        through. What the function returns is not converted.
+
+        Example:
+            @Units.internally("pivot", "offset")
+            def cut(objects, pivot="center", offset=0.0): ...
+        """
+
+        def decorate(fn: Callable) -> Callable:
+            signature = inspect.signature(fn)
+            extra = [
+                name
+                for name, p in signature.parameters.items()
+                if p.kind is inspect.Parameter.VAR_KEYWORD
+            ]
+
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                if cls.working() == "cm" and cls.working("angle") == "deg":
+                    return fn(*args, **kwargs)
+                bound = signature.bind(*args, **kwargs)
+                for given in [bound.arguments] + [
+                    bound.arguments[name] for name in extra if name in bound.arguments
+                ]:
+                    for name in lengths:
+                        if not isinstance(given.get(name), (str, type(None))):
+                            given[name] = cls.convert(given[name], "working", "cm")
+                with cls.working_as():
+                    return fn(*bound.args, **bound.kwargs)
+
+            return wrapper
+
+        return decorate
 
     @staticmethod
     def working(kind: str = "linear") -> str:
         """The working unit now: ``"cm"``, ``"m"`` ... (*kind* ``"linear"``) or
         ``"deg"``, ``"rad"`` ... (``"angle"``)."""
         return str(cmds.currentUnit(query=True, **{kind: True}))
+
+    @staticmethod
+    def scene() -> str:
+        """The length unit the scene works in: :meth:`working`, or inside a
+        :meth:`working_as` block the one it puts back. What a plain number
+        saved with no word of its unit is in."""
+        return _WorkingAs.outer[0] if _WorkingAs.outer else Units.working()
+
+    @classmethod
+    def said(cls) -> dict:
+        """The working units as the scene's record says them (``ptk.SceneUnit``). Mirror of
+        blendertk's."""
+        kept = cmds.fileInfo(ptk.SceneUnit.KEPT, query=True) or [None]
+        return {
+            "linear_unit": ptk.MaTextScene.LINEAR.says(cls.working(), kept[0]),
+            "angular_unit": ptk.MaTextScene.ANGULAR.says(cls.working("angle")),
+        }
+
+    @classmethod
+    def give(cls, said: Any) -> list:
+        """Work the scene in the units a record *said*, each only where it says of it at all;
+        the ones it named. Maya's numbers stay as they are. Mirror of blendertk's."""
+        if "linear_unit" in said:
+            unit = said["linear_unit"]
+            cmds.currentUnit(linear=ptk.MaTextScene.LINEAR.given(unit))
+            cmds.fileInfo(remove=ptk.SceneUnit.KEPT)
+            if ptk.MaTextScene.LINEAR.rides(unit):
+                cmds.fileInfo(ptk.SceneUnit.KEPT, unit)
+        if "angular_unit" in said:
+            cmds.currentUnit(angle=ptk.MaTextScene.ANGULAR.given(said["angular_unit"]))
+        return [key for key in ("linear_unit", "angular_unit") if said.get(key)]
 
     @classmethod
     def metres_per(cls, unit: str = "internal") -> float:
@@ -172,6 +249,9 @@ class Units(ptk.HelpMixin):
 class _WorkingAs(contextlib.ContextDecorator):
     """:meth:`Units.working_as`: re-entrant, a no-op when the units already are."""
 
+    #: The length unit each block now open found, the outermost first.
+    outer: list = []
+
     def __init__(self, linear: Optional[str], angle: Optional[str]):
         self.units = (linear, angle)
         self._saved = []
@@ -181,14 +261,23 @@ class _WorkingAs(contextlib.ContextDecorator):
         wanted = tuple(w or c for w, c in zip(self.units, current))
         self._saved.append(current if current != wanted else None)
         if current != wanted:
-            cmds.currentUnit(linear=wanted[0], angle=wanted[1])
+            self._switch(wanted)
+            self.outer.append(current[0])
         return self
 
     def __exit__(self, *exc) -> bool:
         saved = self._saved.pop()
         if saved is not None:
-            cmds.currentUnit(linear=saved[0], angle=saved[1])
+            self.outer.pop()
+            self._switch(saved)
         return False
+
+    @staticmethod
+    def _switch(units) -> None:
+        """Not recorded: Maya queues a unit switch as an edit, and an undo that stops halfway, as one
+        past a ``bakePartialHistory`` can, would leave the scene in the block's units."""
+        with CoreUtils.undo_disabled():
+            cmds.currentUnit(linear=units[0], angle=units[1])
 
 
 # A registration that must run at import (CODE_STANDARD section 4): the shared

@@ -11,10 +11,10 @@ accumulates native state and hard-crashes mid-run).  A module that native-
 crashes or hangs headlessly is attributed via progress markers, the chunk
 resumes in a fresh process, and the offender is deferred to a single GUI
 pass at the end (alongside the known-GUI-only modules in GUI_REQUIRED).
-The GUI pass launches a NEW Maya via command port — user sessions are never
-touched — on a private desktop (Windows): it takes neither your focus nor your
-input. --show puts it on yours; a Maya the run leaves open (--keep-maya,
---no-wait) shows too.
+The GUI pass starts a whole Maya of its own (mayatk's MayaWindowSceneFiles
+runner) — user sessions are never touched — on a private desktop (Windows): it
+takes neither your focus nor your input. --show puts it on yours; so does
+--keep-maya, which leaves it open after the tests: the run ends when you close it.
 
 The in-session harness lives in _suite_driver.py and is shared by both
 paths, so headless and GUI runs behave identically per module.
@@ -32,13 +32,12 @@ Usage:
     python run_tests.py --mayapy <path>          # Explicit mayapy (else MAYATK_MAYAPY / newest install)
     python run_tests.py --dry-run                # Validate test setup without running
     python run_tests.py --full-results           # Echo the whole results file at the end
-    python run_tests.py --quick                  # Run quick validation test (GUI)
+    python run_tests.py --quick                  # core_utils alone, through a GUI Maya
     python run_tests.py --list                   # List available test modules
     python run_tests.py --no-badge               # Skip README badge update
-    python run_tests.py --no-wait                # Fire-and-forget (GUI mode only)
     python run_tests.py --timeout 7200           # GUI-pass hard ceiling (seconds); a
                                                  # stalled pass ends sooner, on its own
-    python run_tests.py --keep-maya              # Keep GUI Maya open after tests (shown)
+    python run_tests.py --keep-maya              # Leave the GUI Maya open, shown, until you close it
     python run_tests.py --show                   # Show the GUI Maya (default: hidden)
     python run_tests.py --reuse                  # Headless chunks in a mayapy this tooling keeps
                                                  # between runs (never a Maya a person opened)
@@ -82,15 +81,12 @@ Directory Structure:
     - Temporary Tests: mayatk/tests/temp_tests/ (Reproduction scripts, scratchpad tests)
 """
 
-import contextlib
 import hashlib
-import io
 import json
 import os
 import queue
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import threading
@@ -123,21 +119,11 @@ ECOSYSTEM_PKGS = ("mayatk", "pythontk", "uitk", "tentacle")
 # Ensure mayatk is in path -- the PACKAGE roots, not the monorepo root.
 # SCRIPTS_ROOT alone shadows the package: `<root>/mayatk/` is the repo dir and
 # carries no `__init__.py`, so `import mayatk` binds that empty namespace and
-# every `mayatk.<sub>` import raises ModuleNotFoundError. That silently bound
-# `maya_connection` to None below, which took the whole GUI/port path down with
-# it -- every GUI-required module reported "GUI connection failed" and deferred,
-# so 16 modules had no way to run.
+# every `mayatk.<sub>` import raises ModuleNotFoundError: the GUI pass's runner is
+# mayatk's, so every GUI-required module was deferred and had no way to run.
 for _pkg_root in (SCRIPTS_ROOT / p for p in ECOSYSTEM_PKGS):
     if _pkg_root.is_dir() and str(_pkg_root) not in sys.path:
         sys.path.insert(0, str(_pkg_root))
-
-try:
-    from mayatk.env_utils import maya_connection
-except ImportError:
-    maya_connection = None
-    print(
-        "Warning: mayatk.env_utils.maya_connection module not found. GUI/port mode may not work."
-    )
 
 # Process exit codes -- see the module docstring.  EXIT_NOT_RUN is the load-
 # bearing one: an incomplete run must not be indistinguishable from a clean
@@ -152,7 +138,6 @@ EXIT_USAGE = 3
 # auto-detected at runtime and deferred to the GUI pass — add persistent
 # offenders here so they skip the wasted crash/relaunch cycle.
 GUI_REQUIRED = {
-    "test_sequencer": "Qt table classes hard-crash mayapy (0xC0000409)",
     "test_shot_manifest": (
         "shots adapters register OpenMaya/scriptJob callbacks that "
         "segfault without a real Maya event loop"
@@ -171,11 +156,8 @@ GUI_REQUIRED = {
     "test_sequencer_gui": "Qt sequencer widgets; native-crashes mayapy",
     "test_uv_rizom_bridge": "native-crashes mayapy (2026-07-17 full run)",
     # Batch-incompatible by design (fail, not crash — but belong in a GUI session).
-    "test_maya_connection": (
-        "asserts interactive-session mode detection (batch detects 'standalone' "
-        "by design) and rides out dead-port retries headlessly (376s)"
-    ),
     "test_native_menu_window": "wraps Maya's GUI menu bar (no menus in batch)",
+    "test_command_ports": "opens real command ports (batch has no commandPort)",
     "test_devtools": (
         "TestDumpActions builds Qt widgets: mayapy's QGuiApplication cannot "
         "host one, and headless they skip"
@@ -204,6 +186,14 @@ MODULE_TIMEOUTS = {
         1800,
         "real Arnold bakes: 780-880 s headless (2026-10-05), against the 900 s default",
     ),
+    "test_trial": (
+        3000,
+        "each tool of the standing list over all the sample scenes: 1100-1400 s on a loaded machine (2026-12-24)",
+    ),
+    "test_light_cards": (
+        3600,
+        "one test that has Arnold draw every light card twice: 733 s to over 900 s on a loaded machine (2026-12-30)",
+    ),
 }
 
 # Statuses a module line in the results file can carry.  PASS/FAIL/LOAD ERROR
@@ -218,40 +208,6 @@ _TIME_IN_REST = re.compile(r"\[([\d.]+)s\]")
 
 # Statuses that mean the module never produced test results.
 _NOT_RUN = ("NATIVE CRASH", "TIMEOUT", "DEFERRED")
-
-
-class _TeeStream:
-    """Write-through stream that also records everything into a buffer.
-
-    Used to keep the launcher's console output (which is the only evidence of
-    WHY a GUI Maya never came up) without hiding it from the operator.
-    """
-
-    def __init__(self, stream, buffer):
-        self._stream = stream
-        self._buffer = buffer
-
-    def write(self, text):
-        self._buffer.write(text)
-        try:
-            return self._stream.write(text)
-        except Exception:
-            return len(text)
-
-    def flush(self):
-        try:
-            self._stream.flush()
-        except Exception:
-            pass
-
-    def isatty(self):
-        try:
-            return self._stream.isatty()
-        except Exception:
-            return False
-
-    def __getattr__(self, name):
-        return getattr(self._stream, name)
 
 
 def find_mayapy(explicit: Optional[str] = None) -> Optional[str]:
@@ -308,59 +264,64 @@ def _split_markers(markers: List[str]) -> Tuple[List[str], set, bool, bool]:
     return started, finished, "DONE" in markers, "INIT_DONE" in markers
 
 
-class _KeptChunk:
-    """A chunk run as one call in a kept mayapy (``--reuse``), shaped like the
-    ``Popen`` of a fresh chunk for :meth:`MayaTestRunner._run_chunk`'s loop:
-    ``poll``, ``kill``, ``wait``, ``pid``. Killing it cancels the call, and the
-    session stops a mayapy still running it after its grace.
+class _RunnerChunk:
+    """A chunk run as one call through an operation runner, shaped like the
+    ``Popen`` of a fresh mayapy: ``poll``, ``kill``, ``wait``, ``pid``. The
+    runner is a kept mayapy's session (``--reuse``) or the GUI pass's whole
+    Maya. Killing it cancels the call, and the runner stops an instance still
+    running it after its grace.
+
+    Parameters:
+        runner: The ``ptk.OperationHost`` that starts or keeps the instance.
+        code: Python for that Maya.
+        log_path: Where a call that failed says why, beside the instance's output.
+        name: What the log calls the instance.
     """
 
-    def __init__(self, session, code: str, log_path: Path):
+    def __init__(self, runner, code: str, log_path: Path, name: str = "kept mayapy"):
         import pythontk as ptk
 
         self.scope = ptk.CancelScope("mayatk tests")
         self.outcome = None
         self.returncode: Optional[int] = None
-        self._session = session
-        entry = ptk.Operation(
-            "maya.python.exec", "pythontk:PythonConsole.run", effect="code", host="maya"
-        ).describe()
-        request = ptk.OpRequest(op=entry["id"], args={"code": code}, dry_run=False)
+        self._runner = runner
 
         def call() -> None:
-            outcome = session.run(entry, request, scope=self.scope)
-            self.outcome = outcome
-            self.returncode = 0 if outcome.ok else 1
+            outcome = ptk.PythonConsole.run_in(runner, code, host="maya", scope=self.scope)
             if not outcome.ok and outcome.error:
                 # The chunk's log is where a crash is read: a driver that never
                 # started (an import error in the edited code) says why there.
                 try:
                     with open(log_path, "a", encoding="utf-8", errors="replace") as log:
-                        log.write(f"\n[kept mayapy] {outcome.status}: {outcome.error}\n")
+                        log.write(f"\n[{name}] {outcome.status}: {outcome.error}\n")
                 except OSError:
                     pass
+            self.outcome = outcome
+            self.returncode = 0 if outcome.ok else 1
 
-        self._thread = threading.Thread(target=call, name="mayatk-kept-chunk", daemon=True)
+        self._thread = threading.Thread(target=call, name="mayatk-chunk", daemon=True)
         self._thread.start()
 
     @property
     def pid(self) -> Optional[int]:
-        """The kept mayapy's pid, once it serves."""
-        return (self._session.queue.worker() or {}).get("pid")
+        """A kept mayapy's pid, once it serves; the runner of a fresh instance keeps its own."""
+        queue_ = getattr(self._runner, "queue", None)
+        return (queue_.worker() or {}).get("pid") if queue_ is not None else None
 
     def poll(self) -> Optional[int]:
         return None if self._thread.is_alive() else self.returncode
 
     def kill(self) -> None:
-        """Cancel the call and wait while the session stops it (or, past its
-        grace, the mayapy), so a run that aborts next leaves no chunk running."""
+        """Cancel the call and wait while the runner stops it (or, past its
+        grace, the instance), so a run that aborts next leaves none running."""
         self.scope.cancel("the runner stopped this chunk")
-        self._thread.join((self._session.host.grace or 0) + 10)
+        # A session's grace is its host's; the runner of a fresh instance is that host.
+        self._thread.join((getattr(self._runner, "host", self._runner).grace or 0) + 10)
 
     def wait(self, timeout: Optional[float] = None) -> Optional[int]:
         self._thread.join(timeout)
         if self._thread.is_alive():
-            raise subprocess.TimeoutExpired("kept mayapy", timeout)
+            raise subprocess.TimeoutExpired("Maya", timeout)
         return self.returncode
 
     def could_not_start(self) -> Optional[str]:
@@ -397,8 +358,6 @@ class MayaTestRunner:
 
     def __init__(
         self,
-        host="localhost",
-        port=7002,
         reuse_instance=False,
         mayapy: Optional[str] = None,
         chunk_size: int = 12,
@@ -409,13 +368,11 @@ class MayaTestRunner:
         patterns: Optional[List[str]] = None,
         show: bool = False,
     ):
-        self.host = host
         #: ``-k`` test-id filters, handed to every chunk / GUI pass (the driver's
         #: ``_module_suite``).
         self.patterns = list(patterns or [])
-        self.port = port
         self.reuse_instance = reuse_instance
-        # The GUI Maya stays open after the run (--keep-maya): see _run_via_port.
+        # The GUI Maya stays open until its person closes it (--keep-maya).
         self.keep_maya = keep_maya
         # The GUI Maya on the user's desktop (--show), not a private one.
         self.show = show
@@ -445,11 +402,7 @@ class MayaTestRunner:
         self._cwd_store = None
         self._cwd = None
 
-        # Scoped by port AND runner PID: two concurrent invocations would
-        # otherwise share one file and clobber each other's results.
-        self.results_file = (
-            self.run_dir / f"test_results_{port}_{os.getpid()}.txt"
-        )
+        self.results_file = self.run_dir / f"test_results_{os.getpid()}.txt"
 
         #: The kept mayapys of a ``--reuse`` run, one per --jobs slot
         #: (:meth:`_keep_sessions`); empty: every chunk in a fresh mayapy.
@@ -465,114 +418,8 @@ class MayaTestRunner:
         self._license_trap = False
         self._done_count = 0
         self._grand_total = 0
-        # Console output of the most recent connect attempt (see
-        # _record_launch_output) -- replayed in the GUI deferral report.
-        self._launch_log = ""
-
-        try:
-            self.connection = maya_connection.MayaConnection.get_instance()
-        except (NameError, AttributeError):  # module missing / bound to None
-            self.connection = None
-
-    # ------------------------------------------------------------------
-    # Connection (GUI / command-port path)
-    # ------------------------------------------------------------------
-
-    def connect_to_maya(self, outlives_run: bool = False):
-        """Connect to Maya using MayaConnection.
-
-        Always launches a NEW Maya instance: a user's session is never touched
-        (``--reuse`` keeps only the headless mayapys this tooling launched).
-
-        The Maya it launches runs on a private desktop, where it takes neither
-        the user's focus nor their input -- unless shown (--show), or left open
-        after the run (--keep-maya, or *outlives_run*: --no-wait): that Maya is
-        the user's from then on, and a hidden one would end with this process.
-        """
-        if not self.connection:
-            print("[ERROR] MayaConnection not available")
-            return False
-
-        print(
-            "[INFO] Launching a NEW Maya instance for testing "
-            "(user sessions will not be touched)."
-        )
-
-        # Tee the attempt: MayaConnection prints the only diagnosis there is
-        # ("Maya process exited prematurely", "Timeout waiting for Maya Command
-        # Port", the "[Port: FAILED]" stamp), and a deferral that discards it
-        # cannot be diagnosed after the fact.
-        with self._record_launch_output():
-            if self.connection.connect(
-                mode="auto",
-                port=self.port,
-                host=self.host,
-                force_new_instance=True,
-                confirm_existing=True,
-                hidden=not (self.show or self.keep_maya or outlives_run),
-            ):
-                print(f"[OK] Connected to Maya in {self.connection.mode} mode")
-                if not self.verify_connection():
-                    print(
-                        "[ERROR] Connection verification failed — Maya not responding"
-                    )
-                    return False
-                return True
-            else:
-                print("[ERROR] Failed to connect to Maya")
-                return False
-
-    @contextlib.contextmanager
-    def _record_launch_output(self):
-        """Capture stdout+stderr into ``self._launch_log`` while still printing."""
-        buffer = io.StringIO()
-        saved_out, saved_err = sys.stdout, sys.stderr
-        sys.stdout = _TeeStream(saved_out, buffer)
-        sys.stderr = _TeeStream(saved_err, buffer)
-        try:
-            yield buffer
-        finally:
-            sys.stdout, sys.stderr = saved_out, saved_err
-            self._launch_log = buffer.getvalue()
-
-    def verify_connection(self):
-        """Verify Maya connection with a round-trip data check."""
-        if not self.connection or not self.connection.is_connected:
-            return False
-
-        if self.connection.mode == "port":
-            try:
-                result = self.connection.execute(
-                    "str(1+1)", wait_for_response=True, timeout=10
-                )
-                if result and result.strip() == "2":
-                    print(
-                        "[VERIFIED] Maya connection confirmed (round-trip data check)"
-                    )
-                    return True
-                print(f"[WARNING] Unexpected verification response: {result!r}")
-                return False
-            except Exception as e:
-                print(f"[WARNING] Connection verification failed: {e}")
-                return False
-        else:
-            # Standalone/interactive — just check we can execute
-            try:
-                self.connection.execute("pass")
-                print("[VERIFIED] Maya connection confirmed")
-                return True
-            except Exception as e:
-                print(f"[WARNING] Connection verification failed: {e}")
-                return False
-
-    def send_code(self, code):
-        """Send Python code to Maya."""
-        try:
-            self.connection.execute(code)
-            return True
-        except Exception as e:
-            print(f"[ERROR] Failed to execute code: {e}")
-            return False
+        #: The GUI pass's call, while it runs or its Maya is kept open.
+        self._gui_chunk: Optional[_RunnerChunk] = None
 
     # ------------------------------------------------------------------
     # Discovery
@@ -645,70 +492,6 @@ class MayaTestRunner:
         print("Flags:   --extended  --mocks  --all  --gui")
 
     # ------------------------------------------------------------------
-    # Quick validation (GUI)
-    # ------------------------------------------------------------------
-
-    def run_quick_test(self):
-        """Run a single quick validation test."""
-        print("\n" + "=" * 70)
-        print("QUICK VALIDATION TEST")
-        print("=" * 70)
-
-        if not self.connect_to_maya():
-            return False
-
-        # Paths derive from this checkout (SCRIPTS_ROOT); forward slashes so
-        # the literals survive the command-port transport's backslash-escape
-        # handling untouched.
-        _scripts_root = SCRIPTS_ROOT.as_posix()
-        _test_dir = (SCRIPTS_ROOT / "mayatk" / "tests").as_posix()
-        code = (
-            f"""
-import sys
-sys.path.insert(0, r'{_scripts_root}')
-sys.path.insert(0, r'{_test_dir}')"""
-            + """
-
-print("\\\\n" + "="*70)
-print("QUICK TEST: test_core_utils (first class only)")
-print("="*70)
-
-try:
-    import test_core_utils as test_mod
-    import unittest
-
-    # Run first test class
-    for attr_name in dir(test_mod):
-        attr = getattr(test_mod, attr_name)
-        if isinstance(attr, type) and issubclass(attr, unittest.TestCase):
-            if attr is not unittest.TestCase and attr.__name__ != "MayaTkTestCase":
-                suite = unittest.defaultTestLoader.loadTestsFromTestCase(attr)
-                runner = unittest.TextTestRunner(verbosity=2)
-                result = runner.run(suite)
-
-                print("\\\\n" + "-"*70)
-                if result.wasSuccessful():
-                    print(f"[PASS] {attr_name}: ALL {result.testsRun} TESTS PASSED")
-                else:
-                    print(f"[FAIL] {attr_name}: {len(result.failures + result.errors)} FAILURES")
-                print("-"*70)
-                break
-except Exception as e:
-    print(f"[ERROR] {e}")
-    import traceback
-    traceback.print_exc()
-"""
-        )
-
-        print("\nRunning quick validation test...")
-        print("Check Maya Script Editor for detailed output\n")
-
-        if self.send_code(code):
-            print("[OK] Test code sent successfully")
-            return True
-        return False
-
-    # ------------------------------------------------------------------
     # Shared results plumbing
     # ------------------------------------------------------------------
 
@@ -751,11 +534,7 @@ except Exception as e:
         chunk -- the case the resume machinery exists for -- littered the
         user's temp dir. :meth:`TestSandbox.temp` sets ``TEMP``/``TMP`` here, in
         the runner, so every chunk inherits the root, which goes at this
-        process's exit. Mirror of blendertk's runner. Not the GUI Maya: it is
-        launched detached and can outlive the run (``--keep-maya``, a killed
-        runner), so ``AppLauncher.launch`` hands it the host's environment
-        (``TestSandbox.host_environ``) -- given the root, a later run's sweep
-        deleted files from under a Maya the user was still working in.
+        process's exit. Mirror of blendertk's runner. (The GUI Maya's is :meth:`_gui_runner`'s.)
 
         Then the run's start ages out ``tests/temp_tests``
         (``TestSandbox.sweep_scratch``), a step of its own: a sweep that fails
@@ -946,17 +725,21 @@ except Exception as e:
             sessions.append(session)
         return sessions
 
-    def _kept_chunk(self, slot: int, cfg_path: Path, log_path: Path) -> "_KeptChunk":
+    def _kept_chunk(self, slot: int, cfg_path: Path, log_path: Path) -> "_RunnerChunk":
         """One chunk as a call in slot *slot*'s kept mayapy (--reuse)."""
         log_path.write_text("", encoding="utf-8")
-        code = (
+        return _RunnerChunk(self._sessions[slot], self._driver_code(cfg_path, log_path), log_path)
+
+    @staticmethod
+    def _driver_code(cfg_path: Path, log_path: object = "") -> str:
+        """The code that runs one chunk inside a Maya a runner started: the suite driver's ``run_job``."""
+        return (
             "import importlib.util as _util\n"
             f"_spec = _util.spec_from_file_location('_mayatk_suite_driver', {str(DRIVER_PATH)!r})\n"
             "_driver = _util.module_from_spec(_spec)\n"
             "_spec.loader.exec_module(_driver)\n"
             f"_driver.run_job({str(cfg_path)!r}, {str(log_path)!r})\n"
         )
-        return _KeptChunk(self._sessions[slot], code, log_path)
 
     def _hang_timeout(self, module: Optional[str]) -> int:
         """Seconds without progress before *module*'s chunk counts as hung:
@@ -1190,7 +973,7 @@ except Exception as e:
 
             started, finished, done, _ = _split_markers(_read_markers(prog_path))
 
-            why = proc.could_not_start() if isinstance(proc, _KeptChunk) else None
+            why = proc.could_not_start() if isinstance(proc, _RunnerChunk) else None
             if why and not started:
                 # Never took the call: this run goes on in fresh mayapys, and
                 # the chunk starts over in one.
@@ -1272,49 +1055,9 @@ except Exception as e:
     # GUI deferral diagnostics
     # ------------------------------------------------------------------
 
-    def _port_probe(self) -> List[str]:
-        """Read-only probe of the port window a launched Maya may bind.
-
-        Connect-and-close only, never a byte sent: whatever answers might be
-        the user's own session (session-safety rule).  The scan window matters
-        because a launched Maya self-heals to a nearby port when the requested
-        one is taken at bind time.
-        """
-        conn_cls = getattr(maya_connection, "MayaConnection", None)
-        span = int(getattr(conn_cls, "PORT_SCAN_SPAN", 20) or 20)
-        start, end = self.port, self.port + span
-
-        lines = []
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(0.5)
-            listening = sock.connect_ex((self.host, start)) == 0
-            sock.close()
-            lines.append(
-                f"  connect probe {self.host}:{start} -> "
-                + ("LISTENING" if listening else "no listener")
-            )
-        except OSError as e:
-            lines.append(f"  connect probe {self.host}:{start} -> probe failed: {e}")
-
-        try:
-            rows = sorted(
-                (p, pid)
-                for p, pid in conn_cls._iter_listening_tcp()
-                if start <= p < end
-            )
-            if rows:
-                for p, pid in rows:
-                    lines.append(f"  netstat: port {p} LISTENING (pid {pid})")
-            else:
-                lines.append(f"  netstat: nothing listening in {start}-{end - 1}")
-        except Exception as e:  # netstat unavailable / no connection module
-            lines.append(f"  netstat: unavailable ({e})")
-        return lines
-
     @staticmethod
     def _machine_load() -> str:
-        """Concurrent-DCC census -- the load hypothesis in BACKLOG 2026-08-02."""
+        """How many DCC processes are running: a loaded machine is one reason a Maya never came up."""
         cpus = os.cpu_count() or "?"
         try:
             from pythontk import AppLauncher
@@ -1331,87 +1074,76 @@ except Exception as e:
                 counts.append(f"{name}=?")
         return ", ".join(counts) + f", cpus={cpus}"
 
-    @staticmethod
-    def _describe_launched(pid: int) -> str:
-        """Liveness + window titles of the Maya this runner launched.
+    #: Seconds between two looks at the GUI pass's files.
+    POLL_SECONDS = 2.0
+    #: Lines of the GUI Maya's own output a deferral quotes: it says what startup stopped on.
+    LOG_TAIL = 40
 
-        The startup MEL stamps the bound port into the window title, so a
-        ``Maya [Port: FAILED]`` title here means the port scan was exhausted --
-        a different failure from "the process never came up".
+    def _gui_deferral_report(self, reason: str, error: str = "", log_path: Optional[Path] = None) -> str:
+        """Self-documenting block for a GUI pass that never ran a test.
+
+        Printed AND written into the results file unconditionally: a bare
+        ``DEFERRED`` line leaves an intermittent failure undiagnosable after
+        the fact. Everything gathered here is read-only.
         """
-        try:
-            from pythontk import AppLauncher
-        except ImportError:
-            return f"pid {pid} (pythontk unavailable)"
-        try:
-            alive = pid in (AppLauncher.get_running_processes("maya") or [])
-        except Exception:
-            alive = "?"
-        try:
-            titles = list(AppLauncher.get_window_titles(pid) or [])
-        except Exception:
-            titles = []
-        return f"pid {pid} alive={alive} titles={titles or '(none)'}"
-
-    def _gui_deferral_report(self, reason: str) -> str:
-        """Self-documenting block for a GUI pass that never ran.
-
-        Printed AND written into the results file unconditionally.  The
-        deferral used to record only ``DEFERRED (GUI connection failed)``,
-        which left the intermittent recurrence in BACKLOG 2026-08-02
-        undiagnosable after the fact.  Everything gathered here is read-only:
-        no session is touched, nothing is killed.
-        """
-        conn = self.connection
-        launched_pid = getattr(conn, "_launched_pid", None)
         lines = [
             "",
             "=" * 70,
             f"GUI DEFERRAL DIAGNOSTICS -- {reason}",
             "=" * 70,
-            f"requested   : {self.host}:{self.port} (new instance)",
-            f"connection  : mode={getattr(conn, 'mode', None)!r} "
-            f"connected={getattr(conn, 'is_connected', None)!r} "
-            f"port={getattr(conn, 'port', None)!r} launched_pid={launched_pid!r}",
             f"machine load: {self._machine_load()}",
         ]
-        if launched_pid:
-            lines.append(f"launched maya: {self._describe_launched(launched_pid)}")
-        lines.append("port probe:")
-        lines.extend(self._port_probe())
-        lines.append("launcher output (stdout+stderr of the connect attempt):")
-        log = (self._launch_log or "").strip()
-        if log:
-            # Indented, so a module line echoed by the launcher can never be
-            # parsed back as a result block by _parse_module_blocks.
-            lines.extend(f"  {ln}" for ln in log.splitlines() if ln.strip())
-        else:
-            lines.append("  (none captured)")
+        # Indented, so a module line quoted here can never be parsed back as a
+        # result block by _parse_module_blocks.
+        lines.append("the runner's error:")
+        lines.extend(f"  {ln}" for ln in (error or "(none)").splitlines() if ln.strip())
+        log = self._safe_read(log_path).strip() if log_path else ""
+        lines.append(f"Maya's output, its last lines ({log_path}):" if log else "Maya's output: (none)")
+        lines.extend(f"  {ln}" for ln in log.splitlines()[-self.LOG_TAIL :] if ln.strip())
         lines.extend(["=" * 70, ""])
         return "\n".join(lines)
 
-    def _defer_gui_modules(self, gui_modules: List[str], reason: str) -> None:
+    def _defer_gui_modules(
+        self, gui_modules: List[str], reason: str, error: str = "", log_path: Optional[Path] = None
+    ) -> None:
         """Record a GUI deferral: diagnostics first, then one line per module."""
-        report = self._gui_deferral_report(reason)
+        report = self._gui_deferral_report(reason, error, log_path)
         print(report)
         self._append_master(report)
         for m in gui_modules:
             self._append_master(f"\n{m}: DEFERRED ({reason})\n")
 
     # ------------------------------------------------------------------
-    # GUI / command-port execution
+    # The GUI pass
     # ------------------------------------------------------------------
 
-    def _run_via_port(
+    def _gui_runner(self, on_output=None):
+        """The runner of the GUI pass: a whole Maya of its own, hidden unless its person asked to see it (``--show``)
+        or to keep it (``--keep-maya``). This runner's own stall clock ends a hung pass, so it has no timeout.
+
+        Its temp dir is the run's own folder, not the throwaway root the chunks share: Windows can hold an ended
+        whole Maya for minutes, with the files it kept open there, and that root goes as this process exits.
+        """
+        from mayatk import MayaWindowSceneFiles
+
+        folder = str(self.run_dir)
+        return MayaWindowSceneFiles.operation_host(
+            timeout=None,
+            env=dict(os.environ, TEMP=folder, TMP=folder),
+            on_output=on_output,
+            show=self.show or self.keep_maya,
+        )
+
+    def _run_gui_pass(
         self,
         gui_modules: List[str],
         module_paths: Dict[str, str],
         extended: bool,
-        no_wait: bool = False,
-    ):
-        """Run modules inside a new GUI Maya over the command port.
+    ) -> bool:
+        """Run modules inside a whole Maya; returns whether every one reported.
 
-        Returns True / False, or the string "nowait" for fire-and-forget.
+        That Maya is a new one of the runner's -- or, called from the Script
+        Editor, the session its person ran it in.
         """
         print(f"\n[GUI PASS] {len(gui_modules)} module(s):")
         if len(gui_modules) <= 20:
@@ -1423,123 +1155,155 @@ except Exception as e:
             # listed the modules — skip the per-module reason spam.
             print("  (module list in the banner above)")
 
-        if not self.connect_to_maya(outlives_run=no_wait):
-            self._defer_gui_modules(gui_modules, "GUI connection failed")
-            return False
-
+        in_session = _inside_maya()
         base = self.run_dir / f"gui_{os.getpid()}"
         cfg_path = base.with_suffix(".json")
         res_path = base.with_suffix(".txt")
-        # A session this runner did not launch -- the user's own, in-session
-        # (Script Editor) -- may hold stale modules, so it reloads; and it is
-        # sandboxed for the run only, since a sandbox left up would outlive
-        # the run there.
-        users_session = bool(self.connection and self.connection.mode == "interactive")
-        # A Maya the run leaves open (--keep-maya, --no-wait) goes on as the
-        # user's: sandboxed for the run only too, or it refuses every browser
-        # launch and keeps their settings in throwaway stores from then on.
-        outlives_run = bool(no_wait or self.keep_maya)
+        prog_path = base.with_suffix(".progress")
+        log_path = base.with_suffix(".log")
         config = {
             "modules": gui_modules,
             "module_paths": {m: module_paths[m] for m in gui_modules},
             "results_file": str(res_path).replace("\\", "/"),
-            "progress_file": str(base.with_suffix(".progress")).replace("\\", "/"),
+            "progress_file": str(prog_path).replace("\\", "/"),
             "temp_dir": str(self.run_dir).replace("\\", "/"),
             "extended": extended,
             "patterns": self.patterns,
-            "reload": users_session,
-            "launched": not (users_session or outlives_run),
+            # The user's own session may hold stale modules, so it reloads.
+            "reload": in_session,
+            # A sandbox left up would outlive the run in the user's session, and
+            # in a Maya left open for them (--keep-maya) it refuses every browser
+            # launch and keeps their settings in throwaway stores: up for the
+            # run only in both.
+            "launched": not (in_session or self.keep_maya),
         }
         cfg_path.write_text(json.dumps(config, indent=1), encoding="utf-8")
-        res_path.unlink(missing_ok=True)
+        for stale in (res_path, prog_path, log_path):
+            stale.unlink(missing_ok=True)
 
-        driver = str(DRIVER_PATH).replace("\\", "/")
-        cfg = str(cfg_path).replace("\\", "/")
-        exec_code = f"""
-import sys, json, importlib.util
-import __main__ as _m
-_m._mayatk_test_complete = False
-try:
-    # Drop cached mayatk/tests modules (stale in reused sessions); keep the
-    # connection and Qt machinery alive.
-    for _k in [k for k in list(sys.modules)
-               if ('mayatk' in k.lower() or k in ('base_test', '_mayatk_suite_driver'))
-               and 'maya_connection' not in k
-               and 'qt' not in k.lower() and 'pyside' not in k.lower()]:
-        sys.modules.pop(_k, None)
-    _spec = importlib.util.spec_from_file_location('_mayatk_suite_driver', r'{driver}')
-    _drv = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(_drv)
-    with open(r'{cfg}', encoding='utf-8') as _f:
-        _cfgd = json.load(_f)
-    _totals = _drv.run_suite(_cfgd)
-    _m._mayatk_test_summary = _drv.format_totals(_totals)
-    _m._mayatk_test_passed = (_totals['failures'] == 0 and _totals['errors'] == 0)
-except Exception:
-    import traceback
-    traceback.print_exc()
-finally:
-    _m._mayatk_test_complete = True
-"""
+        if in_session:
+            completed = self._run_in_session(config)
+        else:
+            completed = self._run_in_own_maya(cfg_path, res_path, prog_path, log_path, len(gui_modules))
+            if completed is None:  # it never reached a test: said with why
+                error = self._gui_chunk.outcome.error or ""
+                self._defer_gui_modules(gui_modules, "the GUI Maya ran no test", error, log_path)
+                return False
+        self._merge_into_master(res_path)
 
-        print("\nSending test code to Maya ...")
-        if not self.send_code(exec_code):
-            self._defer_gui_modules(gui_modules, "failed to send test code")
-            return False
-        print("[OK] Test code sent — tests are running in Maya")
+        # A module with no result line would otherwise vanish from the final
+        # records entirely (e.g. the in-Maya driver raised before running it)
+        # — mark every one so the summary/badge logic sees it as not-run.
+        reported = {r["name"] for r in _parse_module_blocks(self._safe_read(res_path))}
+        missing = [m for m in gui_modules if m not in reported]
+        for m in missing:
+            reason = "no result reported" if completed else f"GUI pass stopped; log: {log_path}"
+            self._append_master(f"\n{m}: TIMEOUT ({reason})\n")
+        if completed and not missing:
+            for path in (cfg_path, res_path, prog_path, log_path):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:  # a Maya left open still writes its log
+                    pass
+        return bool(completed and not missing)
 
-        if no_wait:
-            print(f"\n--no-wait: results will be written to {res_path}")
-            print(f'  Get-Content "{res_path}" -Wait')
-            return "nowait"
+    def _run_in_session(self, config: dict) -> bool:
+        """The modules in the Maya this runner was called from (Script Editor)."""
+        import importlib.util
+        import traceback
 
+        # Drop cached mayatk/tests modules, stale in a session that has run
+        # before; the Qt machinery stays.
+        for name in list(sys.modules):
+            low = name.lower()
+            ours = "mayatk" in low or name in ("base_test", "_mayatk_suite_driver")
+            if ours and "qt" not in low and "pyside" not in low:
+                sys.modules.pop(name, None)
+        try:
+            spec = importlib.util.spec_from_file_location("_mayatk_suite_driver", str(DRIVER_PATH))
+            driver = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(driver)
+            print(driver.format_totals(driver.run_suite(config)))
+        except Exception:
+            traceback.print_exc()
+        return True
+
+    def _run_in_own_maya(
+        self, cfg_path: Path, res_path: Path, prog_path: Path, log_path: Path, modules: int
+    ) -> Optional[bool]:
+        """The chunk in *cfg_path* in a new whole Maya: whether it completed, ``None`` when it never reached a test.
+
+        Its output goes to *log_path* as it comes. The Maya has ended when this
+        returns, unless ``--keep-maya`` holds it for its person (:meth:`release`).
+        """
+        code = self._driver_code(cfg_path)
+        if self.keep_maya:
+            code += (
+                "print('The tests are done; close this Maya to end the run.')\n"
+                "from qtpy import QtCore as _QtCore\n"
+                "_QtCore.QEventLoop().exec()\n"
+            )
+        print("Starting a new Maya for them (no session of yours is touched) ...")
+
+        def heard(text: str) -> None:
+            with open(log_path, "a", encoding="utf-8", errors="replace") as log:
+                log.write(text)
+
+        chunk = _RunnerChunk(self._gui_runner(heard), code, log_path, "GUI Maya")
+        self._gui_chunk = chunk
         # Ceiling, not a budget -- the stall detector in wait_for_results ends a
         # genuinely hung pass long before this. 30s/module was under the real
         # cost of a GUI module on a busy box (one took ~6 min), so the old
         # max(600, 30*n) killed healthy runs; 90s/module then killed a healthy
         # 24-module pass still beating at 2160s (2026-10-19: test_shot_manifest
         # runs ~3.5x slower after the other GUI modules than alone).
-        timeout = self.wait_timeout or max(3600, 240 * len(gui_modules))
-        completed = self.wait_for_results(
-            res_path, timeout=timeout, progress_path=base.with_suffix(".progress")
-        )
-        self._merge_into_master(res_path)
+        timeout = self.wait_timeout or max(3600, 240 * modules)
+        try:
+            completed = self.wait_for_results(res_path, chunk, timeout=timeout, progress_path=prog_path)
+            if not completed:
+                chunk.kill()
+            elif not self.keep_maya:
+                chunk.wait(self.REAP_TIMEOUT)
+        except subprocess.TimeoutExpired:  # done, and it does not end by itself
+            chunk.kill()
+        except BaseException:  # Ctrl+C: never orphan the Maya
+            chunk.kill()
+            raise
+        if not completed and chunk.outcome is not None and not _read_markers(prog_path):
+            return None
+        return completed
 
-        # A module with no result line would otherwise vanish from the final
-        # records entirely (e.g. the in-Maya driver raised before running it,
-        # which still sets the completion sentinel) — mark every one so the
-        # summary/badge logic sees it as not-run.
-        reported = {r["name"] for r in _parse_module_blocks(self._safe_read(res_path))}
-        missing = [m for m in gui_modules if m not in reported]
-        for m in missing:
-            reason = "GUI pass wait expired" if not completed else "no result reported"
-            self._append_master(f"\n{m}: TIMEOUT ({reason})\n")
-        if completed and not missing:
-            cfg_path.unlink(missing_ok=True)
-            res_path.unlink(missing_ok=True)
-            base.with_suffix(".progress").unlink(missing_ok=True)
-        return completed and not missing
+    def release(self, stop: bool = False) -> None:
+        """End the run's hold on the GUI Maya: wait for its person to close it (``--keep-maya``), or *stop* it now."""
+        chunk, self._gui_chunk = self._gui_chunk, None
+        if chunk is None or chunk.poll() is not None:
+            return
+        if stop:
+            chunk.kill()
+            return
+        print("\nMaya stays open: close it to end this run (Ctrl+C closes it too) ...", flush=True)
+        try:
+            chunk.wait()
+        except KeyboardInterrupt:
+            chunk.kill()
+            raise
 
     @staticmethod
     def _safe_read(path) -> str:
         try:
-            return Path(path).read_text(encoding="utf-8")
+            return Path(path).read_text(encoding="utf-8", errors="replace")
         except OSError:
             return ""
 
     def wait_for_results(
         self,
         results_path,
-        timeout: int,
-        poll_interval: float = 2.0,
-        idle_timeout: int = 600,
+        chunk,
+        timeout: float,
+        idle_timeout: float = 600,
         progress_path=None,
     ) -> bool:
-        """Poll Maya for test completion, with file-based fallback.
-
-        Primary: asks Maya via socket whether the ``_mayatk_test_complete``
-        sentinel is True.  Fallback: watches the results file for the
-        suite-complete marker.
+        """Wait until *chunk* has run its suite: its results file says so, or it ended.
 
         The deadline is *progress-aware*: a pass that is still finishing modules
         must not be killed for being slow. A flat wall clock killed a GUI pass at
@@ -1552,94 +1316,43 @@ finally:
         (``test_sequencer``, 2026-10-10). ``timeout`` is the hard ceiling that
         still bounds a pathological run.
         """
-        results_path = Path(results_path)
-        start = time.monotonic()
-        last_progress = start
-        last_size = 0
+        start = last_progress = time.monotonic()
+        seen: set = set()
         heartbeats = 0
-        use_socket = (
-            self.connection
-            and self.connection.is_connected
-            and self.connection.mode == "port"
-        )
-        socket_failures = 0
-
         print(
             f"\nWaiting for tests to complete "
-            f"(stall: {idle_timeout}s, ceiling: {timeout}s) ..."
+            f"(stall: {idle_timeout}s, ceiling: {timeout}s) ...",
+            flush=True,
         )
-
         while True:
             now = time.monotonic()
-            if now - start >= timeout:
-                stop_reason = f"ceiling {timeout}s reached"
+            ended = chunk.poll() is not None  # before the read: what it wrote last is in it
+            content = self._safe_read(results_path)
+            for record in _parse_module_blocks(content):
+                if record["name"] not in seen:
+                    seen.add(record["name"])
+                    last_progress = now  # still working — push the stall clock
+                    took = f" [{record['elapsed']:.1f}s]" if record["elapsed"] else ""
+                    self._emit(f"  [{int(now - start)}s] {record['name']}: {record['status']}{took}")
+            if SUITE_COMPLETE_MARKER in content:
+                self._emit(f"  Tests completed in {int(now - start)}s.")
+                return True
+            if ended:
+                stop_reason = "Maya ended before the suite did"
                 break
             if progress_path is not None:
                 beats = len(_read_markers(progress_path))
                 if beats != heartbeats:
                     heartbeats, last_progress = beats, now
+            if now - start >= timeout:
+                stop_reason = f"ceiling {timeout}s reached"
+                break
             if now - last_progress >= idle_timeout:
                 stop_reason = f"no test started in {idle_timeout}s"
                 break
-            elapsed = int(now - start)
+            time.sleep(self.POLL_SECONDS)
 
-            # ---- primary: socket-based sentinel check ----
-            if use_socket:
-                done = None
-                try:
-                    done = self.connection.execute(
-                        "getattr(__import__('__main__'), '_mayatk_test_complete', False)",
-                        wait_for_response=True,
-                        timeout=5,
-                    )
-                except Exception:
-                    pass  # fall through to file check
-                if done is None:
-                    # No reply in time: Maya's main thread runs the suite, and
-                    # its port QUEUES each poll until then; stop piling them
-                    # on after a few tries.
-                    socket_failures += 1
-                    if socket_failures >= 5:
-                        use_socket = False
-                        print(
-                            "\n  [INFO] Command port busy/unavailable; "
-                            "polling results file only."
-                        )
-                else:
-                    socket_failures = 0
-                    if str(done).strip().lower() == "true":
-                        print(f"\r  Tests completed in {elapsed}s.{' ' * 30}")
-                        summary = self.connection.execute(
-                            "getattr(__import__('__main__'), '_mayatk_test_summary', '')",
-                            wait_for_response=True,
-                            timeout=5,
-                        )
-                        if summary and summary.strip():
-                            print(f"  Maya reports: {summary.strip()}")
-                        return True
-
-            # ---- fallback: file-based polling ----
-            content = self._safe_read(results_path)
-            if content:
-                cur_size = len(content)
-                if cur_size != last_size:
-                    module_count = len(_parse_module_blocks(content))
-                    print(
-                        f"\r  [{elapsed}s] {module_count} module(s) finished ...",
-                        end="",
-                        flush=True,
-                    )
-                    last_size = cur_size
-                    last_progress = now  # still working — push the stall clock
-
-                if SUITE_COMPLETE_MARKER in content or "SUMMARY" in content:
-                    print(f"\r  Tests completed in {elapsed}s.{' ' * 30}")
-                    return True
-
-            time.sleep(poll_interval)
-
-        elapsed = int(time.monotonic() - start)
-        print(f"\n[TIMEOUT] Results not found after {elapsed}s ({stop_reason}).")
+        print(f"\n[STOPPED] No complete results after {int(now - start)}s ({stop_reason}).")
         return False
 
     # ------------------------------------------------------------------
@@ -1654,7 +1367,6 @@ finally:
         mocks=False,
         gui=False,
         no_gui_pass=False,
-        no_wait=False,
     ):
         """Run tests for the specified modules.
 
@@ -1666,7 +1378,6 @@ finally:
             mocks: Also include mock_tests/ modules.
             gui: Force everything through a GUI Maya (old behavior).
             no_gui_pass: Skip the GUI pass; GUI-required modules are DEFERRED.
-            no_wait: Fire-and-forget (GUI mode only).
 
         Returns:
             Status dict (see _finalize_results), or {"ok": True, "dry_run": True}.
@@ -1741,20 +1452,18 @@ finally:
 
         phases_ok = True
         all_ran = True
-        # Before anything is spawned: every chunk inherits it (the GUI Maya,
-        # launched detached, gets the host's temp). Not under --no-wait: this
-        # run spawns no chunk and ends at once. Nor in the user's own Maya (the
-        # in-session harness): nothing is spawned, and a redirect made here
-        # would outlive the run there -- the driver's sandbox, up for the run
-        # only, gives it a root of its own.
-        if self.reuse_instance and headless_modules and not (no_wait or in_session):
+        # Before anything is spawned: every chunk and the GUI Maya inherit it.
+        # Not in the user's own Maya (the in-session harness): nothing is
+        # spawned, and a redirect made here would outlive the run there -- the
+        # driver's sandbox, up for the run only, gives it a root of its own.
+        if self.reuse_instance and headless_modules and not in_session:
             self._sessions = self._keep_sessions()  # before the temp isolation below
             if self._sessions:
                 print(
                     f"[REUSE] headless chunks run in kept mayapy(s); one ends "
                     f"{self.KEEP_SECONDS}s after its last chunk"
                 )
-        if not (no_wait or in_session):
+        if not in_session:
             self._isolate_temp()
 
         if headless_modules:
@@ -1774,12 +1483,7 @@ finally:
                     self._append_master(f"\n{m}: DEFERRED (--no-gui-pass)\n")
                 all_ran = False
             else:
-                result = self._run_via_port(
-                    gui_modules, module_paths, extended, no_wait=no_wait
-                )
-                if result == "nowait":
-                    return {"ok": True, "nowait": True}
-                phases_ok = phases_ok and bool(result)
+                phases_ok = self._run_gui_pass(gui_modules, module_paths, extended) and phases_ok
 
         status = self._finalize_results()
         status["ok"] = (
@@ -1875,7 +1579,7 @@ finally:
         """
         if not isinstance(status, dict):
             return EXIT_FAILED
-        if status.get("dry_run") or status.get("nowait"):
+        if status.get("dry_run"):
             return EXIT_OK
         not_run = status.get("not_run") or []
         if (
@@ -1996,9 +1700,6 @@ def main() -> int:
         patterns.append(args[idx + 1])
         del args[idx : idx + 2]
 
-    port, ok = _pop_value(args, "--port", int, 7002)
-    if not ok:
-        return EXIT_USAGE
     wait_timeout, ok = _pop_value(args, "--timeout", int, None)
     if not ok:
         return EXIT_USAGE
@@ -2023,7 +1724,6 @@ def main() -> int:
     reuse_instance = pop_flag("--reuse")
     dry_run = pop_flag("--dry-run", "-d")
     no_badge = pop_flag("--no-badge")
-    no_wait = pop_flag("--no-wait")
     keep_maya = pop_flag("--keep-maya")
     show = pop_flag("--show")
     extended = pop_flag("--extended", "-e")
@@ -2044,17 +1744,12 @@ def main() -> int:
         if "-q" in unknown:
             hint = (
                 " (-q is not a flag: the console report is concise by default; "
-                "--quick runs the GUI quick test)"
+                "--quick runs core_utils through a GUI Maya)"
             )
         print(f"Unknown option(s): {' '.join(unknown)}{hint}. See --help.")
         return EXIT_USAGE
 
-    if no_wait and not gui:
-        print("[INFO] --no-wait only applies to --gui runs; ignoring.")
-        no_wait = False
-
     runner = MayaTestRunner(
-        port=port,
         reuse_instance=reuse_instance,
         mayapy=mayapy_arg,
         chunk_size=chunk_size,
@@ -2073,12 +1768,11 @@ def main() -> int:
         print(__doc__)
         return EXIT_OK
 
-    # Everything below may launch Maya — wrap in try/finally for cleanup
+    # Everything below may start a Maya: one held open is let go at the end.
+    done = False
     try:
         if "--quick" in args:
-            success = runner.run_quick_test()
-            # Quick test is fire-and-forget (no results file to poll)
-            return EXIT_OK if success else EXIT_FAILED
+            args, gui = ["core_utils"], True
 
         full_run = "--all" in args or "-a" in args
         if full_run:
@@ -2100,16 +1794,10 @@ def main() -> int:
             mocks=mocks,
             gui=gui,
             no_gui_pass=no_gui_pass,
-            no_wait=no_wait,
         )
 
         if not isinstance(status, dict):
             return EXIT_FAILED
-        if status.get("nowait"):
-            # Fire-and-forget: leave the Maya that is running the tests alive
-            # (the old runner's finally-shutdown killed it mid-run).
-            keep_maya = True
-            return EXIT_OK
         if status.get("dry_run"):
             return EXIT_OK
 
@@ -2145,33 +1833,17 @@ def main() -> int:
                 f"[INCOMPLETE] Exiting {EXIT_NOT_RUN} -- this run is UNVERIFIED "
                 "for those modules; it is NOT a pass."
             )
+        done = True
         return code
     except KeyboardInterrupt:
         print("\n[INTERRUPTED] Cleaning up ...")
         return 130
     finally:
-        if not keep_maya and runner.connection and runner.connection.is_connected:
-            # shutdown() closes only the Maya this run launched (by its PID);
-            # one it did not launch (the in-session harness's) stays open --
-            # only the connection state resets.
-            launched = bool(getattr(runner.connection, "_launched_pid", None))
-            print(
-                "\nClosing Maya instance ..."
-                if launched
-                else "\nLeaving the attached Maya open ..."
-            )
-            try:
-                runner.connection.shutdown(force=True)
-                print("[OK] Maya closed." if launched else "[OK] Detached.")
-            except Exception as e:
-                print(f"[WARNING] Failed to close Maya gracefully: {e}")
-                # Last resort: the Maya this run launched, by its PID -- never
-                # by port, which another Maya can hold once ours is gone.
-                try:
-                    runner.connection.close_launched(force=True)
-                except Exception:
-                    pass
+        runner.release(stop=not done)
 
 
 if __name__ == "__main__":
+    from pythontk import AppLauncher
+
+    AppLauncher.share_cores()  # and with it every Maya it starts
     sys.exit(main())

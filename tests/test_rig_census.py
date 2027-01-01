@@ -73,6 +73,57 @@ class TestRigLogic(MayaTkTestCase):
         cmds.delete("ik")
         self.assertFalse(probe.has_rig_logic(scope=[chain]))
 
+    def test_a_plain_wire_into_a_switch_or_a_shape_is_rig_logic(self):
+        """What a control sets by a wire alone is a rig's whatever it is: the switch that
+        shows a node of any kind, or how a shape is drawn. A joint chain's own plumbing is none."""
+        from mayatk.env_utils.rig_census import RigCensus
+
+        probe = RigCensus()
+        shown, drawn, plain = (cmds.polyCube(name=name, constructionHistory=False)[0] for name in ("shown", "drawn", "plain"))
+        level = cmds.createNode("lodGroup", name="level")
+        cmds.select(clear=True)
+        chain = cmds.joint(name="chain", position=(0, 0, 0))
+        cmds.joint(name="chain_tip", position=(0, 2, 0))
+        cmds.connectAttr("chain.scale", "chain_tip.inverseScale", force=True)
+        dial = cmds.spaceLocator(name="dial")[0]
+        cmds.addAttr(dial, longName="show", attributeType="bool", keyable=True)
+        self.assertFalse(probe.has_rig_logic())
+        shape = cmds.listRelatives(drawn, shapes=True)[0]
+        for wired, node in ((f"{shown}.visibility", shown), (f"{shape}.overrideDisplayType", drawn), (f"{level}.visibility", level)):
+            with self.subTest(wired):
+                self.assertFalse(probe.has_rig_logic(scope=[node]))
+                cmds.connectAttr(f"{dial}.show", wired)
+                self.assertTrue(probe.has_rig_logic(scope=[node]))
+        for left in (plain, chain):
+            self.assertFalse(probe.has_rig_logic(scope=[left]))
+
+    def test_a_rig_that_sets_a_worn_materials_number_is_rig_logic(self):
+        """What sets a number of a material the scope wears is its rig too: a control
+        beside the scope wired into a map's gain, which no node of the scope is moved
+        by. Keys over time on it are none, and neither is a material nothing in the
+        scope wears. Blender's twin says so of a driver on a worn tree. Added: 2026-12-19."""
+        from mayatk.env_utils.rig_census import RigCensus
+
+        probe = RigCensus()
+        worn = cmds.polyPlane(name="worn")[0]
+        bare = cmds.polyPlane(name="bare")[0]
+        shader = cmds.shadingNode("lambert", asShader=True, name="faded")
+        group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name="fadedSG")
+        cmds.connectAttr(f"{shader}.outColor", f"{group}.surfaceShader")
+        cmds.sets(worn, edit=True, forceElement=group)
+        gain = cmds.shadingNode("multiplyDivide", asUtility=True, name="fade")
+        cmds.connectAttr(f"{gain}.outputX", f"{shader}.diffuse")
+        self.assertFalse(probe.has_rig_logic(scope=[worn]))
+        cmds.setKeyframe(gain, attribute="input2X", time=1, value=0.0)
+        cmds.setKeyframe(gain, attribute="input2X", time=10, value=1.0)
+        self.assertFalse(probe.has_rig_logic(scope=[worn]))  # keyed over time
+        cmds.cutKey(gain, attribute="input2X")
+        ctrl = cmds.spaceLocator(name="fader")[0]
+        cmds.addAttr(ctrl, longName="fade", attributeType="double", keyable=True)
+        cmds.connectAttr(f"{ctrl}.fade", f"{gain}.input2X")
+        self.assertTrue(probe.has_rig_logic(scope=[worn]))
+        self.assertFalse(probe.has_rig_logic(scope=[bare]))
+
 
 class TestMachinery(MayaTkTestCase):
     """``RigCensus.machinery`` -- the rig apparatus a bake leaves inert.

@@ -37,17 +37,26 @@ It is the report behind tentacle's Get Scene Info; blendertk's `SceneAnalyzer` g
 
 ## Driving Maya from outside
 
-`MayaConnection` launches and runs a Maya from any Python process:
+Code run from any Python process gets a new, headless Maya that ends with it, and hands back a value. A session someone has open is never touched:
 
 ```python
-from mayatk import MayaConnection
+import pythontk as ptk
+from mayatk import MayaSceneFiles
 
-conn = MayaConnection.get_instance()
-conn.connect()                      # launches a new Maya on a free port
-conn.execute("import maya.cmds as cmds; cmds.polySphere()")   # runs in that Maya, not yours
+maya = MayaSceneFiles.operation_host()
+done = ptk.PythonConsole.run_in(maya, "import maya.cmds as cmds; cmds.ls(type='mesh')", ["C:/in/shot.ma"], host="maya")
+print(done.result["value"] if done.ok else done.error)   # the last expression's value, or the traceback
 ```
 
-By default every `connect()` launches a new instance, so a session someone has open is never touched.
+What headless Maya cannot do (panels, playblasts, the viewport) runs the same way in a whole Maya, from `MayaWindowSceneFiles.operation_host()`: out of sight on Windows, or on screen with `show=True`.
+
+An external editor reaches your own session through its command ports. In a `userSetup.py`, each Maya opens a pair of its own (7001 for MEL and 7002 for Python, or the next free ones, named in the window title):
+
+```python
+from mayatk import CommandPorts
+
+CommandPorts.open_available()
+```
 
 ## The Blender bridge
 
@@ -60,6 +69,7 @@ mtk.BlenderBridge().send()                                # the selection, in a 
 mtk.BlenderBridge().save_as("C:/out/asset.blend")         # the whole scene as a .blend
 mtk.BlenderSceneImport().import_scene("C:/in/shot.blend")
 mtk.BlenderLightmapBake().bake()                          # this scene's lightmaps, baked in Blender and wired back
+mtk.BlenderBridge().check_trip()                          # what a trip to Blender and back changed, each by kind
 ```
 
 A `.blend` opens with no Blender on the computer: Blender's own Python module reads it, downloaded once (about 350 MB) by `mtk.BlenderSceneImport().module.fetch()`, which installs no application. Where blendertk is not here, `.toolkit.fetch()` brings it the same way. Where a Blender is installed, that one reads it. Each conversion stands alone: the `.blend` arrives as the scene it is, with nothing kept of a Maya scene it once came from. A scene that already holds work keeps its frame rate, and what comes in keeps its speed, each key at the second it had.
@@ -68,7 +78,7 @@ A `.blend` opens with no Blender on the computer: Blender's own Python module re
 
 An FBX or a USD is Maya's own to read and needs no bridge: `mtk.SceneImport().import_scene("C:/in/prop.fbx")`. `BlenderSceneImport` takes those files too and hands them to it.
 
-From a command line, one file in and one out: `mayapy -m mayatk shot.blend shot.ma` (`BlenderSceneImport().convert_file`). `--rig-mode rig` keeps its rigs as rigs, and `--fetch` downloads what reading it needs and this computer lacks. blendertk has the same [the other way](https://github.com/m3trik/blendertk/blob/main/docs/USER_GUIDE.md#the-maya-bridge).
+From a command line, one file in and one out: `mayapy -m mayatk shot.blend shot.ma` (`BlenderSceneImport().convert_file`). `--rig-mode rig` keeps its rigs as rigs, and `--fetch` downloads what reading it needs and this computer lacks. The File Converter panel lists the same conversion, `.blend` to `.ma`. blendertk has the same [the other way](https://github.com/m3trik/blendertk/blob/main/docs/USER_GUIDE.md#the-maya-bridge).
 
 ## Live WebXR preview
 
@@ -85,7 +95,7 @@ mtk.MayaUiHandler.instance().editors.show("ui_browser")
 ## More building blocks
 
 - `Preview`: uitk's `PreviewController` bound to a Maya scene session. A tool shows its result live, rolls it back on cancel and replays it on commit as one undo step.
-- `NamespaceSandbox`: imports files into disposable namespaces for analysis or object swapping, and cleans them up.
+- `NamespaceSandbox`: imports the objects you name from a file into a disposable namespace, and cleans it up.
 - `HierarchySync`: compares a working scene with a reference and repairs it: creates stubs, quarantines extras, fixes fuzzy renames and reparents.
 - `TubeRig`, `WheelRig`, `ShadowRig`: FK, spline-IK or anchor chains from a mesh's centerline, expression-driven wheel rotation, and fake contact shadows.
 

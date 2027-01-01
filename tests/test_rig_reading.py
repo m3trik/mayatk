@@ -13,6 +13,7 @@ import math
 import tempfile
 
 import maya.cmds as cmds
+import numpy as np
 from base_test import MayaTkTestCase
 
 from pythontk import MaEval, MaReading, MaText, RigGraph
@@ -74,7 +75,7 @@ def _rig():
     cmds.connectAttr(a + ".stretch", md + ".input1X")
     cmds.setAttr(md + ".input2X", 2.0)
     cmds.connectAttr(md + ".outputX", aimed + ".scaleY")
-    # what no record can state: it reads the clock
+    # it reads the clock too
     cmds.expression(string="{}.scaleZ = {}.stretch * 3 + time;".format(aimed, a), name="expr1")
     # Chained math: md2 feeds a condition that feeds the rig. On the production
     # module 35 such nodes read as "inert" because the walk stopped at the
@@ -286,7 +287,8 @@ class TestRigReading(MayaTkTestCase):
             )
         (rec,) = [r for r in graph.records if r.op == "spline_ik"]
         roles = {src["role"]: src["id"] for src in rec.sources}
-        self.assertEqual(set(roles), {"curve"})
+        # The handle is a node of the scene (it is seen), and no goal: the curve leads.
+        self.assertEqual(set(roles), {"curve", "handle"})
         self.assertEqual(roles["curve"], "/rig/" + curve.split("|")[-1])
         self.assertEqual(
             rec.target["chain"], ["/rig/s1", "/rig/s1/s2", "/rig/s1/s2/s3"]
@@ -369,12 +371,16 @@ class TestRigReading(MayaTkTestCase):
         # not declare them bakes the chain instead of building it wrong.
         handle = self._spline_handle("tm")
         cmds.setAttr(f"{handle}.dTwistControlEnable", True)
+        fed = {kind: cmds.createNode(kind, name=f"tm_{kind}") for kind in ("ramp", "checker")}
         cases = [
             ({"dWorldUpType": 0}, "up_ref", {"kind": "axis", "vector": [0.0, 1.0, 0.0]}),
             ({"dWorldUpType": 7}, "up_ref", {"kind": "relative"}),
-            ({"dWorldUpType": 3}, "up_ref", {"kind": "matrix"}),  # nothing connected
+            # nothing connected: Maya turns it by the matrix left there, one direction
+            ({"dWorldUpType": 3}, "up_ref", {"kind": "axis", "vector": [0.0, 1.0, 0.0]}),
             ({"dWorldUpType": 0, "dWorldUpAxis": 2}, "up_axis_closest", True),
-            ({"dTwistValueType": 2}, "twist.distribution", "ramp"),
+            ({"dTwistValueType": 2}, "twist.end", 0.0),  # nothing connected
+            ({"dTwistValueType": 2, "dTwistRamp": "ramp"}, "twist.distribution", "ramp"),
+            ({"dTwistValueType": 2, "dTwistRamp": "checker"}, "twist.distribution", "texture"),
             # Start/End leaves the FIRST joint out of its ramp (measured):
             ({"dTwistValueType": 1, "dTwistStart": 20.0}, "twist.distribution", "start_end"),
             ({"dTwistValueType": 1, "dTwistStart": 0.0, "dTwistEnd": 40.0}, "twist.end", 40.0),
@@ -384,7 +390,10 @@ class TestRigReading(MayaTkTestCase):
                 for attr in ("dWorldUpType", "dWorldUpAxis", "dTwistValueType"):
                     cmds.setAttr(f"{handle}.{attr}", 0)
                 for attr, value in attrs.items():
-                    cmds.setAttr(f"{handle}.{attr}", value)
+                    if attr == "dTwistRamp":
+                        cmds.connectAttr(f"{fed[value]}.outColor", f"{handle}.{attr}", force=True)
+                    else:
+                        cmds.setAttr(f"{handle}.{attr}", value)
                 _graph, rec = self._spline_record()
                 value = rec.params
                 for key in path.split("."):
@@ -410,15 +419,16 @@ class TestRigReading(MayaTkTestCase):
         self.assertEqual(
             [p[:2] for p in curve.params["points"]], [[0.0, 0.0], [1.0, 5.0]]
         )
-        (linear,) = self._records("channel", "linear")
+        (linear,) = [r for r in self._records("channel", "linear") if "multiplyDivide:md1" in r.provenance]
         self.assertEqual(linear.target, "/rig/aimed.scale.y")
         self.assertEqual(linear.params, {"scale": 2.0, "offset": 0.0})
 
-    def test_what_cannot_be_described_is_opaque_never_silent(self):
-        origins = {
-            r.params["origin"]["node_type"] for r in self._records("opaque", "opaque")
-        }
-        self.assertEqual(origins, {"expression"})
+    def test_an_expression_reading_the_clock_reads_it_as_a_source(self):
+        """2026-12-20: it used to be opaque, and cross baked. Since 2026-12-24 the frame is a
+        source like any other, and the expression says what it sets."""
+        (said,) = [r for r in self._records("channel", "expr") if r.target == "/rig/aimed.scale.z"]
+        self.assertEqual(said.provenance, ["expression:expr1"])
+        self.assertIn("clock", [source.get("measure") for source in said.sources])
 
     def test_chained_math_is_accounted_for_not_called_inert(self):
         # md2 -> bc1 -> cond1 -> driven.scaleZ: ONE expression states the
@@ -485,6 +495,8 @@ class _Evaluate:
             a = om.MTransformationMatrix(self.world(source["id"])).translation(om.MSpace.kWorld)
             b = om.MTransformationMatrix(self.world(source["to"])).translation(om.MSpace.kWorld)
             return (a - b).length()
+        if source.get("measure") == "clock":
+            return float(cmds.currentTime(query=True))
         if source.get("measure") == "arc_length":
             shape = cmds.listRelatives(self.paths[source["id"]], shapes=True, fullPath=True)[0]
             fn = om.MFnNurbsCurve(om.MSelectionList().add(shape).getDagPath(0))
@@ -496,8 +508,10 @@ class _Evaluate:
         return om.MMatrix(self.world(source["id"]))
 
     def scalar(self, record):
-        names = {s["role"]: self._source_value(s) for s in record["sources"]}
-        return float(eval(record["params"]["expr"], {"__builtins__": {}}, {**self.FUNCTIONS, **names}))
+        names, params = {s["role"]: self._source_value(s) for s in record["sources"]}, record["params"]
+        if record["op"] == "linear":
+            return next(iter(names.values())) * params["scale"] + params["offset"]
+        return float(eval(params["expr"], {"__builtins__": {}}, {**self.FUNCTIONS, **names}))
 
     def matrix(self, record):
         import maya.api.OpenMaya as om
@@ -533,7 +547,7 @@ class TestComposedNetworks(MayaTkTestCase):
         evaluate = _Evaluate(data)
         checked = 0
         for record in data["records"]:
-            if record["op"] == "expr":
+            if record["op"] in ("expr", "linear"):
                 want = float(cmds.getAttr(evaluate._maya_plug(record["target"])))
                 self.assertAlmostEqual(evaluate.scalar(record), want, places=places, msg=record)
                 checked += 1
@@ -626,10 +640,10 @@ class TestComposedNetworks(MayaTkTestCase):
         self.assertEqual(RigGraph.from_dict(data).problems(), [])
         self.assertEqual(RigGraph.from_dict(data).coverage()["unaccounted"], 0)
         targets = {r["target"] for r in data["records"] if r["op"] == "expr"}
-        self.assertEqual(targets, {"/bob.translate.y", "/bob.translate.z", "/wheel.rotate.x"})
-        self.assertEqual(self._assert_conforms(data), 3)
-        (opaque,) = [r for r in data["records"] if r["shape"] == "opaque"]
-        self.assertEqual(opaque["target"]["ids"], ["/timed"], "the clock has no plug: it stays opaque")
+        self.assertEqual(targets, {"/bob.translate.y", "/bob.translate.z", "/wheel.rotate.x", "/timed.translate.x"})
+        for frame in (1, 30):  # the last reads the clock
+            cmds.currentTime(frame)
+            self.assertEqual(self._assert_conforms(data), 4)
 
     def test_a_plain_wire_between_transforms_is_a_linear_record(self):
         """Bug: a wire with no driver node on it (``main.spin`` ->
@@ -709,9 +723,10 @@ class TestComposedNetworks(MayaTkTestCase):
         self.assertEqual(measures["arc_length"]["space"], "/rig")
         self.assertTrue(measures["distance"]["id"].startswith("#"))
 
-    def test_an_aim_with_an_offset_is_opaque_never_a_turn_lost(self):
+    def test_an_aim_says_its_offset_never_a_turn_lost(self):
         # Bug/Fixed 2026-12-14: the reader dropped an aim's offset, and the
-        # check compares positions, which the offset does not move.
+        # check compares positions, which the offset does not move. A record
+        # of the aim says it since 2026-12-22; it was opaque, and baked.
         target = cmds.spaceLocator(name="target")[0]
         cmds.setAttr(f"{target}.translate", 5, 2, 0)
         plain, turned = (cmds.group(empty=True, name=n) for n in ("plain", "turned"))
@@ -724,8 +739,10 @@ class TestComposedNetworks(MayaTkTestCase):
             for record in data["records"]
             for node in RigGraph.from_dict({**data, "records": [record]}).records[0].target_ids()
         }
-        self.assertEqual(ops["/plain"], "aim")
-        self.assertEqual(ops["/turned"], "opaque")
+        self.assertEqual((ops["/plain"], ops["/turned"]), ("aim", "aim"))
+        offsets = {r["target"]["id"]: r["params"].get("offset") for r in data["records"]}
+        self.assertIsNone(offsets["/plain"])
+        np.testing.assert_allclose(offsets["/turned"]["rotate"], (0, 30, 0), atol=1e-6)
 
     def test_a_math_nodes_message_wire_is_a_reference_never_an_operand(self):
         # Bug/Fixed 2026-12-14: the Articulated Rig's slide wires its
@@ -965,12 +982,12 @@ class TestHumanIKRig(MayaTkTestCase):
             if any(p.startswith("HIKState2SK:") for p in r.provenance)
         ]
         self.assertTrue(solver, "HIKState2SK drove the skeleton and shipped no record")
-        self.assertEqual({r.shape for r in solver}, {"opaque"})
+        # 2026-12-20: one character record (it was opaque, and baked).
+        self.assertEqual([(r.shape, r.op) for r in solver], [("transform", "character")])
 
-    def test_the_plan_bakes_it_and_says_so_rather_than_dropping_it(self):
+    def test_the_plan_builds_the_character_never_bakes_it(self):
         from pythontk import MaRigBuilder, RigCapability, RigPlanner
 
         plan = RigPlanner.plan(self.graph, RigCapability.from_dict(MaRigBuilder.capability()))
-        self.assertTrue(plan.bake, "a rig nobody can build must still be baked")
-        reasons = {e.reason for e in plan.report}
-        self.assertIn("unsupported_shape", reasons)
+        self.assertEqual(plan.bake, [], "a character Maya builds is built, never baked")
+        self.assertEqual({e.reason for e in plan.report}, {"built"})

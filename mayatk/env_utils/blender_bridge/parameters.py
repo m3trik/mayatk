@@ -112,8 +112,8 @@ PARAMS: "dict[str, AttributeSpec]" = {
         kind="bool",
         default=DEFAULTS["CLEAR_SCENE"],
         tooltip=(
-            "Delete the existing scene objects before importing (clean-slate / replace-scene\n"
-            "hand-off). Off imports additively into the current scene."
+            "Start from an empty scene, which takes the sent scene's frame rate and range.\n"
+            "Off, what was sent lands beside your startup file's own objects, at its frame rate."
         ),
     ),
     "FRAME_VIEW": AttributeSpec(

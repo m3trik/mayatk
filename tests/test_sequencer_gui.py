@@ -3,8 +3,8 @@
 """GUI integration tests for the Shot Sequencer.
 
 Tests the full stack: ShotSequencer engine → SequencerWidget (Qt).
-Uses ``MayaConnection`` for Maya bootstrap so it works with both
-``run_tests.py`` (Maya GUI mode) and ``python -m pytest`` (standalone).
+Runs in the Maya ``run_tests.py`` starts for the GUI pass, and in a bare
+``mayapy``, where it starts the standalone session itself.
 
 Usage via run_tests.py::
 
@@ -66,12 +66,10 @@ try:
 except Exception:
     # Not inside Maya — try standalone bootstrap
     try:
-        from mayatk.env_utils.maya_connection import MayaConnection
+        import maya.standalone
 
-        _conn = MayaConnection.get_instance()
-        if not _conn.is_connected:
-            _conn.connect(mode="standalone")
-        HAS_MAYA = _conn.is_connected
+        maya.standalone.initialize(name="python")
+        HAS_MAYA = True
     except Exception:
         pass
 

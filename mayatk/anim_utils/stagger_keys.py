@@ -133,6 +133,7 @@ class StaggerKeys:
 
         obj_keyframe_data = SegmentKeys.collect_segments(
             objects,
+            editing=True,
             ignore=ignore,
             split_static=split_static,
             selected_keys_only=selected_keys_only,
@@ -228,6 +229,7 @@ class StaggerKeys:
             # params would report ranges the stagger never touched.
             new_segments = SegmentKeys.collect_segments(
                 objects,
+                editing=True,
                 ignore=ignore,
                 split_static=split_static,
                 selected_keys_only=selected_keys_only,

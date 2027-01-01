@@ -335,10 +335,16 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
         return [n for n in nodes if n not in read_only]
 
     @classmethod
-    def scope_objects(cls, scene: bool = False) -> List[str]:
+    def scope_objects(cls, scene: bool = False, children: bool = False) -> List[str]:
         """What a naming operation acts on in a scene scope: every renameable
         node (*scene*, :meth:`scene_objects`), else the current selection (a
         selected component, a face or a vertex, stands for its object).
+
+        Parameters:
+            scene: Every renameable node, whatever is selected.
+            children: With the selection, every transform under it too: each
+                selected node, then all beneath it, parents first. What a
+                selected set or layer holds is not under it.
 
         Returns:
             list[str]: Node UUIDs, which every operation takes as it takes a
@@ -350,6 +356,13 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
         else:
             selected = cmds.ls(selection=True, long=True) or []
             nodes = list(dict.fromkeys(n.split(".", 1)[0] for n in selected))
+            if children:
+                found = {}
+                for node in nodes:
+                    if node not in found:  # else walked with what it is under
+                        under = cmds.ls(node, dag=True, type="transform", long=True)
+                        found.update(dict.fromkeys([node, *(under or [])]))
+                nodes = list(found)
         return list(dict.fromkeys(cmds.ls(nodes, uuid=True) or [])) if nodes else []
 
     @classmethod
@@ -917,8 +930,9 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
         Parameters:
             objects (str)(int/list): The object(s) to rename. Only transforms
                 have a location to order by; anything else is skipped.
-            first_obj_as_ref (bool): With ``order="distance"``, measure from the
-                first object's pivot instead of the world origin.
+            first_obj_as_ref (bool, str): With ``order="distance"``, measure from the
+                first object's pivot instead of the world origin, or from that of the
+                object named here.
             alphabetical (str): When True use an alphabetical character as a suffix when there is less than 26 objects else use integers.
                 A letter this tool wrote (the batch's letters run A, B, C, ...)
                 is stripped first, so a re-run is stable; any other trailing
@@ -960,7 +974,8 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
         order = (order or "distance").lower()
         if order == "auto":  # one axis for the whole batch, groups included
             order = ptk.PointCloud.spread_axis(list(positions.values()))
-        reference = positions[objects[0]] if first_obj_as_ref else (0.0, 0.0, 0.0)
+        first = objects[0] if first_obj_as_ref is True else first_obj_as_ref
+        reference = tuple(cmds.xform(first, q=True, worldSpace=True, rotatePivot=True)) if first else (0.0, 0.0, 0.0)
 
         def ordered(objs):
             return ptk.PointCloud.order_points(

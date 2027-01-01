@@ -28,7 +28,8 @@ class TestSequencerAdapterHooks(unittest.TestCase):
     #: key is the anim curve's node name, which renaming its owner leaves as it
     #: is (measured, 2025: ``box`` -> ``crate`` keeps ``box_translateX``), so
     #: there is nothing to follow; blendertk's keys embed the owner's name.
-    INHERITED = frozenset({"_follow_unresolved_claims"})
+    #: ``curve_label``: that name is also what a refusal shows.
+    INHERITED = frozenset({"_follow_unresolved_claims", "curve_label"})
 
     @staticmethod
     def _classes():

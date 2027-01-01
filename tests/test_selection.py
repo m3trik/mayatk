@@ -6,7 +6,10 @@ Run with mayapy:
     & $MAYAPY mayatk\\tests\\run_tests.py selection
 """
 
+from unittest import mock
+
 import maya.cmds as cmds
+import mayatk as mtk
 
 from base_test import MayaTkTestCase, skipIfBatch
 
@@ -107,6 +110,69 @@ class TestSelectionPanelOperations(MayaTkTestCase):
         self.assertIn(hidden, Selection.objects_in_scope("all"))
         with self.assertRaises(ValueError):
             Selection.objects_in_scope("nearby")
+
+    def test_the_visible_scope_is_what_the_viewport_shows(self):
+        """An object hidden by its layer, by an override above it, by a LOD
+        group or by Isolate Select was picked as visible. Fixed: 2026-12-23
+        """
+
+        def cube(name):
+            return cmds.polyCube(name=name)[0]
+
+        def shown():
+            return set(Selection.objects_in_scope("visible"))
+
+        layered, group = cube("sel_layered"), cmds.group(cube("sel_over"), name="sel_grp")
+        layer = cmds.createDisplayLayer(layered, name="sel_layer", noRecurse=True)
+        self.assertLessEqual({layered, "sel_over", self.plane}, shown())
+        cmds.setAttr(f"{layer}.visibility", False)
+        cmds.setAttr(f"{group}.overrideEnabled", True)
+        cmds.setAttr(f"{group}.overrideVisibility", False)
+        lod = cube("sel_lod")
+        cmds.setAttr(f"{lod}.lodVisibility", False)
+        for hidden in (layered, group, "sel_over", lod):
+            self.assertNotIn(hidden, shown())
+        self.assertIn(self.plane, shown())
+
+        # Drawn, if gray and out of reach: "Templated Geometry" is a type to pick.
+        cmds.setAttr(f"{self.plane}.template", True)
+        self.assertIn(self.plane, shown())
+
+        left = cube("sel_left")
+        with mock.patch.object(
+            mtk.DisplayUtils, "get_isolated_objects", return_value=[f"|{left}"]
+        ):
+            self.assertIn(left, shown())
+            self.assertNotIn(self.plane, shown())
+            Selection.select_by_type("Polygon Meshes", scope="visible")
+            self.assertEqual(cmds.ls(selection=True), [left])
+
+    def test_the_visible_scope_takes_an_instanced_mesh_by_the_instance_that_shows(self):
+        """Isolate one instance and its shape was left out, listed by another's
+        path; hide one and a filter by type selected it by its twin's shape.
+        Fixed: 2026-12-23"""
+        source = cmds.polyCube(name="sel_source")[0]
+        twin = cmds.instance(source, name="sel_twin")[0]
+
+        def shapes():
+            found = Selection.objects_in_scope("visible")
+            return sorted(cmds.ls([o for o in found if "sel_sourceShape" in o], long=True))
+
+        both = [f"|{t}|sel_sourceShape" for t in (source, twin)]
+        self.assertEqual(shapes(), both)
+        for showing, path in zip((source, twin), both):
+            with self.subTest(isolated=showing), mock.patch.object(
+                mtk.DisplayUtils, "get_isolated_objects", return_value=[f"|{showing}"]
+            ):
+                self.assertEqual(shapes(), [path])
+                for wanted in ("Polygon Meshes", "Geometry"):
+                    Selection.select_by_type(wanted, scope="visible")
+                    self.assertEqual(cmds.ls(selection=True), [showing], wanted)
+
+        cmds.hide(self.plane, twin)
+        self.assertEqual(shapes(), both[:1])
+        Selection.select_by_type("Polygon Meshes", scope="visible")
+        self.assertEqual(cmds.ls(selection=True), [source])
 
     def test_reorder_selection_reselects_in_order(self):
         b = cmds.polyCube(name="sel_b")[0]

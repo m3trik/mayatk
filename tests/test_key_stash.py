@@ -74,6 +74,17 @@ class KeyStashTestCase(MayaTkTestCase):
 
     # ---- stash -------------------------------------------------------------
 
+    def test_a_file_made_without_maya_keeps_a_clip_by_the_same_words(self):
+        """``ptk.MaKeyStash`` writes what this reads: the registry, its mark and its list,
+        and what a copy's name ends in."""
+        clip = self._stash_range()
+        copy = cmds.ls(clip.curves[0]["stash"]["uuid"])[0]
+        ((keeper, listed),) = [plug.split("[")[0].split(".") for plug in cmds.listConnections(copy, plugs=True)]
+        said = ptk.MaKeyStash
+        self.assertEqual((keeper, listed), (said.REGISTRY, said.CURVES))
+        self.assertTrue(cmds.attributeQuery(said.MARKER, node=keeper, exists=True))
+        self.assertTrue(copy.endswith(said.SUFFIX), copy)
+
     def test_stash_parks_keys_off_the_live_curve(self):
         clip = self._stash_range()
         self.assertEqual(self._times(), [1.0, 40.0])
@@ -117,6 +128,21 @@ class KeyStashTestCase(MayaTkTestCase):
         self.assertEqual(self._times(), [1.0, 10.0, 20.0, 30.0, 40.0])
         self.assertEqual(self._times(f"{self.cube}.translateY"), [])
         self.assertEqual(clip.curves[0]["plug"]["attr"], "translateY")
+
+    def test_a_muted_channel_is_not_stashed_whole(self):
+        """Bug (2026-12-26): Maya drops the mute with the channel's last key, so
+        a retrieve brought the keys back unmuted."""
+        cmds.setKeyframe(self.cube, attribute="translateY", time=20, value=7.0)
+        cmds.currentTime(20)
+        cmds.mute(f"{self.cube}.translateX")
+        clip = self._stash_range(1, 40)
+        self.assertEqual([rec["plug"]["attr"] for rec in clip.curves], ["translateY"])
+        self.assertEqual(self._times(self.curve), [t for t, _v in KEYS])
+        self.assertTrue(cmds.mute(f"{self.cube}.translateX", query=True))
+        # Some of its keys leave the curve, and the mute, where they are.
+        KeyStash.active().retrieve(self._stash_range().clip_id)
+        self.assertEqual(self._times(self.curve), [t for t, _v in KEYS])
+        self.assertTrue(cmds.mute(f"{self.cube}.translateX", query=True))
 
     def test_stash_returns_none_when_range_holds_no_keys(self):
         self.assertIsNone(self._stash_range(100, 200))

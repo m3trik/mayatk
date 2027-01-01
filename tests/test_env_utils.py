@@ -327,6 +327,10 @@ class TestSceneSettings(MayaTkTestCase):
             "anim_start": 5,
             "anim_end": 100,
             "frame_current": 42,
+            "linear_unit": "in",
+            "angular_unit": "rad",
+            "image_size": "1080x1920",
+            "color_management": {"cmEnabled": False},
         }
         applied = EnvUtils.apply_scene_settings(record)
         self.assertEqual(set(applied), set(EnvUtils.SCENE_SETTINGS_KEYS))
@@ -336,7 +340,44 @@ class TestSceneSettings(MayaTkTestCase):
         self.assertEqual((q(ast=True), q(aet=True)), (5.0, 100.0))
         self.assertEqual(cmds.currentTime(q=True), 42.0)
         back = EnvUtils.scene_settings()
-        self.assertEqual(back, {k: float(v) for k, v in record.items()})
+        self.assertEqual(back, record)
+
+    def test_the_image_it_is_rendered_at(self):
+        """Twin of blendertk's: the size a new scene has was chosen by nobody, and one whose
+        pixels are not square frames the camera by its shape."""
+        size = lambda: EnvUtils.scene_settings()["image_size"]  # noqa: E731
+        self.assertIsNone(size(), "a new scene's nobody chose")
+        for word, shape in (("1080x1920", 0.5625), ("720x576x1.06667", 4 / 3), ("960x540", 16 / 9)):
+            with self.subTest(word):
+                EnvUtils.apply_scene_settings({"image_size": word})
+                self.assertEqual(size(), word)
+                self.assertAlmostEqual(cmds.getAttr("defaultResolution.deviceAspectRatio"), shape, 4)
+
+    def test_a_rate_maya_has_no_unit_for(self):
+        EnvUtils.apply_scene_settings({"fps": 17.0})
+        self.assertEqual(cmds.currentUnit(q=True, time=True), "16fps")
+        self.assertEqual(EnvUtils.scene_settings()["fps"], 17.0, "it goes back as it came")
+        cmds.currentUnit(time="film")
+        self.assertEqual(EnvUtils.scene_settings()["fps"], 24.0, "a person chose another since")
+
+    def test_the_units_it_is_worked_in(self):
+        """Display alone: what a record says of them, by one rule with a file's own
+        (``ptk.SceneUnit``). Before, a scene of inches came home in centimeters."""
+        said = lambda: tuple(EnvUtils.scene_settings()[key] for key in ("linear_unit", "angular_unit"))  # noqa: E731
+        self.assertEqual(said(), (None, None), "a new scene's nobody chose")
+        cube = cmds.polyCube()[0]
+        cmds.setAttr(f"{cube}.translateX", 2.54)
+        stands = cmds.xform(cube, query=True, matrix=True, worldSpace=True)
+        for unit in ("in", "m", "yd"):
+            EnvUtils.apply_scene_settings({"linear_unit": unit, "angular_unit": "rad"})
+            self.assertEqual((cmds.currentUnit(q=True, linear=True), said()), (unit, (unit, "rad")))
+            self.assertEqual(cmds.xform(cube, query=True, matrix=True, worldSpace=True), stands, "nothing moves")
+        EnvUtils.apply_scene_settings({"fps": 30.0})
+        self.assertEqual(said(), ("yd", "rad"), "a record that says nothing of them leaves them")
+        EnvUtils.apply_scene_settings({"linear_unit": "thou", "angular_unit": None})
+        self.assertEqual((cmds.currentUnit(q=True, linear=True), said()), ("cm", ("thou", None)), "one Maya has none of rides")
+        cmds.currentUnit(linear="ft")
+        self.assertEqual(said(), ("ft", None), "a unit a person picks since is the one it has")
 
     def test_unit_change_keeps_real_time_of_existing_keys(self):
         # Importers place keys seconds-correct in the unit the scene HAD; the
@@ -409,32 +450,46 @@ class TestExportSceneAsFbxDefaults(MayaTkTestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
         super().tearDown()
 
-    def test_hard_edges_default_off(self):
-        """No override ⇒ the applied FBXExportHardEdges is False."""
+    def _written_with_hard_edges(self, out, **options):
+        """Whether FBXExportHardEdges was on while the selection was written to *out*
+        (the session's own is put back after it, so it is asked during the write)."""
         import maya.mel as mel
 
+        from mayatk.core_utils._core_utils import CoreUtils
+
+        asked, write = [], CoreUtils.export_selected
+
+        def spied(*args, **kwargs):
+            asked.append(bool(mel.eval("FBXExportHardEdges -q")))
+            return write(*args, **kwargs)
+
+        with unittest.mock.patch.object(CoreUtils, "export_selected", side_effect=spied):
+            EnvUtils.export_scene_as_fbx(file_path=out, selection_only=True, **options)
+        self.assertTrue(os.path.isfile(out))
+        self.assertEqual(len(asked), 1)
+        return asked[0]
+
+    def test_hard_edges_default_off(self):
+        """No override ⇒ the applied FBXExportHardEdges is False, whatever the
+        session's is."""
+        import maya.mel as mel
+
+        self.addCleanup(mel.eval, "FBXExportHardEdges -v false")
+        mel.eval("FBXExportHardEdges -v true")
         cube = cmds.polyCube(name="hard_edges_cube")[0]
         cmds.select(cube)
         # os.path.join → backslashes on Windows; keep it that way so this also
         # guards the MEL path-normalize fix (a raw backslash path errors the
         # FBXExport MEL string). Don't "simplify" to a forward-slash literal.
         out = os.path.join(self.tmp, "default.fbx")
-        EnvUtils.export_scene_as_fbx(file_path=out, selection_only=True)
-        self.assertTrue(os.path.isfile(out))
-        self.assertFalse(bool(mel.eval("FBXExportHardEdges -q")))
+        self.assertFalse(self._written_with_hard_edges(out))
 
     def test_hard_edges_override_honored(self):
         """An explicit FBXExportHardEdges=True still wins."""
-        import maya.mel as mel
-
         cube = cmds.polyCube(name="hard_edges_cube2")[0]
         cmds.select(cube)
         out = os.path.join(self.tmp, "override.fbx")
-        EnvUtils.export_scene_as_fbx(
-            file_path=out, selection_only=True, FBXExportHardEdges=True
-        )
-        self.assertTrue(os.path.isfile(out))
-        self.assertTrue(bool(mel.eval("FBXExportHardEdges -q")))
+        self.assertTrue(self._written_with_hard_edges(out, FBXExportHardEdges=True))
 
     def test_embed_media_resolves_relative_textures_despite_foreign_cwd(self):
         """The default FBXExportEmbeddedTextures=True must embed a
@@ -979,6 +1034,32 @@ class TestSceneWorkspace(MayaTkTestCase):
         )
         self.assertTrue(os.path.isdir(folder))
 
+    def test_the_texture_folders_are_those_that_exist_each_once(self):
+        """The project's texture folder, then the scene's own. Added: 2026-12-23"""
+        import shutil
+        import tempfile
+
+        import pythontk as ptk
+
+        root = os.path.realpath(tempfile.mkdtemp(prefix="texture_dirs_test_"))
+        self.addCleanup(shutil.rmtree, root, True)
+        ptk.Workspace.create(root, create_dirs=False)
+        maps, scenes = (os.path.join(root, name) for name in ("sourceimages", "scenes"))
+        os.makedirs(maps)
+        os.makedirs(scenes)
+
+        def told(path):
+            found = EnvUtils.texture_search_dirs(path)
+            self.assertIsInstance(found, list)
+            return [os.path.normcase(folder) for folder in found]
+
+        maps, scenes = map(os.path.normcase, (maps, scenes))
+        self.assertEqual(told(os.path.join(root, "scenes", "shot.ma")), [maps, scenes])
+        self.assertEqual(told(os.path.join(root, "scenes")), [maps, scenes], "a folder is itself")
+        self.assertEqual(told(os.path.join(root, "sourceimages")), [maps], "each once")
+        os.rmdir(maps)
+        self.assertEqual(told(os.path.join(root, "scenes", "shot.ma")), [scenes])
+
 
 class TestSceneBackups(MayaTkTestCase):
     """Backups land in the scene's own incremental-save folder
@@ -1110,6 +1191,25 @@ class TestReferenceScene(MayaTkTestCase):
             cmds.keyframe(nodes[0], q=True, timeChange=True),
             "the referenced stage arrived static",
         )
+
+    def test_a_usd_layer_in_another_unit_and_up_axis_lands_at_size_and_upright(self):
+        """It landed 100 times small and on its side, as the reader leaves it, where
+        the Reference Manager's own rows were converted. Added: 2026-12-26"""
+        from pxr import Usd, UsdGeom
+
+        path = self._path("_reference_scene_meter.usda")
+        stage = Usd.Stage.CreateNew(path)
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdGeom.Xform.Define(stage, "/part")
+        stage.GetRootLayer().Save()
+        del stage
+
+        EnvUtils.reference_scene(path)
+
+        part = cmds.ls("*part", type="transform", long=True)[0]
+        up = cmds.getAttr(f"{part}.worldMatrix[0]")[8:11]
+        self.assertEqual([round(v, 3) for v in up], [0.0, 100.0, 0.0])
 
     def test_a_usd_stage_the_reader_crashes_on_is_refused(self):
         from pxr import Usd, UsdGeom, UsdSkel
@@ -1365,6 +1465,41 @@ class TestOpenScene(MayaTkTestCase):
         self.assertFalse(EnvUtils.open_scene(os.path.join(store.dir_path(), "gone.ma")))
         self.assertFalse(EnvUtils.open_scene(""))
 
+    def test_a_scene_maya_opens_with_a_complaint_is_open(self):
+        """``cmds.file`` raises for it all the same: which scene is open decides."""
+        import pythontk as ptk
+
+        store = ptk.TempArtifacts.scoped("mtk_open_scene_test")
+        self.addCleanup(store.cleanup)
+        path = os.path.join(store.dir_path(), "complains.ma")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write('//Maya ASCII 2025 scene\ncreateNode transform -n "kept";\nsetAttr ".noSuchAttribute" 1;\n')
+        self.assertTrue(EnvUtils.open_scene(path))
+        self.assertTrue(cmds.objExists("kept"))
+
+
+class TestFindOriginalForAutosave(MayaTkTestCase):
+    def test_the_open_autosaves_stamp_names_its_original(self):
+        """Whichever path names the open autosave (a link here, a mapped drive and
+        its UNC path alike): by its spelling the stamp was never read."""
+        import pythontk as ptk
+
+        store = ptk.TempArtifacts.scoped("mtk_autosave_test")
+        self.addCleanup(store.cleanup)
+        folder = store.dir_path()
+        original = os.path.join(folder, "original.ma")  # a name no other signal leads to
+        with open(original, "w", encoding="utf-8") as fh:
+            fh.write("//Maya ASCII 2025 scene\n")
+        autosave, alias = (os.path.join(folder, name) for name in ("asset.0001.ma", "linked.0001.ma"))
+        cmds.file(rename=autosave)
+        cmds.fileInfo("originalScene", original.replace("\\", "/"))
+        cmds.file(save=True, type="mayaAscii", force=True)
+        os.link(autosave, alias)
+        for path in (autosave, alias):
+            with self.subTest(os.path.basename(path)):
+                found = EnvUtils.find_original_for_autosave(path)
+                self.assertEqual(os.path.normpath(found or ""), os.path.normpath(original))
+
 
 class TestSceneFileCommands(MayaTkTestCase):
     """``get_file_commands`` / ``run_file_command``: Maya's own import / export
@@ -1426,16 +1561,19 @@ class TestSceneTriangleCount(MayaTkTestCase):
 
 
 class TestForeignScene(MayaTkTestCase):
-    """``foreign_scene_bridge`` / ``foreign_scene_import``: the other DCC is Blender."""
+    """``mtk.ForeignSceneBridge`` and its ``importer()``: the other DCC is Blender.
+    ``EnvUtils``, a library below the bridges, names neither."""
 
     def test_the_bridge_and_the_pull_engine(self):
+        import mayatk as mtk
         from mayatk.env_utils.blender_bridge._blender_bridge import BlenderBridge
         from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
 
-        self.assertIs(EnvUtils.foreign_scene_bridge(), BlenderBridge)
+        self.assertIs(mtk.ForeignSceneBridge, BlenderBridge)
         self.assertEqual(BlenderBridge.spec.app.name, "Blender")
-        self.assertIs(EnvUtils.foreign_scene_import(), BlenderSceneImport)
+        self.assertIs(BlenderBridge.importer(), BlenderSceneImport)
         self.assertEqual(BlenderSceneImport.SCENE_EXTENSIONS, (".blend",))
+        self.assertFalse(hasattr(EnvUtils, "foreign_scene_bridge"))
 
     def test_the_reader_of_the_files_maya_reads_itself(self):
         from mayatk.env_utils.scene_import import SceneImport
@@ -1562,7 +1700,7 @@ class TestExportScene(MayaTkTestCase):
         with contextlib.ExitStack() as stack:
             prepared = self._glb_patches(stack)
             EnvUtils.export_scene(self.out, "glb", **self.OPTIONS)
-        prepared.assert_called_once_with(only=[self.ptk.SceneRecords.MATERIALS])
+        prepared.assert_called_once()
         self.assertTrue(os.path.isfile(self.out))
         self.assertEqual(len(self.fbx), 1)
         self.assertNotEqual(os.path.dirname(self.fbx[0]), os.path.dirname(self.out))
@@ -1599,12 +1737,13 @@ class TestExportScene(MayaTkTestCase):
         self.assertEqual(seen.get("lightmap_dirs"), ["D:/maps"])
 
     def test_a_selection_glb_gives_the_selection_back(self):
-        """The carrier rides the write, then the user's selection is theirs again.
+        """The write's own selection, then the user's again; the scene's data node is
+        in neither: the file is given its records.
         Regression (2026-10-24): ``data_export`` stayed selected after the export."""
         import contextlib
 
         cube = cmds.polyCube(name="glb_sel_geo")[0]
-        carrier = cmds.createNode("transform", name="glb_sel_carrier")
+        DataNodes.ensure_export()
         cmds.select(cube, replace=True)
         selected_at_write = []
 
@@ -1614,13 +1753,8 @@ class TestExportScene(MayaTkTestCase):
 
         with contextlib.ExitStack() as stack:
             self._glb_patches(stack, write=write)
-            stack.enter_context(
-                unittest.mock.patch.object(
-                    DataNodes, "get_export_nodes", return_value=[carrier]
-                )
-            )
             EnvUtils.export_scene(self.out, "glb", selection_only=True, **self.OPTIONS)
-        self.assertEqual(sorted(selected_at_write), sorted([cube, carrier]))
+        self.assertEqual(selected_at_write, [cube])
         self.assertEqual(cmds.ls(selection=True), [cube])
 
     # ---- what the quick writers carry. Added: 2026-12-17

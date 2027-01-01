@@ -11,12 +11,16 @@ Reached through :class:`mayatk.MatUtils`; nothing here is called directly.
 """
 
 import os
-from typing import List, Dict, Any, Optional
+from typing import Callable, List, Dict, Any, Iterator, Optional
 
 try:
     import maya.cmds as cmds
 except Exception:
     cmds = None
+try:
+    import maya.api.OpenMaya as om
+except Exception:
+    om = None
 
 import pythontk as ptk
 
@@ -33,7 +37,7 @@ class _MaterialQueryInternal:
         return [str(m) for m in cls.get_mats(objects)]
 
     @classmethod
-    def _get_scene_mat_names(cls, exclude_defaults, exc_renderer):
+    def _get_scene_mat_names(cls, exclude_defaults, exc_renderer, scope):
         """Body of :meth:`MatUtils.get_scene_mat_names`."""
         classifications = [
             f"rendernode/{str(r).lower()}*" for r in ptk.make_iterable(exc_renderer) if r
@@ -43,7 +47,11 @@ class _MaterialQueryInternal:
             exclude_defaults=exclude_defaults,
             exc_classification=classifications or None,
         )
-        return [str(m) for m in mats or []]
+        names = [str(m) for m in mats or []]
+        if scope == "scene":
+            return names
+        within = set(cls._get_mats_by_scope(scope, None))
+        return [n for n in names if n in within]
 
     @staticmethod
     def _mat_history_nodes(node, node_type, **flags):
@@ -623,27 +631,90 @@ class _MaterialQueryInternal:
 
         return list(shaders)
 
+    #: What a material scope can be: the selection, what shows, everything.
+    _MAT_SCOPES = ("selected", "visible", "scene")
+
     @classmethod
-    def _get_mats_by_scope(cls, scope, mat_type):
-        """Body of :meth:`MatUtils.get_mats_by_scope`."""
-        scope = (scope or "selected").strip().lower()
+    def _mat_scope(cls, scope) -> str:
+        """*scope* as one of :attr:`_MAT_SCOPES` (None: ``"selected"``)."""
+        name = (scope or "selected").strip().lower()
+        if name not in cls._MAT_SCOPES:
+            raise ValueError(
+                f"Unknown scope {scope!r}: use 'selected', 'visible' or 'scene'."
+            )
+        return name
 
+    @classmethod
+    def _in_scope(cls, scope):
+        """A test of a shape, by its full path: whether the material *scope*
+        holds it; None for the scene, which holds every one. A selected
+        component stands for its object, a selected group for all it holds;
+        what shows is :meth:`DisplayUtils.shown_in_view`'s.
+
+        For a search to ask of what it found: listing all a scope holds first
+        takes seconds in a scene of thousands."""
+        scope = cls._mat_scope(scope)
         if scope == "scene":
-            mats = cls.get_scene_mats(node_type=mat_type) or []
-            return [str(m) for m in mats]
-
+            return None
         if scope == "visible":
             from mayatk.display_utils._display_utils import DisplayUtils
 
-            objects = (
-                DisplayUtils.get_visible_geometry(inherit_parent_visibility=True) or []
-            )
-        else:
-            objects = cmds.ls(selection=True, long=True) or []
+            return DisplayUtils.shown_in_view()
+        return NodeUtils.at_or_beneath(
+            cmds.ls(selection=True, objectsOnly=True, long=True) or []
+        )
 
-        if not objects:
-            return []
-        return cls.get_mats(objects, mat_type=mat_type)
+    @classmethod
+    def _get_mats_by_scope(cls, scope, mat_type):
+        """Body of :meth:`MatUtils.get_mats_by_scope`."""
+        scope = cls._mat_scope(scope)
+        if scope == "scene":
+            mats = cls.get_scene_mats(node_type=mat_type) or []
+            return [str(m) for m in mats]
+        if scope == "selected":
+            selection = cmds.ls(selection=True, long=True) or []
+            # A component wears only its own faces' material, and a material can
+            # be what is selected.
+            if any("." in s or not s.startswith("|") for s in selection):
+                return cls.get_mats(selection, mat_type=mat_type)
+        mats = cls._get_worn_mats(cls._in_scope(scope), drawn=scope == "visible")
+        return [m for m in mats if not mat_type or cmds.nodeType(m) == mat_type]
+
+    @classmethod
+    def _get_worn_mats(
+        cls, holds: Callable[[str], bool], drawn: bool = False
+    ) -> List[str]:
+        """The materials worn by the shapes that pass *holds*, a test of a full
+        path (:meth:`_in_scope`). *drawn* as :meth:`_sg_shapes`.
+
+        Asked per shading group, stopping at its first such member: a panel reads
+        this each time the viewport or the selection settles, and testing every
+        object first takes seconds in a scene of thousands.
+        """
+        mats = {}
+        for sg in cmds.ls(type="shadingEngine") or []:
+            if any(holds(shape) for shape in cls._sg_shapes(sg, drawn)):
+                mats.update(dict.fromkeys(cls._sg_shaders(sg)))
+        return list(mats)
+
+    @staticmethod
+    def _sg_shapes(sg, drawn: bool = False) -> Iterator[str]:
+        """The full paths of the shapes in shading group *sg*, whole or by some of
+        their faces; an instance by its own path. *drawn* leaves out what Maya
+        itself calls hidden: far cheaper than :meth:`DisplayUtils.is_visible`,
+        but it passes a templated shape."""
+        selection = om.MSelectionList()
+        selection.add(sg)
+        members = om.MFnSet(selection.getDependNode(0)).getMembers(False)
+        for i in range(members.length()):
+            try:
+                path = members.getComponent(i)[0]
+            except (RuntimeError, TypeError):  # no DAG object
+                continue
+            if drawn and not path.isVisible():
+                continue
+            if not om.MFnDagNode(path).isIntermediateObject:
+                yield path.fullPathName()
 
     @classmethod
     def _get_file_nodes(cls, materials, raw, return_type, exc_classification):

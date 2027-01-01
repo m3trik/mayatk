@@ -18,6 +18,7 @@ import math
 import unittest
 import unittest.mock
 import mayatk as mtk
+import pythontk as ptk
 from mayatk.xform_utils._xform_utils import XformUtils, _XformUtilsInternal
 from mayatk.node_utils.attributes._attributes import Attributes
 
@@ -110,6 +111,25 @@ class TestXformUtils(MayaTkTestCase):
         self.assertAlmostEqual(r1[0], r0[0], places=4)
         self.assertAlmostEqual(r1[1], r0[1], places=4)
         self.assertAlmostEqual(r1[2], r0[2] + 15, places=4)
+
+    def test_keys_that_move_another_object_too_are_copied_before_they_are_written(self):
+        """A curve that two objects play was written as if it were one's own, so the other moved.
+        Fixed: 2026-12-24
+        """
+        node, fellow = self.cube1, self.cube2
+        cmds.xform(node, rotation=(10, 20, 0), pivots=(3, 0, 0))
+        for channel in ("rotateY", "translateX"):
+            for time, value in ((1, 20), (10, 70)):
+                cmds.setKeyframe(node, attribute=channel, time=time, value=value)
+            cmds.connectAttr(cmds.listConnections(f"{node}.{channel}", plugs=True)[0], f"{fellow}.{channel}", force=True)
+        poses = {(o, t): self._world_at(o, t) for o in (node, fellow) for t in (1, 10)}
+        XformUtils.set_rotate_order(node, "zyx")
+        for (o, t), pose in poses.items():
+            self.assertTrue(self._world_at(o, t).isEquivalent(pose, 1e-6), (o, t))
+        XformUtils.bake_pivot(node, position=True)
+        self.assertNotAlmostEqual(cmds.getAttr(f"{node}.translateX", time=1), 20)
+        for t in (1, 10):
+            self.assertTrue(self._world_at(fellow, t).isEquivalent(poses[fellow, t], 1e-6), t)
 
     def test_set_rotate_order_auto_reads_the_turn_axis_off_the_keys(self):
         """Bug (a production scene, SOCKET_WRENCH): lifted 98 on X, then
@@ -993,6 +1013,15 @@ class TestXformUtils(MayaTkTestCase):
         # Strict ancestor only — never the path itself.
         self.assertIsNone(XformUtils._nearest_known_ancestor("|grp|geo", {"|grp|geo"}))
 
+    def test_a_world_matrix_set_beneath_a_turned_parent_is_redone(self):
+        """Maya's redo of ``xform -worldSpace -matrix`` took the world matrix for the
+        node's own (2025). Fixed: 2026-12-24"""
+        (node,) = self.beneath_a_turned_parent(cmds.createNode("transform", name="placed"))
+        want = om.MMatrix([0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 12, 3, 0, 1])
+        self.assertRedone(lambda: mtk.XformUtils.set_object_matrix(node, want, world=True))
+        now = mtk.XformUtils.get_object_matrix(node, world=True)
+        self.assertTrue(now.isEquivalent(want, 1e-6))
+
     def test_safe_inverse_rejects_singular_matrix(self):
         """MMatrix.inverse() returns garbage rather than raising on det 0."""
         from mayatk.xform_utils.matrices import Matrices
@@ -1684,6 +1713,42 @@ class TestXformUtils(MayaTkTestCase):
             f"child re-parented to {parent[0]!r}, expected it under tp_target",
         )
 
+    def test_what_something_else_places_is_left_out_and_named(self):
+        """A constraint puts its object back at the next frame, so a drop or a reset of it did
+        nothing that stayed, and said nothing.
+        Fixed: 2026-12-24
+        """
+        held, driven, keyed = self.cube1, self.cube2, self.sphere
+        cmds.pointConstraint(cmds.spaceLocator()[0], held)
+        cmds.expression(string=f"{driven}.translateY = 3;")
+        cmds.setKeyframe(keyed, attribute="translateY", value=3, time=1)
+        for tool in (XformUtils.drop_to_grid, XformUtils.reset_translation):
+            with unittest.mock.patch.object(cmds, "warning") as said:
+                tool([held, driven])
+            self.assertIn("test_cube1, test_cube2", said.call_args[0][0])
+            self.assertEqual(cmds.getAttr(f"{held}.translate")[0], (0, 0, 0))
+        XformUtils.drop_to_grid(keyed, align="Min")
+        self.assertNotAlmostEqual(cmds.getAttr(f"{keyed}.translateY"), 3)
+
+    def test_reset_translation_leaves_the_mesh_in_place(self):
+        """Under a stretched group a mesh with a child, or a deformed one, came back somewhere else:
+        the way back was read off bounds that Maya estimates.
+        Fixed: 2026-12-24
+        """
+        cmds.xform(self.cube1, translation=(3, 1, 2), rotation=(10, 20, 0))
+        bent = cmds.duplicate(self.cube1)[0]
+        target = cmds.duplicate(bent)[0]
+        cmds.move(0.4, 0.6, 0, f"{target}.vtx[0:2]", relative=True)
+        cmds.blendShape(target, bent, weight=(0, 0.5))
+        cmds.parent(cmds.spaceLocator()[0], self.cube1)
+        group = cmds.group(self.cube1, bent, target)
+        cmds.xform(group, rotation=(0, 30, 0), scale=(2, 1, 1), worldSpace=True)
+        for node in cmds.listRelatives(group, fullPath=True)[:2]:
+            was = cmds.xform(f"{node}.vtx[*]", q=True, worldSpace=True, translation=True)
+            XformUtils.reset_translation(node)
+            now = cmds.xform(f"{node}.vtx[*]", q=True, worldSpace=True, translation=True)
+            self.assertLess(max(abs(a - b) for a, b in zip(was, now)), 1e-4, node)
+
     def test_bake_pivot(self):
         """Test baking pivot."""
         cmds.move(10, 0, 0, self.cube1)
@@ -2004,6 +2069,15 @@ class TestXformUtilsEdgeCases(MayaTkTestCase):
                 self.assertAlmostEqual(sp[i], tp[i], places=3)
 
         cmds.delete(src, tgt)
+
+    def test_align_using_three_points_is_redone_beneath_a_turned_parent(self):
+        """Maya redoes ``xform -worldSpace -matrix`` as if nothing stood above
+        the node. Fixed: 2026-12-24"""
+        source, target = (cmds.polyPlane(sx=1, sy=1)[0] for _ in range(2))
+        cmds.xform(target, translation=(10, 0, 0), rotation=(0, 90, 0))
+        (source,) = self.beneath_a_turned_parent(source)
+        points = cmds.ls(f"{source}.vtx[0:2]", f"{target}.vtx[0:2]", flatten=True)
+        self.assertRedone(lambda: XformUtils.align_using_three_points(points))
 
     def test_align_vertices_no_selection(self):
         """Verify align_vertices doesn't crash when nothing is selected.
@@ -2372,50 +2446,19 @@ class TestMirroredFreezeKeepsTheLook(MayaTkTestCase):
 
     @staticmethod
     def _look(mesh):
-        """What a freeze must keep: normals, fronts and hard edges, by vertex id."""
-        shape = cmds.listRelatives(mesh, shapes=True, noIntermediate=True, fullPath=True)
-        sel = om.MSelectionList()
-        sel.add(shape[0])
-        fn = om.MFnMesh(sel.getDagPath(0))
-        normals, fronts = {}, {}
-        for f in range(fn.numPolygons):
-            # The world polygon normal is the side the face renders as its
-            # front: its winding, through the transform (a mirroring one
-            # included).
-            fronts[f] = om.MVector(fn.getPolygonNormal(f, om.MSpace.kWorld)).normal()
-            for v, nid in zip(fn.getPolygonVertices(f), fn.getFaceNormalIds(f)):
-                n = om.MVector(fn.getFaceVertexNormal(f, v, om.MSpace.kWorld))
-                normals[(f, v)] = (n.normal(), fn.isNormalLocked(nid))
-        hard = {
-            frozenset(fn.getEdgeVertices(e))
-            for e in range(fn.numEdges)
-            if not fn.isEdgeSmooth(e)
-        }
-        # ``opposite`` renders the faces reversed: what Maya sets instead of
-        # reversing the winding when a mirrored freeze runs without
-        # -preserveNormals.
-        opposite = cmds.getAttr(f"{shape[0]}.opposite")
-        return normals, fronts, hard, opposite
+        """What a freeze must keep: the surface, the side each face shows, the locked normals, and ``opposite``,
+        which draws the faces reversed (what Maya sets instead of reversing the winding when a mirrored freeze
+        runs without -preserveNormals)."""
+        locked = cmds.polyNormalPerVertex(f"{mesh}.vtx[*]", query=True, freezeNormal=True)
+        shape = cmds.listRelatives(mesh, shapes=True, noIntermediate=True, fullPath=True)[0]
+        read = mtk.Components.get_surface_check, mtk.Components.get_shape_check, mtk.Components.get_world_triangles
+        return *(reader(mesh) for reader in read), locked, cmds.getAttr(f"{shape}.opposite")
 
     def _assert_same_look(self, before, after, label):
-        b_normals, b_fronts, b_hard, b_opposite = before
-        a_normals, a_fronts, a_hard, a_opposite = after
-        self.assertEqual(a_opposite, b_opposite, f"{label}: 'opposite' changed")
-        self.assertEqual(set(a_normals), set(b_normals), f"{label}: face-vertices")
-        locks = [k for k in b_normals if a_normals[k][1] != b_normals[k][1]]
-        self.assertEqual(locks, [], f"{label}: {len(locks)} lock states changed")
-        turned = []
-        for k, (n, _locked) in b_normals.items():
-            dot = max(-1.0, min(1.0, n * a_normals[k][0]))
-            angle = math.degrees(math.acos(dot))
-            if angle > 0.01:
-                turned.append(round(angle, 2))
-        self.assertEqual(
-            turned, [], f"{label}: {len(turned)} normals turned (degrees)"
-        )
-        flipped = [f for f, n in b_fronts.items() if n * a_fronts[f] < 0.999]
-        self.assertEqual(flipped, [], f"{label}: faces no longer front the same way")
-        self.assertEqual(a_hard, b_hard, f"{label}: hard edges changed")
+        report = before[0].compare(after[0].reading, ptk.SurfaceLimits(normals=0.01))
+        self.assertEqual((report.matched, report.issues), ("number", []), label)
+        self.assertEqual(before[1].compare(*after[2]).turned, [], f"{label}: faces no longer front the same way")
+        self.assertEqual(after[3:], before[3:], f"{label}: the locked normals, or 'opposite', changed")
 
     def test_freeze_keeps_a_mirrored_mesh_look(self):
         """``makeIdentity -preserveNormals 1`` (what every ``freeze_transforms``
@@ -2891,6 +2934,72 @@ class TestPivotOpsOnInstances(MayaTkTestCase):
         self.assertEqual(self._bbox(sib), before)
 
 
+class TestBakePivotOnKeys(MayaTkTestCase):
+    def test_a_keyed_object_plays_as_it_did(self):
+        """Its new place was written over its keys alone: they put the old one back at the next
+        frame, while the points had gone the other way. With auto key on, one key took it.
+        Fixed: 2026-12-23"""
+        for autokey in (False, True):
+            with self.subTest(autokey=autokey):
+                cube = cmds.polyCube(name="keyed")[0]
+                for channel, first, last in (("translateX", 3, 8), ("rotateY", 10, 100)):
+                    cmds.setKeyframe(cube, attribute=channel, time=1, value=first)
+                    cmds.setKeyframe(cube, attribute=channel, time=10, value=last)
+                cmds.xform(cube, worldSpace=True, pivots=(6, 1, 0))
+                before = mtk.AnimUtils.get_motion_check(
+                    cube,
+                    (1, 4, 10),
+                    readers={"point": lambda node: cmds.pointPosition(f"{node}.vtx[0]", world=True)},
+                )
+                cmds.autoKeyframe(state=autokey)
+
+                XformUtils.bake_pivot(cube, position=True)
+
+                self.assertEqual(cmds.autoKeyframe(q=True, state=True), autokey)
+                self.assertLess(max(map(abs, cmds.xform(cube, q=True, rp=True))), 1e-6)
+                # Its own space moved onto the pivot; its points play where they did.
+                self.assertMoves(before, stray=None)
+                self.assertEqual(cmds.keyframe(cube, q=True, keyframeCount=True), 4)
+
+    def test_what_its_own_keys_do_not_place_is_left_as_it_is(self):
+        """A layer, a constraint or a driver put the old place back at the next frame, the points gone
+        the other way. Fixed: 2026-12-24"""
+
+        def layered(cube, goal):
+            cmds.select(cube)
+            layer = cmds.animLayer("sway", addSelectedObjects=True)
+            cmds.setKeyframe(cube, attribute="translateX", time=1, value=2, animLayer=layer)
+
+        ways = {
+            "layer": layered,
+            "constraint": lambda cube, goal: cmds.pointConstraint(goal, cube, maintainOffset=True),
+            "driver": lambda cube, goal: cmds.connectAttr(f"{goal}.translate", f"{cube}.translate"),
+        }
+        for way, hold in ways.items():
+            with self.subTest(way):
+                cmds.file(new=True, force=True)
+                cube, goal = cmds.polyCube(name="held")[0], cmds.spaceLocator(name="goal")[0]
+                if way != "driver":
+                    for frame, value in ((1, 3), (10, 8)):
+                        cmds.setKeyframe(cube, attribute="translateX", time=frame, value=value)
+                hold(cube, goal)
+                cmds.xform(cube, worldSpace=True, pivots=(6, 1, 0))
+                before = mtk.AnimUtils.get_motion_check(
+                    cube,
+                    (1, 4, 10),
+                    readers={"point": lambda node: cmds.pointPosition(f"{node}.vtx[0]", world=True), "pivot": lambda node: cmds.xform(node, q=True, rp=True)},
+                )
+                self.assertEqual(XformUtils.bake_pivot(cube, position=True), [])
+                self.assertMoves(before)
+
+    def test_a_driver_of_a_channel_the_pivot_leaves_alone_is_no_reason(self):
+        cube, goal = cmds.polyCube(name="held")[0], cmds.spaceLocator(name="goal")[0]
+        cmds.connectAttr(f"{goal}.translateY", f"{cube}.translateY")
+        cmds.xform(cube, worldSpace=True, pivots=(6, 0, 0))
+        self.assertEqual(XformUtils.bake_pivot(cube, position=True), ["|held"])
+        self.assertAlmostEqual(cmds.getAttr(f"{cube}.translateX"), 6)
+
+
 class TestFreezeLeavesUnrelatedLocksAlone(MayaTkTestCase):
     """An empty unlock set must be a no-op, not a scene-wide sweep.
 
@@ -2950,9 +3059,7 @@ class TestFreezeUnlocksLockedDescendants(MayaTkTestCase):
     actually carry a lock -- reading and restoring nine plugs per node was 48%
     of a 2000-node freeze -- and the prune has to keep two subtleties intact:
 
-    * ``Attributes._resolve_lock_target`` redirects a LOCATOR to its first
-      child transform, so a locator must never be dropped on the strength of
-      its own (unlocked) channels;
+    * a lock on a whole compound (``.rotate``) holds its channels too;
     * the original lock state must be restored afterwards.
     """
 
@@ -2967,10 +3074,10 @@ class TestFreezeUnlocksLockedDescendants(MayaTkTestCase):
         cmds.setAttr(f"{geo}.translate", 1, 2, 3, type="double3")
         self.geo = "|LK_ROOT|LK_MID|LK_GEO"
 
-        # a locator branch: _resolve_lock_target redirects it to its child
         loc = cmds.spaceLocator(name="LK_LOC")[0]
         cmds.parent(loc, self.mid)
         self.loc = "|LK_ROOT|LK_MID|LK_LOC"
+        cmds.setAttr(f"{self.loc}.translate", 0, 3, 1, type="double3")
         under_loc = cmds.polyCube(name="LK_UNDER", w=1, h=1, d=1)[0]
         cmds.parent(under_loc, loc)
         self.under_loc = f"{self.loc}|LK_UNDER"
@@ -2980,6 +3087,7 @@ class TestFreezeUnlocksLockedDescendants(MayaTkTestCase):
             self.mid: ("translateX", "translateY", "translateZ"),
             self.geo: ("translateX", "scaleY"),
             self.under_loc: ("translateZ", "rotateX"),
+            self.loc: ("translate",),
         }
         for node, attrs in self.locked.items():
             for attr in attrs:
@@ -3010,7 +3118,7 @@ class TestFreezeUnlocksLockedDescendants(MayaTkTestCase):
         """The unlock has to reach every locked descendant, or makeIdentity
         leaves their channels behind."""
         XformUtils.freeze_transforms(self.root, freeze_children=True, force=True)
-        for node in (self.mid, self.geo, self.under_loc):
+        for node in (self.mid, self.geo, self.loc, self.under_loc):
             t = cmds.getAttr(f"{node}.translate")[0]
             self.assertAlmostEqual(
                 max(abs(v) for v in t),
@@ -3042,8 +3150,11 @@ class TestFreezeUnlocksLockedDescendants(MayaTkTestCase):
     def test_unlocked_siblings_are_not_left_locked(self):
         """The prune must not lock anything that was not locked to begin with."""
         XformUtils.freeze_transforms(self.root, freeze_children=True, force=True)
-        for node in (self.root, self.loc):
-            for attr in ("translateX", "rotateY", "scaleZ"):
+        for node, attrs in (
+            (self.root, ("translateX", "rotateY", "scaleZ")),
+            (self.loc, ("rotateY", "scaleZ")),
+        ):
+            for attr in attrs:
                 self.assertFalse(
                     cmds.getAttr(f"{node}.{attr}", lock=True),
                     msg=f"{node}.{attr} came back LOCKED",
@@ -3406,6 +3517,36 @@ class TestMovingAndAtRest(MayaTkTestCase):
                 raise ValueError("the block failed")
         self.assertEqual(cmds.currentTime(query=True), 20.25, "the subframe it stood at, put back")
 
+    def test_at_rest_leaves_what_a_person_set_and_did_not_key(self):
+        """Bug: the frame put back played the keys over a control that had been posed and not keyed yet, so an
+        export, a send and a lightmap bake lost the pose. Fixed: 2026-12-29"""
+        cubes = [self._cube(name) for name in ("PLAIN", "LAYERED", "MIXED", "FREE")]
+        plain, layered, mixed, free = cubes
+        for cube in cubes[:3]:
+            for time, value in ((1, 0), (20, 5)):
+                cmds.setKeyframe(cube, attribute="translateX", time=time, value=value)
+        cmds.select(layered)
+        cmds.animLayer("over", addSelectedObjects=True)
+        cmds.setKeyframe(layered, attribute="translateX", time=10, value=3, animLayer="over")
+        cmds.pointConstraint(self._cube("LEAD"), mixed)
+        plugs = [f"{cube}.translateX" for cube in cubes]
+        keying = cmds.autoKeyframe(query=True, state=True)
+        self.addCleanup(cmds.autoKeyframe, state=keying)
+        for frame in (7, 1):  # 1: where the file rests
+            cmds.currentTime(frame)
+            for plug in plugs:
+                cmds.setAttr(plug, 9)
+            cmds.autoKeyframe(state=True)
+            steps, keys = cmds.undoInfo(query=True, undoName=True), cmds.keyframe(plain, query=True, keyframeCount=True)
+            with XformUtils.at_rest():
+                cmds.currentTime(20)
+                self.assertAlmostEqual(cmds.getAttr(plugs[0]), 5.0, msg="played within")
+                cmds.currentTime(1)
+            cmds.autoKeyframe(state=False)
+            self.assertEqual([cmds.getAttr(plug) for plug in plugs], [9.0] * 4, f"from frame {frame}")
+            self.assertEqual(cmds.keyframe(plain, query=True, keyframeCount=True), keys, "no key set")
+            self.assertEqual(cmds.undoInfo(query=True, undoName=True), steps, "no undo step")
+
     def test_at_rest_stops_a_playing_timeline_for_the_block_and_plays_it_again_after(self):
         """A playing timeline would overwrite the rest frame on its next tick: the block holds it
         still, then playback resumes from the frame put back (the timeline's state stood in for:
@@ -3432,6 +3573,81 @@ class TestMovingAndAtRest(MayaTkTestCase):
                 inside = list(events)
         self.assertEqual(inside, [("play", False), ("time", 1.0, False)], "stopped before the rest frame is set")
         self.assertEqual(events[len(inside):], [("time", 20.0, False), ("play", True)], "the frame put back, then playing")
+
+
+class TestDropAndResetOfLockedObjects(MayaTkTestCase):
+    """What may not move is left out and said, never half done."""
+
+    def test_a_locked_object_is_left_as_it_was_and_the_next_one_done(self):
+        from mayatk.testing.trial import Trial
+
+        for conditions in ({"held": "locked"}, {"history": "skin"}):
+            for tool in (XformUtils.drop_to_grid, XformUtils.reset_translation):
+                with self.subTest(tool=tool.__name__, **conditions):
+                    given = Trial.scene(count="two", own="pivot off", **conditions)
+                    cmds.setAttr(f"{given[1]}.translateY", 5)
+                    held = [cmds.xform(given[0], q=True, ws=True, **{what: True}) for what in ("matrix", "pivots")]
+                    nodes = set(cmds.ls())
+                    tool(given)
+                    self.assertEqual(
+                        [cmds.xform(given[0], q=True, ws=True, **{what: True}) for what in ("matrix", "pivots")], held
+                    )
+                    self.assertFalse([n for n in set(cmds.ls()) - nodes if "temp" in n or "polyPlane" in n])
+                    if tool == XformUtils.drop_to_grid:
+                        self.assertAlmostEqual(XformUtils.get_bounding_box(given[1], "ymin"), -0.5, places=4)
+
+    def test_the_grid_lies_flat_to_the_scene_s_up_axis(self):
+        from mayatk.testing.trial import Trial
+
+        for up, low in (("y", "ymin"), ("z", "zmin")):
+            given = Trial.scene(up=up, parent="uneven group")
+            XformUtils.drop_to_grid(given, align="Min")
+            self.assertAlmostEqual(XformUtils.get_bounding_box(given[0], low), 0.0, places=4)
+
+    def test_what_has_no_bounds_stands_by_its_pivot(self):
+        """Joints and empty groups went to -1e20.
+        Fixed: 2026-12-23
+        """
+        for make in (lambda: cmds.group(empty=True), lambda: cmds.joint()):
+            cmds.select(clear=True)
+            node = make()
+            cmds.move(3, 4, 5, node)
+            XformUtils.drop_to_grid(node, align="Min")
+            self.assertEqual(cmds.xform(node, q=True, ws=True, t=True), [3, 0, 5])
+            cmds.move(3, 4, 5, node)
+            XformUtils.reset_translation(node)
+            self.assertEqual(cmds.xform(node, q=True, ws=True, t=True), [3, 4, 5])
+
+    def test_reset_translation_moves_nothing_under_an_uneven_group(self):
+        """Fixed: 2026-12-23"""
+        from mayatk.testing.trial import Trial
+
+        for shown in ("yes", "hidden"):
+            given = Trial.scene(parent="uneven group", own="pivot off", shown=shown)
+            before = cmds.xform(f"{given[0]}.vtx[*]", q=True, ws=True, t=True)
+            XformUtils.reset_translation(given)
+            after = cmds.xform(f"{given[0]}.vtx[*]", q=True, ws=True, t=True)
+            for a, b in zip(before, after):
+                self.assertAlmostEqual(a, b, places=4)
+
+    def test_the_pivot_of_a_hidden_group_is_centered_as_when_shown(self):
+        """Fixed: 2026-12-23"""
+        pivots = []
+        for hide in (False, True):
+            cmds.file(new=True, force=True)
+            nodes = [cmds.polyCube(ch=False)[0], cmds.spaceLocator(p=(1, 2, 0))[0], cmds.circle(ch=False)[0]]
+            nodes.append(cmds.listRelatives(cmds.createNode("mesh"), parent=True)[0])
+            for i, node in enumerate(nodes):
+                cmds.xform(node, t=(i, 3, -4), ro=(10, 50, 20 * i), s=(1, 2, 0.5))
+            group = cmds.group(nodes)
+            cmds.xform(group, ro=(0, 30, 10), s=(1, 1, 3))
+            if hide:
+                cmds.hide(group)
+            cmds.move(4, 2, 1, f"{nodes[0]}.vtx[0:3]", relative=True)
+            XformUtils.center_pivot(group)
+            pivots.append(cmds.xform(group, q=True, ws=True, rp=True))
+        for a, b in zip(*pivots):
+            self.assertAlmostEqual(a, b, places=4)
 
 
 if __name__ == "__main__":
